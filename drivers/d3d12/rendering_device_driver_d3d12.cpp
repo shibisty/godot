@@ -33,7 +33,10 @@
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/os/os.h"
+#include "drivers/aftermath/aftermath.h"
+#include "drivers/aftermath/aftermath_context.h"
 #include "drivers/d3d12/d3d12_hooks.h"
+#include "drivers/d3d12/d3d12_pix_markers.h"
 #include "drivers/d3d12/rendering_context_driver_d3d12.h"
 #include "drivers/streamline/streamline.h"
 
@@ -2673,6 +2676,10 @@ Error RenderingDeviceDriverD3D12::command_queue_execute_and_present(CommandQueue
 		if (!SUCCEEDED(res)) {
 			print_verbose(vformat("D3D12: Presenting swapchain failed with error 0x%08ux.", (uint64_t)res));
 			any_present_failed = true;
+			if ((res == DXGI_ERROR_DEVICE_REMOVED || res == DXGI_ERROR_DEVICE_RESET) && Aftermath::get_singleton()) {
+				// Give Aftermath time to write the GPU crash dump before the engine goes down.
+				Aftermath::get_singleton()->emit_marker(AFTERMATH_MARKER_ON_DEVICE_LOST);
+			}
 		}
 	}
 
@@ -5577,6 +5584,15 @@ RDD::PipelineID RenderingDeviceDriverD3D12::render_pipeline_create(
 		(SIZE_T)final_stages_bytecode[SHADER_STAGE_FRAGMENT].size()
 	};
 
+	// Register each DXIL stage blob with Aftermath for crash-dump correlation.
+	if (Aftermath::is_active() && Aftermath::get_singleton()) {
+		for (const KeyValue<ShaderStage, Vector<uint8_t>> &E : final_stages_bytecode) {
+			if (E.value.size() > 0) {
+				Aftermath::get_singleton()->register_shader(AFTERMATH_SHADER_DXIL, E.value.ptr(), E.value.size());
+			}
+		}
+	}
+
 	ComPtr<ID3D12Device2> device_2;
 	device->QueryInterface(device_2.GetAddressOf());
 	ComPtr<ID3D12PipelineState> pso;
@@ -5719,6 +5735,14 @@ RDD::PipelineID RenderingDeviceDriverD3D12::compute_pipeline_create(ShaderID p_s
 		final_stages_bytecode[SHADER_STAGE_COMPUTE].ptr(),
 		(SIZE_T)final_stages_bytecode[SHADER_STAGE_COMPUTE].size()
 	};
+
+	// Register the compute DXIL blob with Aftermath for crash-dump correlation.
+	if (Aftermath::is_active() && Aftermath::get_singleton()) {
+		const Vector<uint8_t> &cs_bytes = final_stages_bytecode[SHADER_STAGE_COMPUTE];
+		if (cs_bytes.size() > 0) {
+			Aftermath::get_singleton()->register_shader(AFTERMATH_SHADER_DXIL, cs_bytes.ptr(), cs_bytes.size());
+		}
+	}
 
 	ComPtr<ID3D12Device2> device_2;
 	device->QueryInterface(device_2.GetAddressOf());
@@ -5881,17 +5905,14 @@ void RenderingDeviceDriverD3D12::command_timestamp_write(CommandBufferID p_cmd_b
 }
 
 void RenderingDeviceDriverD3D12::command_begin_label(CommandBufferID p_cmd_buffer, const char *p_label_name, const Color &p_color) {
-#ifdef PIX_ENABLED
+	// PIX V2 event blobs emitted directly (no WinPixEventRuntime needed); only called when GPU markers are enabled.
 	const CommandBufferInfo *cmd_buf_info = (const CommandBufferInfo *)p_cmd_buffer.id;
-	PIXBeginEvent(cmd_buf_info->cmd_list.Get(), p_color.to_argb32(), p_label_name);
-#endif
+	d3d12_pix_begin_event(cmd_buf_info->cmd_list.Get(), p_color.to_argb32(), p_label_name);
 }
 
 void RenderingDeviceDriverD3D12::command_end_label(CommandBufferID p_cmd_buffer) {
-#ifdef PIX_ENABLED
 	const CommandBufferInfo *cmd_buf_info = (const CommandBufferInfo *)p_cmd_buffer.id;
-	PIXEndEvent(cmd_buf_info->cmd_list.Get());
-#endif
+	d3d12_pix_end_event(cmd_buf_info->cmd_list.Get());
 }
 
 void RenderingDeviceDriverD3D12::command_insert_breadcrumb(CommandBufferID p_cmd_buffer, uint32_t p_data) {
@@ -6209,6 +6230,9 @@ RenderingDeviceDriverD3D12::~RenderingDeviceDriverD3D12() {
 	if (Streamline::get_singleton()) {
 		// Shuts Streamline down if this is the device it was set up for (no-op for local devices).
 		Streamline::get_singleton()->set_internal_parameter("device_destroyed", (void *)device.Get());
+	}
+	if (Aftermath::get_singleton()) {
+		Aftermath::get_singleton()->emit_marker(AFTERMATH_MARKER_BEFORE_DEVICE_DESTROY);
 	}
 
 	if (D3D12Hooks::get_singleton() != nullptr) {
@@ -6702,6 +6726,12 @@ Error RenderingDeviceDriverD3D12::initialize(uint32_t p_device_index, uint32_t p
 
 	if (Streamline::get_singleton()) {
 		Streamline::get_singleton()->set_internal_parameter("d3d12_device", (void *)device.Get());
+	}
+
+	if (Aftermath::get_singleton()) {
+		// No-op unless Aftermath is active (--debug-shaders) and GFSDK_Aftermath_Lib.x64.dll was loaded.
+		Aftermath::get_singleton()->emit_marker(AFTERMATH_MARKER_INITIALIZE_D3D12);
+		AftermathContext::get().initialize_d3d12((void *)device.Get());
 	}
 
 	err = _check_capabilities();

@@ -72,6 +72,9 @@ SConscript("png/SCsub")
 # NVIDIA Streamline (DLSS)
 SConscript("streamline/SCsub")
 
+# NVIDIA Nsight Aftermath (GPU crash dumps)
+SConscript("aftermath/SCsub")
+
 env.add_source_files(env.drivers_sources, "*.cpp")
 
 lib = env.add_library("drivers", env.drivers_sources)

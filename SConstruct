@@ -209,6 +209,7 @@ opts.Add(BoolVariable("d3d12", "Enable the Direct3D 12 rendering driver on suppo
 opts.Add(BoolVariable("metal", "Enable the Metal rendering driver on supported platforms (Apple arm64 only)", False))
 opts.Add(BoolVariable("use_volk", "Use the volk library to load the Vulkan loader dynamically", True))
 opts.Add(BoolVariable("use_streamline", "Enable NVIDIA Streamline (DLSS) support (Windows only)", True))
+opts.Add(BoolVariable("use_aftermath", "Enable NVIDIA Nsight Aftermath GPU crash dump support", False))
 opts.Add(BoolVariable("accesskit", "Enable the AccessKit driver for screen reader support", True))
 opts.Add(BoolVariable("angle", "Enable the ANGLE rendering driver for OpenGL ES 3.0 on supported platforms", True))
 opts.Add(BoolVariable("sdl", "Enable the SDL3 input driver", True))
@@ -617,6 +618,32 @@ if env["use_streamline"]:
         env.AppendUnique(CPPDEFINES=["STREAMLINE_ENABLED"])
     else:
         env["use_streamline"] = False
+
+if env["use_aftermath"]:
+    if env["platform"] == "windows":
+        # Headers go to thirdparty/aftermath/include (git-ignored). They can be put there by hand (the NVIDIA download
+        # needs a developer account login); otherwise the SDK zip is fetched like NVIDIA's fork does.
+        if not os.path.isfile("thirdparty/aftermath/include/GFSDK_Aftermath.h"):
+            from misc.utility.thirdparty_fetch import fetch_zip
+
+            if not fetch_zip(
+                name="NVIDIA Nsight Aftermath SDK",
+                url=(
+                    "https://developer.nvidia.com/downloads/assets/tools/secure/"
+                    "nsight-aftermath-sdk/2025_5_0/windows_x64/"
+                    "NVIDIA_Nsight_Aftermath_SDK_2025.5.0.25317-windows_x64.zip"
+                ),
+                dest_dir="thirdparty/aftermath/include",
+                zip_subdir="include",
+            ):
+                print_warning("NVIDIA Nsight Aftermath SDK headers not found, building without Aftermath.")
+                env["use_aftermath"] = False
+    else:
+        # Aftermath is Windows-only.
+        env["use_aftermath"] = False
+
+    if env["use_aftermath"]:
+        env.AppendUnique(CPPDEFINES=["AFTERMATH_ENABLED"])
 
 # Library Support
 if env["library_type"] != "executable":
