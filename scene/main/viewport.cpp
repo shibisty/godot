@@ -3935,6 +3935,39 @@ bool Viewport::is_using_occlusion_culling() const {
 	return use_occlusion_culling;
 }
 
+void Viewport::set_raytracing_scene(bool p_enable) {
+	ERR_MAIN_THREAD_GUARD;
+	raytracing_scene = p_enable;
+	RS::get_singleton()->viewport_set_raytracing_scene(viewport, raytracing_scene, raytracing_scene_cull_mask, raytracing_scene_distance);
+}
+
+bool Viewport::is_raytracing_scene_enabled() const {
+	ERR_READ_THREAD_GUARD_V(false);
+	return raytracing_scene;
+}
+
+void Viewport::set_raytracing_scene_cull_mask(uint32_t p_cull_mask) {
+	ERR_MAIN_THREAD_GUARD;
+	raytracing_scene_cull_mask = p_cull_mask;
+	RS::get_singleton()->viewport_set_raytracing_scene(viewport, raytracing_scene, raytracing_scene_cull_mask, raytracing_scene_distance);
+}
+
+uint32_t Viewport::get_raytracing_scene_cull_mask() const {
+	ERR_READ_THREAD_GUARD_V(0);
+	return raytracing_scene_cull_mask;
+}
+
+void Viewport::set_raytracing_scene_distance(float p_distance) {
+	ERR_MAIN_THREAD_GUARD;
+	raytracing_scene_distance = MAX(p_distance, 0.0f);
+	RS::get_singleton()->viewport_set_raytracing_scene(viewport, raytracing_scene, raytracing_scene_cull_mask, raytracing_scene_distance);
+}
+
+float Viewport::get_raytracing_scene_distance() const {
+	ERR_READ_THREAD_GUARD_V(0.0);
+	return raytracing_scene_distance;
+}
+
 void Viewport::set_debug_draw(DebugDraw p_debug_draw) {
 	ERR_MAIN_THREAD_GUARD;
 	debug_draw = p_debug_draw;
@@ -5233,6 +5266,12 @@ void Viewport::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("set_use_occlusion_culling", "enable"), &Viewport::set_use_occlusion_culling);
 	ClassDB::bind_method(D_METHOD("is_using_occlusion_culling"), &Viewport::is_using_occlusion_culling);
+	ClassDB::bind_method(D_METHOD("set_raytracing_scene", "enable"), &Viewport::set_raytracing_scene);
+	ClassDB::bind_method(D_METHOD("is_raytracing_scene_enabled"), &Viewport::is_raytracing_scene_enabled);
+	ClassDB::bind_method(D_METHOD("set_raytracing_scene_cull_mask", "cull_mask"), &Viewport::set_raytracing_scene_cull_mask);
+	ClassDB::bind_method(D_METHOD("get_raytracing_scene_cull_mask"), &Viewport::get_raytracing_scene_cull_mask);
+	ClassDB::bind_method(D_METHOD("set_raytracing_scene_distance", "distance"), &Viewport::set_raytracing_scene_distance);
+	ClassDB::bind_method(D_METHOD("get_raytracing_scene_distance"), &Viewport::get_raytracing_scene_distance);
 
 	ClassDB::bind_method(D_METHOD("set_debug_draw", "debug_draw"), &Viewport::set_debug_draw);
 	ClassDB::bind_method(D_METHOD("get_debug_draw"), &Viewport::get_debug_draw);
@@ -5425,6 +5464,10 @@ void Viewport::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "texture_mipmap_bias", PROPERTY_HINT_RANGE, "-2,2,0.001"), "set_texture_mipmap_bias", "get_texture_mipmap_bias");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "anisotropic_filtering_level", PROPERTY_HINT_ENUM, String::utf8("Disabled (Fastest),2× (Faster),4× (Fast),8× (Average),16x (Slow)")), "set_anisotropic_filtering_level", "get_anisotropic_filtering_level");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "fsr_sharpness", PROPERTY_HINT_RANGE, "0,2,0.01"), "set_fsr_sharpness", "get_fsr_sharpness");
+	ADD_GROUP("Raytracing Scene", "raytracing_scene_");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "raytracing_scene_enabled"), "set_raytracing_scene", "is_raytracing_scene_enabled");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "raytracing_scene_cull_mask", PROPERTY_HINT_LAYERS_3D_RENDER), "set_raytracing_scene_cull_mask", "get_raytracing_scene_cull_mask");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "raytracing_scene_distance", PROPERTY_HINT_RANGE, "0,100000,1,or_greater,suffix:m"), "set_raytracing_scene_distance", "get_raytracing_scene_distance");
 	ADD_GROUP("Variable Rate Shading", "vrs_");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "vrs_mode", PROPERTY_HINT_ENUM, "Disabled,Texture,XR"), "set_vrs_mode", "get_vrs_mode");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "vrs_update_mode", PROPERTY_HINT_ENUM, "Disabled,Once,Always"), "set_vrs_update_mode", "get_vrs_update_mode");

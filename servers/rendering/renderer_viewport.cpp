@@ -1560,6 +1560,25 @@ void RendererViewport::_viewport_set_force_motion_vectors(RendererViewport::View
 	_configure_3d_render_buffers(p_viewport);
 }
 
+bool RendererViewport::viewport_get_raytracing_scene(RID p_viewport, uint32_t &r_cull_mask, float &r_distance) const {
+	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	if (!viewport || !viewport->raytracing_scene) {
+		return false;
+	}
+	r_cull_mask = viewport->raytracing_scene_cull_mask;
+	r_distance = viewport->raytracing_scene_distance;
+	return true;
+}
+
+void RendererViewport::viewport_set_raytracing_scene(RID p_viewport, bool p_enable, uint32_t p_cull_mask, float p_distance) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+
+	viewport->raytracing_scene = p_enable;
+	viewport->raytracing_scene_cull_mask = p_cull_mask;
+	viewport->raytracing_scene_distance = MAX(p_distance, 0.0f);
+}
+
 void RendererViewport::viewport_set_use_occlusion_culling(RID p_viewport, bool p_use_occlusion_culling) {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);

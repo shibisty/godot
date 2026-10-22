@@ -3301,6 +3301,18 @@
 			[b]Note:[/b] Enabling occlusion culling has a cost on the CPU. Only enable occlusion culling if you actually plan to use it. Large open scenes with few or no objects blocking the view will generally not benefit much from occlusion culling. Large open scenes generally benefit more from mesh LOD and visibility ranges ([member GeometryInstance3D.visibility_range_begin] and [member GeometryInstance3D.visibility_range_end]) compared to occlusion culling.
 			[b]Note:[/b] Due to memory constraints, occlusion culling is not supported by default in Web export templates. It can be enabled by compiling custom Web export templates with [code]module_raycast_enabled=yes[/code].
 		</member>
+		<member name="rendering/raytracing/deformed_mesh_cache_ttl_frames" type="int" setter="" getter="" default="60">
+			Frames after which the raytracing data of a skinned / blend shape mesh that is no longer in any raytracing scene is freed.
+		</member>
+		<member name="rendering/raytracing/multimesh_blas_cache_ttl_frames" type="int" setter="" getter="" default="3600">
+			Frames after which the merged raytracing BLAS of a [MultiMesh] that is no longer in any raytracing scene is freed.
+		</member>
+		<member name="rendering/raytracing/multimesh_merged_blas_max_triangles" type="int" setter="" getter="" default="1048576">
+			[MultiMesh]es with up to this many triangles (all instances) are merged into one BLAS, rebuilt or refit when the instance data changes. Larger ones (and compressed meshes) use one TLAS instance per [MultiMesh] instance (the instance data is read back to the CPU once).
+		</member>
+		<member name="rendering/raytracing/scene_acceleration_structures" type="bool" setter="" getter="" default="false">
+			If [code]true[/code], mesh, [MultiMesh] and skinned mesh buffers are created so that the Forward+ renderer can build raytracing scenes ([member Viewport.raytracing_scene_enabled]). Only has an effect on Vulkan devices with ray query or ray tracing pipeline support.
+		</member>
 		<member name="rendering/reflections/reflection_atlas/reflection_count" type="int" setter="" getter="" default="64">
 			Number of cubemaps to store in the reflection atlas. The number of [ReflectionProbe]s in a scene will be limited by this amount. A higher number requires more VRAM.
 		</member>

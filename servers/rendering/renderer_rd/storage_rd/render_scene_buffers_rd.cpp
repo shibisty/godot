@@ -32,10 +32,12 @@
 #include "render_scene_buffers_rd.compat.inc"
 
 #include "core/object/class_db.h"
+#include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_device_binds.h"
 #include "servers/rendering/rendering_server.h" // IWYU pragma: keep // Needed to bind RSE enums.
 #include "servers/rendering/rendering_server_enums.h"
+#include "servers/rendering/rendering_server_globals.h"
 
 RenderSceneBuffersRD::RenderSceneBuffersRD() {
 }
@@ -80,6 +82,112 @@ void RenderSceneBuffersRD::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_screen_space_aa"), &RenderSceneBuffersRD::get_screen_space_aa);
 	ClassDB::bind_method(D_METHOD("get_use_taa"), &RenderSceneBuffersRD::get_use_taa);
 	ClassDB::bind_method(D_METHOD("get_use_debanding"), &RenderSceneBuffersRD::get_use_debanding);
+
+	// Raytracing scene (Viewport.raytracing_scene_enabled).
+	ClassDB::bind_method(D_METHOD("has_raytracing_scene"), &RenderSceneBuffersRD::has_raytracing_scene);
+	ClassDB::bind_method(D_METHOD("get_raytracing_tlas"), &RenderSceneBuffersRD::get_raytracing_tlas);
+	ClassDB::bind_method(D_METHOD("get_raytracing_instance_buffer"), &RenderSceneBuffersRD::get_raytracing_instance_buffer);
+	ClassDB::bind_method(D_METHOD("get_raytracing_material_buffer"), &RenderSceneBuffersRD::get_raytracing_material_buffer);
+	ClassDB::bind_method(D_METHOD("get_raytracing_instance_count"), &RenderSceneBuffersRD::get_raytracing_instance_count);
+	ClassDB::bind_method(D_METHOD("get_raytracing_textures"), &RenderSceneBuffersRD::get_raytracing_textures);
+	ClassDB::bind_method(D_METHOD("get_raytracing_texture_uniform_set", "shader", "set"), &RenderSceneBuffersRD::get_raytracing_texture_uniform_set);
+}
+
+void RenderSceneBuffersRD::free_raytracing_scene() {
+	RD *rd = RD::get_singleton();
+	RaytracingScene &rts = raytracing_scene;
+	for (const RaytracingScene::TextureSet &ts : rts.texture_sets) {
+		if (ts.uniform_set.is_valid() && rd->uniform_set_is_valid(ts.uniform_set)) {
+			rd->free_rid(ts.uniform_set);
+		}
+	}
+	rts.texture_sets.clear();
+	if (rts.tlas.is_valid()) {
+		rd->free_rid(rts.tlas);
+	}
+	if (rts.instance_buffer.is_valid()) {
+		rd->free_rid(rts.instance_buffer);
+	}
+	if (rts.material_buffer.is_valid()) {
+		rd->free_rid(rts.material_buffer);
+	}
+	rts = RaytracingScene();
+}
+
+bool RenderSceneBuffersRD::has_raytracing_scene() const {
+	return raytracing_scene.tlas.is_valid() && raytracing_scene.frame == RSG::rasterizer->get_frame_number();
+}
+
+RID RenderSceneBuffersRD::get_raytracing_tlas() const {
+	return has_raytracing_scene() ? raytracing_scene.tlas : RID();
+}
+
+RID RenderSceneBuffersRD::get_raytracing_instance_buffer() const {
+	return has_raytracing_scene() ? raytracing_scene.instance_buffer : RID();
+}
+
+RID RenderSceneBuffersRD::get_raytracing_material_buffer() const {
+	return has_raytracing_scene() ? raytracing_scene.material_buffer : RID();
+}
+
+uint32_t RenderSceneBuffersRD::get_raytracing_instance_count() const {
+	return has_raytracing_scene() ? raytracing_scene.instance_count : 0;
+}
+
+TypedArray<RID> RenderSceneBuffersRD::get_raytracing_textures() const {
+	TypedArray<RID> ret;
+	if (!has_raytracing_scene()) {
+		return ret;
+	}
+	ret.resize(raytracing_scene.textures.size());
+	for (int i = 0; i < raytracing_scene.textures.size(); i++) {
+		ret[i] = raytracing_scene.textures[i];
+	}
+	return ret;
+}
+
+RID RenderSceneBuffersRD::get_raytracing_texture_uniform_set(RID p_shader, uint32_t p_set) {
+	ERR_FAIL_COND_V_MSG(!has_raytracing_scene(), RID(), "No raytracing scene this frame (enable Viewport.raytracing_scene_enabled and the rendering/raytracing/scene_acceleration_structures project setting; requires Vulkan with ray query support).");
+	ERR_FAIL_COND_V(raytracing_scene.textures.is_empty(), RID());
+	RD *rd = RD::get_singleton();
+	RaytracingScene &rts = raytracing_scene;
+
+	for (uint32_t i = 0; i < rts.texture_sets.size(); i++) {
+		RaytracingScene::TextureSet &ts = rts.texture_sets[i];
+		if (ts.shader != p_shader || ts.set != p_set) {
+			continue;
+		}
+		if (ts.version == rts.textures_version && ts.uniform_set.is_valid() && rd->uniform_set_is_valid(ts.uniform_set)) {
+			return ts.uniform_set;
+		}
+		if (ts.uniform_set.is_valid() && rd->uniform_set_is_valid(ts.uniform_set)) {
+			rd->free_rid(ts.uniform_set);
+		}
+		rts.texture_sets.remove_at_unordered(i);
+		break;
+	}
+
+	// Binding 0 of the set must be a runtime-sized `texture2D textures[]` (the only binding of the set).
+	RD::Uniform u;
+	u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+	u.binding = 0;
+	for (int i = 0; i < rts.textures.size(); i++) {
+		RID tex = rts.textures[i];
+		if (!rd->texture_is_valid(tex)) {
+			tex = rts.textures[0];
+		}
+		u.append_id(tex);
+	}
+	RID uniform_set = rd->uniform_set_create(Vector<RD::Uniform>{ u }, p_shader, p_set);
+	ERR_FAIL_COND_V_MSG(uniform_set.is_null(), RID(), "Could not create the raytracing texture set: binding 0 of the set must be the only binding, declared as `layout(set = N, binding = 0) uniform texture2D textures[];`.");
+
+	RaytracingScene::TextureSet ts;
+	ts.shader = p_shader;
+	ts.set = p_set;
+	ts.version = rts.textures_version;
+	ts.uniform_set = uniform_set;
+	rts.texture_sets.push_back(ts);
+	return uniform_set;
 }
 
 void RenderSceneBuffersRD::update_sizes(NamedTexture &p_named_texture) {
@@ -135,6 +243,8 @@ void RenderSceneBuffersRD::cleanup() {
 		free_named_texture(E.value);
 	}
 	named_textures.clear();
+
+	free_raytracing_scene();
 
 	// Clear weight_buffer / blur textures.
 	for (WeightBuffers &weight_buffer : weight_buffers) {

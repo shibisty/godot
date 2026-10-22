@@ -38,6 +38,13 @@
 				Once finished with your RID, you will want to free the RID using the RenderingDevice's [method free_rid] method.
 			</description>
 		</method>
+		<method name="blas_update" experimental="">
+			<return type="int" enum="Error" />
+			<param index="0" name="blas" type="RID" />
+			<description>
+				Refits the [param blas] after its vertex positions changed (same topology). The BLAS must have been created with [constant ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT] and built with [method blas_build].
+			</description>
+		</method>
 		<method name="buffer_clear">
 			<return type="int" enum="Error" />
 			<param index="0" name="buffer" type="RID" />

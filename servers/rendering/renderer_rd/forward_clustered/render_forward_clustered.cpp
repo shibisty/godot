@@ -30,6 +30,8 @@
 
 #include "render_forward_clustered.h"
 
+#include "render_raytracing.h"
+
 #include "core/config/project_settings.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
@@ -2009,6 +2011,15 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	// May have changed due to the above (light buffer enlarged, as an example).
 	_update_render_base_uniform_set();
+
+	// Raytracing scene (Viewport.raytracing_scene_enabled): BLAS/TLAS of the visible scene, available to all
+	// compositor effect callbacks of this frame through RenderSceneBuffersRD.
+	if (p_render_data->rt_instances && rb_data.is_valid() && !is_reflection_probe && RenderRaytracing::is_supported()) {
+		if (!raytracing) {
+			raytracing = memnew(RenderRaytracing);
+		}
+		raytracing->build_scene(p_render_data);
+	}
 
 	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, PASS_MODE_COLOR, using_sdfgi, using_sdfgi || using_voxelgi, using_motion_pass);
 	render_list[RENDER_LIST_OPAQUE].sort_by_key();
@@ -5476,7 +5487,16 @@ RenderForwardClustered::RenderForwardClustered() {
 #endif
 }
 
+bool RenderForwardClustered::raytracing_scene_is_supported() const {
+	return RenderRaytracing::is_supported();
+}
+
 RenderForwardClustered::~RenderForwardClustered() {
+	if (raytracing) {
+		memdelete(raytracing);
+		raytracing = nullptr;
+	}
+
 	if (ss_effects != nullptr) {
 		memdelete(ss_effects);
 		ss_effects = nullptr;

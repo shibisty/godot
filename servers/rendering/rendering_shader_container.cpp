@@ -772,6 +772,8 @@ RenderingDeviceCommons::ShaderReflection RenderingShaderContainer::get_shader_re
 			uniform.type = RDC::UniformType(binding.type);
 			uniform.writable = binding.writable;
 			uniform.length = binding.length;
+			// Runtime-sized arrays (e.g. bindless `texture2D textures[]`) are reflected with zero elements.
+			uniform.unbounded = binding.length == 0 && RDC::ShaderUniform::type_can_be_unbounded(uniform.type);
 			uniform.binding = binding.binding;
 			uniform.stages = binding.stages;
 			uniform.texture_type = binding.texture_type;

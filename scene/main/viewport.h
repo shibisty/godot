@@ -331,6 +331,9 @@ private:
 	bool use_debanding = false;
 	float mesh_lod_threshold = 1.0;
 	bool use_occlusion_culling = false;
+	bool raytracing_scene = false;
+	uint32_t raytracing_scene_cull_mask = 0xFFFFF;
+	float raytracing_scene_distance = 0.0;
 
 	Ref<ViewportTexture> default_texture;
 	HashSet<ViewportTexture *> viewport_textures;
@@ -627,6 +630,13 @@ public:
 
 	void set_use_occlusion_culling(bool p_us_occlusion_culling);
 	bool is_using_occlusion_culling() const;
+
+	void set_raytracing_scene(bool p_enable);
+	bool is_raytracing_scene_enabled() const;
+	void set_raytracing_scene_cull_mask(uint32_t p_cull_mask);
+	uint32_t get_raytracing_scene_cull_mask() const;
+	void set_raytracing_scene_distance(float p_distance);
+	float get_raytracing_scene_distance() const;
 
 	Vector2 get_camera_coords(const Vector2 &p_viewport_coords) const;
 	Vector2 get_camera_rect_size() const;

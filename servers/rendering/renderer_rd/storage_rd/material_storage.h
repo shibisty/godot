@@ -302,6 +302,8 @@ private:
 		RID next_pass;
 		SelfList<Material> update_element;
 
+		uint16_t rt_invalidation_counter = 0; // Bumped on parameter / shader changes, invalidates raytracing material caches.
+
 		Dependency dependency;
 
 		Material() :
@@ -511,6 +513,14 @@ public:
 
 	void material_set_data_request_function(ShaderType p_shader_type, MaterialDataRequestFunction p_function);
 	MaterialDataRequestFunction material_get_data_request_function(ShaderType p_shader_type);
+
+	_FORCE_INLINE_ uint16_t material_get_rt_invalidation_counter(RID p_material) const {
+		Material *material = material_owner.get_or_null(p_material);
+		return material ? material->rt_invalidation_counter : 0;
+	}
+
+	// Source code of the material's shader (empty if none); used by the raytracing scene to classify materials.
+	String material_get_shader_code(RID p_material) const;
 
 	_FORCE_INLINE_ uint32_t material_get_shader_id(RID p_material) {
 		Material *material = material_owner.get_or_null(p_material);

@@ -100,6 +100,13 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 		uint32_t min_acceleration_structure_scratch_offset_alignment = 0;
 	};
 
+	struct DescriptorIndexingCapabilities {
+		bool shader_sampled_image_array_non_uniform_indexing = false;
+		bool descriptor_binding_partially_bound = false;
+		bool descriptor_binding_variable_descriptor_count = false;
+		bool runtime_descriptor_array = false;
+	};
+
 	struct RaytracingCapabilities {
 		bool raytracing_pipeline_support = false;
 		uint32_t shader_group_handle_size = 0;
@@ -164,6 +171,7 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	bool vulkan_memory_model_device_scope_support = false;
 	AccelerationStructureCapabilities acceleration_structure_capabilities;
 	bool ray_query_support = false;
+	DescriptorIndexingCapabilities descriptor_indexing_capabilities;
 	RaytracingCapabilities raytracing_capabilities;
 	bool pipeline_cache_control_support = false;
 	bool device_fault_support = false;
@@ -522,6 +530,8 @@ public:
 
 private:
 	static const uint32_t MAX_UNIFORM_POOL_ELEMENT = 65535;
+	// Upper bound reserved in descriptor set layouts for runtime-sized (unbounded) descriptor arrays.
+	static const uint32_t MAX_UNBOUNDED_DESCRIPTOR_COUNT = 16384;
 
 	struct DescriptorSetPoolKey {
 		uint16_t uniform_type[UNIFORM_TYPE_MAX] = {};
@@ -710,6 +720,8 @@ public:
 		VkAccelerationStructureKHR vk_acceleration_structure = VK_NULL_HANDLE;
 		// Buffer used for the structure
 		RDD::BufferID buffer;
+		// Device address of `buffer`, cached for TLAS instance writes.
+		VkDeviceAddress cached_device_address = 0;
 
 		// Alignment of the scratch buffer for building the structure
 		uint32_t scratch_alignment;
@@ -737,6 +749,7 @@ private:
 public:
 	// ----- COMMANDS -----
 	virtual void command_build_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer) override final;
+	virtual void command_update_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer) override final;
 	virtual void command_build_tlas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count) override final;
 	virtual void command_bind_raytracing_pipeline(CommandBufferID p_cmd_buffer, RaytracingPipelineID p_pipeline) override final;
 	virtual void command_bind_raytracing_uniform_set(CommandBufferID p_cmd_buffer, UniformSetID p_uniform_set, ShaderID p_shader, uint32_t p_set_index) override final;

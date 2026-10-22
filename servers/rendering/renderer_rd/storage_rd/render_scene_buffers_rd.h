@@ -31,6 +31,8 @@
 #pragma once
 
 #include "core/templates/hash_map.h"
+#include "core/templates/local_vector.h"
+#include "core/variant/typed_array.h"
 #include "servers/rendering/renderer_rd/effects/vrs.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_buffer_custom_data_rd.h"
@@ -489,4 +491,40 @@ public:
 
 	// 2 full size, 2 half size
 	WeightBuffers weight_buffers[4]; // Only used in raster
+
+	/* Raytracing scene: TLAS of this viewport's scene and per-instance data, built by the Forward+ renderer at the
+	   start of the frame when Viewport.raytracing_scene_enabled is on. Exposed to compositor effects. */
+
+	struct RaytracingScene {
+		RID tlas;
+		uint32_t tlas_capacity = 0;
+		RID instance_buffer; // RT_InstanceData[] (128 bytes each), indexed by the TLAS instance custom index.
+		uint32_t instance_buffer_capacity = 0;
+		RID material_buffer; // RT_MaterialData[] (96 bytes each), same indexing.
+		uint32_t material_buffer_capacity = 0;
+		uint32_t instance_count = 0;
+		uint64_t frame = UINT64_MAX; // Frame the TLAS was last built in.
+
+		// Bindless material textures (index 0 is white), copied from the renderer when they change.
+		Vector<RID> textures;
+		uint64_t textures_version = 0;
+
+		struct TextureSet {
+			RID shader;
+			uint32_t set = 0;
+			uint64_t version = 0;
+			RID uniform_set;
+		};
+		LocalVector<TextureSet> texture_sets;
+	} raytracing_scene;
+
+	void free_raytracing_scene();
+
+	bool has_raytracing_scene() const;
+	RID get_raytracing_tlas() const;
+	RID get_raytracing_instance_buffer() const;
+	RID get_raytracing_material_buffer() const;
+	uint32_t get_raytracing_instance_count() const;
+	TypedArray<RID> get_raytracing_textures() const;
+	RID get_raytracing_texture_uniform_set(RID p_shader, uint32_t p_set);
 };

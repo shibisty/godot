@@ -98,4 +98,7 @@ public:
 	const RendererSceneRender::RenderSDFGIUpdateData *sdfgi_update_data = nullptr;
 
 	uint32_t voxel_gi_count = 0;
+
+	/* Raytracing scene (TLAS) instances, nullptr when the viewport has no raytracing scene. */
+	const PagedArray<RenderGeometryInstance *> *rt_instances = nullptr;
 };

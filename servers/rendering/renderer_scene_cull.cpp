@@ -2940,6 +2940,7 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 
 	for (uint64_t i = p_from; i < p_to; i++) {
 		bool mesh_visible = false;
+		bool in_frustum = false;
 
 		InstanceData &idata = cull_data.scenario->instance_data[i];
 		uint32_t visibility_flags = idata.flags & (InstanceData::FLAG_VISIBILITY_DEPENDENCY_HIDDEN_CLOSE_RANGE | InstanceData::FLAG_VISIBILITY_DEPENDENCY_HIDDEN | InstanceData::FLAG_VISIBILITY_DEPENDENCY_FADE_CHILDREN);
@@ -2955,6 +2956,7 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 
 		if (!HIDDEN_BY_VISIBILITY_CHECKS) {
 			if ((LAYER_CHECK && IN_FRUSTUM(cull_data.cull->frustum) && VIS_CHECK && !OCCLUSION_CULLED) || (cull_data.scenario->instance_data[i].flags & InstanceData::FLAG_IGNORE_ALL_CULLING)) {
+				in_frustum = true;
 				uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
 				if (base_type == RSE::INSTANCE_LIGHT) {
 					cull_result.lights.push_back(idata.instance);
@@ -3280,6 +3282,25 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 					}
 				}
 			}
+
+			// Raytracing scene (TLAS): every mesh / multimesh within the raytracing range around the camera, also
+			// outside the view frustum (reflections, shadows of off-screen objects). Frustum-visible instances are
+			// inside the range by construction. Shadow-only instances and layers outside the viewport's raytracing
+			// cull mask are skipped; visibility ranges are respected like for drawing.
+			if (cull_data.cull->rt_enabled && (idata.layer_mask & cull_data.cull->rt_cull_mask)) {
+				uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
+				if ((base_type == RSE::INSTANCE_MESH || base_type == RSE::INSTANCE_MULTIMESH) && !(idata.flags & InstanceData::FLAG_CAST_SHADOWS_ONLY)) {
+					bool rt_in_range = in_frustum || (cull_data.scenario->instance_aabbs[i].in_aabb(cull_data.cull->rt_aabb) && VIS_CHECK);
+					// When a visibility parent is still cross-fading its children, keep only the parent (a ray hits one LOD).
+					if (rt_in_range && idata.parent_array_index >= 0 && (cull_data.scenario->instance_data[idata.parent_array_index].flags & InstanceData::FLAG_VISIBILITY_DEPENDENCY_FADE_CHILDREN)) {
+						rt_in_range = false;
+					}
+					if (rt_in_range) {
+						cull_result.rt_geometry_instances.push_back(idata.instance_geometry);
+						mesh_visible = true; // Skinned / blend shape meshes must be deformed for the TLAS too.
+					}
+				}
+			}
 		}
 
 #undef HIDDEN_BY_VISIBILITY_CHECKS
@@ -3379,6 +3400,19 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	Vector<Plane> planes = p_camera_data->main_projection.get_projection_planes(p_camera_data->main_transform);
 	cull.frustum = Frustum(planes);
+
+	// Raytracing scene: wider (camera-centered box) cull volume for the TLAS, only for viewports that request it.
+	cull.rt_enabled = false;
+	if (p_reflection_probe.is_null() && p_viewport.is_valid() && scene_render->raytracing_scene_is_supported()) {
+		uint32_t rt_cull_mask = 0;
+		float rt_distance = 0.0;
+		if (RSG::viewport->viewport_get_raytracing_scene(p_viewport, rt_cull_mask, rt_distance) && rt_cull_mask != 0) {
+			cull.rt_enabled = true;
+			cull.rt_cull_mask = rt_cull_mask;
+			real_t extent = rt_distance > 0.0 ? real_t(rt_distance) : p_camera_data->main_projection.get_z_far();
+			cull.rt_aabb = AABB(camera_position - Vector3(extent, extent, extent), Vector3(extent, extent, extent) * 2.0);
+		}
+	}
 
 	Vector<RID> directional_lights;
 	// directional lights
@@ -3731,7 +3765,9 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	}
 
 	RENDER_TIMESTAMP("Render 3D Scene");
+	scene_render->raytracing_instances = cull.rt_enabled ? &scene_cull_result.rt_geometry_instances : nullptr;
 	scene_render->render_scene(p_render_buffers, p_camera_data, prev_camera_data, scene_cull_result.geometry_instances, scene_cull_result.light_instances, scene_cull_result.reflections, scene_cull_result.voxel_gi_instances, scene_cull_result.decals, scene_cull_result.lightmaps, scene_cull_result.fog_volumes, p_environment, camera_attributes, p_compositor, p_shadow_atlas, occluders_tex, p_reflection_probe.is_valid() ? RID() : scenario->reflection_atlas, p_reflection_probe, p_reflection_probe_pass, p_screen_mesh_lod_threshold, render_shadow_data, max_shadows_used, render_sdfgi_data, cull.sdfgi.region_count, p_window_output_max_value, &sdfgi_update_data, r_render_info);
+	scene_render->raytracing_instances = nullptr;
 
 	if (p_viewport.is_valid()) {
 		RSG::viewport->viewport_set_prev_camera_data(p_viewport, p_camera_data);
