@@ -65,6 +65,10 @@
 #define RB_TEX_BACK_COLOR SNAME("back_color")
 #define RB_TEX_BACK_DEPTH SNAME("back_depth")
 
+// Mariner: scene color/depth drawn before the late opaque pass (render_mode opaque_late).
+#define RB_TEX_OPAQUE_LATE_COLOR SNAME("opaque_late_color")
+#define RB_TEX_OPAQUE_LATE_DEPTH SNAME("opaque_late_depth")
+
 class RenderSceneBuffersRD : public RenderSceneBuffers {
 	GDCLASS(RenderSceneBuffersRD, RenderSceneBuffers);
 
@@ -527,4 +531,14 @@ public:
 	uint32_t get_raytracing_instance_count() const;
 	TypedArray<RID> get_raytracing_textures() const;
 	RID get_raytracing_texture_uniform_set(RID p_shader, uint32_t p_set);
+
+	/* Late opaque pass (render_mode opaque_late): copy of the scene color and depth drawn before it, made by the
+	   Forward+ renderer in the frames where late opaque surfaces are visible. Exposed to compositor effects. */
+
+	uint64_t opaque_late_frame = UINT64_MAX; // Frame the copy was last made in.
+
+	void set_opaque_late_frame(uint64_t p_frame) { opaque_late_frame = p_frame; }
+	bool has_opaque_late_textures() const;
+	RID get_opaque_late_color(uint32_t p_layer);
+	RID get_opaque_late_depth(uint32_t p_layer);
 };

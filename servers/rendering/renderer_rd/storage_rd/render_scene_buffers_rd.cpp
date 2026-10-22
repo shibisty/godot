@@ -91,6 +91,31 @@ void RenderSceneBuffersRD::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_raytracing_instance_count"), &RenderSceneBuffersRD::get_raytracing_instance_count);
 	ClassDB::bind_method(D_METHOD("get_raytracing_textures"), &RenderSceneBuffersRD::get_raytracing_textures);
 	ClassDB::bind_method(D_METHOD("get_raytracing_texture_uniform_set", "shader", "set"), &RenderSceneBuffersRD::get_raytracing_texture_uniform_set);
+
+	// Late opaque pass (render_mode opaque_late).
+	ClassDB::bind_method(D_METHOD("has_opaque_late_textures"), &RenderSceneBuffersRD::has_opaque_late_textures);
+	ClassDB::bind_method(D_METHOD("get_opaque_late_color", "layer"), &RenderSceneBuffersRD::get_opaque_late_color);
+	ClassDB::bind_method(D_METHOD("get_opaque_late_depth", "layer"), &RenderSceneBuffersRD::get_opaque_late_depth);
+}
+
+bool RenderSceneBuffersRD::has_opaque_late_textures() const {
+	return opaque_late_frame == RSG::rasterizer->get_frame_number() && has_texture(RB_SCOPE_BUFFERS, RB_TEX_OPAQUE_LATE_COLOR) && has_texture(RB_SCOPE_BUFFERS, RB_TEX_OPAQUE_LATE_DEPTH);
+}
+
+RID RenderSceneBuffersRD::get_opaque_late_color(uint32_t p_layer) {
+	if (!has_opaque_late_textures()) {
+		return RID();
+	}
+	ERR_FAIL_UNSIGNED_INDEX_V(p_layer, view_count, RID());
+	return get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_OPAQUE_LATE_COLOR, p_layer, 0);
+}
+
+RID RenderSceneBuffersRD::get_opaque_late_depth(uint32_t p_layer) {
+	if (!has_opaque_late_textures()) {
+		return RID();
+	}
+	ERR_FAIL_UNSIGNED_INDEX_V(p_layer, view_count, RID());
+	return get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_OPAQUE_LATE_DEPTH, p_layer, 0);
 }
 
 void RenderSceneBuffersRD::free_raytracing_scene() {

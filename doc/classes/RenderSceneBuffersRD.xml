@@ -108,6 +108,20 @@
 				Returns the applied 3D MSAA mode for this viewport.
 			</description>
 		</method>
+		<method name="get_opaque_late_color" experimental="Part of the late opaque pass of a custom engine build.">
+			<return type="RID" />
+			<param index="0" name="layer" type="int" />
+			<description>
+				Returns the slice [param layer] of the copy of the scene color made right before the late opaque pass: the opaque and motion passes without surfaces whose shader uses [code]render_mode opaque_late[/code], before the sky is drawn (internal resolution, HDR, one mipmap level, separate specular not merged yet). Late opaque materials read the same texture through [code]hint_screen_texture[/code]. Returns an invalid RID when no late opaque surface was drawn this frame (see [method has_opaque_late_textures]).
+			</description>
+		</method>
+		<method name="get_opaque_late_depth" experimental="Part of the late opaque pass of a custom engine build.">
+			<return type="RID" />
+			<param index="0" name="layer" type="int" />
+			<description>
+				Returns the slice [param layer] of the copy of the depth buffer made right before the late opaque pass ([code]R32_SFLOAT[/code], same values as [method get_depth_layer]), i.e. the depth of the scene without late opaque surfaces. Late opaque materials read the same texture through [code]hint_depth_texture[/code]. Compared with [method get_depth_layer] (which includes them), it gives the thickness of a late surface such as water over what lies behind it. Returns an invalid RID when no late opaque surface was drawn this frame (see [method has_opaque_late_textures]).
+			</description>
+		</method>
 		<method name="get_raytracing_instance_buffer" qualifiers="const" experimental="Part of the raytracing scene of a custom engine build.">
 			<return type="RID" />
 			<description>
@@ -258,6 +272,12 @@
 			<return type="int" />
 			<description>
 				Returns the view count for the associated viewport.
+			</description>
+		</method>
+		<method name="has_opaque_late_textures" qualifiers="const" experimental="Part of the late opaque pass of a custom engine build.">
+			<return type="bool" />
+			<description>
+				Returns [code]true[/code] if the Forward+ renderer drew a late opaque pass for this viewport in the current frame, so [method get_opaque_late_color] and [method get_opaque_late_depth] are valid. Surfaces whose shader uses [code]render_mode opaque_late[/code] are drawn after all other opaque geometry (with a depth and normal-roughness pre-pass and motion vectors), and their [code]hint_screen_texture[/code] / [code]hint_depth_texture[/code] uniforms read the scene drawn before them; such materials stay opaque. Screen-space effects computed before the opaque pass (SSAO, SSIL, SSR) neither include nor shade late surfaces. With MSAA, in reflection probes and on the Mobile and Compatibility renderers there is no late pass: late surfaces are drawn with the other opaque geometry (Forward+) or, on Mobile and Compatibility, as transparent when they read the screen.
 			</description>
 		</method>
 		<method name="has_raytracing_scene" qualifiers="const" experimental="Part of the raytracing scene of a custom engine build.">

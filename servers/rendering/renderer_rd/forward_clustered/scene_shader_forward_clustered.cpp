@@ -65,6 +65,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	uses_blend_alpha = false;
 	uses_depth_prepass_alpha = false;
 	uses_transparent_motion_vectors = false;
+	uses_opaque_late = false;
 	uses_discard = false;
 	uses_roughness = false;
 	uses_normal = false;
@@ -130,6 +131,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	actions.usage_flag_pointers["ALPHA_TEXTURE_COORDINATE"] = &uses_alpha_antialiasing;
 	actions.render_mode_flags["depth_prepass_alpha"] = &uses_depth_prepass_alpha;
 	actions.render_mode_flags["motion_vectors_transparent"] = &uses_transparent_motion_vectors;
+	actions.render_mode_flags["opaque_late"] = &uses_opaque_late;
 	actions.usage_flag_pointers["PREVIOUS_FRAME"] = &uses_time; // animated: include in the motion pass
 
 	actions.usage_flag_pointers["SSS_STRENGTH"] = &uses_sss;
@@ -255,7 +257,7 @@ bool SceneShaderForwardClustered::ShaderData::is_animated() const {
 }
 
 bool SceneShaderForwardClustered::ShaderData::casts_shadows() const {
-	bool has_read_screen_alpha = uses_screen_texture || uses_depth_texture || uses_normal_texture;
+	bool has_read_screen_alpha = !uses_opaque_late && (uses_screen_texture || uses_depth_texture || uses_normal_texture);
 	bool has_base_alpha = (uses_alpha && (!uses_alpha_clip || uses_alpha_antialiasing)) || has_read_screen_alpha;
 	bool has_alpha = has_base_alpha || uses_blend_alpha;
 
