@@ -35,6 +35,7 @@
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/version.h"
+#include "drivers/streamline/streamline.h"
 #include "drivers/vulkan/rendering_device_driver_vulkan.h"
 #include "drivers/vulkan/vulkan_hooks.h"
 
@@ -906,7 +907,13 @@ Error RenderingContextDriverVulkan::initialize() {
 	Error err;
 
 #ifdef USE_VOLK
-	if (volkInitialize() != VK_SUCCESS) {
+	// With Streamline (NVIDIA DLSS) active, route all Vulkan calls through sl.interposer.dll so it can hook
+	// instance/device creation; otherwise load the system Vulkan loader as usual.
+	void *sl_get_instance_proc_addr = Streamline::get_singleton() ? Streamline::get_singleton()->get_internal_parameter(STREAMLINE_INTERNAL_PARAMETER_FUNC_vkGetInstanceProcAddr) : nullptr;
+	if (sl_get_instance_proc_addr != nullptr) {
+		// Note: function pointer is cast through void function pointer to silence cast-function-type warning on gcc8.
+		volkInitializeCustom((PFN_vkGetInstanceProcAddr)(void (*)())sl_get_instance_proc_addr);
+	} else if (volkInitialize() != VK_SUCCESS) {
 		return FAILED;
 	}
 #endif

@@ -158,6 +158,8 @@
 #endif // TOOLS_ENABLED && !GDSCRIPT_NO_LSP
 #endif // MODULE_GDSCRIPT_ENABLED
 
+#include "drivers/streamline/streamline.h"
+
 /* Static members */
 
 // Singletons
@@ -190,6 +192,7 @@ static ThemeDB *theme_db = nullptr;
 #ifndef XR_DISABLED
 static XRServer *xr_server = nullptr;
 #endif // XR_DISABLED
+static Streamline *streamline = nullptr;
 // We error out if setup2() doesn't turn this true
 static bool _start_success = false;
 
@@ -1036,6 +1039,10 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	GLOBAL_DEF_RST("application/run/flush_stdout_on_print.debug", true);
 
 	MAIN_PRINT("Main: Parse CMDLine");
+
+	/* create streamline and register singleton */
+	streamline = memnew(Streamline);
+	Streamline::register_singleton();
 
 	/* argument parsing and main creation */
 	List<String> args;
@@ -2685,6 +2692,13 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	OS::get_singleton()->set_current_rendering_driver_name(rendering_driver, rendering_driver_source);
 	OS::get_singleton()->set_current_rendering_method(rendering_method, rendering_method_source);
 
+	// Start Streamline (NVIDIA DLSS) now that we know the API; it must hook device creation.
+	if (rendering_driver == "vulkan") {
+		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_INITIALIZE_VULKAN);
+	} else if (rendering_driver == "d3d12") {
+		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_INITIALIZE_D3D12);
+	}
+
 #ifdef TOOLS_ENABLED
 	if (!force_res && project_manager) {
 		// Ensure splash screen size matches the project manager window size
@@ -3063,6 +3077,11 @@ error:
 
 	if (editor) {
 		OS::get_singleton()->remove_lock_file();
+	}
+
+	if (streamline) {
+		memdelete(streamline);
+		streamline = nullptr;
 	}
 
 	EngineDebugger::deinitialize();
@@ -5250,6 +5269,10 @@ bool Main::iteration() {
 	}
 #endif
 
+	if (Streamline::get_singleton()) {
+		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_BEFORE_MESSAGE_LOOP);
+	}
+
 	return exit;
 }
 
@@ -5396,19 +5419,34 @@ void Main::cleanup(bool p_force) {
 
 	finalize_display();
 
-	memdelete(input);
-	input = nullptr;
+	if (streamline) {
+		memdelete(streamline);
+		streamline = nullptr;
+	}
+	if (input) {
+		memdelete(input);
+	}
 
-	memdelete(packed_data);
-	packed_data = nullptr;
-	memdelete(performance);
-	performance = nullptr;
-	memdelete(input_map);
-	input_map = nullptr;
-	memdelete(translation_server);
-	translation_server = nullptr;
-	memdelete(tsman);
-	tsman = nullptr;
+	if (packed_data) {
+		memdelete(packed_data);
+	}
+	if (performance) {
+		memdelete(performance);
+	}
+	if (input_map) {
+		memdelete(input_map);
+	}
+	if (translation_server) {
+		memdelete(translation_server);
+	}
+	if (tsman) {
+		memdelete(tsman);
+	}
+#ifndef PHYSICS_3D_DISABLED
+	if (physics_server_3d_manager) {
+		memdelete(physics_server_3d_manager);
+	}
+#endif // PHYSICS_3D_DISABLED
 #ifndef PHYSICS_2D_DISABLED
 	PhysicsServer2DManager::finalize_server_manager();
 #endif // PHYSICS_2D_DISABLED

@@ -1146,6 +1146,26 @@ Patches:
 - `0003-findnode-id-lookup-table.patch` ([GH-121835](https://github.com/godotengine/godot/pull/121835))
 
 
+## streamline
+
+- Upstream: https://github.com/NVIDIA-RTX/Streamline
+- Version: 2.10.0 (SDK release `streamline-sdk-v2.10.0.zip`, 2026)
+- License: MIT
+
+Files extracted from upstream source (as vendored by https://github.com/NVIDIA-RTX/godot, branch `nvidia-pt-dlss`):
+
+- `include/*.h` (converted to LF line endings)
+- `license.txt` as `LICENSE.txt`
+
+Patches:
+
+- `sl_core_api.h`: the `[[deprecated]]` attribute on the `PFun_slSetTag` alias is commented out (GCC/MinGW does not
+  accept it in that position).
+
+Runtime (not in the repository): `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll` and `nvngx_dlss.dll` from
+`bin/x64/` of the same SDK release must be placed next to the executable.
+
+
 ## swappy-frame-pacing
 
 - Upstream: https://android.googlesource.com/platform/frameworks/opt/gamesdk/ via https://github.com/godotengine/godot-swappy
