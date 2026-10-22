@@ -231,6 +231,7 @@ void vertex_shader(vec3 vertex_input,
 #ifdef USE_DOUBLE_PRECISION
 		in vec3 model_precision,
 #endif
+		in bool is_prev_frame,
 		out vec4 screen_pos) {
 	vec4 instance_custom = vec4(0.0);
 #if defined(COLOR_USED)
@@ -812,6 +813,7 @@ void main() {
 #ifdef USE_DOUBLE_PRECISION
 			instances.data[instance_index].prev_model_precision.xyz,
 #endif
+			true,
 			prev_screen_position);
 #else
 	// Unused output.
@@ -855,7 +857,7 @@ void main() {
 #ifdef USE_DOUBLE_PRECISION
 			instances.data[instance_index].model_precision.xyz,
 #endif
-
+			false,
 			screen_position);
 }
 
