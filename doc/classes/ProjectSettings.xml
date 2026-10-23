@@ -3358,6 +3358,9 @@
 		<member name="rendering/renderer/rendering_method.web" type="String" setter="" getter="" default="&quot;gl_compatibility&quot;">
 			Override for [member rendering/renderer/rendering_method] on web.
 		</member>
+		<member name="rendering/rendering_device/async_compute" type="bool" setter="" getter="" default="true">
+			If [code]true[/code], the [RenderingDevice] creates a second, compute-only GPU queue for work recorded between [method RenderingDevice.async_compute_begin] and [method RenderingDevice.async_compute_end] (Mariner engine patch E6), when the GPU has a separate compute queue family and timeline semaphores (Vulkan 1.2 or Direct3D 12). If [code]false[/code] or unsupported, that work runs on the main queue. Use [method RenderingDevice.async_compute_set_enabled] to switch it at runtime.
+		</member>
 		<member name="rendering/rendering_device/d3d12/agility_sdk_version" type="int" setter="" getter="" default="618">
 			Version code of the [url=https://devblogs.microsoft.com/directx/directx12agility/]Direct3D 12 Agility SDK[/url] to use ([code]D3D12SDKVersion[/code]). This must match the [i]minor[/i] version that is installed next to the editor binary and in the export templates directory for the current editor version. For example, if you have [code]1.618.5[/code] installed, you need to input [code]618[/code] here.
 		</member>

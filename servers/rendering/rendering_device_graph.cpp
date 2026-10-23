@@ -38,6 +38,8 @@
 // Prints the total number of bytes used for draw lists in a frame.
 #define PRINT_DRAW_LIST_STATS 0
 
+SafeNumeric<int64_t> RenderingDeviceGraph::tracking_frame_counter;
+
 RenderingDeviceGraph::RenderingDeviceGraph() {
 	driver_honors_barriers = false;
 	driver_buffer_clears_with_copy_engine = false;
@@ -423,6 +425,19 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 	for (uint32_t i = 0; i < p_resource_count; i++) {
 		ResourceTracker *resource_tracker = p_resource_trackers[i];
 		DEV_ASSERT(resource_tracker != nullptr);
+
+		// Mariner E6: the async compute graph marks what it uses; the main graph detects using the same resource
+		// later in the same frame (RenderingDevice then makes the main queue wait for the async work of this frame).
+		if (async_compute_queue) {
+			resource_tracker->async_compute_frame = tracking_frame;
+			if (resource_tracker->parent != nullptr) {
+				resource_tracker->parent->async_compute_frame = tracking_frame;
+			}
+		} else if (async_compute_peer_frame >= 0) {
+			if (resource_tracker->async_compute_frame == async_compute_peer_frame || (resource_tracker->parent != nullptr && resource_tracker->parent->async_compute_frame == async_compute_peer_frame)) {
+				async_compute_conflict = true;
+			}
+		}
 
 		resource_tracker->reset_if_outdated(tracking_frame);
 
@@ -1476,6 +1491,28 @@ void RenderingDeviceGraph::_group_barriers_for_render_commands(RDD::CommandBuffe
 		return;
 	}
 
+	if (async_compute_queue) {
+		// Mariner E6: a compute-only queue supports only compute/copy stages and their access types.
+		barrier_group.src_stages = async_compute_sanitize_stages(barrier_group.src_stages);
+		barrier_group.dst_stages = async_compute_sanitize_stages(barrier_group.dst_stages);
+		barrier_group.memory_barrier.src_access = async_compute_sanitize_access(barrier_group.memory_barrier.src_access);
+		barrier_group.memory_barrier.dst_access = async_compute_sanitize_access(barrier_group.memory_barrier.dst_access);
+		for (RDD::TextureBarrier &barrier : barrier_group.normalization_barriers) {
+			barrier.src_access = async_compute_sanitize_access(barrier.src_access);
+			barrier.dst_access = async_compute_sanitize_access(barrier.dst_access);
+		}
+		for (RDD::TextureBarrier &barrier : barrier_group.transition_barriers) {
+			barrier.src_access = async_compute_sanitize_access(barrier.src_access);
+			barrier.dst_access = async_compute_sanitize_access(barrier.dst_access);
+		}
+#if USE_BUFFER_BARRIERS
+		for (RDD::BufferBarrier &barrier : barrier_group.buffer_barriers) {
+			barrier.src_access = async_compute_sanitize_access(barrier.src_access);
+			barrier.dst_access = async_compute_sanitize_access(barrier.dst_access);
+		}
+#endif
+	}
+
 	const VectorView<RDD::MemoryAccessBarrier> memory_barriers = !is_memory_barrier_empty ? barrier_group.memory_barrier : VectorView<RDD::MemoryAccessBarrier>();
 	const VectorView<RDD::TextureBarrier> texture_barriers = barrier_group.normalization_barriers.is_empty() ? barrier_group.transition_barriers : barrier_group.normalization_barriers;
 #if USE_BUFFER_BARRIERS
@@ -1824,7 +1861,10 @@ void RenderingDeviceGraph::begin() {
 	frames[frame].secondary_command_buffers_used = 0;
 	draw_instruction_list.index = 0;
 	compute_instruction_list.index = 0;
-	tracking_frame++;
+	// Mariner E6: unique across all graphs, so a tracker last used by another graph (the async compute graph and the
+	// main graph share resource trackers) always looks outdated to this one.
+	tracking_frame = tracking_frame_counter.increment();
+	async_compute_conflict = false;
 
 #ifdef DEV_ENABLED
 	write_dependency_counters.clear();
@@ -2895,6 +2935,36 @@ void RenderingDeviceGraph::resource_tracker_free(ResourceTracker *p_tracker) {
 #if PRINT_RESOURCE_TRACKER_TOTAL
 	print_line("Resource trackers:", --resource_tracker_total);
 #endif
+}
+
+BitField<RDD::PipelineStageBits> RenderingDeviceGraph::async_compute_sanitize_stages(BitField<RDD::PipelineStageBits> p_stages) {
+	const uint32_t compute_queue_stages = RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT | RDD::PIPELINE_STAGE_DRAW_INDIRECT_BIT | RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT | RDD::PIPELINE_STAGE_COPY_BIT | RDD::PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT | RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT | RDD::PIPELINE_STAGE_CLEAR_STORAGE_BIT;
+	const uint32_t stages = uint32_t(p_stages);
+	if ((stages & ~compute_queue_stages) == 0) {
+		return p_stages;
+	}
+
+	// ALL_COMMANDS (all stages of this queue) keeps the dependency chain with the semaphore wait of the submission.
+	return BitField<RDD::PipelineStageBits>((stages & compute_queue_stages) | RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
+}
+
+BitField<RDD::BarrierAccessBits> RenderingDeviceGraph::async_compute_sanitize_access(BitField<RDD::BarrierAccessBits> p_access) {
+	const uint32_t compute_queue_access = RDD::BARRIER_ACCESS_INDIRECT_COMMAND_READ_BIT | RDD::BARRIER_ACCESS_UNIFORM_READ_BIT | RDD::BARRIER_ACCESS_SHADER_READ_BIT | RDD::BARRIER_ACCESS_SHADER_WRITE_BIT | RDD::BARRIER_ACCESS_COPY_READ_BIT | RDD::BARRIER_ACCESS_COPY_WRITE_BIT | RDD::BARRIER_ACCESS_HOST_READ_BIT | RDD::BARRIER_ACCESS_HOST_WRITE_BIT | RDD::BARRIER_ACCESS_MEMORY_READ_BIT | RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT | RDD::BARRIER_ACCESS_STORAGE_CLEAR_BIT;
+	return BitField<RDD::BarrierAccessBits>(uint32_t(p_access) & compute_queue_access);
+}
+
+bool RenderingDeviceGraph::is_tracker_used_this_frame(const ResourceTracker *p_tracker) const {
+	if (p_tracker == nullptr) {
+		return false;
+	}
+
+	return p_tracker->command_frame == tracking_frame || (p_tracker->parent != nullptr && p_tracker->parent->command_frame == tracking_frame);
+}
+
+bool RenderingDeviceGraph::take_async_compute_conflict() {
+	const bool conflict = async_compute_conflict;
+	async_compute_conflict = false;
+	return conflict;
 }
 
 RenderingDeviceGraph::FramebufferCache *RenderingDeviceGraph::framebuffer_cache_create() {

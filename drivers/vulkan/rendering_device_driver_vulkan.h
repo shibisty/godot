@@ -176,6 +176,9 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	bool pipeline_cache_control_support = false;
 	bool device_fault_support = false;
 	bool framebuffer_depth_resolve = false;
+	// Mariner E6: async compute.
+	bool timeline_semaphore_support = false;
+	LocalVector<uint32_t> async_compute_shared_families; // Queue family indices for VK_SHARING_MODE_CONCURRENT.
 #if defined(VK_TRACK_DEVICE_MEMORY)
 	bool device_memory_report_support = false;
 #endif
@@ -389,6 +392,9 @@ private:
 		LocalVector<uint32_t> pending_semaphores_for_fence;
 		LocalVector<uint32_t> free_image_semaphores;
 		LocalVector<Pair<Fence *, uint32_t>> image_semaphores_for_fences;
+		// Mariner E6: timeline semaphore operations for the next submission with command buffers.
+		LocalVector<Pair<VkSemaphore, uint64_t>> pending_timeline_waits;
+		LocalVector<Pair<VkSemaphore, uint64_t>> pending_timeline_signals;
 		uint32_t queue_family = 0;
 		uint32_t queue_index = 0;
 	};
@@ -397,6 +403,15 @@ public:
 	virtual CommandQueueID command_queue_create(CommandQueueFamilyID p_cmd_queue_family, bool p_identify_as_main_queue = false) override final;
 	virtual Error command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) override final;
 	virtual void command_queue_free(CommandQueueID p_cmd_queue) override final;
+
+	// Mariner E6: async compute.
+	virtual bool timeline_semaphore_is_supported() override final;
+	virtual SemaphoreID timeline_semaphore_create() override final;
+	virtual void timeline_semaphore_free(SemaphoreID p_semaphore) override final;
+	virtual void command_queue_add_timeline_wait(CommandQueueID p_cmd_queue, SemaphoreID p_semaphore, uint64_t p_value) override final;
+	virtual void command_queue_add_timeline_signal(CommandQueueID p_cmd_queue, SemaphoreID p_semaphore, uint64_t p_value) override final;
+	virtual void async_compute_set_shared_queue_families(VectorView<CommandQueueFamilyID> p_families) override final;
+	virtual bool command_queue_family_supports_timestamps(CommandQueueFamilyID p_cmd_queue_family) override final;
 
 private:
 	// ----- POOL -----

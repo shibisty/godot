@@ -32,6 +32,7 @@
 
 #include "core/templates/a_hash_map.h"
 #include "core/templates/hash_map.h"
+#include "core/templates/hash_set.h"
 #include "core/templates/paged_allocator.h"
 #include "core/templates/rb_map.h"
 #include "core/templates/self_list.h"
@@ -226,6 +227,9 @@ private:
 			// As many subresources as mipmaps * layers; planes (for depth-stencil) are tracked together.
 			TightLocalVector<D3D12_RESOURCE_STATES> subresource_states; // Used only if not a view.
 			uint32_t last_batch_with_uav_barrier = 0;
+			// Mariner E6: shared with the async compute queue. With legacy barriers, such resources are put back
+			// to COMMON at the end of every command list, so any queue type can pick them up.
+			bool async_compute_shared = false;
 		};
 
 		ID3D12Resource *resource = nullptr; // Non-null even if not owned.
@@ -440,12 +444,22 @@ private:
 
 	struct CommandQueueInfo {
 		Microsoft::WRL::ComPtr<ID3D12CommandQueue> d3d_queue;
+		// Mariner E6: fence waits/signals for the next execution with command lists.
+		LocalVector<Pair<ID3D12Fence *, uint64_t>> pending_timeline_waits;
+		LocalVector<Pair<ID3D12Fence *, uint64_t>> pending_timeline_signals;
 	};
 
 public:
 	virtual CommandQueueID command_queue_create(CommandQueueFamilyID p_cmd_queue_family, bool p_identify_as_main_queue = false) override;
 	virtual Error command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) override;
 	virtual void command_queue_free(CommandQueueID p_cmd_queue) override;
+
+	// Mariner E6: async compute.
+	virtual bool timeline_semaphore_is_supported() override;
+	virtual SemaphoreID timeline_semaphore_create() override;
+	virtual void timeline_semaphore_free(SemaphoreID p_semaphore) override;
+	virtual void command_queue_add_timeline_wait(CommandQueueID p_cmd_queue, SemaphoreID p_semaphore, uint64_t p_value) override;
+	virtual void command_queue_add_timeline_signal(CommandQueueID p_cmd_queue, SemaphoreID p_semaphore, uint64_t p_value) override;
 
 private:
 	// ----- POOL -----
@@ -530,6 +544,10 @@ private:
 		LocalVector<D3D12_RESOURCE_BARRIER> res_barriers;
 		uint32_t res_barriers_count = 0;
 		uint32_t res_barriers_batch = 0;
+
+		// Mariner E6: async compute shared resources transitioned in this command list (legacy barriers).
+		LocalVector<ResourceInfo *> async_compute_resources;
+		HashSet<ResourceInfo::States *> async_compute_states;
 
 		CPUDescriptorHeapPool::Allocation uav_alloc;
 		CPUDescriptorHeapPool::Allocation rtv_alloc;

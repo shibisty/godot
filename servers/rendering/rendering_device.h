@@ -37,6 +37,7 @@
 #include "core/templates/rb_map.h"
 #include "core/templates/rb_set.h"
 #include "core/templates/rid_owner.h"
+#include "core/variant/dictionary.h"
 #include "core/variant/type_info.h"
 #include "core/variant/typed_array.h"
 #include "servers/display/display_server_enums.h"
@@ -425,7 +426,7 @@ public:
 	void _texture_copy_shared(RID p_src_texture_rid, Texture *p_src_texture, RID p_dst_texture_rid, Texture *p_dst_texture);
 	void _texture_create_reinterpret_buffer(Texture *p_texture);
 	void _texture_check_pending_clear(RID p_texture_rid, Texture *p_texture);
-	void _texture_clear_color(RID p_texture_rid, Texture *p_texture, const Color &p_color, uint32_t p_base_mipmap, uint32_t p_mipmaps, uint32_t p_base_layer, uint32_t p_layers);
+	void _texture_clear_color(RID p_texture_rid, Texture *p_texture, const Color &p_color, uint32_t p_base_mipmap, uint32_t p_mipmaps, uint32_t p_base_layer, uint32_t p_layers, RenderingDeviceGraph *p_graph = nullptr);
 	void _texture_clear_depth_stencil(RID p_texture_rid, Texture *p_texture, float p_depth, uint8_t p_stencil, uint32_t p_base_mipmap, uint32_t p_mipmaps, uint32_t p_base_layer, uint32_t p_layers);
 	uint32_t _texture_vrs_method_to_usage_bits() const;
 	void _texture_ensure_shareable_format(RID p_texture, const DataFormat &p_shareable_format);
@@ -866,6 +867,8 @@ public:
 		BUFFER_CREATION_AS_STORAGE_BIT = (1 << 1),
 		BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT = (1 << 2),
 		BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT = (1 << 3),
+		// Mariner E6: the buffer may be used by the asynchronous compute queue (see async_compute_begin()).
+		BUFFER_CREATION_ASYNC_COMPUTE_BIT = (1 << 4),
 	};
 
 	enum StorageBufferUsage {
@@ -1175,10 +1178,7 @@ private:
 		Vector<RID> acceleration_structures; // Used for validation.
 		InvalidationCallback invalidated_callback = nullptr;
 		void *invalidated_callback_userdata = nullptr;
-
-		// Stored for uniform set re-creation during texture replacement.
-		LocalVector<Uniform> bound_uniforms;
-		bool is_linear_pool = false;
+		uint64_t created_frame = 0; // Mariner E6: frames_drawn at creation.
 	};
 
 	RID_Owner<UniformSet, true> uniform_set_owner;
@@ -1689,6 +1689,18 @@ private:
 
 	ComputeList compute_list;
 	ComputeList::State compute_list_barrier_state;
+	// Mariner E6: graph the active compute list records into (the main draw graph or the async compute graph).
+	RenderingDeviceGraph *compute_list_graph = nullptr;
+
+	ComputeListID _compute_list_begin(RenderingDeviceGraph *p_graph);
+	void _compute_list_bind_compute_pipeline(ComputeListID p_list, RID p_compute_pipeline);
+	void _compute_list_bind_uniform_set(ComputeListID p_list, RID p_uniform_set, uint32_t p_index);
+	void _compute_list_set_push_constant_data(ComputeListID p_list, const void *p_data, uint32_t p_data_size);
+	void _compute_list_dispatch(ComputeListID p_list, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups);
+	void _compute_list_dispatch_threads(ComputeListID p_list, uint32_t p_x_threads, uint32_t p_y_threads, uint32_t p_z_threads);
+	void _compute_list_dispatch_indirect(ComputeListID p_list, RID p_buffer, uint32_t p_offset);
+	void _compute_list_add_barrier(ComputeListID p_list);
+	void _compute_list_end();
 
 public:
 	ComputeListID compute_list_begin();
@@ -1768,12 +1780,134 @@ private:
 
 	RenderingDeviceGraph draw_graph;
 
-#ifdef DEBUG_ENABLED
-	bool draw_graph_reorder_commands = true;
-	bool draw_graph_full_barriers = false;
+	/******************************************/
+	/**** ASYNC COMPUTE (Mariner patch E6) ****/
+	/******************************************/
 
-	void _configure_draw_graph_flags();
-#endif
+	// Work recorded between async_compute_begin() and async_compute_end() (compute lists, buffer/texture copies,
+	// updates, clears and asynchronous downloads of resources created with TEXTURE_USAGE_ASYNC_COMPUTE_BIT or
+	// BUFFER_CREATION_ASYNC_COMPUTE_BIT) goes to a second graph and is submitted to a compute-only queue at the end
+	// of the frame. Frame N's async work waits for the main queue's frame N-1 and the main queue's frame N+1 waits
+	// for it (timeline semaphores), so it overlaps the main queue's frame N. Anything that can't run there safely
+	// falls back to the main graph (see AsyncComputeFallback); the main queue waits for the async work of the same
+	// frame when it uses a resource the async graph used in that frame.
+
+public:
+	enum AsyncComputeFallback {
+		ASYNC_COMPUTE_ROUTE_ASYNC, // Runs on the async compute queue.
+		ASYNC_COMPUTE_FALLBACK_NO_SCOPE, // Outside async_compute_begin() / async_compute_end(): the main queue as usual.
+		ASYNC_COMPUTE_FALLBACK_UNSUPPORTED, // No async compute queue (device, driver, local device or project setting).
+		ASYNC_COMPUTE_FALLBACK_DISABLED, // Disabled at runtime (async_compute_set_enabled(false)).
+		ASYNC_COMPUTE_FALLBACK_RESOURCE_NOT_SHARED, // A resource was created without the async compute flag.
+		ASYNC_COMPUTE_FALLBACK_UNSUPPORTED_RESOURCE, // Acceleration structures, format fallback copies, pending first-use clears, invalid RIDs.
+		ASYNC_COMPUTE_FALLBACK_NEW_UNIFORM_SET, // Uniform set created this frame (its uploads are only waited for by the main queue).
+		ASYNC_COMPUTE_FALLBACK_PENDING_UPLOAD, // A resource still has a pending upload on the transfer queue.
+		ASYNC_COMPUTE_FALLBACK_USED_BY_MAIN_QUEUE, // The main queue already used a resource in this frame.
+		ASYNC_COMPUTE_FALLBACK_MAX
+	};
+
+	struct AsyncComputeRouteQuery {
+		bool in_scope = false;
+		bool supported = false;
+		bool enabled = false;
+		bool all_shared = true;
+		bool unsupported_resource = false;
+		bool new_uniform_set = false;
+		bool pending_upload = false;
+		bool used_by_main_queue = false;
+	};
+
+	// Where work goes, in the order the conditions are checked (pure function, also used by the tests).
+	static AsyncComputeFallback async_compute_route(const AsyncComputeRouteQuery &p_query);
+	static const char *async_compute_fallback_name(AsyncComputeFallback p_fallback);
+
+	bool async_compute_begin();
+	void async_compute_end();
+	bool async_compute_is_supported() const;
+	void async_compute_set_enabled(bool p_enabled);
+	bool async_compute_is_enabled() const;
+	bool async_compute_is_active() const;
+	Dictionary async_compute_get_info() const;
+
+private:
+	struct AsyncComputeListOp {
+		enum Type {
+			TYPE_BIND_PIPELINE,
+			TYPE_BIND_UNIFORM_SET,
+			TYPE_SET_PUSH_CONSTANT,
+			TYPE_DISPATCH,
+			TYPE_DISPATCH_THREADS,
+			TYPE_DISPATCH_INDIRECT,
+			TYPE_BARRIER,
+		};
+
+		Type type = TYPE_DISPATCH;
+		RID rid;
+		uint32_t args[3] = {};
+		uint32_t data_offset = 0;
+	};
+
+	struct AsyncComputeStats {
+		uint32_t lists_async = 0;
+		uint32_t lists_main = 0;
+		uint32_t ops_async = 0;
+		uint32_t ops_main = 0;
+		uint32_t dispatches_async = 0;
+		bool submitted = false;
+		bool serialized = false;
+		AsyncComputeFallback last_fallback = ASYNC_COMPUTE_ROUTE_ASYNC;
+	};
+
+	struct AsyncCompute {
+		bool supported = false;
+		SafeFlag enabled;
+		bool scope_active = false;
+		String unsupported_reason;
+		RDD::CommandQueueFamilyID queue_family;
+		RDD::CommandQueueID queue;
+		RDD::SemaphoreID main_timeline;
+		RDD::SemaphoreID async_timeline;
+		uint64_t main_timeline_value = 0; // Last value signaled by the main queue.
+		uint64_t async_timeline_value = 0; // Last value signaled by the async compute queue.
+		uint64_t pending_main_wait = 0; // Async value the next main submission must wait for (previous frame's work).
+		uint64_t main_wait_value = 0; // Async value the main submission of this frame waits for.
+		bool timestamps = false;
+
+		// Compute list recorded between async_compute_begin() and _end(): replayed into the chosen graph at
+		// compute_list_end(), once all its resources are known.
+		bool list_deferred = false;
+		LocalVector<AsyncComputeListOp> list_ops;
+		LocalVector<uint8_t> list_data;
+
+		uint32_t warned_mask = 0;
+		AsyncComputeStats frame_stats;
+		AsyncComputeStats last_frame_stats;
+		uint64_t total_lists_async = 0;
+		uint64_t total_lists_main = 0;
+		uint64_t total_ops_async = 0;
+		uint64_t total_ops_main = 0;
+		uint64_t total_submissions = 0;
+		uint64_t serialized_frames = 0;
+		uint64_t fallback_counts[ASYNC_COMPUTE_FALLBACK_MAX] = {};
+		AsyncComputeFallback last_fallback = ASYNC_COMPUTE_ROUTE_ASYNC;
+		double gpu_time_usec = 0.0;
+	} async_compute;
+
+	RenderingDeviceGraph async_graph;
+
+	Error _async_compute_initialize();
+	void _async_compute_finalize();
+	void _async_compute_note(AsyncComputeFallback p_route, bool p_list);
+	void _async_compute_check_tracker(AsyncComputeRouteQuery &r_query, const RDG::ResourceTracker *p_tracker) const;
+	void _async_compute_check_texture(AsyncComputeRouteQuery &r_query, const Texture *p_texture);
+	void _async_compute_check_buffer(AsyncComputeRouteQuery &r_query, const Buffer *p_buffer) const;
+	void _async_compute_check_uniform_set(AsyncComputeRouteQuery &r_query, RID p_uniform_set);
+	AsyncComputeRouteQuery _async_compute_query() const;
+	// Graph for a transfer operation on the given resources (nullptr entries are ignored).
+	RenderingDeviceGraph *_async_compute_graph_for(const Texture *p_texture_a, const Texture *p_texture_b, const Buffer *p_buffer_a, const Buffer *p_buffer_b);
+	void _compute_list_replay_deferred();
+	void _async_compute_record_frame();
+	void _async_compute_submit_frame();
 
 	/**************************/
 	/**** QUEUE MANAGEMENT ****/
@@ -1854,6 +1988,16 @@ private:
 		// Extra command buffer pool used for driver workarounds or to reduce GPU bubbles by
 		// splitting the final render pass to the swapchain into its own cmd buffer.
 		RDG::CommandBufferPool command_buffer_pool;
+
+		// Mariner E6: async compute queue command buffer, completion fence and GPU time stamps of the frame.
+		RDD::CommandPoolID async_command_pool;
+		RDD::CommandBufferID async_command_buffer;
+		RDG::CommandBufferPool async_command_buffer_pool;
+		RDD::FenceID async_fence;
+		bool async_fence_signaled = false;
+		bool async_recorded = false;
+		RDD::QueryPoolID async_timestamp_pool;
+		bool async_timestamps_written = false;
 
 		struct Timestamp {
 			String description;

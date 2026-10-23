@@ -563,6 +563,12 @@ void RenderingDeviceDriverD3D12::_resource_transition_batch(CommandBufferInfo *p
 	ResourceInfo::States *res_states = p_resource->states_ptr;
 	D3D12_RESOURCE_STATES *curr_state = &res_states->subresource_states[p_subresource];
 
+	if (unlikely(res_states->async_compute_shared) && !p_command_buffer->async_compute_states.has(res_states)) {
+		// Mariner E6: remember it to put it back to COMMON at the end of the command list.
+		p_command_buffer->async_compute_states.insert(res_states);
+		p_command_buffer->async_compute_resources.push_back(p_resource);
+	}
+
 	// Transitions can be considered redundant if the current state has all the bits of the new state.
 	// This check does not apply to the common state however, which must resort to checking if the state is the same (0).
 	bool any_state_is_common = *curr_state == D3D12_RESOURCE_STATE_COMMON || p_new_state == D3D12_RESOURCE_STATE_COMMON;
@@ -1014,6 +1020,8 @@ RDD::BufferID RenderingDeviceDriverD3D12::buffer_create(uint64_t p_size, BitFiel
 	buf_info->owner_info.resource = buffer;
 	buf_info->owner_info.allocation = allocation;
 	buf_info->owner_info.states.subresource_states.push_back(initial_state);
+	// Mariner E6: only device-local buffers change states (upload/readback heaps keep theirs).
+	buf_info->owner_info.states.async_compute_shared = p_usage.has_flag(BUFFER_USAGE_ASYNC_COMPUTE_SHARED_BIT) && allocation_desc.HeapType == D3D12_HEAP_TYPE_DEFAULT;
 	buf_info->states_ptr = &buf_info->owner_info.states;
 	buf_info->gpu_virtual_address = buffer->GetGPUVirtualAddress();
 	buf_info->size = original_size;
@@ -1639,6 +1647,7 @@ RDD::TextureID RenderingDeviceDriverD3D12::texture_create(const TextureFormat &p
 	for (uint32_t i = 0; i < tex_info->owner_info.states.subresource_states.size(); i++) {
 		tex_info->owner_info.states.subresource_states[i] = initial_state;
 	}
+	tex_info->owner_info.states.async_compute_shared = (p_format.usage_bits & TEXTURE_USAGE_ASYNC_COMPUTE_BIT) != 0;
 	tex_info->states_ptr = &tex_info->owner_info.states;
 	tex_info->format = p_format.format;
 	GODOT_GCC_WARNING_PUSH_AND_IGNORE("-Wstrict-aliasing")
@@ -2646,6 +2655,14 @@ Error RenderingDeviceDriverD3D12::command_queue_execute_and_present(CommandQueue
 	}
 
 	if (p_cmd_buffers.size() > 0) {
+		// Mariner E6: async compute synchronization.
+		for (const Pair<ID3D12Fence *, uint64_t> &wait : command_queue->pending_timeline_waits) {
+			command_queue->d3d_queue->Wait(wait.first, wait.second);
+		}
+		command_queue->pending_timeline_waits.clear();
+	}
+
+	if (p_cmd_buffers.size() > 0) {
 		thread_local LocalVector<ID3D12CommandList *> command_lists;
 		command_lists.resize(p_cmd_buffers.size());
 		for (uint32_t i = 0; i < p_cmd_buffers.size(); i++) {
@@ -2660,6 +2677,11 @@ Error RenderingDeviceDriverD3D12::command_queue_execute_and_present(CommandQueue
 			semaphore->fence_value++;
 			command_queue->d3d_queue->Signal(semaphore->d3d_fence.Get(), semaphore->fence_value);
 		}
+
+		for (const Pair<ID3D12Fence *, uint64_t> &signal : command_queue->pending_timeline_signals) {
+			command_queue->d3d_queue->Signal(signal.first, signal.second);
+		}
+		command_queue->pending_timeline_signals.clear();
 
 		if (p_cmd_fence) {
 			FenceInfo *fence = (FenceInfo *)(p_cmd_fence.id);
@@ -2698,6 +2720,35 @@ Error RenderingDeviceDriverD3D12::command_queue_execute_and_present(CommandQueue
 void RenderingDeviceDriverD3D12::command_queue_free(CommandQueueID p_cmd_queue) {
 	CommandQueueInfo *command_queue = (CommandQueueInfo *)(p_cmd_queue.id);
 	memdelete(command_queue);
+}
+
+// ----- ASYNC COMPUTE (Mariner E6) -----
+
+bool RenderingDeviceDriverD3D12::timeline_semaphore_is_supported() {
+	// ID3D12Fence is a timeline by design.
+	return true;
+}
+
+RDD::SemaphoreID RenderingDeviceDriverD3D12::timeline_semaphore_create() {
+	return semaphore_create();
+}
+
+void RenderingDeviceDriverD3D12::timeline_semaphore_free(SemaphoreID p_semaphore) {
+	semaphore_free(p_semaphore);
+}
+
+void RenderingDeviceDriverD3D12::command_queue_add_timeline_wait(CommandQueueID p_cmd_queue, SemaphoreID p_semaphore, uint64_t p_value) {
+	DEV_ASSERT(p_cmd_queue.id != 0 && p_semaphore.id != 0);
+	CommandQueueInfo *command_queue = (CommandQueueInfo *)(p_cmd_queue.id);
+	const SemaphoreInfo *semaphore = (const SemaphoreInfo *)(p_semaphore.id);
+	command_queue->pending_timeline_waits.push_back({ semaphore->d3d_fence.Get(), p_value });
+}
+
+void RenderingDeviceDriverD3D12::command_queue_add_timeline_signal(CommandQueueID p_cmd_queue, SemaphoreID p_semaphore, uint64_t p_value) {
+	DEV_ASSERT(p_cmd_queue.id != 0 && p_semaphore.id != 0);
+	CommandQueueInfo *command_queue = (CommandQueueInfo *)(p_cmd_queue.id);
+	const SemaphoreInfo *semaphore = (const SemaphoreInfo *)(p_semaphore.id);
+	command_queue->pending_timeline_signals.push_back({ semaphore->d3d_fence.Get(), p_value });
 }
 
 // ----- POOL -----
@@ -2827,6 +2878,26 @@ bool RenderingDeviceDriverD3D12::command_buffer_begin_secondary(CommandBufferID 
 
 void RenderingDeviceDriverD3D12::command_buffer_end(CommandBufferID p_cmd_buffer) {
 	CommandBufferInfo *cmd_buf_info = (CommandBufferInfo *)p_cmd_buffer.id;
+
+	if (!cmd_buf_info->async_compute_resources.is_empty()) {
+		// Mariner E6: resources shared with the async compute queue end every command list in COMMON (legacy
+		// barriers), so the other queue type can transition them (a compute list can't leave PIXEL_SHADER_RESOURCE,
+		// and the tracked states must match what the GPU sees).
+		if (!barrier_capabilities.enhanced_barriers_supported) {
+			for (ResourceInfo *resource : cmd_buf_info->async_compute_resources) {
+				const uint32_t subresource_count = resource->states_ptr->subresource_states.size();
+				for (uint32_t i = 0; i < subresource_count; i++) {
+					if (resource->states_ptr->subresource_states[i] != D3D12_RESOURCE_STATE_COMMON) {
+						_resource_transition_batch(cmd_buf_info, resource, i, 1, D3D12_RESOURCE_STATE_COMMON);
+					}
+				}
+			}
+			_resource_transitions_flush(cmd_buf_info);
+		}
+		cmd_buf_info->async_compute_resources.clear();
+		cmd_buf_info->async_compute_states.clear();
+	}
+
 	HRESULT res = cmd_buf_info->cmd_list->Close();
 
 	ERR_FAIL_COND_MSG(!SUCCEEDED(res), "Close failed with error " + vformat("0x%08ux", (uint64_t)res) + ".");

@@ -178,6 +178,8 @@ public:
 		BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT = (1 << 19),
 		BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT = (1 << 20),
 		// There are no Vulkan-equivalent. Try to use unused/unclaimed bits.
+		// Mariner E6: shared with the asynchronous compute queue (see TEXTURE_USAGE_ASYNC_COMPUTE_BIT).
+		BUFFER_USAGE_ASYNC_COMPUTE_SHARED_BIT = (1 << 30),
 		BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT = (1 << 31),
 	};
 
@@ -441,6 +443,26 @@ public:
 	virtual CommandQueueID command_queue_create(CommandQueueFamilyID p_cmd_queue_family, bool p_identify_as_main_queue = false) = 0;
 	virtual Error command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) = 0;
 	virtual void command_queue_free(CommandQueueID p_cmd_queue) = 0;
+
+	// ----- ASYNC COMPUTE (Mariner E6) -----
+
+	// Timeline semaphores (Vulkan 1.2 timeline semaphores, D3D12 fences) synchronize the main queue with the
+	// asynchronous compute queue. Values only grow. Unsupported by default: RenderingDevice then keeps all compute
+	// work on the main queue.
+	virtual bool timeline_semaphore_is_supported() { return false; }
+	virtual SemaphoreID timeline_semaphore_create() { return SemaphoreID(); }
+	virtual void timeline_semaphore_free(SemaphoreID p_semaphore) {}
+	// Queue a GPU-side wait (value >= p_value) / signal (= p_value) on p_cmd_queue. They are applied to the next
+	// command_queue_execute_and_present() call on that queue that executes command buffers (waits before them,
+	// signals after them).
+	virtual void command_queue_add_timeline_wait(CommandQueueID p_cmd_queue, SemaphoreID p_semaphore, uint64_t p_value) {}
+	virtual void command_queue_add_timeline_signal(CommandQueueID p_cmd_queue, SemaphoreID p_semaphore, uint64_t p_value) {}
+	// Queue families that may access resources created with BUFFER_USAGE_ASYNC_COMPUTE_SHARED_BIT /
+	// TEXTURE_USAGE_ASYNC_COMPUTE_BIT (Vulkan: VK_SHARING_MODE_CONCURRENT among them). Set once, before such
+	// resources are created. An empty list (the default) means those bits are ignored.
+	virtual void async_compute_set_shared_queue_families(VectorView<CommandQueueFamilyID> p_families) {}
+	// Whether command buffers of the family can write timestamps (Vulkan: timestampValidBits > 0).
+	virtual bool command_queue_family_supports_timestamps(CommandQueueFamilyID p_cmd_queue_family) { return true; }
 
 	// ----- POOL -----
 

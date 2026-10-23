@@ -74,9 +74,11 @@ static HMODULE _load_interposer() {
 	WCHAR exe_path[MAX_PATH];
 	DWORD len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
 	if (len > 0 && len < MAX_PATH) {
+		static const WCHAR interposer_name[] = L"sl.interposer.dll";
 		WCHAR *last_sep = wcsrchr(exe_path, L'\\');
-		if (last_sep && (size_t)(last_sep - exe_path) + 20 < MAX_PATH) {
-			wcscpy(last_sep + 1, L"sl.interposer.dll");
+		if (last_sep && (size_t)(last_sep + 1 - exe_path) + std_size(interposer_name) <= MAX_PATH) {
+			// Bounded copy (the name and its terminator fit, checked above); avoids MSVC's C4996 on wcscpy.
+			memcpy(last_sep + 1, interposer_name, sizeof(interposer_name));
 			module = LoadLibraryW(exe_path);
 		}
 	}

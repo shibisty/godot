@@ -427,7 +427,11 @@ public:
 		// and it works fine on mobile, then go ahead.
 		TEXTURE_USAGE_TRANSIENT_BIT = (1 << 11),
 		TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT = (1 << 12),
-		TEXTURE_USAGE_MAX_BIT = TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT,
+		// Mariner E6: the texture may be used by the asynchronous compute queue as well as the main queue
+		// (Vulkan: VK_SHARING_MODE_CONCURRENT across the queue families; D3D12: back to COMMON at the end of
+		// every command list when legacy barriers are used). Not allowed together with attachments or MSAA.
+		TEXTURE_USAGE_ASYNC_COMPUTE_BIT = (1 << 13),
+		TEXTURE_USAGE_MAX_BIT = TEXTURE_USAGE_ASYNC_COMPUTE_BIT,
 	};
 
 	struct TextureFormat {
