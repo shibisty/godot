@@ -119,7 +119,36 @@ static Vector<unsigned int> g_dlss_freeViewportIndices;
 static unsigned int g_dlss_viewportIndex = 1;
 
 DLSSContextInner::~DLSSContextInner() {
+	// Frame generation must not keep running on a Streamline viewport whose tags are gone (resize, upscaler change).
+	if (StreamlineContext::get().dlssg_active() && (uint32_t)StreamlineContext::get().dlssg_viewport == (uint32_t)viewport) {
+		StreamlineContext::get().dlssg_disable("its DLSS context was freed");
+	}
 	g_dlss_freeViewportIndices.push_back((unsigned int)viewport);
+}
+
+// Fills an sl::Resource for a Godot texture that the render graph has put into the shader-read state (driver
+// callbacks declared with CALLBACK_RESOURCE_USAGE_TEXTURE_SAMPLE).
+static void _sl_resource_from_texture(RID p_texture, bool p_is_d3d12, sl::Resource &r_resource) {
+	RD::TextureFormat texture_format = RD::get_singleton()->texture_get_format(p_texture);
+	uint64_t texture_image = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE, p_texture);
+	uint64_t texture_view = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_VIEW, p_texture);
+	uint64_t texture_device_memory = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_DEVICE_MEMORY, p_texture);
+	uint64_t texture_state = p_is_d3d12 ? DLSS_D3D12_RESOURCE_STATE_NON_PIXEL_SR : DLSS_VK_IMAGE_LAYOUT_SHADER_READ_ONLY;
+	uint64_t texture_native_format = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_DATA_FORMAT, p_texture);
+	uint64_t texture_usage_flags = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_USAGE_FLAGS, p_texture);
+	if (p_is_d3d12) {
+		// On D3D12, Godot's "texture view" handle is the ID3D12Resource.
+		r_resource = sl::Resource(sl::ResourceType::eTex2d, (void *)texture_view, texture_state);
+	} else {
+		r_resource = sl::Resource(sl::ResourceType::eTex2d, (void *)texture_image, (void *)texture_device_memory, (void *)texture_view, texture_state);
+	}
+	r_resource.width = texture_format.width;
+	r_resource.height = texture_format.height;
+	r_resource.nativeFormat = texture_native_format;
+	r_resource.arrayLayers = texture_format.array_layers;
+	r_resource.flags = 0;
+	r_resource.mipLevels = texture_format.mipmaps;
+	r_resource.usage = texture_usage_flags;
 }
 
 DLSSContextInner::DLSSContextInner() {
@@ -273,32 +302,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 		if (!textureRID.is_valid() || textureRID.is_null()) {
 			return;
 		}
-
-		RD::TextureFormat texture_format = RD::get_singleton()->texture_get_format(textureRID);
-		uint64_t texture_image = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE, textureRID);
-		uint64_t texture_view = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_VIEW, textureRID);
-		uint64_t texture_device_memory = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_DEVICE_MEMORY, textureRID);
-		uint64_t texture_state = DLSS_VK_IMAGE_LAYOUT_SHADER_READ_ONLY;
-		if (context->is_d3d12) {
-			texture_state = DLSS_D3D12_RESOURCE_STATE_NON_PIXEL_SR;
-		}
-		uint64_t texture_native_format = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_DATA_FORMAT, textureRID);
-		uint64_t texture_usage_flags = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_USAGE_FLAGS, textureRID);
-		sl::Resource &destinationResource = resources[numResources];
-		if (context->is_d3d12) {
-			// On D3D12, Godot's "texture view" handle is the ID3D12Resource.
-			destinationResource = sl::Resource(sl::ResourceType::eTex2d, (void *)texture_view, texture_state);
-		} else {
-			destinationResource = sl::Resource(sl::ResourceType::eTex2d, (void *)texture_image, (void *)texture_device_memory, (void *)texture_view, texture_state);
-		}
-		destinationResource.width = texture_format.width;
-		destinationResource.height = texture_format.height;
-		destinationResource.nativeFormat = texture_native_format;
-		destinationResource.arrayLayers = texture_format.array_layers;
-		destinationResource.flags = 0;
-		destinationResource.mipLevels = texture_format.mipmaps;
-		destinationResource.usage = texture_usage_flags;
-
+		_sl_resource_from_texture(textureRID, context->is_d3d12, resources[numResources]);
 		resourceTags[numResources] = sl::ResourceTag(resources + numResources, bufferType, lifecycle, nullptr);
 		++numResources;
 	};
@@ -382,6 +386,16 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 		}
 	}
 
+	// DLSS Frame Generation (E3, game only). It uses the depth and motion vectors tagged above (valid until present)
+	// and the HUD-less colour tagged by RendererCompositorRD after the 3D scene, before the 2D canvases.
+	bool want_dlssg = p_params.dlss_g;
+	if (want_dlssg && RD::get_singleton()->screen_get_data_format(DisplayServerEnums::MAIN_WINDOW_ID) == RD::DATA_FORMAT_R16G16B16A16_SFLOAT) {
+		// Godot's HDR output is FP16 scRGB, which DLSS-G does not support (DLSSGStatus::eFailHDRFormatNotSupported).
+		WARN_PRINT_ONCE("DLSS Frame Generation does not support FP16 (scRGB) HDR output. Frame generation stays off while HDR output is enabled.");
+		want_dlssg = false;
+	}
+	sl_context.dlssg_evaluate(context->viewport, want_dlssg);
+
 	// Evaluate DLSS Super Resolution / DLAA.
 	if (context->currentDlssOptions.mode != sl::DLSSMode::eOff && sl_context.slEvaluateFeature != nullptr) {
 		const sl::BaseStructure *inputs[] = { &context->viewport };
@@ -395,6 +409,47 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 void RendererRD::DLSSEffect::_upscale_internal_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata) {
 	DLSSContextInner *self = (DLSSContextInner *)p_userdata;
 	self->last_effect->_upscale_internal(p_command_buffer, self->last_parameters);
+}
+
+bool DLSSEffect::frame_generation_supported() {
+	const StreamlineContext &sl_context = StreamlineContext::get();
+	return sl_context.is_game && sl_context.slDLSSGSetOptions != nullptr && sl_context.streamline_capabilities.dlss_g_available && sl_context.streamline_capabilities.reflex_available && sl_context.streamline_capabilities.pcl_available;
+}
+
+static RID g_dlssg_hudless_texture;
+
+void DLSSEffect::frame_generation_tag_hudless(RID p_texture) {
+	if (!frame_generation_supported() || p_texture.is_null()) {
+		return;
+	}
+	g_dlssg_hudless_texture = p_texture;
+	RD::CallbackResource res;
+	res.rid = p_texture;
+	res.usage = RD::CALLBACK_RESOURCE_USAGE_TEXTURE_SAMPLE;
+	RD::get_singleton()->driver_callback_add((RDD::DriverCallback)DLSSEffect::_tag_hudless_graph_callback, nullptr, VectorView<RD::CallbackResource>(&res, 1));
+}
+
+void DLSSEffect::_tag_hudless_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata) {
+	StreamlineContext &sl_context = StreamlineContext::get();
+	// Only while frame generation runs, on the viewport it runs on (the tag goes with that viewport's depth and
+	// motion vectors). In the first frame after enabling, DLSS may be evaluated after this callback: that frame
+	// is interpolated without the HUD-less colour.
+	if (!sl_context.dlssg_active() || sl_context.last_token == nullptr || sl_context.slSetTag == nullptr || g_dlssg_hudless_texture.is_null()) {
+		return;
+	}
+	void *native_cmdlist = RD::get_singleton()->get_device_driver()->command_buffer_get_native_handle(p_command_buffer);
+	ERR_FAIL_NULL(native_cmdlist);
+
+	const bool is_d3d12 = RD::get_singleton()->get_device_api_name().to_lower() == "d3d12";
+	sl::Resource resource;
+	_sl_resource_from_texture(g_dlssg_hudless_texture, is_d3d12, resource);
+	sl::ResourceTag tag(&resource, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent, nullptr);
+	sl::Result result = sl_context.slSetTag(sl_context.dlssg_viewport, &tag, 1, native_cmdlist);
+	ERR_FAIL_COND_MSG(result != sl::Result::eOk, "Failed to tag the HUD-less colour for DLSS Frame Generation. Result: " + String(StreamlineContext::result_to_string(result)));
+	if (!sl_context.dlssg_hudless_reported) {
+		sl_context.dlssg_hudless_reported = true;
+		print_verbose(vformat("Streamline: HUD-less colour (%dx%d) tagged for DLSS Frame Generation.", resource.width, resource.height));
+	}
 }
 
 bool DLSSEffect::is_ready(DLSSContext *p_context) {
@@ -422,4 +477,9 @@ bool DLSSEffect::is_ready(DLSSContext *p_context) {
 }
 void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSSContext::Parameters &p_params) {}
 void DLSSEffect::_upscale_internal_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata) {}
+bool DLSSEffect::frame_generation_supported() {
+	return false;
+}
+void DLSSEffect::frame_generation_tag_hudless(RID p_texture) {}
+void DLSSEffect::_tag_hudless_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata) {}
 #endif

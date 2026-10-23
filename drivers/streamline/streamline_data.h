@@ -79,5 +79,49 @@ enum StreamlineParameterType {
 	STREAMLINE_PARAM_REFLEX_FRAME_LIMIT_US, // [double] frame limit in microseconds
 	STREAMLINE_PARAM_DLSS_PRESET, // [string] DLSS preset. Defaults to "?" (auto). Can be overridden to "J" or "K" for transformer models.
 	STREAMLINE_PARAM_DLSS_RR_PRESET, // [string] DLSS RR preset. Defaults to "?" (auto). Can be overridden to "D" or "E" for transformer models.
+	STREAMLINE_PARAM_DLSS_G_FRAMES, // [int] Mariner: frames DLSS-G generates per rendered frame (1 = 2x, 2 = 3x, 3 = 4x multi frame generation).
 	STREAMLINE_PARAM_COUNT,
 };
+
+// Reflex modes as exposed to scripts and the rendering/streamline/reflex_mode project setting
+// (same values as sl::ReflexMode: off, low latency, low latency with boost).
+enum StreamlineReflexMode {
+	STREAMLINE_REFLEX_MODE_OFF = 0,
+	STREAMLINE_REFLEX_MODE_LOW_LATENCY = 1,
+	STREAMLINE_REFLEX_MODE_LOW_LATENCY_WITH_BOOST = 2,
+};
+
+// Upper bound of DLSSGOptions::numFramesToGenerate in the Streamline SDK (4x frame multiplier, RTX 50 series).
+static constexpr int STREAMLINE_DLSS_G_MAX_GENERATED_FRAMES = 3;
+
+// Mariner E3: platform independent rules shared by the Streamline integration and its tests.
+
+// STREAMLINE_PARAM_REFLEX_MODE value (a double, like NVIDIA's fork) to a Reflex mode.
+inline StreamlineReflexMode streamline_reflex_mode_from_value(double p_value) {
+	if (p_value > 1.0) {
+		return STREAMLINE_REFLEX_MODE_LOW_LATENCY_WITH_BOOST;
+	}
+	if (p_value > 0.0) {
+		return STREAMLINE_REFLEX_MODE_LOW_LATENCY;
+	}
+	return STREAMLINE_REFLEX_MODE_OFF;
+}
+
+// DLSS-G presents magenta frames unless Reflex is running (DLSSGStatus::eFailReflexNotDetectedAtRuntime), so while
+// frame generation is wanted an "off" request is promoted to low latency. Boost is kept.
+inline StreamlineReflexMode streamline_effective_reflex_mode(StreamlineReflexMode p_requested, bool p_required_by_frame_generation) {
+	if (p_required_by_frame_generation && p_requested == STREAMLINE_REFLEX_MODE_OFF) {
+		return STREAMLINE_REFLEX_MODE_LOW_LATENCY;
+	}
+	return p_requested;
+}
+
+// Frames to generate per rendered frame: the request clamped to [1, what the GPU supports]. p_max_supported is
+// DLSSGState::numFramesToGenerateMax (1 = 2x only, 3 = up to 4x on RTX 50); 0 means not known yet (treated as 1).
+inline int streamline_clamp_generated_frames(int p_requested, int p_max_supported) {
+	int max_frames = p_max_supported < 1 ? 1 : (p_max_supported > STREAMLINE_DLSS_G_MAX_GENERATED_FRAMES ? STREAMLINE_DLSS_G_MAX_GENERATED_FRAMES : p_max_supported);
+	if (p_requested < 1) {
+		return 1;
+	}
+	return p_requested > max_frames ? max_frames : p_requested;
+}

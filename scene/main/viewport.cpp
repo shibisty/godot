@@ -5144,6 +5144,21 @@ Viewport::Scaling3DMode Viewport::get_scaling_3d_mode() const {
 	return scaling_3d_mode;
 }
 
+void Viewport::set_frame_generation(bool p_frame_generation) {
+	ERR_MAIN_THREAD_GUARD;
+	if (frame_generation == p_frame_generation) {
+		return;
+	}
+
+	frame_generation = p_frame_generation;
+	RS::get_singleton()->viewport_set_frame_generation(viewport, p_frame_generation);
+}
+
+bool Viewport::get_frame_generation() const {
+	ERR_READ_THREAD_GUARD_V(false);
+	return frame_generation;
+}
+
 void Viewport::set_scaling_3d_scale(float p_scaling_3d_scale) {
 	ERR_MAIN_THREAD_GUARD;
 	// Clamp to reasonable values that are actually useful.
@@ -5413,6 +5428,9 @@ void Viewport::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_scaling_3d_mode", "scaling_3d_mode"), &Viewport::set_scaling_3d_mode);
 	ClassDB::bind_method(D_METHOD("get_scaling_3d_mode"), &Viewport::get_scaling_3d_mode);
 
+	ClassDB::bind_method(D_METHOD("set_frame_generation", "frame_generation"), &Viewport::set_frame_generation);
+	ClassDB::bind_method(D_METHOD("get_frame_generation"), &Viewport::get_frame_generation);
+
 	ClassDB::bind_method(D_METHOD("set_scaling_3d_scale", "scale"), &Viewport::set_scaling_3d_scale);
 	ClassDB::bind_method(D_METHOD("get_scaling_3d_scale"), &Viewport::get_scaling_3d_scale);
 
@@ -5464,6 +5482,7 @@ void Viewport::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "texture_mipmap_bias", PROPERTY_HINT_RANGE, "-2,2,0.001"), "set_texture_mipmap_bias", "get_texture_mipmap_bias");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "anisotropic_filtering_level", PROPERTY_HINT_ENUM, String::utf8("Disabled (Fastest),2× (Faster),4× (Fast),8× (Average),16x (Slow)")), "set_anisotropic_filtering_level", "get_anisotropic_filtering_level");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "fsr_sharpness", PROPERTY_HINT_RANGE, "0,2,0.01"), "set_fsr_sharpness", "get_fsr_sharpness");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "frame_generation"), "set_frame_generation", "get_frame_generation");
 	ADD_GROUP("Raytracing Scene", "raytracing_scene_");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "raytracing_scene_enabled"), "set_raytracing_scene", "is_raytracing_scene_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "raytracing_scene_cull_mask", PROPERTY_HINT_LAYERS_3D_RENDER), "set_raytracing_scene_cull_mask", "get_raytracing_scene_cull_mask");

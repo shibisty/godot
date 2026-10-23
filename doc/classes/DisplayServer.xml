@@ -3446,6 +3446,9 @@
 			Sent when the output max linear value returned by [method Window.get_output_max_linear_value] has changed.
 			This occurs when HDR output is enabled or disabled and when any HDR output luminance values of the window have changed, such as when the player adjusts their screen brightness setting or moves the window to a different screen.
 		</constant>
+		<constant name="WINDOW_EVENT_PCL_PING" value="10" enum="WindowEvent">
+			Sent when an NVIDIA PC Latency (PCL) ping is received (the F13 key press sent by NVIDIA Reflex latency tools, Windows only). The ping has already been forwarded to NVIDIA Streamline; windows ignore it.
+		</constant>
 		<constant name="WINDOW_EDGE_TOP_LEFT" value="0" enum="WindowResizeEdge">
 			Top-left edge of a window.
 		</constant>

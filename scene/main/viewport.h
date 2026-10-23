@@ -331,6 +331,7 @@ private:
 	bool use_debanding = false;
 	float mesh_lod_threshold = 1.0;
 	bool use_occlusion_culling = false;
+	bool frame_generation = false;
 	bool raytracing_scene = false;
 	uint32_t raytracing_scene_cull_mask = 0xFFFFF;
 	float raytracing_scene_distance = 0.0;
@@ -609,6 +610,9 @@ public:
 
 	void set_scaling_3d_mode(Scaling3DMode p_scaling_3d_mode);
 	Scaling3DMode get_scaling_3d_mode() const;
+
+	void set_frame_generation(bool p_frame_generation);
+	bool get_frame_generation() const;
 
 	void set_scaling_3d_scale(float p_scaling_3d_scale);
 	float get_scaling_3d_scale() const;

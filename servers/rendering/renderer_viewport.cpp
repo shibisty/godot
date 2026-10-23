@@ -142,6 +142,36 @@ bool RendererViewport::_is_dlss_available() {
 	return streamline != nullptr && streamline->get_capability(STREAMLINE_CAPABILITY_DLSS);
 }
 
+bool RendererViewport::_is_frame_generation_available() {
+	if (OS::get_singleton()->get_current_rendering_method() != "forward_plus") {
+		return false;
+	}
+	Streamline *streamline = Streamline::get_singleton();
+	return streamline != nullptr && streamline->get_capability(STREAMLINE_CAPABILITY_DLSS_G);
+}
+
+void RendererViewport::_capture_frame_generation_hudless(Viewport *p_viewport) {
+	// Mariner E3: DLSS Frame Generation interpolates the whole swap chain image. Godot draws the 2D canvases (HUD,
+	// menus) into the same render target as the 3D scene, so the 3D result is copied here, after the scene is final
+	// (tonemapped, post-processed) and before any canvas on top of it is drawn, with the same blit that later puts the
+	// render target on screen. DLSS-G gets it as the HUD-less colour and keeps the UI out of the interpolation.
+	if (!p_viewport->frame_generation || p_viewport->viewport_to_screen == DisplayServerEnums::INVALID_WINDOW_ID || p_viewport->use_xr) {
+		return;
+	}
+	if (p_viewport->scaling_3d_mode != RSE::VIEWPORT_SCALING_3D_MODE_DLSS || !p_viewport->dlss_enabled || !_is_frame_generation_available()) {
+		return; // Frame generation runs with DLSS / DLAA only.
+	}
+	RenderingServerTypes::BlitToScreen blit;
+	blit.render_target = p_viewport->render_target;
+	if (p_viewport->viewport_to_screen_rect != Rect2()) {
+		blit.dst_rect = p_viewport->viewport_to_screen_rect;
+	} else {
+		blit.dst_rect.position = Vector2();
+		blit.dst_rect.size = p_viewport->size;
+	}
+	RSG::rasterizer->frame_generation_capture_hudless(p_viewport->viewport_to_screen, blit);
+}
+
 void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 	if (p_viewport->render_buffers.is_valid()) {
 		if (p_viewport->size.width == 0 || p_viewport->size.height == 0) {
@@ -325,6 +355,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			rb_config.set_anisotropic_filtering_level(p_viewport->anisotropic_filtering_level);
 			rb_config.set_use_taa(use_taa);
 			rb_config.set_use_debanding(p_viewport->use_debanding);
+			rb_config.set_use_frame_generation(p_viewport->frame_generation && scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS);
 
 			p_viewport->render_buffers->configure(&rb_config);
 		}
@@ -352,6 +383,10 @@ void RendererViewport::_draw_3d(Viewport *p_viewport) {
 
 	float screen_mesh_lod_threshold = p_viewport->mesh_lod_threshold / float(p_viewport->size.width);
 	RSG::scene->render_camera(p_viewport->render_buffers, p_viewport->camera, p_viewport->scenario, p_viewport->self, p_viewport->internal_size, p_viewport->jitter_phase_count, screen_mesh_lod_threshold, p_viewport->shadow_atlas, p_viewport->window_output_max_value, &p_viewport->render_info);
+
+	if (xr_interface.is_null()) {
+		_capture_frame_generation_hudless(p_viewport);
+	}
 
 	RENDER_TIMESTAMP("< Render 3D Scene");
 #endif // _3D_DISABLED
@@ -1066,6 +1101,22 @@ void RendererViewport::viewport_set_use_xr(RID p_viewport, bool p_use_xr) {
 	}
 }
 #endif // !XR_DISABLED
+
+void RendererViewport::viewport_set_frame_generation(RID p_viewport, bool p_frame_generation) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+
+	if (viewport->frame_generation == p_frame_generation) {
+		return;
+	}
+	viewport->frame_generation = p_frame_generation;
+	_configure_3d_render_buffers(viewport);
+}
+
+bool RendererViewport::viewport_get_frame_generation(RID p_viewport) const {
+	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	return viewport != nullptr && viewport->frame_generation;
+}
 
 void RendererViewport::viewport_set_scaling_3d_mode(RID p_viewport, RSE::ViewportScaling3DMode p_mode) {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);

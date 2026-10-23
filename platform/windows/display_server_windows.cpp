@@ -50,6 +50,7 @@
 #include "core/os/os.h"
 #include "core/version.h"
 #include "drivers/png/png_driver_common.h"
+#include "drivers/streamline/streamline.h"
 #include "main/main.h"
 #include "scene/resources/texture.h"
 #include "servers/display/accessibility_server.h"
@@ -6991,6 +6992,14 @@ LRESULT DisplayServerWindows::WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
 		case WM_KEYUP:
 		case WM_SYSKEYDOWN:
 		case WM_KEYDOWN: {
+			if (wParam == VK_F13 && (uMsg == WM_KEYDOWN || uMsg == WM_SYSKEYDOWN) && !(lParam & (1 << 30))) {
+				// NVIDIA PCL latency ping: Reflex / PCL send F13 (PCLOptions::virtualKey, see drivers/streamline).
+				// The key is still delivered as a normal input event.
+				if (Streamline::get_singleton()) {
+					Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_PC_PING);
+				}
+				_send_window_event(windows[window_id], DisplayServerEnums::WINDOW_EVENT_PCL_PING);
+			}
 			if (windows[window_id].ime_suppress_next_keyup && (uMsg == WM_KEYUP || uMsg == WM_SYSKEYUP)) {
 				windows[window_id].ime_suppress_next_keyup = false;
 				break;

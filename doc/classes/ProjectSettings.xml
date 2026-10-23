@@ -3513,6 +3513,16 @@
 		<member name="rendering/streamline/dlss_preset" type="String" setter="" getter="" default="&quot;?&quot;">
 			The default NVIDIA DLSS Super Resolution preset to use. [code]?[/code] lets the DLSS runtime choose (recommended); [code]K[/code] and [code]J[/code] are the transformer models, [code]F[/code] the convolutional model intended for Ultra Performance and DLAA.
 		</member>
+		<member name="rendering/streamline/frame_generation_frames" type="int" setter="" getter="" default="1">
+			Number of frames NVIDIA DLSS Frame Generation generates per rendered frame when [member Viewport.frame_generation] is enabled: [code]1[/code] doubles the frame rate (2x, RTX 40 series and newer), [code]2[/code] and [code]3[/code] are DLSS Multi Frame Generation (3x and 4x, RTX 50 series). The value is clamped to what the GPU supports, see [method Streamline.get_frame_generation_max_frames]. Can be changed at run time with [constant Streamline.STREAMLINE_PARAM_DLSS_G_FRAMES].
+		</member>
+		<member name="rendering/streamline/reflex_frame_limit_us" type="int" setter="" getter="" default="0">
+			If not [code]0[/code], enables the NVIDIA Reflex frame rate limiter, which reduces the frame rate while keeping latency as low as possible. The value is the frame time in microseconds, e.g. [code]16667[/code] for 60 FPS. Can be changed at run time with [constant Streamline.STREAMLINE_PARAM_REFLEX_FRAME_LIMIT_US].
+		</member>
+		<member name="rendering/streamline/reflex_mode" type="int" setter="" getter="" default="0">
+			NVIDIA Reflex mode of the running project: [code]0[/code] off, [code]1[/code] low latency (the CPU waits so that frames are rendered just in time), [code]2[/code] low latency with boost (also keeps GPU clocks high). Can be changed at run time with [constant Streamline.STREAMLINE_PARAM_REFLEX_MODE]. Reflex is never enabled in the editor.
+			[b]Note:[/b] Reflex is required by DLSS Frame Generation. When [member Viewport.frame_generation] is active and this setting is [code]0[/code], Reflex is automatically turned on in low latency mode.
+		</member>
 		<member name="rendering/streamline/streamline_log" type="bool" setter="" getter="" default="false">
 			If [code]true[/code], enables NVIDIA Streamline verbose logging in a separate console window. Useful for debugging purposes.
 			[b]Note:[/b] Changing this property requires a restart to take effect.

@@ -987,6 +987,9 @@ void Window::_event_callback(DisplayServerEnums::WindowEvent p_event) {
 			_propagate_window_notification(this, NOTIFICATION_WM_OUTPUT_MAX_LINEAR_VALUE_CHANGED);
 			emit_signal(SNAME("output_max_linear_value_changed"), get_output_max_linear_value());
 		} break;
+		case DisplayServerEnums::WINDOW_EVENT_PCL_PING: {
+			// NVIDIA PCL latency ping: the display server already forwarded it to Streamline.
+		} break;
 	}
 }
 

@@ -2732,6 +2732,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				params.exposure = exposure;
 				params.output = rb->get_upscaled_texture(v);
 				params.preset = '?'; // Default preset from the "rendering/streamline/dlss_preset" project setting.
+				params.dlss_g = rb->get_frame_generation();
 				params.z_near = p_render_data->scene_data->z_near;
 				params.z_far = p_render_data->scene_data->z_far;
 				params.fovy = fovy;

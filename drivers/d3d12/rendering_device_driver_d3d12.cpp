@@ -2668,6 +2668,11 @@ Error RenderingDeviceDriverD3D12::command_queue_execute_and_present(CommandQueue
 		}
 	}
 
+	// NVIDIA PCL / Reflex present markers (DLSS Frame Generation also presents its generated frames from here).
+	if (Streamline::get_singleton() && p_swap_chains.size() > 0) {
+		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_BEGIN_PRESENT);
+	}
+
 	HRESULT res;
 	bool any_present_failed = false;
 	for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
@@ -2681,6 +2686,10 @@ Error RenderingDeviceDriverD3D12::command_queue_execute_and_present(CommandQueue
 				Aftermath::get_singleton()->emit_marker(AFTERMATH_MARKER_ON_DEVICE_LOST);
 			}
 		}
+	}
+
+	if (Streamline::get_singleton() && p_swap_chains.size() > 0) {
+		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_END_PRESENT);
 	}
 
 	return any_present_failed ? FAILED : OK;
@@ -2918,6 +2927,11 @@ Error RenderingDeviceDriverD3D12::swap_chain_resize(CommandQueueID p_cmd_queue, 
 	if (surface->width == 0 || surface->height == 0) {
 		// Very likely the window is minimized, don't create a swap chain.
 		return ERR_SKIP;
+	}
+
+	// DLSS Frame Generation presents from its own thread and must be off while the swap chain changes.
+	if (Streamline::get_singleton()) {
+		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_MODIFY_SWAPCHAIN);
 	}
 
 	HRESULT res;
