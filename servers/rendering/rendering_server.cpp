@@ -1897,6 +1897,20 @@ RenderingDevice *RenderingServer::create_local_rendering_device() const {
 }
 #endif // RD_ENABLED
 
+TypedArray<Dictionary> RenderingServer::get_physical_devices() const {
+	RenderingDevice *device = RenderingDevice::get_singleton();
+	if (!device) {
+		return TypedArray<Dictionary>(); // Compatibility renderer, headless: no RenderingDevice.
+	}
+	return device->get_physical_devices();
+}
+
+RenderingDevice *RenderingServer::create_local_rendering_device_on(int p_device_index) const {
+	RenderingDevice *device = RenderingDevice::get_singleton();
+	ERR_FAIL_NULL_V_MSG(device, nullptr, "No RenderingDevice: local devices need the Forward+ or Mobile renderer (not Compatibility or headless).");
+	return device->create_local_device_on(p_device_index);
+}
+
 static Vector<Ref<Image>> _get_imgvec(const TypedArray<Image> &p_layers) {
 	Vector<Ref<Image>> images;
 	images.resize(p_layers.size());
@@ -3599,7 +3613,8 @@ void RenderingServer::_bind_methods() {
 #ifdef RD_ENABLED
 	ClassDB::bind_method(D_METHOD("get_rendering_device"), &RenderingServer::get_rendering_device);
 	ClassDB::bind_method(D_METHOD("create_local_rendering_device"), &RenderingServer::create_local_rendering_device);
-#endif // RD_ENABLED
+	ClassDB::bind_method(D_METHOD("get_physical_devices"), &RenderingServer::get_physical_devices);
+	ClassDB::bind_method(D_METHOD("create_local_rendering_device_on", "device_index"), &RenderingServer::create_local_rendering_device_on);
 
 	ClassDB::bind_method(D_METHOD("is_on_render_thread"), &RenderingServer::is_on_render_thread);
 	ClassDB::bind_method(D_METHOD("call_on_render_thread", "callable"), &RenderingServer::call_on_render_thread);

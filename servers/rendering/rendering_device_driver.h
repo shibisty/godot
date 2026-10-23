@@ -148,6 +148,19 @@ public:
 	/**** GENERIC ****/
 	/*****************/
 
+protected:
+	// Mariner E8: set by RenderingDevice before initialize().
+	bool local_device = false; // Not the main device: no Streamline / Aftermath / XR device hooks.
+	bool explicit_device = false; // On a physical device chosen by index (RenderingServer.create_local_rendering_device_on()).
+
+public:
+	void set_local_device(bool p_local, bool p_explicit) {
+		local_device = p_local;
+		explicit_device = p_explicit;
+	}
+	bool is_local_device() const { return local_device; }
+	bool is_explicit_device() const { return explicit_device; }
+
 	virtual Error initialize(uint32_t p_device_index, uint32_t p_frame_count) = 0;
 
 	/****************/

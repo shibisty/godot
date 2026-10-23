@@ -1145,6 +1145,15 @@
 				[b]Note:[/b] When using the OpenGL rendering driver or when running in headless mode, this function always returns [code]null[/code].
 			</description>
 		</method>
+		<method name="create_local_rendering_device_on" qualifiers="const">
+			<return type="RenderingDevice" />
+			<param index="0" name="device_index" type="int" />
+			<description>
+				Creates a local [RenderingDevice] on the physical device [param device_index] of [method get_physical_devices], for example the integrated GPU next to the discrete one the game renders with. Use it like a device from [method create_local_rendering_device]: create it, submit work, read results back and free it on the same (worker) thread. Data is exchanged through system memory, e.g. [method RenderingDevice.buffer_get_data] on this device, then [method RenderingDevice.buffer_update] on the main one. Features and limits are those of the chosen device. If the device has no graphics queue, a compute queue is used and draw lists are unavailable.
+				Returns [code]null[/code] and prints an error if [param device_index] is out of range, there is no [RenderingDevice] (Compatibility renderer, headless mode) or the driver can't create the device. The index of the main device is allowed (a local device on the same GPU).
+				[b]Note:[/b] Local devices don't take part in NVIDIA Streamline, Nsight Aftermath or XR device hooks. With Vulkan loaded through the Streamline interposer, their calls go to the Vulkan loader directly.
+			</description>
+		</method>
 		<method name="debug_canvas_item_get_rect">
 			<return type="Rect2" />
 			<param index="0" name="item" type="RID" />
@@ -1689,6 +1698,14 @@
 			<return type="float" />
 			<description>
 				Returns the time taken to setup rendering on the CPU in milliseconds. This value is shared across all viewports and does [i]not[/i] require [method viewport_set_measure_render_time] to be enabled on a viewport to be queried. See also [method viewport_get_measured_render_time_cpu].
+			</description>
+		</method>
+		<method name="get_physical_devices" qualifiers="const">
+			<return type="Dictionary[]" />
+			<description>
+				Returns the physical devices (GPUs) the current rendering driver sees, in the driver's order (the indices used by [code]--gpu-index[/code] and [method create_local_rendering_device_on]). Each dictionary has the keys [code]index[/code], [code]name[/code], [code]vendor_id[/code], [code]vendor_name[/code], [code]device_id[/code] (PCI device ID), [code]type[/code] ([enum RenderingDevice.DeviceType]), [code]type_name[/code], [code]dedicated_memory[/code] and [code]shared_memory[/code] (bytes), [code]uma[/code] ([code]true[/code] if the device works from system memory: integrated or software devices, where reading results back is cheap), [code]is_main[/code] ([code]true[/code] for the device of [method get_rendering_device]), [code]api[/code] and [code]api_version[/code].
+				Returns an empty array when there is no [RenderingDevice] (Compatibility renderer, headless mode).
+				[b]Note:[/b] On Direct3D 12, [code]uma[/code] is queried from the device on first use and an integrated GPU with a small dedicated memory carve-out is reported as [constant RenderingDevice.DEVICE_TYPE_INTEGRATED_GPU]. On Metal, only the one device is listed.
 			</description>
 		</method>
 		<method name="get_rendering_device" qualifiers="const">

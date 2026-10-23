@@ -86,6 +86,7 @@ private:
 	RenderingContextDriver *context = nullptr;
 	RenderingDeviceDriver *driver = nullptr;
 	RenderingContextDriver::Device device;
+	uint32_t physical_device_index = 0; // Mariner E8: index of `device` in the context's device list.
 
 	bool local_device_processing = false;
 	bool is_main_instance = false;
@@ -2072,7 +2073,8 @@ public:
 #endif
 
 public:
-	Error initialize(RenderingContextDriver *p_context, DisplayServerEnums::WindowID p_main_window = DisplayServerEnums::INVALID_WINDOW_ID);
+	// Mariner E8: p_device_index >= 0 creates the device on that physical device (local devices only).
+	Error initialize(RenderingContextDriver *p_context, DisplayServerEnums::WindowID p_main_window = DisplayServerEnums::INVALID_WINDOW_ID, int32_t p_device_index = -1);
 	void finalize();
 
 	void _set_max_fps(int p_max_fps);
@@ -2118,6 +2120,12 @@ public:
 	uint64_t get_memory_usage(MemoryType p_type) const;
 
 	RenderingDevice *create_local_device();
+
+	// Mariner E8: compute on another physical GPU (e.g. the integrated one next to a discrete GPU).
+	RenderingDevice *create_local_device_on(int32_t p_device_index);
+	TypedArray<Dictionary> get_physical_devices() const;
+	uint32_t get_device_index() const { return physical_device_index; }
+	static Dictionary physical_device_to_dictionary(uint32_t p_index, const RenderingContextDriver::Device &p_device, const RenderingContextDriver::DeviceInfo &p_info, bool p_is_main, const String &p_api);
 
 	void set_resource_name(RID p_id, const String &p_name);
 

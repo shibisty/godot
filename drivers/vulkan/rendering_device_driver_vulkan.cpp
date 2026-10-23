@@ -627,8 +627,8 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 		_register_requested_device_extension(VK_KHR_SHADER_NON_SEMANTIC_INFO_EXTENSION_NAME, true);
 	}
 
-	// Aftermath requires these two NV extensions when active.
-	if (Aftermath::is_active()) {
+	// Aftermath requires these two NV extensions when active (main device only, Mariner E8).
+	if (Aftermath::is_active() && !local_device) {
 		_register_requested_device_extension(VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME, false);
 		_register_requested_device_extension(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME, false);
 	}
@@ -1647,7 +1647,7 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		}
 	}
 
-	if (Aftermath::is_active() && Aftermath::get_singleton() &&
+	if (Aftermath::is_active() && Aftermath::get_singleton() && !local_device &&
 			enabled_device_extension_names.has(VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME)) {
 		void *diag_config = Aftermath::get_singleton()->get_internal_parameter(AFTERMATH_INTERNAL_PARAM_VK_DEVICE_DIAGNOSTICS_CONFIG);
 		if (diag_config) {
@@ -1665,12 +1665,20 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 	create_info.ppEnabledExtensionNames = enabled_extension_names.ptr();
 	create_info.pEnabledFeatures = &requested_device_features;
 
-	if (VulkanHooks::get_singleton() != nullptr) {
+	if (VulkanHooks::get_singleton() != nullptr && !explicit_device) {
 		bool device_created = VulkanHooks::get_singleton()->create_vulkan_device(&create_info, &vk_device);
 		ERR_FAIL_COND_V_MSG(!device_created, ERR_CANT_CREATE, "Couldn't create a Vulkan device through the VulkanHooks singleton.");
 	} else {
+		// Mariner E8: local devices skip a Vulkan interposer (Streamline), which supports one device only.
+		ERR_FAIL_COND_V_MSG(local_device && context_driver->is_interposer_in_use() && !RenderingContextDriverVulkan::InterposerBypass::is_installed(), ERR_UNAVAILABLE,
+				"Vulkan is loaded through an interposer (NVIDIA Streamline) that local rendering devices can't bypass here; local devices are unavailable.");
+		RenderingContextDriverVulkan::InterposerBypass::set_next_device_bypassed(local_device);
 		VkResult err = vkCreateDevice(physical_device, &create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_DEVICE), &vk_device);
+		RenderingContextDriverVulkan::InterposerBypass::set_next_device_bypassed(false);
 		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, ERR_CANT_CREATE, vformat("Couldn't create Vulkan device (VkResult error %d).", err));
+		if (local_device && RenderingContextDriverVulkan::InterposerBypass::is_installed()) {
+			print_verbose("Vulkan: local device created past the interposer (Streamline), straight on the Vulkan loader.");
+		}
 	}
 
 	for (uint32_t i = 0; i < queue_families.size(); i++) {
@@ -2061,7 +2069,7 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 	err = _check_device_capabilities();
 	ERR_FAIL_COND_V_MSG(err != OK, err, "Couldn't initialize Vulkan device capabilities. This may be caused by an incompatible or outdated graphics driver.");
 
-	if (Streamline::get_singleton()) {
+	if (Streamline::get_singleton() && !local_device) {
 		Streamline::get_singleton()->set_internal_parameter("vulkan_physical_device", (void *)physical_device);
 	}
 
@@ -2106,7 +2114,7 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 	pipeline_statistics.file_access->flush();
 #endif
 
-	if (Streamline::get_singleton()) {
+	if (Streamline::get_singleton() && !local_device) {
 		Streamline::get_singleton()->set_internal_parameter("vulkan_device", (void *)vk_device);
 		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_AFTER_DEVICE_CREATION);
 	}
@@ -3424,7 +3432,7 @@ RDD::CommandQueueID RenderingDeviceDriverVulkan::command_queue_create(CommandQue
 	queue_family[picked_queue_index].virtual_count++;
 
 	// If is was identified as the main queue and a hook is active, indicate it as such to the hook.
-	if (p_identify_as_main_queue && (VulkanHooks::get_singleton() != nullptr)) {
+	if (p_identify_as_main_queue && (VulkanHooks::get_singleton() != nullptr) && !explicit_device) {
 		VulkanHooks::get_singleton()->set_direct_queue_family_and_index(family_index, picked_queue_index);
 	}
 

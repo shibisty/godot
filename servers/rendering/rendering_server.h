@@ -1055,7 +1055,9 @@ public:
 #ifdef RD_ENABLED
 	RenderingDevice *get_rendering_device() const;
 	RenderingDevice *create_local_rendering_device() const;
-#endif // RD_ENABLED
+	// Mariner E8: physical devices of the active driver and local devices on any of them.
+	TypedArray<Dictionary> get_physical_devices() const;
+	RenderingDevice *create_local_rendering_device_on(int p_device_index) const;
 
 	bool is_render_loop_enabled() const;
 	void set_render_loop_enabled(bool p_enabled);

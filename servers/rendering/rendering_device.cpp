@@ -9632,12 +9632,16 @@ void RenderingDevice::_flush_and_stall_for_all_frames(bool p_begin_frame) {
 	}
 }
 
-Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServerEnums::WindowID p_main_window) {
+Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServerEnums::WindowID p_main_window, int32_t p_device_index) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
 
 	Error err;
 	RenderingContextDriver::SurfaceID main_surface = 0;
 	is_main_instance = (singleton == this) && (p_main_window != DisplayServerEnums::INVALID_WINDOW_ID);
+	// Mariner E8: an explicit physical device is only for local devices (no window to present to).
+	const bool explicit_device = p_device_index >= 0;
+	ERR_FAIL_COND_V_MSG(explicit_device && p_main_window != DisplayServerEnums::INVALID_WINDOW_ID, ERR_INVALID_PARAMETER, "An explicit physical device index is only supported for local rendering devices.");
+	ERR_FAIL_COND_V_MSG(explicit_device && p_device_index >= int32_t(p_context->device_get_count()), ERR_INVALID_PARAMETER, vformat("Physical device index %d is out of range (%d devices).", p_device_index, p_context->device_get_count()));
 	if (p_main_window != DisplayServerEnums::INVALID_WINDOW_ID) {
 		// Retrieve the surface from the main window if it was specified.
 		main_surface = p_context->surface_get_from_window(p_main_window);
@@ -9646,19 +9650,23 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 
 	context = p_context;
 	driver = context->driver_create();
+	// Mariner E8: local devices skip the main device's hooks (Streamline, Aftermath, XR), see the drivers.
+	driver->set_local_device(!is_main_instance, explicit_device);
 
-	print_verbose("Devices:");
-	int32_t device_index = Engine::get_singleton()->get_gpu_index();
+	if (!explicit_device) {
+		print_verbose("Devices:");
+	}
+	int32_t device_index = explicit_device ? p_device_index : Engine::get_singleton()->get_gpu_index();
 	const uint32_t device_count = context->device_get_count();
 	const bool device_index_out_of_range = (device_index >= int32_t(device_count));
-	const bool detect_device = (device_index < 0) || device_index_out_of_range;
+	const bool detect_device = !explicit_device && ((device_index < 0) || device_index_out_of_range);
 
 	if (device_index_out_of_range) {
 		WARN_PRINT(vformat("The specified GPU index %d is out of range on this system (0-%d). Falling back to automatic device selection.", device_index, device_count - 1));
 	}
 
 	uint32_t device_type_score = 0;
-	for (uint32_t i = 0; i < device_count; i++) {
+	for (uint32_t i = 0; i < (explicit_device ? 0u : device_count); i++) {
 		RenderingContextDriver::Device device_option = context->device_get(i);
 		String name = device_option.name;
 		String vendor = _get_device_vendor_name(device_option);
@@ -9687,8 +9695,13 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	max_timestamp_query_elements = GLOBAL_GET("debug/settings/profiler/max_timestamp_query_elements");
 
 	device = context->device_get(device_index);
+	physical_device_index = uint32_t(device_index);
 	err = driver->initialize(device_index, frame_count);
 	ERR_FAIL_COND_V_MSG(err != OK, FAILED, "Failed to initialize driver for device.");
+
+	if (explicit_device) {
+		print_verbose(vformat("RenderingDevice: local device on physical device #%d: %s %s (%s, %s %s).", device_index, _get_device_vendor_name(device), device.name, _get_device_type_name(device), get_device_api_name(), get_device_api_version()));
+	}
 
 	if (is_main_instance) {
 		// Only the singleton instance with a display should print this information.
@@ -9720,6 +9733,14 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 		main_queue_family = driver->command_queue_family_get(main_queue_bits);
 		present_queue_family = driver->command_queue_family_get(BitField<RDD::CommandQueueFamilyBits>(), main_surface);
 		ERR_FAIL_COND_V(!present_queue_family, FAILED);
+	}
+
+	if (!main_queue_family && explicit_device) {
+		// Mariner E8: a device chosen for compute may have no graphics queue; compute and transfer are enough.
+		main_queue_family = driver->command_queue_family_get(RDD::COMMAND_QUEUE_FAMILY_COMPUTE_BIT);
+		if (main_queue_family) {
+			print_verbose("RenderingDevice: the local device has no graphics queue, using a compute queue (no draw lists).");
+		}
 	}
 
 	ERR_FAIL_COND_V(!main_queue_family, FAILED);
@@ -10369,6 +10390,59 @@ RenderingDevice *RenderingDevice::create_local_device() {
 		return nullptr;
 	}
 	return rd;
+}
+
+/*********************************/
+/**** OTHER GPUS (Mariner E8) ****/
+/*********************************/
+
+RenderingDevice *RenderingDevice::create_local_device_on(int32_t p_device_index) {
+	ERR_FAIL_NULL_V_MSG(context, nullptr, "This RenderingDevice is not initialized.");
+	const int32_t device_count = int32_t(context->device_get_count());
+	ERR_FAIL_COND_V_MSG(p_device_index < 0 || p_device_index >= device_count, nullptr, vformat("Physical device index %d is out of range: the %s driver sees %d device(s), see RenderingServer.get_physical_devices().", p_device_index, get_device_api_name(), device_count));
+
+	RenderingDevice *rd = memnew(RenderingDevice);
+	if (rd->initialize(context, DisplayServerEnums::INVALID_WINDOW_ID, p_device_index) != OK) {
+		memdelete(rd);
+		ERR_FAIL_V_MSG(nullptr, vformat("Could not create a local RenderingDevice on physical device #%d (%s) with the %s driver.", p_device_index, context->device_get(p_device_index).name, get_device_api_name()));
+	}
+	return rd;
+}
+
+Dictionary RenderingDevice::physical_device_to_dictionary(uint32_t p_index, const RenderingContextDriver::Device &p_device, const RenderingContextDriver::DeviceInfo &p_info, bool p_is_main, const String &p_api) {
+	RenderingContextDriver::Device typed = p_device;
+	typed.type = p_info.type;
+	Dictionary d;
+	d["index"] = int64_t(p_index);
+	d["name"] = p_device.name;
+	d["vendor_id"] = int64_t(p_device.vendor);
+	d["vendor_name"] = _get_device_vendor_name(p_device);
+	d["device_id"] = int64_t(p_info.device_id);
+	d["type"] = int64_t(p_info.type);
+	d["type_name"] = _get_device_type_name(typed);
+	d["dedicated_memory"] = int64_t(p_info.dedicated_memory);
+	d["shared_memory"] = int64_t(p_info.shared_memory);
+	d["uma"] = p_info.uma;
+	d["is_main"] = p_is_main;
+	d["api"] = p_api;
+	d["api_version"] = p_info.api_version;
+	return d;
+}
+
+TypedArray<Dictionary> RenderingDevice::get_physical_devices() const {
+	TypedArray<Dictionary> list;
+	if (context == nullptr || driver == nullptr) {
+		return list;
+	}
+	// The main device of the process (this may be a local device: then "is_main" marks the singleton's device).
+	const RenderingDevice *main_rd = singleton != nullptr && singleton->context == context ? singleton : this;
+	const String api = get_device_api_name();
+	for (uint32_t i = 0; i < context->device_get_count(); i++) {
+		RenderingContextDriver::DeviceInfo info;
+		context->device_get_info(i, info);
+		list.push_back(physical_device_to_dictionary(i, context->device_get(i), info, i == main_rd->physical_device_index, api));
+	}
+	return list;
 }
 
 bool RenderingDevice::has_feature(const Features p_feature) const {

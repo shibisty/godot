@@ -2638,7 +2638,7 @@ RDD::CommandQueueID RenderingDeviceDriverD3D12::command_queue_create(CommandQueu
 	HRESULT res = device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(d3d_queue.GetAddressOf()));
 	ERR_FAIL_COND_V(!SUCCEEDED(res), CommandQueueID());
 
-	if (p_identify_as_main_queue && D3D12Hooks::get_singleton() != nullptr) {
+	if (p_identify_as_main_queue && D3D12Hooks::get_singleton() != nullptr && !explicit_device) {
 		D3D12Hooks::get_singleton()->set_command_queue(d3d_queue.Get());
 	}
 
@@ -6339,7 +6339,7 @@ RenderingDeviceDriverD3D12::~RenderingDeviceDriverD3D12() {
 		Aftermath::get_singleton()->emit_marker(AFTERMATH_MARKER_BEFORE_DEVICE_DESTROY);
 	}
 
-	if (D3D12Hooks::get_singleton() != nullptr) {
+	if (D3D12Hooks::get_singleton() != nullptr && !explicit_device) {
 		D3D12Hooks::get_singleton()->cleanup_device();
 	}
 
@@ -6378,8 +6378,8 @@ Error RenderingDeviceDriverD3D12::_initialize_device() {
 	}
 
 	D3D_FEATURE_LEVEL requested_feature_level = D3D_FEATURE_LEVEL_11_0;
-	// Override the adapter and feature level if needed by the XR backend.
-	if (D3D12Hooks::get_singleton() != nullptr) {
+	// Override the adapter and feature level if needed by the XR backend (not for an explicitly chosen GPU, Mariner E8).
+	if (D3D12Hooks::get_singleton() != nullptr && !explicit_device) {
 		const LUID adapter_luid = D3D12Hooks::get_singleton()->get_adapter_luid();
 		requested_feature_level = D3D12Hooks::get_singleton()->get_feature_level();
 		ComPtr<IDXGIAdapter1> desired_adapter;
@@ -6406,7 +6406,8 @@ Error RenderingDeviceDriverD3D12::_initialize_device() {
 		PFN_D3D12_CREATE_DEVICE d3d_D3D12CreateDevice = (PFN_D3D12_CREATE_DEVICE)(void *)GetProcAddress(context_driver->lib_d3d12, "D3D12CreateDevice");
 		ERR_FAIL_NULL_V(d3d_D3D12CreateDevice, ERR_CANT_CREATE);
 
-		if (Streamline::get_singleton() && Streamline::get_singleton()->get_internal_parameter(STREAMLINE_INTERNAL_PARAMETER_FUNC_D3D12CreateDevice)) {
+		// Mariner E8: local devices never use the Streamline proxy (it is for the main device only).
+		if (Streamline::get_singleton() && !local_device && Streamline::get_singleton()->get_internal_parameter(STREAMLINE_INTERNAL_PARAMETER_FUNC_D3D12CreateDevice)) {
 			d3d_D3D12CreateDevice = (PFN_D3D12_CREATE_DEVICE)Streamline::get_singleton()->get_internal_parameter(STREAMLINE_INTERNAL_PARAMETER_FUNC_D3D12CreateDevice);
 		}
 
@@ -6414,7 +6415,7 @@ Error RenderingDeviceDriverD3D12::_initialize_device() {
 	}
 	ERR_FAIL_COND_V_MSG(!SUCCEEDED(res), ERR_CANT_CREATE, "D3D12CreateDevice failed with error " + vformat("0x%08ux", (uint64_t)res) + ".");
 
-	if (D3D12Hooks::get_singleton() != nullptr) {
+	if (D3D12Hooks::get_singleton() != nullptr && !explicit_device) {
 		D3D12Hooks::get_singleton()->set_device(device.Get());
 	}
 
@@ -6817,7 +6818,7 @@ Error RenderingDeviceDriverD3D12::initialize(uint32_t p_device_index, uint32_t p
 	HRESULT res = adapter->GetDesc(&adapter_desc);
 	ERR_FAIL_COND_V(!SUCCEEDED(res), ERR_CANT_CREATE);
 
-	if (Streamline::get_singleton()) {
+	if (Streamline::get_singleton() && !local_device) {
 		Streamline::get_singleton()->set_internal_parameter("d3d12_adapter_luid", (void *)&adapter_desc.AdapterLuid);
 	}
 
@@ -6828,11 +6829,12 @@ Error RenderingDeviceDriverD3D12::initialize(uint32_t p_device_index, uint32_t p
 	Error err = _initialize_device();
 	ERR_FAIL_COND_V(err != OK, ERR_CANT_CREATE);
 
-	if (Streamline::get_singleton()) {
+	if (Streamline::get_singleton() && !local_device) {
 		Streamline::get_singleton()->set_internal_parameter("d3d12_device", (void *)device.Get());
 	}
 
-	if (Aftermath::get_singleton()) {
+	// Mariner E8: Aftermath is set up for the main device only (DX12_Initialize fails on non-NVIDIA local devices).
+	if (Aftermath::get_singleton() && !local_device) {
 		// No-op unless Aftermath is active (--debug-shaders) and GFSDK_Aftermath_Lib.x64.dll was loaded.
 		Aftermath::get_singleton()->emit_marker(AFTERMATH_MARKER_INITIALIZE_D3D12);
 		AftermathContext::get().initialize_d3d12((void *)device.Get());
@@ -6853,7 +6855,7 @@ Error RenderingDeviceDriverD3D12::initialize(uint32_t p_device_index, uint32_t p
 	err = _initialize_command_signatures();
 	ERR_FAIL_COND_V(err != OK, ERR_CANT_CREATE);
 
-	if (Streamline::get_singleton()) {
+	if (Streamline::get_singleton() && !local_device) {
 		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_AFTER_DEVICE_CREATION);
 	}
 
