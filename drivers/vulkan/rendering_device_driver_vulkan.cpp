@@ -442,6 +442,12 @@ uint32_t RenderingDeviceDriverVulkan::SubgroupCapabilities::supported_stages_fla
 	if (supported_stages & VK_SHADER_STAGE_INTERSECTION_BIT_KHR) {
 		flags += SHADER_STAGE_INTERSECTION_BIT;
 	}
+	if (supported_stages & VK_SHADER_STAGE_TASK_BIT_EXT) {
+		flags += SHADER_STAGE_TASK_BIT;
+	}
+	if (supported_stages & VK_SHADER_STAGE_MESH_BIT_EXT) {
+		flags += SHADER_STAGE_MESH_BIT;
+	}
 
 	return flags;
 }
@@ -601,6 +607,17 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	_register_requested_device_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_RAY_QUERY_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_SPIRV_1_4_EXTENSION_NAME, false);
+
+	// Mariner E7: mesh shaders. VK_EXT_mesh_shader needs SPIR-V 1.4 (core in Vulkan 1.2), so it's only requested on
+	// Vulkan 1.2+ devices. VK_KHR_draw_indirect_count enables the GPU-side draw count of vkCmdDrawMeshTasksIndirectCountEXT.
+	{
+		VkPhysicalDeviceProperties mesh_props = {};
+		vkGetPhysicalDeviceProperties(physical_device, &mesh_props);
+		if (mesh_props.apiVersion >= VK_API_VERSION_1_2) {
+			_register_requested_device_extension(VK_EXT_MESH_SHADER_EXTENSION_NAME, false);
+			_register_requested_device_extension(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME, false);
+		}
+	}
 
 	// We don't actually use this extension, but some runtime components on some platforms
 	// can and will fill the validation layers with useless info otherwise if not enabled.
@@ -946,6 +963,7 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		VkPhysicalDeviceSynchronization2FeaturesKHR sync_2_features = {};
 		VkPhysicalDeviceRayTracingValidationFeaturesNV raytracing_validation_features = {};
 		VkPhysicalDeviceRayQueryFeaturesKHR ray_query_features = {};
+		VkPhysicalDeviceMeshShaderFeaturesEXT mesh_shader_features = {};
 
 		const bool use_1_2_features = physical_device_properties.apiVersion >= VK_API_VERSION_1_2;
 		if (use_1_2_features) {
@@ -1042,10 +1060,10 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			next_features = &sync_2_features;
 		}
 
-		if (enabled_device_extension_names.has(VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
-			ray_query_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
-			ray_query_features.pNext = next_features;
-			next_features = &ray_query_features;
+		if (enabled_device_extension_names.has(VK_EXT_MESH_SHADER_EXTENSION_NAME)) {
+			mesh_shader_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+			mesh_shader_features.pNext = next_features;
+			next_features = &mesh_shader_features;
 		}
 
 		VkPhysicalDeviceFeatures2 device_features_2 = {};
@@ -1147,6 +1165,13 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		if (enabled_device_extension_names.has(VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
 			ray_query_support = ray_query_features.rayQuery;
 		}
+
+		// Mariner E7: only the task and mesh stages are enabled (not multiview, primitive shading rate or queries).
+		if (enabled_device_extension_names.has(VK_EXT_MESH_SHADER_EXTENSION_NAME) && physical_device_properties.apiVersion >= VK_API_VERSION_1_2) {
+			mesh_shader_capabilities.task_shader_supported = mesh_shader_features.taskShader;
+			mesh_shader_capabilities.mesh_shader_supported = mesh_shader_features.meshShader;
+			mesh_shader_capabilities.draw_indirect_count_supported = enabled_device_extension_names.has(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
+		}
 	}
 
 	if (functions.GetPhysicalDeviceProperties2 != nullptr) {
@@ -1159,6 +1184,7 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		VkPhysicalDeviceSubgroupSizeControlProperties subgroup_size_control_properties = {};
 		VkPhysicalDeviceAccelerationStructurePropertiesKHR acceleration_structure_properties = {};
 		VkPhysicalDeviceRayTracingPipelinePropertiesKHR raytracing_properties = {};
+		VkPhysicalDeviceMeshShaderPropertiesEXT mesh_shader_properties = {};
 		VkPhysicalDeviceProperties2 physical_device_properties_2 = {};
 
 		const bool use_1_1_properties = physical_device_properties.apiVersion >= VK_API_VERSION_1_1;
@@ -1209,6 +1235,12 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			raytracing_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR;
 			raytracing_properties.pNext = next_properties;
 			next_properties = &raytracing_properties;
+		}
+
+		if (mesh_shader_capabilities.is_supported()) {
+			mesh_shader_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT;
+			mesh_shader_properties.pNext = next_properties;
+			next_properties = &mesh_shader_properties;
 		}
 
 		physical_device_properties_2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
@@ -1333,6 +1365,34 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			print_verbose("  shader group base alignment: " + itos(raytracing_capabilities.shader_group_base_alignment));
 		} else {
 			print_verbose("- Vulkan Raytracing not supported");
+		}
+
+		if (mesh_shader_capabilities.is_supported()) {
+			MeshShaderCapabilities &msc = mesh_shader_capabilities;
+			for (int i = 0; i < 3; i++) {
+				msc.max_task_work_group_count[i] = mesh_shader_properties.maxTaskWorkGroupCount[i];
+				msc.max_task_work_group_size[i] = mesh_shader_properties.maxTaskWorkGroupSize[i];
+				msc.max_mesh_work_group_count[i] = mesh_shader_properties.maxMeshWorkGroupCount[i];
+				msc.max_mesh_work_group_size[i] = mesh_shader_properties.maxMeshWorkGroupSize[i];
+			}
+			msc.max_task_work_group_total_count = mesh_shader_properties.maxTaskWorkGroupTotalCount;
+			msc.max_task_work_group_invocations = mesh_shader_properties.maxTaskWorkGroupInvocations;
+			msc.max_task_payload_size = mesh_shader_properties.maxTaskPayloadSize;
+			msc.max_mesh_work_group_total_count = mesh_shader_properties.maxMeshWorkGroupTotalCount;
+			msc.max_mesh_work_group_invocations = mesh_shader_properties.maxMeshWorkGroupInvocations;
+			msc.max_mesh_output_vertices = mesh_shader_properties.maxMeshOutputVertices;
+			msc.max_mesh_output_primitives = mesh_shader_properties.maxMeshOutputPrimitives;
+			msc.max_mesh_shared_memory_size = mesh_shader_properties.maxMeshSharedMemorySize;
+			msc.max_preferred_task_work_group_invocations = mesh_shader_properties.maxPreferredTaskWorkGroupInvocations;
+			msc.max_preferred_mesh_work_group_invocations = mesh_shader_properties.maxPreferredMeshWorkGroupInvocations;
+
+			print_verbose("- Vulkan Mesh Shader supported (VK_EXT_mesh_shader)");
+			print_verbose("  max mesh output vertices / primitives: " + itos(msc.max_mesh_output_vertices) + " / " + itos(msc.max_mesh_output_primitives));
+			print_verbose("  max task / mesh work group count X: " + itos(msc.max_task_work_group_count[0]) + " / " + itos(msc.max_mesh_work_group_count[0]));
+			print_verbose("  max task payload size: " + itos(msc.max_task_payload_size));
+			print_verbose(String("  draw indirect count: ") + (msc.draw_indirect_count_supported ? "yes" : "no"));
+		} else {
+			print_verbose("- Vulkan Mesh Shader not supported");
 		}
 	}
 
@@ -1524,6 +1584,16 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		create_info_next = &descriptor_indexing_features;
 	}
 
+	// Mariner E7: task and mesh shaders.
+	VkPhysicalDeviceMeshShaderFeaturesEXT mesh_shader_features = {};
+	if (mesh_shader_capabilities.is_supported()) {
+		mesh_shader_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+		mesh_shader_features.pNext = create_info_next;
+		mesh_shader_features.taskShader = VK_TRUE;
+		mesh_shader_features.meshShader = VK_TRUE;
+		create_info_next = &mesh_shader_features;
+	}
+
 	// Mariner E6: timeline semaphores for the async compute queue (core in Vulkan 1.2, dedicated struct as above).
 	VkPhysicalDeviceTimelineSemaphoreFeatures timeline_semaphore_features = {};
 	if (timeline_semaphore_support && physical_device_properties.apiVersion >= VK_API_VERSION_1_2) {
@@ -1647,6 +1717,21 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 			device_functions.CreateRaytracingPipelinesKHR = PFN_vkCreateRayTracingPipelinesKHR(functions.GetDeviceProcAddr(vk_device, "vkCreateRayTracingPipelinesKHR"));
 			device_functions.GetRayTracingShaderGroupHandlesKHR = PFN_vkGetRayTracingShaderGroupHandlesKHR(functions.GetDeviceProcAddr(vk_device, "vkGetRayTracingShaderGroupHandlesKHR"));
 			device_functions.CmdTraceRaysKHR = PFN_vkCmdTraceRaysKHR(functions.GetDeviceProcAddr(vk_device, "vkCmdTraceRaysKHR"));
+		}
+
+		// Mariner E7: mesh shader extension.
+		if (mesh_shader_capabilities.is_supported()) {
+			device_functions.CmdDrawMeshTasksEXT = PFN_vkCmdDrawMeshTasksEXT(functions.GetDeviceProcAddr(vk_device, "vkCmdDrawMeshTasksEXT"));
+			device_functions.CmdDrawMeshTasksIndirectEXT = PFN_vkCmdDrawMeshTasksIndirectEXT(functions.GetDeviceProcAddr(vk_device, "vkCmdDrawMeshTasksIndirectEXT"));
+			if (mesh_shader_capabilities.draw_indirect_count_supported) {
+				device_functions.CmdDrawMeshTasksIndirectCountEXT = PFN_vkCmdDrawMeshTasksIndirectCountEXT(functions.GetDeviceProcAddr(vk_device, "vkCmdDrawMeshTasksIndirectCountEXT"));
+			}
+			if (device_functions.CmdDrawMeshTasksEXT == nullptr || device_functions.CmdDrawMeshTasksIndirectEXT == nullptr) {
+				WARN_PRINT("VK_EXT_mesh_shader is enabled, but its draw functions could not be loaded. Mesh shaders are disabled.");
+				mesh_shader_capabilities = MeshShaderCapabilities();
+			} else if (device_functions.CmdDrawMeshTasksIndirectCountEXT == nullptr) {
+				mesh_shader_capabilities.draw_indirect_count_supported = false;
+			}
 		}
 	}
 
@@ -3029,6 +3114,8 @@ static_assert(ENUM_MEMBERS_EQUAL(RDD::PIPELINE_STAGE_FRAGMENT_SHADING_RATE_ATTAC
 static_assert(ENUM_MEMBERS_EQUAL(RDD::PIPELINE_STAGE_FRAGMENT_DENSITY_PROCESS_BIT, VK_PIPELINE_STAGE_FRAGMENT_DENSITY_PROCESS_BIT_EXT));
 static_assert(ENUM_MEMBERS_EQUAL(RDD::PIPELINE_STAGE_RAY_TRACING_SHADER_BIT, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR));
 static_assert(ENUM_MEMBERS_EQUAL(RDD::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR));
+static_assert(ENUM_MEMBERS_EQUAL(RDD::PIPELINE_STAGE_TASK_SHADER_BIT, VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT));
+static_assert(ENUM_MEMBERS_EQUAL(RDD::PIPELINE_STAGE_MESH_SHADER_BIT, VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT));
 
 // RDD::BarrierAccessBits == VkAccessFlagBits.
 static_assert(ENUM_MEMBERS_EQUAL(RDD::BARRIER_ACCESS_INDIRECT_COMMAND_READ_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT));
@@ -3057,7 +3144,9 @@ static VkPipelineStageFlags _remove_pipeline_stage_shader_bits(VkPipelineStageFl
 			VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT |
 			VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT |
 			VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+			VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT |
+			VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT);
 	return p_flags;
 }
 
@@ -4505,6 +4594,8 @@ static VkShaderStageFlagBits RD_STAGE_TO_VK_SHADER_STAGE_BITS[RDD::SHADER_STAGE_
 	VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR,
 	VK_SHADER_STAGE_MISS_BIT_KHR,
 	VK_SHADER_STAGE_INTERSECTION_BIT_KHR,
+	VK_SHADER_STAGE_TASK_BIT_EXT, // Mariner E7.
+	VK_SHADER_STAGE_MESH_BIT_EXT,
 };
 
 RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) {
@@ -6094,6 +6185,27 @@ void RenderingDeviceDriverVulkan::command_render_draw_indirect_count(CommandBuff
 	const BufferInfo *indirect_buf_info = (const BufferInfo *)p_indirect_buffer.id;
 	const BufferInfo *count_buf_info = (const BufferInfo *)p_count_buffer.id;
 	vkCmdDrawIndirectCount(command_buffer->vk_command_buffer, indirect_buf_info->vk_buffer, p_offset, count_buf_info->vk_buffer, p_count_buffer_offset, p_max_draw_count, p_stride);
+}
+
+void RenderingDeviceDriverVulkan::command_render_draw_mesh_tasks(CommandBufferID p_cmd_buffer, uint32_t p_group_count_x, uint32_t p_group_count_y, uint32_t p_group_count_z) {
+	ERR_FAIL_NULL_MSG(device_functions.CmdDrawMeshTasksEXT, "Mesh shaders are not supported (VK_EXT_mesh_shader).");
+	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+	device_functions.CmdDrawMeshTasksEXT(command_buffer->vk_command_buffer, p_group_count_x, p_group_count_y, p_group_count_z);
+}
+
+void RenderingDeviceDriverVulkan::command_render_draw_mesh_tasks_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) {
+	ERR_FAIL_NULL_MSG(device_functions.CmdDrawMeshTasksIndirectEXT, "Mesh shaders are not supported (VK_EXT_mesh_shader).");
+	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+	const BufferInfo *buf_info = (const BufferInfo *)p_indirect_buffer.id;
+	device_functions.CmdDrawMeshTasksIndirectEXT(command_buffer->vk_command_buffer, buf_info->vk_buffer, p_offset, p_draw_count, p_stride);
+}
+
+void RenderingDeviceDriverVulkan::command_render_draw_mesh_tasks_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) {
+	ERR_FAIL_NULL_MSG(device_functions.CmdDrawMeshTasksIndirectCountEXT, "Mesh shader draws with a GPU-side count are not supported (VK_EXT_mesh_shader + VK_KHR_draw_indirect_count).");
+	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+	const BufferInfo *indirect_buf_info = (const BufferInfo *)p_indirect_buffer.id;
+	const BufferInfo *count_buf_info = (const BufferInfo *)p_count_buffer.id;
+	device_functions.CmdDrawMeshTasksIndirectCountEXT(command_buffer->vk_command_buffer, indirect_buf_info->vk_buffer, p_offset, count_buf_info->vk_buffer, p_count_buffer_offset, p_max_draw_count, p_stride);
 }
 
 void RenderingDeviceDriverVulkan::command_render_bind_vertex_buffers(CommandBufferID p_cmd_buffer, uint32_t p_binding_count, const BufferID *p_buffers, const uint64_t *p_offsets, uint64_t p_dynamic_offsets) {
@@ -7756,6 +7868,51 @@ uint64_t RenderingDeviceDriverVulkan::limit_get(Limit p_limit) {
 			// The Vulkan spec states that built in varyings like gl_FragCoord should count against this, but in
 			// practice, that doesn't seem to be the case. The validation layers don't even complain.
 			return MIN(limits.maxVertexOutputComponents / 4, limits.maxFragmentInputComponents / 4);
+		// Mariner E7: mesh shading (zeros when unsupported).
+		case LIMIT_MAX_TASK_WORKGROUP_COUNT_X:
+			return mesh_shader_capabilities.max_task_work_group_count[0];
+		case LIMIT_MAX_TASK_WORKGROUP_COUNT_Y:
+			return mesh_shader_capabilities.max_task_work_group_count[1];
+		case LIMIT_MAX_TASK_WORKGROUP_COUNT_Z:
+			return mesh_shader_capabilities.max_task_work_group_count[2];
+		case LIMIT_MAX_TASK_WORKGROUP_TOTAL_COUNT:
+			return mesh_shader_capabilities.max_task_work_group_total_count;
+		case LIMIT_MAX_TASK_WORKGROUP_INVOCATIONS:
+			return mesh_shader_capabilities.max_task_work_group_invocations;
+		case LIMIT_MAX_TASK_WORKGROUP_SIZE_X:
+			return mesh_shader_capabilities.max_task_work_group_size[0];
+		case LIMIT_MAX_TASK_WORKGROUP_SIZE_Y:
+			return mesh_shader_capabilities.max_task_work_group_size[1];
+		case LIMIT_MAX_TASK_WORKGROUP_SIZE_Z:
+			return mesh_shader_capabilities.max_task_work_group_size[2];
+		case LIMIT_MAX_TASK_PAYLOAD_SIZE:
+			return mesh_shader_capabilities.max_task_payload_size;
+		case LIMIT_MAX_MESH_WORKGROUP_COUNT_X:
+			return mesh_shader_capabilities.max_mesh_work_group_count[0];
+		case LIMIT_MAX_MESH_WORKGROUP_COUNT_Y:
+			return mesh_shader_capabilities.max_mesh_work_group_count[1];
+		case LIMIT_MAX_MESH_WORKGROUP_COUNT_Z:
+			return mesh_shader_capabilities.max_mesh_work_group_count[2];
+		case LIMIT_MAX_MESH_WORKGROUP_TOTAL_COUNT:
+			return mesh_shader_capabilities.max_mesh_work_group_total_count;
+		case LIMIT_MAX_MESH_WORKGROUP_INVOCATIONS:
+			return mesh_shader_capabilities.max_mesh_work_group_invocations;
+		case LIMIT_MAX_MESH_WORKGROUP_SIZE_X:
+			return mesh_shader_capabilities.max_mesh_work_group_size[0];
+		case LIMIT_MAX_MESH_WORKGROUP_SIZE_Y:
+			return mesh_shader_capabilities.max_mesh_work_group_size[1];
+		case LIMIT_MAX_MESH_WORKGROUP_SIZE_Z:
+			return mesh_shader_capabilities.max_mesh_work_group_size[2];
+		case LIMIT_MAX_MESH_OUTPUT_VERTICES:
+			return mesh_shader_capabilities.max_mesh_output_vertices;
+		case LIMIT_MAX_MESH_OUTPUT_PRIMITIVES:
+			return mesh_shader_capabilities.max_mesh_output_primitives;
+		case LIMIT_MAX_MESH_SHARED_MEMORY_SIZE:
+			return mesh_shader_capabilities.max_mesh_shared_memory_size;
+		case LIMIT_MAX_MESH_PREFERRED_TASK_WORKGROUP_INVOCATIONS:
+			return mesh_shader_capabilities.max_preferred_task_work_group_invocations;
+		case LIMIT_MAX_MESH_PREFERRED_MESH_WORKGROUP_INVOCATIONS:
+			return mesh_shader_capabilities.max_preferred_mesh_work_group_invocations;
 		default: {
 #ifdef DEV_ENABLED
 			WARN_PRINT("Returning maximum value for unknown limit " + itos(p_limit) + ".");
@@ -7821,8 +7978,10 @@ bool RenderingDeviceDriverVulkan::has_feature(Features p_feature) {
 #else
 			return context_driver->is_colorspace_supported();
 #endif // defined(WINDOWS_ENABLED)
-		case SUPPORTS_GPU_MAPPABLE_BUFFER:
-			return device_local_host_visible_host_coherent_memory_support;
+		case SUPPORTS_MESH_SHADER:
+			return mesh_shader_capabilities.is_supported();
+		case SUPPORTS_MESH_SHADER_INDIRECT_COUNT:
+			return mesh_shader_capabilities.is_supported() && mesh_shader_capabilities.draw_indirect_count_supported;
 		default:
 			return false;
 	}

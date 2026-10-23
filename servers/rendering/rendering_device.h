@@ -958,6 +958,8 @@ private:
 	};
 
 	String _shader_uniform_debug(RID p_shader, int p_set = -1);
+	// Mariner E7: validation and descriptor binding shared by the draw_list_draw_mesh_tasks* calls.
+	bool _draw_list_prepare_mesh_tasks();
 
 	RID_Owner<Shader, true> shader_owner;
 
@@ -1477,6 +1479,9 @@ private:
 			RID vertex_array;
 			RID index_array;
 			uint32_t draw_count = 0;
+			// Mariner E7: the bound pipeline draws with task/mesh shaders (draw_list_draw_mesh_tasks*).
+			bool pipeline_uses_mesh_shader = false;
+			bool pipeline_uses_task_shader = false;
 		} state;
 
 #ifdef DEBUG_ENABLED
@@ -1576,7 +1581,14 @@ public:
 	void draw_list_draw(DrawListID p_list, bool p_use_indices, uint32_t p_instances = 1, uint32_t p_procedural_vertices = 0);
 	void draw_list_draw_indirect(DrawListID p_list, bool p_use_indices, RID p_buffer, uint32_t p_offset = 0, uint32_t p_draw_count = 1, uint32_t p_stride = 0);
 
-	void draw_list_set_viewport(DrawListID p_list, const Rect2i &p_rect);
+	// Mariner E7: mesh shading. The bound render pipeline must use a mesh shader (optionally with a task shader).
+	// Indirect buffers hold VkDrawMeshTasksIndirectCommandEXT entries (3 x uint32: group counts X, Y, Z).
+	static constexpr uint32_t MESH_TASKS_INDIRECT_COMMAND_SIZE = 12;
+	void draw_list_draw_mesh_tasks(DrawListID p_list, uint32_t p_group_count_x, uint32_t p_group_count_y = 1, uint32_t p_group_count_z = 1);
+	void draw_list_draw_mesh_tasks_indirect(DrawListID p_list, RID p_buffer, uint32_t p_offset = 0, uint32_t p_draw_count = 1, uint32_t p_stride = 0);
+	void draw_list_draw_mesh_tasks_indirect_count(DrawListID p_list, RID p_buffer, uint32_t p_offset, RID p_count_buffer, uint32_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride = 0);
+
+	void draw_list_set_viewport(DrawListID p_list, const Rect2 &p_rect);
 	void draw_list_enable_scissor(DrawListID p_list, const Rect2 &p_rect);
 	void draw_list_disable_scissor(DrawListID p_list);
 

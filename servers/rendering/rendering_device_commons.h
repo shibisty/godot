@@ -601,6 +601,9 @@ public:
 		SHADER_STAGE_CLOSEST_HIT,
 		SHADER_STAGE_MISS,
 		SHADER_STAGE_INTERSECTION,
+		// Mariner E7: mesh shading (VK_EXT_mesh_shader). The task stage is optional and runs before the mesh stage.
+		SHADER_STAGE_TASK,
+		SHADER_STAGE_MESH,
 		SHADER_STAGE_MAX,
 		SHADER_STAGE_VERTEX_BIT = (1 << SHADER_STAGE_VERTEX),
 		SHADER_STAGE_FRAGMENT_BIT = (1 << SHADER_STAGE_FRAGMENT),
@@ -612,6 +615,8 @@ public:
 		SHADER_STAGE_CLOSEST_HIT_BIT = (1 << SHADER_STAGE_CLOSEST_HIT),
 		SHADER_STAGE_MISS_BIT = (1 << SHADER_STAGE_MISS),
 		SHADER_STAGE_INTERSECTION_BIT = (1 << SHADER_STAGE_INTERSECTION),
+		SHADER_STAGE_TASK_BIT = (1 << SHADER_STAGE_TASK),
+		SHADER_STAGE_MESH_BIT = (1 << SHADER_STAGE_MESH),
 	};
 
 	enum ShaderLanguage {
@@ -1024,6 +1029,29 @@ public:
 		LIMIT_METALFX_TEMPORAL_SCALER_MIN_SCALE = 46,
 		LIMIT_METALFX_TEMPORAL_SCALER_MAX_SCALE,
 		LIMIT_MAX_SHADER_VARYINGS,
+		// Mariner E7: mesh shading limits (0 when SUPPORTS_MESH_SHADER is false).
+		LIMIT_MAX_TASK_WORKGROUP_COUNT_X,
+		LIMIT_MAX_TASK_WORKGROUP_COUNT_Y,
+		LIMIT_MAX_TASK_WORKGROUP_COUNT_Z,
+		LIMIT_MAX_TASK_WORKGROUP_TOTAL_COUNT,
+		LIMIT_MAX_TASK_WORKGROUP_INVOCATIONS,
+		LIMIT_MAX_TASK_WORKGROUP_SIZE_X,
+		LIMIT_MAX_TASK_WORKGROUP_SIZE_Y,
+		LIMIT_MAX_TASK_WORKGROUP_SIZE_Z,
+		LIMIT_MAX_TASK_PAYLOAD_SIZE,
+		LIMIT_MAX_MESH_WORKGROUP_COUNT_X,
+		LIMIT_MAX_MESH_WORKGROUP_COUNT_Y,
+		LIMIT_MAX_MESH_WORKGROUP_COUNT_Z,
+		LIMIT_MAX_MESH_WORKGROUP_TOTAL_COUNT,
+		LIMIT_MAX_MESH_WORKGROUP_INVOCATIONS,
+		LIMIT_MAX_MESH_WORKGROUP_SIZE_X,
+		LIMIT_MAX_MESH_WORKGROUP_SIZE_Y,
+		LIMIT_MAX_MESH_WORKGROUP_SIZE_Z,
+		LIMIT_MAX_MESH_OUTPUT_VERTICES,
+		LIMIT_MAX_MESH_OUTPUT_PRIMITIVES,
+		LIMIT_MAX_MESH_SHARED_MEMORY_SIZE,
+		LIMIT_MAX_MESH_PREFERRED_TASK_WORKGROUP_INVOCATIONS,
+		LIMIT_MAX_MESH_PREFERRED_MESH_WORKGROUP_INVOCATIONS,
 	};
 
 	enum Features {
@@ -1042,8 +1070,10 @@ public:
 		SUPPORTS_RAY_QUERY,
 		SUPPORTS_RAYTRACING_PIPELINE,
 		SUPPORTS_HDR_OUTPUT,
-		SUPPORTS_RASTERIZATION_RATE_MAP,
-		SUPPORTS_GPU_MAPPABLE_BUFFER,
+		// Mariner E7: task + mesh shaders (draw_list_draw_mesh_tasks*). Vulkan only (VK_EXT_mesh_shader).
+		SUPPORTS_MESH_SHADER,
+		// Mariner E7: GPU-side draw count (draw_list_draw_mesh_tasks_indirect_count).
+		SUPPORTS_MESH_SHADER_INDIRECT_COUNT,
 	};
 
 	enum SubgroupOperations {
@@ -1120,6 +1150,11 @@ public:
 	/****************/
 
 	static const char *SHADER_STAGE_NAMES[SHADER_STAGE_MAX];
+
+	// Mariner E7: checks the stage combination of a shader using mesh shading (a task stage needs a mesh stage, a mesh
+	// stage can't be combined with vertex, tessellation or non-rasterization stages). Empty when valid, including for
+	// shaders without task/mesh stages.
+	static String validate_mesh_shader_stages(BitField<ShaderStage> p_stages);
 
 	struct ShaderUniform {
 		UniformType type = UniformType::UNIFORM_TYPE_MAX;

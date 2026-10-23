@@ -5267,6 +5267,22 @@ void RenderingDeviceDriverD3D12::command_render_draw_indirect_count(CommandBuffe
 	cmd_buf_info->cmd_list->ExecuteIndirect(indirect_cmd_signatures.draw.Get(), p_max_draw_count, indirect_buf_info->resource, p_offset, count_buf_info->resource, p_count_buffer_offset);
 }
 
+// Mariner E7: mesh shading. Not supported on Direct3D 12: shaders reach D3D12 as SPIR-V translated to DXIL by
+// Mesa (NIR to DXIL, drivers/d3d12/rendering_shader_container_d3d12.cpp), and Mesa's DXIL backend has no mesh /
+// amplification shader kinds (see engine/README.md of the Mariner project). RenderingDevice never calls these because
+// SUPPORTS_MESH_SHADER is false.
+void RenderingDeviceDriverD3D12::command_render_draw_mesh_tasks(CommandBufferID p_cmd_buffer, uint32_t p_group_count_x, uint32_t p_group_count_y, uint32_t p_group_count_z) {
+	ERR_FAIL_MSG("Mesh shaders are not supported by this rendering driver.");
+}
+
+void RenderingDeviceDriverD3D12::command_render_draw_mesh_tasks_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) {
+	ERR_FAIL_MSG("Mesh shaders are not supported by this rendering driver.");
+}
+
+void RenderingDeviceDriverD3D12::command_render_draw_mesh_tasks_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) {
+	ERR_FAIL_MSG("Mesh shaders are not supported by this rendering driver.");
+}
+
 void RenderingDeviceDriverD3D12::command_render_bind_vertex_buffers(CommandBufferID p_cmd_buffer, uint32_t p_binding_count, const BufferID *p_buffers, const uint64_t *p_offsets, uint64_t p_dynamic_offsets) {
 	CommandBufferInfo *cmd_buf_info = (CommandBufferInfo *)p_cmd_buffer.id;
 
@@ -6147,6 +6163,9 @@ uint64_t RenderingDeviceDriverD3D12::get_lazily_memory_used() {
 
 uint64_t RenderingDeviceDriverD3D12::limit_get(Limit p_limit) {
 	uint64_t safe_unbounded = ((uint64_t)1 << 30);
+	if (p_limit >= LIMIT_MAX_TASK_WORKGROUP_COUNT_X && p_limit <= LIMIT_MAX_MESH_PREFERRED_MESH_WORKGROUP_INVOCATIONS) {
+		return 0; // Mariner E7: no mesh shaders on this driver.
+	}
 	switch (p_limit) {
 		case LIMIT_MAX_BOUND_UNIFORM_SETS:
 			return safe_unbounded;

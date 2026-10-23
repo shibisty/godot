@@ -1825,6 +1825,19 @@ void RenderingDeviceDriverMetal::command_render_draw_indirect_count(CommandBuffe
 	cb->render_draw_indirect_count(p_indirect_buffer, p_offset, p_count_buffer, p_count_buffer_offset, p_max_draw_count, p_stride);
 }
 
+// Mariner E7: mesh shading. Not implemented for Metal (SUPPORTS_MESH_SHADER is false), RenderingDevice never calls these.
+void RenderingDeviceDriverMetal::command_render_draw_mesh_tasks(CommandBufferID p_cmd_buffer, uint32_t p_group_count_x, uint32_t p_group_count_y, uint32_t p_group_count_z) {
+	ERR_FAIL_MSG("Mesh shaders are not supported by this rendering driver.");
+}
+
+void RenderingDeviceDriverMetal::command_render_draw_mesh_tasks_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) {
+	ERR_FAIL_MSG("Mesh shaders are not supported by this rendering driver.");
+}
+
+void RenderingDeviceDriverMetal::command_render_draw_mesh_tasks_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) {
+	ERR_FAIL_MSG("Mesh shaders are not supported by this rendering driver.");
+}
+
 void RenderingDeviceDriverMetal::command_render_bind_vertex_buffers(CommandBufferID p_cmd_buffer, uint32_t p_binding_count, const BufferID *p_buffers, const uint64_t *p_offsets, uint64_t p_dynamic_offsets) {
 	MDCommandBufferBase *cb = (MDCommandBufferBase *)(p_cmd_buffer.id);
 	cb->render_bind_vertex_buffers(p_binding_count, p_buffers, p_offsets, p_dynamic_offsets);
@@ -2655,6 +2668,9 @@ uint64_t RenderingDeviceDriverMetal::limit_get(Limit p_limit) {
 	const MetalDeviceProperties &props = (*device_properties);
 	const MetalLimits &limits = props.limits;
 	uint64_t safe_unbounded = ((uint64_t)1 << 30);
+	if (p_limit >= LIMIT_MAX_TASK_WORKGROUP_COUNT_X && p_limit <= LIMIT_MAX_MESH_PREFERRED_MESH_WORKGROUP_INVOCATIONS) {
+		return 0; // Mariner E7: no mesh shaders on this driver.
+	}
 #if defined(DEV_ENABLED)
 #define UNKNOWN(NAME) \
 	case NAME: \

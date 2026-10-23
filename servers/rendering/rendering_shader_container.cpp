@@ -270,6 +270,8 @@ Error RenderingShaderContainer::reflect_spirv(const String &p_shader_name, Span<
 			case RDC::SHADER_STAGE_FRAGMENT:
 			case RDC::SHADER_STAGE_TESSELATION_CONTROL:
 			case RDC::SHADER_STAGE_TESSELATION_EVALUATION:
+			case RDC::SHADER_STAGE_TASK: // Mariner E7.
+			case RDC::SHADER_STAGE_MESH:
 				pipeline_type = RDC::PIPELINE_TYPE_RASTERIZATION;
 				break;
 			case RDC::SHADER_STAGE_COMPUTE:
@@ -674,6 +676,10 @@ Error RenderingShaderContainer::reflect_spirv(const String &p_shader_name, Span<
 	for (uint32_t i = 0; i < reflection.uniform_sets.size(); i++) {
 		reflection.uniform_sets[i].sort();
 	}
+
+	// Mariner E7: a mesh pipeline (optional task + mesh + fragment) replaces the vertex and tessellation stages.
+	const String mesh_stages_error = RDC::validate_mesh_shader_stages(reflection.stages_bits);
+	ERR_FAIL_COND_V_MSG(!mesh_stages_error.is_empty(), FAILED, mesh_stages_error);
 
 	set_from_shader_reflection(reflection);
 

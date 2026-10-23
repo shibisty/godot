@@ -1000,4 +1000,26 @@ const char *RenderingDeviceCommons::SHADER_STAGE_NAMES[SHADER_STAGE_MAX] = {
 	"ClosestHit",
 	"Miss",
 	"Intersection",
+	"Task",
+	"Mesh",
 };
+
+String RenderingDeviceCommons::validate_mesh_shader_stages(BitField<ShaderStage> p_stages) {
+	const bool has_task = p_stages.has_flag(SHADER_STAGE_TASK_BIT);
+	const bool has_mesh = p_stages.has_flag(SHADER_STAGE_MESH_BIT);
+	if (!has_task && !has_mesh) {
+		return String();
+	}
+	if (!has_mesh) {
+		return "A task shader stage needs a mesh shader stage.";
+	}
+	const uint32_t not_with_mesh = SHADER_STAGE_VERTEX_BIT | SHADER_STAGE_TESSELATION_CONTROL_BIT | SHADER_STAGE_TESSELATION_EVALUATION_BIT;
+	if (uint32_t(p_stages) & not_with_mesh) {
+		return "A mesh shader stage can't be combined with vertex or tessellation stages (it replaces them).";
+	}
+	const uint32_t allowed = SHADER_STAGE_TASK_BIT | SHADER_STAGE_MESH_BIT | SHADER_STAGE_FRAGMENT_BIT;
+	if (uint32_t(p_stages) & ~allowed) {
+		return "A mesh shader pipeline can only have task, mesh and fragment stages.";
+	}
+	return String();
+}

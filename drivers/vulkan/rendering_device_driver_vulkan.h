@@ -116,6 +116,29 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 		bool validation = false;
 	};
 
+	// Mariner E7: VK_EXT_mesh_shader.
+	struct MeshShaderCapabilities {
+		bool task_shader_supported = false;
+		bool mesh_shader_supported = false;
+		bool draw_indirect_count_supported = false; // VK_KHR_draw_indirect_count (vkCmdDrawMeshTasksIndirectCountEXT).
+		uint32_t max_task_work_group_count[3] = {};
+		uint32_t max_task_work_group_total_count = 0;
+		uint32_t max_task_work_group_invocations = 0;
+		uint32_t max_task_work_group_size[3] = {};
+		uint32_t max_task_payload_size = 0;
+		uint32_t max_mesh_work_group_count[3] = {};
+		uint32_t max_mesh_work_group_total_count = 0;
+		uint32_t max_mesh_work_group_invocations = 0;
+		uint32_t max_mesh_work_group_size[3] = {};
+		uint32_t max_mesh_output_vertices = 0;
+		uint32_t max_mesh_output_primitives = 0;
+		uint32_t max_mesh_shared_memory_size = 0;
+		uint32_t max_preferred_task_work_group_invocations = 0;
+		uint32_t max_preferred_mesh_work_group_invocations = 0;
+
+		bool is_supported() const { return task_shader_supported && mesh_shader_supported; }
+	};
+
 	struct DeviceFunctions {
 		PFN_vkCreateSwapchainKHR CreateSwapchainKHR = nullptr;
 		PFN_vkDestroySwapchainKHR DestroySwapchainKHR = nullptr;
@@ -142,6 +165,11 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 		PFN_vkCreateRayTracingPipelinesKHR CreateRaytracingPipelinesKHR = nullptr;
 		PFN_vkGetRayTracingShaderGroupHandlesKHR GetRayTracingShaderGroupHandlesKHR = nullptr;
 		PFN_vkCmdTraceRaysKHR CmdTraceRaysKHR = nullptr;
+
+		// Mariner E7: mesh shader extension.
+		PFN_vkCmdDrawMeshTasksEXT CmdDrawMeshTasksEXT = nullptr;
+		PFN_vkCmdDrawMeshTasksIndirectEXT CmdDrawMeshTasksIndirectEXT = nullptr;
+		PFN_vkCmdDrawMeshTasksIndirectCountEXT CmdDrawMeshTasksIndirectCountEXT = nullptr;
 	};
 	// Debug marker extensions.
 	VkDebugReportObjectTypeEXT _convert_to_debug_report_objectType(VkObjectType p_object_type);
@@ -178,6 +206,8 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	bool framebuffer_depth_resolve = false;
 	// Mariner E6: async compute.
 	bool timeline_semaphore_support = false;
+	// Mariner E7: mesh shaders.
+	MeshShaderCapabilities mesh_shader_capabilities;
 	LocalVector<uint32_t> async_compute_shared_families; // Queue family indices for VK_SHARING_MODE_CONCURRENT.
 #if defined(VK_TRACK_DEVICE_MEMORY)
 	bool device_memory_report_support = false;
@@ -682,6 +712,11 @@ public:
 	virtual void command_render_draw_indexed_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) override final;
 	virtual void command_render_draw_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) override final;
 	virtual void command_render_draw_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) override final;
+
+	// Mariner E7: mesh shading.
+	virtual void command_render_draw_mesh_tasks(CommandBufferID p_cmd_buffer, uint32_t p_group_count_x, uint32_t p_group_count_y, uint32_t p_group_count_z) override final;
+	virtual void command_render_draw_mesh_tasks_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) override final;
+	virtual void command_render_draw_mesh_tasks_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) override final;
 
 	// Buffer binding.
 	virtual void command_render_bind_vertex_buffers(CommandBufferID p_cmd_buffer, uint32_t p_binding_count, const BufferID *p_buffers, const uint64_t *p_offsets, uint64_t p_dynamic_offsets) override final;

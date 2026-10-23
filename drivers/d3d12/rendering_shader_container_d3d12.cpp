@@ -912,6 +912,14 @@ void RenderingShaderContainerD3D12::_set_from_shader_reflection_post(const Refle
 bool RenderingShaderContainerD3D12::_set_code_from_spirv(const ReflectShader &p_shader) {
 #if NIR_ENABLED
 	const LocalVector<ReflectShaderStage> &p_spirv = p_shader.shader_stages;
+
+	// Mariner E7: Mesa's NIR to DXIL backend has no mesh / amplification shader kinds (DXIL shader kinds 13/14,
+	// shader model 6.5), so task and mesh stages can't be translated. The engine reports SUPPORTS_MESH_SHADER = false
+	// on Direct3D 12; this keeps containers created by other paths (e.g. the shader baker) from reaching NIR.
+	for (const ReflectShaderStage &stage : p_spirv) {
+		ERR_FAIL_COND_V_MSG(stage.shader_stage == RenderingDeviceCommons::SHADER_STAGE_TASK || stage.shader_stage == RenderingDeviceCommons::SHADER_STAGE_MESH, false,
+				"Mesh and task shaders are not supported on Direct3D 12 (Mesa's SPIR-V to DXIL translation has no mesh/amplification stages). Use the Vulkan rendering driver.");
+	}
 	reflection_data_d3d12.nir_runtime_data_root_param_idx = UINT32_MAX;
 
 	for (int64_t i = 0; i < reflection_specialization_data.size(); i++) {

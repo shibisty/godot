@@ -228,14 +228,14 @@ TEST_SUITE("[Mariner][Raytracing]") {
 		CHECK(int(RD::SHADER_STAGE_COMPUTE) == 4);
 		CHECK(int(RD::SHADER_STAGE_RAYGEN) == 5);
 		CHECK(int(RD::SHADER_STAGE_INTERSECTION) == 9);
-		CHECK(int(RD::SHADER_STAGE_MAX) == 10);
+		CHECK(int(RD::SHADER_STAGE_MAX) == 12); // E7 appended the task and mesh stages.
 		CHECK(int(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE) == 12);
 		CHECK(int(RD::UNIFORM_TYPE_MAX) == 13);
 		CHECK(ClassDB::get_integer_constant("RenderingDevice", "SUPPORTS_RAY_QUERY", &ok) == int64_t(RD::SUPPORTS_RAY_QUERY));
 		CHECK(ok);
 
 		// Every shader stage has a name (the ray tracing ones were missing upstream: nullptr in error messages).
-		const char *expected[RD::SHADER_STAGE_MAX] = { "Vertex", "Fragment", "TesselationControl", "TesselationEvaluation", "Compute", "RayGen", "AnyHit", "ClosestHit", "Miss", "Intersection" };
+		const char *expected[RD::SHADER_STAGE_MAX] = { "Vertex", "Fragment", "TesselationControl", "TesselationEvaluation", "Compute", "RayGen", "AnyHit", "ClosestHit", "Miss", "Intersection", "Task", "Mesh" };
 		for (int i = 0; i < RD::SHADER_STAGE_MAX; i++) {
 			REQUIRE_MESSAGE(RD::SHADER_STAGE_NAMES[i] != nullptr, i);
 			CHECK(String(RD::SHADER_STAGE_NAMES[i]) == String(expected[i]));

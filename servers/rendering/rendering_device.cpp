@@ -4326,6 +4326,14 @@ String RenderingDevice::_shader_uniform_debug(RID p_shader, int p_set) {
 }
 
 Vector<uint8_t> RenderingDevice::shader_compile_binary_from_spirv(const Vector<ShaderStageSPIRVData> &p_spirv, const String &p_shader_name) {
+	// Mariner E7: fail cleanly (instead of in the driver) when mesh shading isn't available.
+	for (const ShaderStageSPIRVData &stage : p_spirv) {
+		if (stage.shader_stage == SHADER_STAGE_TASK || stage.shader_stage == SHADER_STAGE_MESH) {
+			ERR_FAIL_COND_V_MSG(!has_feature(SUPPORTS_MESH_SHADER), Vector<uint8_t>(),
+					"Shader '" + p_shader_name + "' has task/mesh stages, but mesh shaders are not supported by this device or rendering driver (Vulkan with VK_EXT_mesh_shader is required). Check RenderingDevice.has_feature(SUPPORTS_MESH_SHADER) first.");
+		}
+	}
+
 	const RenderingShaderContainerFormat &container_format = driver->get_shader_container_format();
 	Ref<RenderingShaderContainer> shader_container = container_format.create_container();
 	ERR_FAIL_COND_V(shader_container.is_null(), Vector<uint8_t>());
@@ -4434,6 +4442,12 @@ RID RenderingDevice::shader_create_from_bytecode_with_samplers(const Vector<uint
 			case SHADER_STAGE_MISS:
 			case SHADER_STAGE_INTERSECTION:
 				shader->stage_bits.set_flag(RDD::PIPELINE_STAGE_RAY_TRACING_SHADER_BIT);
+				break;
+			case SHADER_STAGE_TASK:
+				shader->stage_bits.set_flag(RDD::PIPELINE_STAGE_TASK_SHADER_BIT);
+				break;
+			case SHADER_STAGE_MESH:
+				shader->stage_bits.set_flag(RDD::PIPELINE_STAGE_MESH_SHADER_BIT);
 				break;
 			default:
 				DEV_ASSERT(false && "Unknown shader stage.");
@@ -5033,8 +5047,13 @@ RID RenderingDevice::render_pipeline_create(RID p_shader, FramebufferFormatID p_
 	ERR_FAIL_COND_V_MSG(shader->pipeline_type != PIPELINE_TYPE_RASTERIZATION, RID(),
 			"Only render shaders can be used in render pipelines");
 
-	// Validate pre-raster shader. One of stages must be vertex shader or mesh shader (not implemented yet).
-	ERR_FAIL_COND_V_MSG(!shader->stage_bits.has_flag(RDD::PIPELINE_STAGE_VERTEX_SHADER_BIT), RID(), "Pre-raster shader (vertex shader) is not provided for pipeline creation.");
+	// Validate pre-raster shader. One of stages must be vertex shader or mesh shader (Mariner E7).
+	const bool uses_mesh_shader = shader->stage_bits.has_flag(RDD::PIPELINE_STAGE_MESH_SHADER_BIT);
+	ERR_FAIL_COND_V_MSG(!shader->stage_bits.has_flag(RDD::PIPELINE_STAGE_VERTEX_SHADER_BIT) && !uses_mesh_shader, RID(), "Pre-raster shader (vertex or mesh shader) is not provided for pipeline creation.");
+	if (uses_mesh_shader) {
+		ERR_FAIL_COND_V_MSG(!has_feature(SUPPORTS_MESH_SHADER), RID(), "Mesh shaders are not supported by this device or rendering driver.");
+		ERR_FAIL_COND_V_MSG(p_vertex_format != INVALID_ID, RID(), "A mesh shader pipeline has no vertex input: pass INVALID_FORMAT_ID as the vertex format.");
+	}
 
 	FramebufferFormat fb_format;
 	{
@@ -5917,6 +5936,8 @@ void RenderingDevice::draw_list_bind_render_pipeline(DrawListID p_list, RID p_re
 	}
 
 	draw_list.state.pipeline = p_render_pipeline;
+	draw_list.state.pipeline_uses_mesh_shader = pipeline->stage_bits.has_flag(RDD::PIPELINE_STAGE_MESH_SHADER_BIT);
+	draw_list.state.pipeline_uses_task_shader = pipeline->stage_bits.has_flag(RDD::PIPELINE_STAGE_TASK_SHADER_BIT);
 
 	draw_graph.add_draw_list_bind_pipeline(pipeline->driver_id, pipeline->stage_bits);
 
@@ -6212,6 +6233,7 @@ void RenderingDevice::draw_list_draw(DrawListID p_list, bool p_use_indices, uint
 	ERR_RENDER_THREAD_GUARD();
 
 	ERR_FAIL_COND(!draw_list.active);
+	ERR_FAIL_COND_MSG(draw_list.state.pipeline_uses_mesh_shader, "The bound render pipeline uses a mesh shader: draw it with draw_list_draw_mesh_tasks().");
 
 #ifdef DEBUG_ENABLED
 	ERR_FAIL_COND_MSG(!draw_list.validation.pipeline_active,
@@ -6375,6 +6397,7 @@ void RenderingDevice::draw_list_draw_indirect(DrawListID p_list, bool p_use_indi
 	ERR_RENDER_THREAD_GUARD();
 
 	ERR_FAIL_COND(!draw_list.active);
+	ERR_FAIL_COND_MSG(draw_list.state.pipeline_uses_mesh_shader, "The bound render pipeline uses a mesh shader: draw it with draw_list_draw_mesh_tasks_indirect().");
 
 	Buffer *buffer = storage_buffer_owner.get_or_null(p_buffer);
 	ERR_FAIL_NULL(buffer);
@@ -6480,7 +6503,178 @@ void RenderingDevice::draw_list_draw_indirect(DrawListID p_list, bool p_use_indi
 	_check_transfer_worker_buffer(buffer);
 }
 
-void RenderingDevice::draw_list_set_viewport(DrawListID p_list, const Rect2i &p_rect) {
+/**************************************/
+/**** MESH SHADING (Mariner E7)    ****/
+/**************************************/
+
+bool RenderingDevice::_draw_list_prepare_mesh_tasks() {
+	ERR_FAIL_COND_V(!draw_list.active, false);
+	ERR_FAIL_COND_V_MSG(!has_feature(SUPPORTS_MESH_SHADER), false,
+			"Mesh shaders are not supported by this device or rendering driver. Check RenderingDevice.has_feature(SUPPORTS_MESH_SHADER) and fall back to a vertex pipeline.");
+	ERR_FAIL_COND_V_MSG(draw_list.state.pipeline.is_null(), false, "No render pipeline was set before attempting to draw.");
+	ERR_FAIL_COND_V_MSG(!draw_list.state.pipeline_uses_mesh_shader, false,
+			"The bound render pipeline has no mesh shader: draw it with draw_list_draw() or draw_list_draw_indirect().");
+
+#ifdef DEBUG_ENABLED
+	if (draw_list.validation.pipeline_push_constant_size > 0) {
+		// Using push constants, check that they were supplied.
+		ERR_FAIL_COND_V_MSG(!draw_list.validation.pipeline_push_constant_supplied, false,
+				"The shader in this pipeline requires a push constant to be set before drawing, but it's not present.");
+	}
+
+	for (uint32_t i = 0; i < draw_list.state.set_count; i++) {
+		if (draw_list.state.sets[i].pipeline_expected_format == 0) {
+			// Nothing expected by this pipeline.
+			continue;
+		}
+
+		if (draw_list.state.sets[i].pipeline_expected_format != draw_list.state.sets[i].uniform_set_format) {
+			if (draw_list.state.sets[i].uniform_set_format == 0) {
+				ERR_FAIL_V_MSG(false, vformat("Uniforms were never supplied for set (%d) at the time of drawing, which are required by the pipeline.", i));
+			} else if (uniform_set_owner.owns(draw_list.state.sets[i].uniform_set)) {
+				UniformSet *us = uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
+				const String us_info = us ? vformat("(%d):\n%s\n", i, _shader_uniform_debug(us->shader_id, us->shader_set)) : vformat("(%d, which was just freed) ", i);
+				ERR_FAIL_V_MSG(false, vformat("Uniforms supplied for set %sare not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n%s", us_info, _shader_uniform_debug(draw_list.state.pipeline_shader)));
+			} else {
+				ERR_FAIL_V_MSG(false, vformat("Uniforms supplied for set (%d, which was just freed) are not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n%s", i, _shader_uniform_debug(draw_list.state.pipeline_shader)));
+			}
+		}
+	}
+#endif
+
+	// Prepare descriptor sets if the API doesn't use pipeline barriers.
+	if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
+		for (uint32_t i = 0; i < draw_list.state.set_count; i++) {
+			if (draw_list.state.sets[i].pipeline_expected_format == 0) {
+				// Nothing expected by this pipeline.
+				continue;
+			}
+
+			draw_graph.add_draw_list_uniform_set_prepare_for_use(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
+		}
+	}
+
+	// Bind descriptor sets.
+	for (uint32_t i = 0; i < draw_list.state.set_count; i++) {
+		if (draw_list.state.sets[i].pipeline_expected_format == 0) {
+			continue; // Nothing expected by this pipeline.
+		}
+		if (!draw_list.state.sets[i].bound) {
+			draw_graph.add_draw_list_bind_uniform_set(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
+
+			UniformSet *uniform_set = uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
+			ERR_FAIL_NULL_V(uniform_set, false);
+			_uniform_set_update_shared(uniform_set);
+			_uniform_set_update_clears(uniform_set);
+
+			draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+
+			draw_list.state.sets[i].bound = true;
+		}
+	}
+
+	return true;
+}
+
+void RenderingDevice::draw_list_draw_mesh_tasks(DrawListID p_list, uint32_t p_group_count_x, uint32_t p_group_count_y, uint32_t p_group_count_z) {
+	ERR_RENDER_THREAD_GUARD();
+
+	ERR_FAIL_COND(!draw_list.active);
+	ERR_FAIL_COND_MSG(p_group_count_x == 0 || p_group_count_y == 0 || p_group_count_z == 0, "Group counts of a mesh tasks draw must be at least 1.");
+
+	// The first stage of the pipeline (task, or mesh without a task stage) receives the group counts.
+	const bool task = draw_list.state.pipeline_uses_task_shader;
+	const uint64_t max_x = driver->limit_get(task ? LIMIT_MAX_TASK_WORKGROUP_COUNT_X : LIMIT_MAX_MESH_WORKGROUP_COUNT_X);
+	const uint64_t max_y = driver->limit_get(task ? LIMIT_MAX_TASK_WORKGROUP_COUNT_Y : LIMIT_MAX_MESH_WORKGROUP_COUNT_Y);
+	const uint64_t max_z = driver->limit_get(task ? LIMIT_MAX_TASK_WORKGROUP_COUNT_Z : LIMIT_MAX_MESH_WORKGROUP_COUNT_Z);
+	const uint64_t max_total = driver->limit_get(task ? LIMIT_MAX_TASK_WORKGROUP_TOTAL_COUNT : LIMIT_MAX_MESH_WORKGROUP_TOTAL_COUNT);
+
+	if (!_draw_list_prepare_mesh_tasks()) {
+		return;
+	}
+
+	ERR_FAIL_COND_MSG(p_group_count_x > max_x || p_group_count_y > max_y || p_group_count_z > max_z,
+			vformat("Mesh tasks group counts (%d, %d, %d) exceed the device limits (%d, %d, %d).", p_group_count_x, p_group_count_y, p_group_count_z, max_x, max_y, max_z));
+	ERR_FAIL_COND_MSG(uint64_t(p_group_count_x) * p_group_count_y * p_group_count_z > max_total,
+			vformat("Mesh tasks total group count (%d) exceeds the device limit (%d).", uint64_t(p_group_count_x) * p_group_count_y * p_group_count_z, max_total));
+
+	draw_graph.add_draw_list_draw_mesh_tasks(p_group_count_x, p_group_count_y, p_group_count_z);
+
+	draw_list.state.draw_count++;
+}
+
+void RenderingDevice::draw_list_draw_mesh_tasks_indirect(DrawListID p_list, RID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride) {
+	ERR_RENDER_THREAD_GUARD();
+
+	ERR_FAIL_COND(!draw_list.active);
+
+	Buffer *buffer = storage_buffer_owner.get_or_null(p_buffer);
+	ERR_FAIL_NULL_MSG(buffer, "The indirect buffer must be a storage buffer created with STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT.");
+	ERR_FAIL_COND_MSG(!buffer->usage.has_flag(RDD::BUFFER_USAGE_INDIRECT_BIT), "Buffer provided was not created to do indirect dispatch.");
+
+	const uint32_t stride = p_stride == 0 ? MESH_TASKS_INDIRECT_COMMAND_SIZE : p_stride;
+	ERR_FAIL_COND_MSG(p_draw_count == 0, "Draw count must be at least 1.");
+	ERR_FAIL_COND_MSG((p_offset % 4) != 0, "Offset in the indirect buffer must be a multiple of 4.");
+	ERR_FAIL_COND_MSG(p_draw_count > 1 && (stride < MESH_TASKS_INDIRECT_COMMAND_SIZE || (stride % 4) != 0), "Stride must be a multiple of 4 and at least 12 bytes.");
+	ERR_FAIL_COND_MSG(uint64_t(p_offset) + uint64_t(p_draw_count - 1) * stride + MESH_TASKS_INDIRECT_COMMAND_SIZE > buffer->size,
+			"Offset and draw count provided are past the end of the indirect buffer (each draw reads 12 bytes).");
+
+	if (!_draw_list_prepare_mesh_tasks()) {
+		return;
+	}
+
+	draw_graph.add_draw_list_draw_mesh_tasks_indirect(buffer->driver_id, p_offset, p_draw_count, stride);
+
+	draw_list.state.draw_count++;
+
+	if (buffer->draw_tracker != nullptr) {
+		draw_graph.add_draw_list_usage(buffer->draw_tracker, RDG::RESOURCE_USAGE_INDIRECT_BUFFER_READ);
+	}
+
+	_check_transfer_worker_buffer(buffer);
+}
+
+void RenderingDevice::draw_list_draw_mesh_tasks_indirect_count(DrawListID p_list, RID p_buffer, uint32_t p_offset, RID p_count_buffer, uint32_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) {
+	ERR_RENDER_THREAD_GUARD();
+
+	ERR_FAIL_COND(!draw_list.active);
+	ERR_FAIL_COND_MSG(!has_feature(SUPPORTS_MESH_SHADER_INDIRECT_COUNT), "Mesh tasks draws with a GPU-side count are not supported by this device (check SUPPORTS_MESH_SHADER_INDIRECT_COUNT).");
+
+	Buffer *buffer = storage_buffer_owner.get_or_null(p_buffer);
+	ERR_FAIL_NULL_MSG(buffer, "The indirect buffer must be a storage buffer created with STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT.");
+	Buffer *count_buffer = storage_buffer_owner.get_or_null(p_count_buffer);
+	ERR_FAIL_NULL_MSG(count_buffer, "The count buffer must be a storage buffer created with STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT.");
+	ERR_FAIL_COND_MSG(!buffer->usage.has_flag(RDD::BUFFER_USAGE_INDIRECT_BIT), "Buffer provided was not created to do indirect dispatch.");
+	ERR_FAIL_COND_MSG(!count_buffer->usage.has_flag(RDD::BUFFER_USAGE_INDIRECT_BIT), "Count buffer provided was not created to do indirect dispatch.");
+
+	const uint32_t stride = p_stride == 0 ? MESH_TASKS_INDIRECT_COMMAND_SIZE : p_stride;
+	ERR_FAIL_COND_MSG(p_max_draw_count == 0, "Maximum draw count must be at least 1.");
+	ERR_FAIL_COND_MSG((p_offset % 4) != 0 || (p_count_buffer_offset % 4) != 0, "Offsets in the indirect and count buffers must be multiples of 4.");
+	ERR_FAIL_COND_MSG(stride < MESH_TASKS_INDIRECT_COMMAND_SIZE || (stride % 4) != 0, "Stride must be a multiple of 4 and at least 12 bytes.");
+	ERR_FAIL_COND_MSG(uint64_t(p_offset) + uint64_t(p_max_draw_count - 1) * stride + MESH_TASKS_INDIRECT_COMMAND_SIZE > buffer->size,
+			"Offset and maximum draw count provided are past the end of the indirect buffer (each draw reads 12 bytes).");
+	ERR_FAIL_COND_MSG(uint64_t(p_count_buffer_offset) + 4 > count_buffer->size, "Count buffer offset provided (+4) is past the end of the count buffer.");
+
+	if (!_draw_list_prepare_mesh_tasks()) {
+		return;
+	}
+
+	draw_graph.add_draw_list_draw_mesh_tasks_indirect_count(buffer->driver_id, p_offset, count_buffer->driver_id, p_count_buffer_offset, p_max_draw_count, stride);
+
+	draw_list.state.draw_count++;
+
+	if (buffer->draw_tracker != nullptr) {
+		draw_graph.add_draw_list_usage(buffer->draw_tracker, RDG::RESOURCE_USAGE_INDIRECT_BUFFER_READ);
+	}
+	if (count_buffer->draw_tracker != nullptr && count_buffer != buffer) {
+		draw_graph.add_draw_list_usage(count_buffer->draw_tracker, RDG::RESOURCE_USAGE_INDIRECT_BUFFER_READ);
+	}
+
+	_check_transfer_worker_buffer(buffer);
+	_check_transfer_worker_buffer(count_buffer);
+}
+
+void RenderingDevice::draw_list_set_viewport(DrawListID p_list, const Rect2 &p_rect) {
 	ERR_FAIL_COND(!draw_list.active);
 
 	if (p_rect.get_area() == 0) {
@@ -9994,6 +10188,9 @@ String RenderingDevice::get_captured_timestamp_name(uint32_t p_index) const {
 }
 
 uint64_t RenderingDevice::limit_get(Limit p_limit) const {
+	if (unlikely(driver == nullptr)) {
+		return 0; // Not initialized (Mariner E7: lets feature checks run without a GPU).
+	}
 	return driver->limit_get(p_limit);
 }
 
@@ -10175,6 +10372,9 @@ RenderingDevice *RenderingDevice::create_local_device() {
 }
 
 bool RenderingDevice::has_feature(const Features p_feature) const {
+	if (unlikely(driver == nullptr)) {
+		return false; // Not initialized (Mariner E7: lets feature checks run without a GPU).
+	}
 	// Some features can be deduced from the capabilities without querying the driver and looking at the capabilities.
 	switch (p_feature) {
 		case SUPPORTS_MULTIVIEW: {
@@ -10306,6 +10506,9 @@ void RenderingDevice::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("draw_list_draw", "draw_list", "use_indices", "instances", "procedural_vertex_count"), &RenderingDevice::draw_list_draw, DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("draw_list_draw_indirect", "draw_list", "use_indices", "buffer", "offset", "draw_count", "stride"), &RenderingDevice::draw_list_draw_indirect, DEFVAL(0), DEFVAL(1), DEFVAL(0));
+	ClassDB::bind_method(D_METHOD("draw_list_draw_mesh_tasks", "draw_list", "group_count_x", "group_count_y", "group_count_z"), &RenderingDevice::draw_list_draw_mesh_tasks, DEFVAL(1), DEFVAL(1));
+	ClassDB::bind_method(D_METHOD("draw_list_draw_mesh_tasks_indirect", "draw_list", "buffer", "offset", "draw_count", "stride"), &RenderingDevice::draw_list_draw_mesh_tasks_indirect, DEFVAL(0), DEFVAL(1), DEFVAL(0));
+	ClassDB::bind_method(D_METHOD("draw_list_draw_mesh_tasks_indirect_count", "draw_list", "buffer", "offset", "count_buffer", "count_buffer_offset", "max_draw_count", "stride"), &RenderingDevice::draw_list_draw_mesh_tasks_indirect_count, DEFVAL(0));
 
 	ClassDB::bind_method(D_METHOD("draw_list_enable_scissor", "draw_list", "rect"), &RenderingDevice::draw_list_enable_scissor, DEFVAL(Rect2()));
 	ClassDB::bind_method(D_METHOD("draw_list_disable_scissor", "draw_list"), &RenderingDevice::draw_list_disable_scissor);
@@ -10904,6 +11107,8 @@ void RenderingDevice::_bind_methods() {
 	BIND_ENUM_CONSTANT(SHADER_STAGE_CLOSEST_HIT);
 	BIND_ENUM_CONSTANT(SHADER_STAGE_MISS);
 	BIND_ENUM_CONSTANT(SHADER_STAGE_INTERSECTION);
+	BIND_ENUM_CONSTANT(SHADER_STAGE_TASK);
+	BIND_ENUM_CONSTANT(SHADER_STAGE_MESH);
 	BIND_ENUM_CONSTANT(SHADER_STAGE_MAX);
 	BIND_ENUM_CONSTANT(SHADER_STAGE_VERTEX_BIT);
 	BIND_ENUM_CONSTANT(SHADER_STAGE_FRAGMENT_BIT);
@@ -10915,6 +11120,8 @@ void RenderingDevice::_bind_methods() {
 	BIND_ENUM_CONSTANT(SHADER_STAGE_CLOSEST_HIT_BIT);
 	BIND_ENUM_CONSTANT(SHADER_STAGE_MISS_BIT);
 	BIND_ENUM_CONSTANT(SHADER_STAGE_INTERSECTION_BIT);
+	BIND_ENUM_CONSTANT(SHADER_STAGE_TASK_BIT);
+	BIND_ENUM_CONSTANT(SHADER_STAGE_MESH_BIT);
 
 	BIND_ENUM_CONSTANT(SHADER_LANGUAGE_GLSL);
 	BIND_ENUM_CONSTANT(SHADER_LANGUAGE_HLSL);
@@ -10930,7 +11137,8 @@ void RenderingDevice::_bind_methods() {
 	BIND_ENUM_CONSTANT(SUPPORTS_RAY_QUERY);
 	BIND_ENUM_CONSTANT(SUPPORTS_RAYTRACING_PIPELINE);
 	BIND_ENUM_CONSTANT(SUPPORTS_HDR_OUTPUT);
-	BIND_ENUM_CONSTANT(SUPPORTS_RASTERIZATION_RATE_MAP);
+	BIND_ENUM_CONSTANT(SUPPORTS_MESH_SHADER);
+	BIND_ENUM_CONSTANT(SUPPORTS_MESH_SHADER_INDIRECT_COUNT);
 
 	BIND_ENUM_CONSTANT(LIMIT_MAX_BOUND_UNIFORM_SETS);
 	BIND_ENUM_CONSTANT(LIMIT_MAX_FRAMEBUFFER_COLOR_ATTACHMENTS);
@@ -10971,6 +11179,28 @@ void RenderingDevice::_bind_methods() {
 	BIND_ENUM_CONSTANT(LIMIT_MAX_VIEWPORT_DIMENSIONS_Y);
 	BIND_ENUM_CONSTANT(LIMIT_METALFX_TEMPORAL_SCALER_MIN_SCALE);
 	BIND_ENUM_CONSTANT(LIMIT_METALFX_TEMPORAL_SCALER_MAX_SCALE);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_TASK_WORKGROUP_COUNT_X);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_TASK_WORKGROUP_COUNT_Y);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_TASK_WORKGROUP_COUNT_Z);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_TASK_WORKGROUP_TOTAL_COUNT);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_TASK_WORKGROUP_INVOCATIONS);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_TASK_WORKGROUP_SIZE_X);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_TASK_WORKGROUP_SIZE_Y);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_TASK_WORKGROUP_SIZE_Z);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_TASK_PAYLOAD_SIZE);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_MESH_WORKGROUP_COUNT_X);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_MESH_WORKGROUP_COUNT_Y);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_MESH_WORKGROUP_COUNT_Z);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_MESH_WORKGROUP_TOTAL_COUNT);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_MESH_WORKGROUP_INVOCATIONS);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_MESH_WORKGROUP_SIZE_X);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_MESH_WORKGROUP_SIZE_Y);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_MESH_WORKGROUP_SIZE_Z);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_MESH_OUTPUT_VERTICES);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_MESH_OUTPUT_PRIMITIVES);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_MESH_SHARED_MEMORY_SIZE);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_MESH_PREFERRED_TASK_WORKGROUP_INVOCATIONS);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_MESH_PREFERRED_MESH_WORKGROUP_INVOCATIONS);
 
 	BIND_ENUM_CONSTANT(MEMORY_TEXTURES);
 	BIND_ENUM_CONSTANT(MEMORY_BUFFERS);
