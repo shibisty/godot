@@ -30,8 +30,10 @@
 
 #pragma once
 
+#include "core/math/projection.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/local_vector.h"
+#include "core/templates/safe_refcount.h"
 #include "core/variant/typed_array.h"
 #include "servers/rendering/renderer_rd/effects/vrs.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
@@ -510,6 +512,8 @@ public:
 		uint32_t material_buffer_capacity = 0;
 		uint32_t instance_count = 0;
 		uint64_t frame = UINT64_MAX; // Frame the TLAS was last built in.
+		uint64_t scene_hash = 0; // Instances, transforms, BLAS rebuilds / refits and materials of this frame (E5c).
+		bool has_dielectrics = false; // Some material is a dielectric medium (E5c path tracer water).
 
 		// Bindless material textures (index 0 is white), copied from the renderer when they change.
 		Vector<RID> textures;
@@ -543,4 +547,30 @@ public:
 	bool has_opaque_late_textures() const;
 	RID get_opaque_late_color(uint32_t p_layer);
 	RID get_opaque_late_depth(uint32_t p_layer);
+
+	/* Path tracer accumulation (Mariner E5c, Environment.pathtracing_enabled), owned by the Forward+ renderer. */
+
+	struct Pathtracing {
+		RID accum; // RGBA32F: sum of path radiance (rgb) and primary hit coverage (a).
+		RID depth; // R32F: depth of the primary hit (0 = sky), copied into the depth buffer every frame.
+		Size2i size;
+		uint32_t samples = 0; // Samples per pixel accumulated in `accum`.
+		uint32_t frame_index = 0;
+		Transform3D cam_transform;
+		Projection cam_projection;
+		uint64_t settings_hash = 0;
+		uint64_t scene_hash = 0;
+		uint64_t light_hash = 0;
+		RID light_buffer;
+		RID params_buffer;
+	} pathtracing;
+
+	SafeNumeric<uint32_t> pathtracing_published_samples;
+	SafeFlag pathtracing_reset_requested;
+
+	void free_pathtracing();
+	void set_pathtracing_samples(uint32_t p_samples) { pathtracing_published_samples.set(p_samples); }
+	virtual uint32_t get_pathtracing_sample_count() const override { return pathtracing_published_samples.get(); }
+	virtual void reset_pathtracing() override { pathtracing_reset_requested.set(); }
+	bool consume_pathtracing_reset() { return pathtracing_reset_requested.clear_if_set(); }
 };

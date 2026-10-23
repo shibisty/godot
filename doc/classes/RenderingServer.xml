@@ -1408,6 +1408,28 @@
 				Configures glow for the specified environment RID. See [code]glow_*[/code] properties in [Environment] for more information.
 			</description>
 		</method>
+		<method name="environment_set_pathtracing">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<param index="2" name="debug_mode" type="int" />
+			<param index="3" name="samples_per_pixel" type="int" />
+			<param index="4" name="max_bounces" type="int" />
+			<param index="5" name="denoiser" type="int" enum="RenderingServer.PathtracingDenoiser" />
+			<description>
+				Sets the path tracing parameters of the environment, see [member Environment.pathtracing_enabled], [member Environment.pathtracing_debug_mode], [member Environment.pathtracing_samples_per_pixel], [member Environment.pathtracing_max_bounces] and [member Environment.pathtracing_denoiser].
+			</description>
+		</method>
+		<method name="environment_set_pathtracing_accumulation">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="accumulate" type="bool" />
+			<param index="2" name="max_samples" type="int" />
+			<param index="3" name="firefly_clamp" type="float" />
+			<description>
+				Sets the accumulation parameters of the environment's path tracer, see [member Environment.pathtracing_accumulate], [member Environment.pathtracing_max_samples] and [member Environment.pathtracing_firefly_clamp].
+			</description>
+		</method>
 		<method name="environment_set_sdfgi">
 			<return type="void" />
 			<param index="0" name="env" type="RID" />
@@ -3434,6 +3456,12 @@
 				If [code]true[/code], particles use local coordinates. If [code]false[/code] they use global coordinates. Equivalent to [member GPUParticles3D.local_coords].
 			</description>
 		</method>
+		<method name="pathtracing_is_supported" qualifiers="const">
+			<return type="bool" />
+			<description>
+				Returns [code]true[/code] if the renderer can path trace (Mariner engine patch E5c): Forward+ on a device with ray query support and [member ProjectSettings.rendering/raytracing/scene_acceleration_structures] enabled.
+			</description>
+		</method>
 		<method name="positional_soft_shadow_filter_set_quality">
 			<return type="void" />
 			<param index="0" name="quality" type="int" enum="RenderingServer.ShadowQuality" />
@@ -4178,6 +4206,13 @@
 				[b]Note:[/b] When GPU utilization is low enough during a certain period of time, GPUs will decrease their power state (which in turn decreases core and memory clock speeds). This can cause the reported GPU time to increase if GPU utilization is kept low enough by a framerate cap (compared to what it would be at the GPU's highest power state). Keep this in mind when benchmarking using [method viewport_get_measured_render_time_gpu]. This behavior can be overridden in the graphics driver settings at the cost of higher power usage.
 			</description>
 		</method>
+		<method name="viewport_get_pathtracing_sample_count">
+			<return type="int" />
+			<param index="0" name="viewport" type="RID" />
+			<description>
+				Returns the number of samples per pixel accumulated in the path-traced image of the viewport, or [code]0[/code] if its last frame was not path traced. See [method Viewport.get_pathtracing_sample_count].
+			</description>
+		</method>
 		<method name="viewport_get_render_info">
 			<return type="int" />
 			<param index="0" name="viewport" type="RID" />
@@ -4228,6 +4263,13 @@
 			<param index="1" name="canvas" type="RID" />
 			<description>
 				Detaches a viewport from a canvas.
+			</description>
+		</method>
+		<method name="viewport_reset_pathtracing">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<description>
+				Restarts the path tracing accumulation of the viewport with its next frame. See [method Viewport.reset_pathtracing].
 			</description>
 		</method>
 		<method name="viewport_set_active">
@@ -5840,6 +5882,12 @@
 		</constant>
 		<constant name="ENV_FOG_MODE_DEPTH" value="1" enum="EnvironmentFogMode">
 			Use a simple fog model defined by start and end positions and a custom curve. While not physically accurate, this model can be useful when you need more artistic control.
+		</constant>
+		<constant name="PT_DENOISER_NONE" value="0" enum="PathtracingDenoiser">
+			No denoiser: the path-traced image converges by accumulation over frames.
+		</constant>
+		<constant name="PT_DENOISER_DLSS_RAY_RECONSTRUCTION" value="1" enum="PathtracingDenoiser">
+			NVIDIA DLSS Ray Reconstruction (as in NVIDIA's Godot fork). Reserved: not available in this build, falls back to [constant PT_DENOISER_NONE] with a warning.
 		</constant>
 		<constant name="ENV_TONE_MAPPER_LINEAR" value="0" enum="EnvironmentToneMapper">
 			Does not modify color data, resulting in a linear tonemapping curve which unnaturally clips bright values, causing bright lighting to look blown out. The simplest and fastest tonemapper.

@@ -641,6 +641,9 @@ public:
 	uint32_t get_raytracing_scene_cull_mask() const;
 	void set_raytracing_scene_distance(float p_distance);
 	float get_raytracing_scene_distance() const;
+	// Mariner E5c: path tracer accumulation (Environment.pathtracing_enabled).
+	int get_pathtracing_sample_count() const;
+	void reset_pathtracing();
 
 	Vector2 get_camera_coords(const Vector2 &p_viewport_coords) const;
 	Vector2 get_camera_rect_size() const;

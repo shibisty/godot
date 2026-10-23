@@ -741,6 +741,47 @@ const RT_MaterialData &RenderRaytracing::_process_material(RID p_material_rid, u
 	if (code.contains("unshaded")) {
 		mat.flags |= RT_MAT_FLAG_UNSHADED;
 	}
+	// Mariner E5c: dielectric medium (water of the path tracer).
+	Variant ior_var = param("rt_ior");
+	if ((ior_var.get_type() == Variant::FLOAT || ior_var.get_type() == Variant::INT) && float(ior_var) > 1.0f) {
+		mat.flags |= RT_MAT_FLAG_DIELECTRIC;
+		mat.specular = float(ior_var);
+		Vector3 absorption;
+		Variant absorption_var = param("rt_absorption");
+		if (absorption_var.get_type() == Variant::VECTOR3) {
+			absorption = absorption_var;
+		}
+		Vector3 scattering;
+		Variant scattering_var = param("rt_scattering");
+		if (scattering_var.get_type() == Variant::VECTOR3) {
+			scattering = scattering_var;
+		}
+		mat.emission_color[0] = absorption.x;
+		mat.emission_color[1] = absorption.y;
+		mat.emission_color[2] = absorption.z;
+		mat.emission_strength = 0.0f;
+		mat.emission_texture_idx = 0;
+		mat.flags &= ~uint32_t(RT_MAT_FLAG_HAS_EMISSION_TEX);
+		mat.uv1_scale[0] = scattering.x;
+		mat.uv1_scale[1] = scattering.y;
+		mat.uv1_offset[0] = scattering.z;
+		mat.uv1_offset[1] = 0.0f;
+		mat.albedo_texture_idx = 0;
+		mat.alpha_scissor = 0.0f;
+		// Per-pixel detail (waves, foam pattern) of the surface; without it the vertex normal and foam coverage.
+		Vector4 wave_scale;
+		Variant wave_scale_var = param("rt_wave_scale");
+		if (wave_scale_var.get_type() == Variant::VECTOR4) {
+			wave_scale = wave_scale_var;
+		}
+		Vector2 foam_scale;
+		Variant foam_scale_var = param("rt_foam_scale");
+		if (foam_scale_var.get_type() == Variant::VECTOR2) {
+			foam_scale = foam_scale_var;
+		}
+		apply_dielectric_detail(mat, texture("rt_wave_tex0", false), texture("rt_wave_tex1", false), wave_scale, texture("rt_foam_tex", false), foam_scale);
+	}
+
 	Variant filter_var = param("texture_filter");
 	if (filter_var.get_type() == Variant::INT) {
 		int filter_mode = filter_var;
@@ -749,6 +790,36 @@ const RT_MaterialData &RenderRaytracing::_process_material(RID p_material_rid, u
 		}
 	}
 	return mat;
+}
+
+void RenderRaytracing::apply_dielectric_detail(RT_MaterialData &r_mat, uint32_t p_wave_tex0, uint32_t p_wave_tex1, const Vector4 &p_wave_scale, uint32_t p_foam_tex, const Vector2 &p_foam_scale) {
+	r_mat.flags &= ~uint32_t(RT_MAT_FLAG_WAVE_DETAIL | RT_MAT_FLAG_FOAM_PATTERN | RT_MAT_FLAG_HAS_NORMAL_MAP);
+	r_mat.normal_texture_idx = 0;
+	r_mat.orm_texture_idx = 0;
+	r_mat.metallic = 0.0f;
+	r_mat.ao_strength = 0.0f;
+	r_mat.normal_map_depth = 0.0f;
+	r_mat.emission_strength = 0.0f;
+	r_mat.uv1_offset[1] = 0.0f;
+	const float s0 = MAX(float(p_wave_scale.x), 0.0f);
+	const float s1 = MAX(float(p_wave_scale.y), 0.0f);
+	const float s2 = p_wave_tex1 ? MAX(float(p_wave_scale.z), 0.0f) : 0.0f;
+	const float s3 = p_wave_tex1 ? MAX(float(p_wave_scale.w), 0.0f) : 0.0f;
+	if (p_wave_tex0 && (s0 > 0.0f || s1 > 0.0f || s2 > 0.0f || s3 > 0.0f)) {
+		r_mat.flags |= RT_MAT_FLAG_WAVE_DETAIL;
+		r_mat.normal_texture_idx = p_wave_tex0;
+		r_mat.orm_texture_idx = p_wave_tex1;
+		r_mat.metallic = s0;
+		r_mat.ao_strength = s1;
+		r_mat.normal_map_depth = s2;
+		r_mat.emission_strength = s3;
+	}
+	if (p_foam_tex && p_foam_scale.x > 0.0f) {
+		r_mat.flags |= RT_MAT_FLAG_FOAM_PATTERN;
+		r_mat.albedo_texture_idx = p_foam_tex;
+		const uint32_t packed = uint32_t(Math::make_half_float(p_foam_scale.x)) | (uint32_t(Math::make_half_float(MAX(float(p_foam_scale.y), 0.0f))) << 16);
+		memcpy(&r_mat.uv1_offset[1], &packed, sizeof(uint32_t));
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1124,7 +1195,7 @@ void RenderRaytracing::build_scene(const RenderDataRD *p_render_data) {
 				pending.surface_counter = mesh_storage->mesh_surface_get_rt_invalidation_counter(surf->surface);
 				pending.transform = inst->transform;
 				pending.material = _process_material(resolve_material(surf, mesh), surf->shader ? surf->shader->cull_mode : RSE::CULL_MODE_BACK, alpha_tested);
-				pending.inst_flags = _rt_instance_flags(surf->shader, alpha_tested);
+				pending.inst_flags = _rt_instance_flags(surf->shader, alpha_tested || (pending.material.flags & RT_MAT_FLAG_DIELECTRIC));
 				pending.mask = mask;
 				pending.layer_mask = inst->layer_mask;
 				pending_mm_surfaces.push_back(pending);
@@ -1162,7 +1233,7 @@ void RenderRaytracing::build_scene(const RenderDataRD *p_render_data) {
 			RT_InstanceData geom = surf_data->geometry;
 			geom.layer_mask = inst->layer_mask;
 			Transform3D xform = surf_data->is_compressed ? inst->transform * surf_data->aabb_transform : inst->transform;
-			push_instance(surf_data->blas, xform, geom, mat, _rt_instance_flags(surf->shader, alpha_tested), mask);
+			push_instance(surf_data->blas, xform, geom, mat, _rt_instance_flags(surf->shader, alpha_tested || (mat.flags & RT_MAT_FLAG_DIELECTRIC)), mask);
 		}
 	}
 
@@ -1280,6 +1351,27 @@ void RenderRaytracing::build_scene(const RenderDataRD *p_render_data) {
 	update_or_grow(rts.material_buffer, rts.material_buffer_capacity, material_data.ptr(), material_data.size() * sizeof(RT_MaterialData), sizeof(RT_MaterialData), "Raytracing scene materials");
 	rts.instance_count = count;
 	rts.frame = RSG::rasterizer->get_frame_number();
+
+	// Mariner E5c: what the path tracer accumulation depends on (it restarts when this changes).
+	{
+		uint32_t h = hash_murmur3_one_64(count);
+		h = hash_murmur3_one_64(dirty_blas_list.size() + dirty_blas_update_list.size(), h);
+		bool dielectrics = false;
+		for (uint32_t i = 0; i < count; i++) {
+			h = hash_murmur3_one_64(blases[i].get_id(), h);
+			const Transform3D &t = blas_transforms[i];
+			h = hash_murmur3_buffer(&t, sizeof(Transform3D), h);
+			dielectrics = dielectrics || (material_data[i].flags & RT_MAT_FLAG_DIELECTRIC);
+		}
+		if (count > 0) {
+			h = hash_murmur3_buffer(material_data.ptr(), count * sizeof(RT_MaterialData), h);
+		}
+		if (dirty_blas_list.size() + dirty_blas_update_list.size() > 0) {
+			h = hash_murmur3_one_64(rts.frame, h); // Rebuilt or refit geometry: never the same scene twice.
+		}
+		rts.scene_hash = h;
+		rts.has_dielectrics = dielectrics;
+	}
 
 	if (rts.textures_version != texture_registry.version) {
 		rts.textures.resize(texture_registry.textures.size());

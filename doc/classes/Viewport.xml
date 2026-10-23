@@ -91,6 +91,12 @@
 				Returns viewport oversampling factor.
 			</description>
 		</method>
+		<method name="get_pathtracing_sample_count" qualifiers="const">
+			<return type="int" />
+			<description>
+				Returns the number of samples per pixel accumulated in the path-traced image of this viewport (see [member Environment.pathtracing_enabled]), or [code]0[/code] if the last frame was not path traced (disabled, unsupported, or the viewport has no ray tracing scene).
+			</description>
+		</method>
 		<method name="get_positional_shadow_atlas_quadrant_subdiv" qualifiers="const">
 			<return type="int" enum="Viewport.PositionalShadowAtlasQuadrantSubdiv" />
 			<param index="0" name="quadrant" type="int" />
@@ -272,6 +278,12 @@
 				If an earlier method marks the input as handled via [method set_input_as_handled], any later method in this list will not be called.
 				If none of the methods handle the event and [member physics_object_picking] is [code]true[/code], the event is used for physics object picking.
 				[b]Note:[/b] This method doesn't propagate input events to embedded [Window]s or [SubViewport]s.
+			</description>
+		</method>
+		<method name="reset_pathtracing">
+			<return type="void" />
+			<description>
+				Restarts the path tracing accumulation with the next frame. The accumulation restarts by itself when the camera, the scene, the lights or the settings change; call this for changes the renderer can't detect (sky, shader parameters read by the sky).
 			</description>
 		</method>
 		<method name="set_canvas_cull_mask_bit">

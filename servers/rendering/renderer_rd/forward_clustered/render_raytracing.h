@@ -37,6 +37,8 @@
 // (RenderSceneBuffersRD::RaytracingScene) and read by compute shaders with GL_EXT_ray_query.
 
 #include "core/math/transform_3d.h"
+#include "core/math/vector2.h"
+#include "core/math/vector4.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rid_owner.h"
@@ -117,6 +119,23 @@ enum {
 	RT_MAT_FLAG_USE_VERTEX_COLOR = 8u, // Albedo multiplied by vertex color (and MultiMesh instance color).
 	RT_MAT_FLAG_CUSTOM_SHADER = 16u, // ShaderMaterial: parameters taken by name (albedo, roughness, ...), approximate.
 	RT_MAT_FLAG_UNSHADED = 32u,
+	// Mariner E5c: dielectric medium (path tracer water), ShaderMaterial with a float `rt_ior` > 1. The fields are
+	// reused: emission_color = absorption (1/m, `rt_absorption`), emission_strength = 0, uv1_scale.xy and uv1_offset.x =
+	// scattering (1/m, `rt_scattering`), specular = IOR, roughness = interface roughness, albedo = foam color (foam
+	// coverage = vertex color alpha). Such instances are not forced opaque in the TLAS (ray queries see candidates).
+	RT_MAT_FLAG_DIELECTRIC = 64u,
+	// Mariner E5c: per-pixel detail of a dielectric surface (sea of the path tracer), see
+	// RenderRaytracing::apply_dielectric_detail(). Wave slopes: up to four periodic slope maps sampled at the
+	// undisplaced object space point (mesh UV = x, z) shifted by the instance origin, scaled by 1 / tile:
+	// normal_texture_idx = `rt_wave_tex0` (RGBA: slope x, z of map 0, slope x, z of map 1), orm_texture_idx =
+	// `rt_wave_tex1` (maps 2 and 3), scales (`rt_wave_scale`, 0 = map off) in metallic, ao_strength, normal_map_depth,
+	// emission_strength. The interface normal is then (-s.x, 1, -s.y) with s = vertex color B x sum of the maps +
+	// vertex color RG x 2 - 1 (extra slope, e.g. a local wave grid); the vertex normal is ignored.
+	RT_MAT_FLAG_WAVE_DETAIL = 128u,
+	// Foam pattern: albedo_texture_idx = `rt_foam_tex` (R: threshold map, uniform values), sampled at the undisplaced
+	// world point x `rt_foam_scale` (two scales, the second sample rotated; half2 in the bits of uv1_offset.y); foam is
+	// where the threshold exceeds 1 - coverage (vertex color alpha), denser towards its core.
+	RT_MAT_FLAG_FOAM_PATTERN = 256u,
 };
 
 enum {
@@ -262,6 +281,11 @@ class RenderRaytracing {
 
 public:
 	static bool is_supported();
+
+	// Mariner E5c: per-pixel detail of a dielectric material (RT_MAT_FLAG_WAVE_DETAIL / RT_MAT_FLAG_FOAM_PATTERN):
+	// packs the texture indices (0 = none) and scales into the fields a dielectric does not use. Wave detail needs
+	// p_wave_tex0 and a positive scale, the foam pattern p_foam_tex and a positive scale.
+	static void apply_dielectric_detail(RT_MaterialData &r_mat, uint32_t p_wave_tex0, uint32_t p_wave_tex1, const Vector4 &p_wave_scale, uint32_t p_foam_tex, const Vector2 &p_foam_scale);
 
 	void initialize();
 	void cleanup_caches();

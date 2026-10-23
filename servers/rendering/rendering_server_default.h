@@ -805,6 +805,8 @@ public:
 	FUNC2(viewport_set_force_motion_vectors, RID, bool)
 	FUNC2(viewport_set_use_occlusion_culling, RID, bool)
 	FUNC4(viewport_set_raytracing_scene, RID, bool, uint32_t, float)
+	FUNC1R(int, viewport_get_pathtracing_sample_count, RID)
+	FUNC1(viewport_reset_pathtracing, RID)
 	FUNC1(viewport_set_occlusion_rays_per_thread, int)
 	FUNC1(viewport_set_occlusion_culling_build_quality, RSE::ViewportOcclusionCullingBuildQuality)
 	FUNC2(viewport_set_mesh_lod_threshold, RID, float)
@@ -886,6 +888,10 @@ public:
 	FUNC2(environment_set_tonemap_agx_contrast, RID, float)
 
 	FUNC7(environment_set_adjustment, RID, bool, float, float, float, bool, RID)
+
+	FUNC6(environment_set_pathtracing, RID, bool, int, int, int, RSE::PathtracingDenoiser)
+	FUNC4(environment_set_pathtracing_accumulation, RID, bool, int, float)
+	FUNC0RC(bool, pathtracing_is_supported)
 
 	FUNC11(environment_set_fog, RID, bool, const Color &, float, float, float, float, float, float, float, RSE::EnvironmentFogMode)
 

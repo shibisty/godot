@@ -262,6 +262,20 @@ public:
 	bool environment_get_use_1d_color_correction(RID p_env) const;
 	RID environment_get_color_correction(RID p_env) const;
 
+	// Path tracing (Mariner E5c)
+	void environment_set_pathtracing(RID p_env, bool p_enable, int p_debug_mode, int p_samples_per_pixel, int p_max_bounces, RSE::PathtracingDenoiser p_denoiser);
+	void environment_set_pathtracing_accumulation(RID p_env, bool p_accumulate, int p_max_samples, float p_firefly_clamp);
+	bool environment_get_pathtracing_enabled(RID p_env) const;
+	int environment_get_pathtracing_debug_mode(RID p_env) const;
+	int environment_get_pathtracing_samples_per_pixel(RID p_env) const;
+	int environment_get_pathtracing_max_bounces(RID p_env) const;
+	RSE::PathtracingDenoiser environment_get_pathtracing_denoiser(RID p_env) const;
+	bool environment_get_pathtracing_accumulate(RID p_env) const;
+	int environment_get_pathtracing_max_samples(RID p_env) const;
+	float environment_get_pathtracing_firefly_clamp(RID p_env) const;
+	// Whether the renderer has a path tracer for this device (Forward+, ray query, raytracing scene buffers).
+	virtual bool pathtracing_is_supported() const { return false; }
+
 	virtual Ref<Image> environment_bake_panorama(RID p_env, bool p_bake_irradiance, const Size2i &p_size) = 0;
 
 	virtual void positional_soft_shadow_filter_set_quality(RSE::ShadowQuality p_quality) = 0;

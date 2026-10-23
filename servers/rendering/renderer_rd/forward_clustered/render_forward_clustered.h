@@ -58,6 +58,7 @@
 
 namespace RendererSceneRenderImplementation {
 
+class RenderPathtracer;
 class RenderRaytracing;
 
 class RenderForwardClustered : public RendererSceneRenderRD {
@@ -778,6 +779,7 @@ private:
 	RendererRD::TAA *taa = nullptr;
 	RendererRD::FSR2Effect *fsr2_effect = nullptr;
 	RenderRaytracing *raytracing = nullptr; // Raytracing scene (TLAS) for compositor effects, created on first use.
+	RenderPathtracer *pathtracer = nullptr; // Path tracer (Mariner E5c, Environment.pathtracing_enabled), created on first use.
 	RendererRD::DLSSEffect *dlss_effect = nullptr;
 	RendererRD::SSEffects *ss_effects = nullptr;
 
@@ -839,6 +841,7 @@ protected:
 
 public:
 	virtual bool raytracing_scene_is_supported() const override;
+	virtual bool pathtracing_is_supported() const override;
 
 protected:
 	virtual void _render_buffers_debug_draw(const RenderDataRD *p_render_data) override;

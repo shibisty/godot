@@ -613,3 +613,45 @@ bool RendererSceneRender::environment_get_use_1d_color_correction(RID p_env) con
 RID RendererSceneRender::environment_get_color_correction(RID p_env) const {
 	return environment_storage.environment_get_color_correction(p_env);
 }
+
+// Path tracing (Mariner E5c)
+
+void RendererSceneRender::environment_set_pathtracing(RID p_env, bool p_enable, int p_debug_mode, int p_samples_per_pixel, int p_max_bounces, RSE::PathtracingDenoiser p_denoiser) {
+	environment_storage.environment_set_pathtracing(p_env, p_enable, p_debug_mode, p_samples_per_pixel, p_max_bounces, p_denoiser);
+}
+
+void RendererSceneRender::environment_set_pathtracing_accumulation(RID p_env, bool p_accumulate, int p_max_samples, float p_firefly_clamp) {
+	environment_storage.environment_set_pathtracing_accumulation(p_env, p_accumulate, p_max_samples, p_firefly_clamp);
+}
+
+bool RendererSceneRender::environment_get_pathtracing_enabled(RID p_env) const {
+	return environment_storage.environment_get_pathtracing_enabled(p_env);
+}
+
+int RendererSceneRender::environment_get_pathtracing_debug_mode(RID p_env) const {
+	return environment_storage.environment_get_pathtracing_debug_mode(p_env);
+}
+
+int RendererSceneRender::environment_get_pathtracing_samples_per_pixel(RID p_env) const {
+	return environment_storage.environment_get_pathtracing_samples_per_pixel(p_env);
+}
+
+int RendererSceneRender::environment_get_pathtracing_max_bounces(RID p_env) const {
+	return environment_storage.environment_get_pathtracing_max_bounces(p_env);
+}
+
+RSE::PathtracingDenoiser RendererSceneRender::environment_get_pathtracing_denoiser(RID p_env) const {
+	return environment_storage.environment_get_pathtracing_denoiser(p_env);
+}
+
+bool RendererSceneRender::environment_get_pathtracing_accumulate(RID p_env) const {
+	return environment_storage.environment_get_pathtracing_accumulate(p_env);
+}
+
+int RendererSceneRender::environment_get_pathtracing_max_samples(RID p_env) const {
+	return environment_storage.environment_get_pathtracing_max_samples(p_env);
+}
+
+float RendererSceneRender::environment_get_pathtracing_firefly_clamp(RID p_env) const {
+	return environment_storage.environment_get_pathtracing_firefly_clamp(p_env);
+}

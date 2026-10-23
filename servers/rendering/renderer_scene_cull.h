@@ -1389,6 +1389,12 @@ public:
 	PASS1RC(bool, environment_get_use_1d_color_correction, RID)
 	PASS1RC(RID, environment_get_color_correction, RID)
 
+	// Path tracing (Mariner E5c)
+	PASS6(environment_set_pathtracing, RID, bool, int, int, int, RSE::PathtracingDenoiser)
+	PASS4(environment_set_pathtracing_accumulation, RID, bool, int, float)
+	PASS1RC(bool, environment_get_pathtracing_enabled, RID)
+	PASS0RC(bool, pathtracing_is_supported)
+
 	PASS3R(Ref<Image>, environment_bake_panorama, RID, bool, const Size2i &)
 
 	PASS3(screen_space_roughness_limiter_set_active, bool, float, float)

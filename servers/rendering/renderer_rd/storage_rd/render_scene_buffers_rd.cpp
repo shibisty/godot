@@ -139,6 +139,25 @@ void RenderSceneBuffersRD::free_raytracing_scene() {
 	rts = RaytracingScene();
 }
 
+void RenderSceneBuffersRD::free_pathtracing() {
+	RD *rd = RD::get_singleton();
+	Pathtracing &pt = pathtracing;
+	if (pt.accum.is_valid()) {
+		rd->free_rid(pt.accum);
+	}
+	if (pt.depth.is_valid()) {
+		rd->free_rid(pt.depth);
+	}
+	if (pt.light_buffer.is_valid()) {
+		rd->free_rid(pt.light_buffer);
+	}
+	if (pt.params_buffer.is_valid()) {
+		rd->free_rid(pt.params_buffer);
+	}
+	pt = Pathtracing();
+	pathtracing_published_samples.set(0);
+}
+
 bool RenderSceneBuffersRD::has_raytracing_scene() const {
 	return raytracing_scene.tlas.is_valid() && raytracing_scene.frame == RSG::rasterizer->get_frame_number();
 }
@@ -270,6 +289,7 @@ void RenderSceneBuffersRD::cleanup() {
 	named_textures.clear();
 
 	free_raytracing_scene();
+	free_pathtracing();
 
 	// Clear weight_buffer / blur textures.
 	for (WeightBuffers &weight_buffer : weight_buffers) {

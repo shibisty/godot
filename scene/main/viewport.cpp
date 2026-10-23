@@ -3968,6 +3968,16 @@ float Viewport::get_raytracing_scene_distance() const {
 	return raytracing_scene_distance;
 }
 
+int Viewport::get_pathtracing_sample_count() const {
+	ERR_READ_THREAD_GUARD_V(0);
+	return RS::get_singleton()->viewport_get_pathtracing_sample_count(viewport);
+}
+
+void Viewport::reset_pathtracing() {
+	ERR_MAIN_THREAD_GUARD;
+	RS::get_singleton()->viewport_reset_pathtracing(viewport);
+}
+
 void Viewport::set_debug_draw(DebugDraw p_debug_draw) {
 	ERR_MAIN_THREAD_GUARD;
 	debug_draw = p_debug_draw;
@@ -5287,6 +5297,8 @@ void Viewport::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_raytracing_scene_cull_mask"), &Viewport::get_raytracing_scene_cull_mask);
 	ClassDB::bind_method(D_METHOD("set_raytracing_scene_distance", "distance"), &Viewport::set_raytracing_scene_distance);
 	ClassDB::bind_method(D_METHOD("get_raytracing_scene_distance"), &Viewport::get_raytracing_scene_distance);
+	ClassDB::bind_method(D_METHOD("get_pathtracing_sample_count"), &Viewport::get_pathtracing_sample_count);
+	ClassDB::bind_method(D_METHOD("reset_pathtracing"), &Viewport::reset_pathtracing);
 
 	ClassDB::bind_method(D_METHOD("set_debug_draw", "debug_draw"), &Viewport::set_debug_draw);
 	ClassDB::bind_method(D_METHOD("get_debug_draw"), &Viewport::get_debug_draw);

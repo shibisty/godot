@@ -1611,6 +1611,20 @@ void RendererViewport::_viewport_set_force_motion_vectors(RendererViewport::View
 	_configure_3d_render_buffers(p_viewport);
 }
 
+int RendererViewport::viewport_get_pathtracing_sample_count(RID p_viewport) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, 0);
+	return viewport->render_buffers.is_valid() ? int(viewport->render_buffers->get_pathtracing_sample_count()) : 0;
+}
+
+void RendererViewport::viewport_reset_pathtracing(RID p_viewport) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	if (viewport->render_buffers.is_valid()) {
+		viewport->render_buffers->reset_pathtracing();
+	}
+}
+
 bool RendererViewport::viewport_get_raytracing_scene(RID p_viewport, uint32_t &r_cull_mask, float &r_distance) const {
 	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	if (!viewport || !viewport->raytracing_scene) {

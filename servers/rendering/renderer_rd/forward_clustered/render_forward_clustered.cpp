@@ -30,6 +30,7 @@
 
 #include "render_forward_clustered.h"
 
+#include "render_pathtracer.h"
 #include "render_raytracing.h"
 
 #include "core/config/project_settings.h"
@@ -2039,9 +2040,34 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		raytracing->build_scene(p_render_data);
 	}
 
+	// Mariner E5c: path tracer (Environment.pathtracing_enabled) on the raytracing scene, in place of the depth
+	// pre-pass, opaque, motion and late opaque passes; screen-space effects and GI are not used. Sky, transparent pass,
+	// compositor effects and post-processing run as usual.
+	bool using_pathtracing = false;
+	if (rb_data.is_valid() && !is_reflection_probe && is_environment(p_render_data->environment) && environment_get_pathtracing_enabled(p_render_data->environment)) {
+		if (!RenderPathtracer::is_supported()) {
+			WARN_PRINT_ONCE("Path tracing needs Forward+ on Vulkan with ray query support and the rendering/raytracing/scene_acceleration_structures project setting; rendering rasterized.");
+		} else if (!p_render_data->rt_instances) {
+			WARN_PRINT_ONCE("Path tracing needs Viewport.raytracing_scene_enabled on the viewport; rendering rasterized.");
+		} else if (!RenderPathtracer::can_render(p_render_data)) {
+			WARN_PRINT_ONCE("Path tracing needs 3D MSAA disabled, a single view and a non-empty raytracing scene; rendering rasterized.");
+		} else {
+			using_pathtracing = true;
+		}
+	}
+	if (!using_pathtracing && !is_reflection_probe && rb->pathtracing.accum.is_valid()) {
+		rb->free_pathtracing();
+	}
+	if (using_pathtracing) {
+		using_ssr = false;
+		using_ssil = false;
+		using_sdfgi = false;
+		using_voxelgi = false;
+	}
+
 	// Mariner: opaque_late surfaces get their own pass after the opaque pass (needs the internal color/depth
 	// textures; with MSAA they stay in the regular opaque pass).
-	scene_state.opaque_late_allowed = rb_data.is_valid() && !is_reflection_probe && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && rb->has_internal_texture() && rb->has_depth_texture();
+	scene_state.opaque_late_allowed = rb_data.is_valid() && !is_reflection_probe && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && rb->has_internal_texture() && rb->has_depth_texture() && !using_pathtracing;
 	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, PASS_MODE_COLOR, using_sdfgi, using_sdfgi || using_voxelgi, using_motion_pass);
 	render_list[RENDER_LIST_OPAQUE].sort_by_key();
 	render_list[RENDER_LIST_MOTION].sort_by_key();
@@ -2096,7 +2122,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 	}
 
-	bool using_sss = rb_data.is_valid() && !is_reflection_probe && scene_state.used_sss && ss_effects->sss_get_quality() != RSE::SUB_SURFACE_SCATTERING_QUALITY_DISABLED;
+	bool using_sss = rb_data.is_valid() && !is_reflection_probe && !using_pathtracing && scene_state.used_sss && ss_effects->sss_get_quality() != RSE::SUB_SURFACE_SCATTERING_QUALITY_DISABLED;
 
 	if (using_sss && p_render_data->transparent_bg) {
 		WARN_PRINT_ONCE("Sub-surface scattering is not supported in viewports with a transparent background. Disabling SSS in transparent viewport.");
@@ -2248,8 +2274,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	bool debug_voxelgis = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_ALBEDO || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_LIGHTING || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_EMISSION;
 	bool debug_sdfgi_probes = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_SDFGI_PROBES;
-	bool force_depth_pre_pass = scene_state.used_opaque_stencil || using_ssao || using_ssr || using_sscs || using_ssil;
-	bool depth_pre_pass = (force_depth_pre_pass || scene_shader.depth_prepass_enabled) && depth_framebuffer.is_valid();
+	bool force_depth_pre_pass = scene_state.used_opaque_stencil;
+	bool depth_pre_pass = (force_depth_pre_pass || bool(GLOBAL_GET_CACHED(bool, "rendering/driver/depth_prepass/enable"))) && depth_framebuffer.is_valid() && !using_pathtracing;
 
 	SceneShaderForwardClustered::ShaderSpecialization base_specialization = scene_shader.default_specialization;
 	base_specialization.use_depth_fog = p_render_data->environment.is_valid() && environment_get_fog_mode(p_render_data->environment) == RSE::EnvironmentFogMode::ENV_FOG_MODE_DEPTH;
@@ -2345,7 +2371,68 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, p_render_data, is_multiview, radiance_texture, samplers, opaque_pass_uniform_buffer_index, true);
 
-	{
+	if (using_pathtracing) {
+		RENDER_TIMESTAMP("Path Tracing");
+		RD::get_singleton()->draw_command_end_label(); // "Render Opaque Pass"
+		RD::get_singleton()->draw_command_begin_label("Path Tracing");
+
+		// Background: clear color, depth (far plane) and velocity, then draw the sky everywhere. The path tracer
+		// composites its image over it (pixels whose primary rays miss show the full resolution sky shader).
+		{
+			Vector<Color> c;
+			if (!load_color) {
+				Color cc = clear_color.srgb_to_linear();
+				cc.a = 0;
+				c.push_back(cc);
+				c.push_back(Color(0, 0, 0, 0)); // Separate specular.
+				c.push_back(Color(0, 0, 0, 0)); // Motion vector: the scene is static while accumulating.
+			}
+			uint32_t bg_color_pass_flags = using_motion_pass ? (color_pass_flags & ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS)) : color_pass_flags;
+			RID bg_framebuffer = using_motion_pass ? rb_data->get_color_pass_fb(bg_color_pass_flags) : color_framebuffer;
+			RD::get_singleton()->draw_list_begin(bg_framebuffer, RD::DrawFlags(load_color ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_COLOR_ALL) | RD::DRAW_CLEAR_DEPTH, c, 0.0f, 0u, p_render_data->render_region);
+			RD::get_singleton()->draw_list_end();
+			if (using_motion_pass) {
+				// Same as the raster path: (-1, -1) lets the upscaler reproject with the camera only.
+				Vector<Color> motion_vector_clear_colors;
+				motion_vector_clear_colors.push_back(Color(-1, -1, 0, 0));
+				RD::get_singleton()->draw_list_begin(rb_data->get_velocity_only_fb(), RD::DRAW_CLEAR_ALL, motion_vector_clear_colors);
+				RD::get_singleton()->draw_list_end();
+			}
+		}
+		if (draw_sky || draw_sky_fog_only) {
+			RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(color_only_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0u, p_render_data->render_region);
+			sky.draw_sky(draw_list, rb, p_render_data->environment, color_only_framebuffer, time, sky_luminance_multiplier, sky_brightness_multiplier);
+			RD::get_singleton()->draw_list_end();
+			draw_sky = false;
+			draw_sky_fog_only = false;
+		}
+
+		RenderPathtracer::Inputs pt_inputs;
+		pt_inputs.scene_uniform_buffer = scene_state.uniform_buffers[opaque_pass_uniform_buffer_index];
+		pt_inputs.radiance_texture = radiance_texture;
+		pt_inputs.depth_framebuffer = rb_data->get_depth_fb();
+		pt_inputs.fog_enabled = environment_get_fog_enabled(p_render_data->environment);
+		pt_inputs.depth_fog = environment_get_fog_mode(p_render_data->environment) == RSE::ENV_FOG_MODE_DEPTH;
+		if (environment_get_ambient_source(p_render_data->environment) != RSE::ENV_AMBIENT_SOURCE_DISABLED) {
+			pt_inputs.ambient_light = environment_get_ambient_light(p_render_data->environment).srgb_to_linear() * environment_get_ambient_light_energy(p_render_data->environment);
+		}
+		if (rb->has_custom_data(RB_SCOPE_FOG)) {
+			// Same volumetric fog as the opaque pass (_setup_environment): froxel volume of this frame.
+			Ref<RendererRD::Fog::VolumetricFog> fog = rb->get_custom_data(RB_SCOPE_FOG);
+			if (fog.is_valid() && fog->fog_map.is_valid()) {
+				pt_inputs.volumetric_fog_texture = fog->fog_map;
+				pt_inputs.volumetric_fog_inv_length = fog->length > 0.0f ? 1.0f / fog->length : 1.0f;
+				pt_inputs.volumetric_fog_detail_spread = fog->spread > 0.0f ? 1.0f / fog->spread : 1.0f;
+			}
+		}
+		if (!pathtracer) {
+			pathtracer = memnew(RenderPathtracer);
+		}
+		if (!pathtracer->render(this, p_render_data, pt_inputs)) {
+			WARN_PRINT_ONCE("Path tracing failed for this frame; the opaque scene is missing.");
+		}
+		RD::get_singleton()->draw_command_end_label(); // "Path Tracing"
+	} else {
 		bool render_motion_pass = !render_list[RENDER_LIST_MOTION].elements.is_empty();
 
 		{
@@ -5595,7 +5682,15 @@ bool RenderForwardClustered::raytracing_scene_is_supported() const {
 	return RenderRaytracing::is_supported();
 }
 
+bool RenderForwardClustered::pathtracing_is_supported() const {
+	return RenderPathtracer::is_supported();
+}
+
 RenderForwardClustered::~RenderForwardClustered() {
+	if (pathtracer) {
+		memdelete(pathtracer);
+		pathtracer = nullptr;
+	}
 	if (raytracing) {
 		memdelete(raytracing);
 		raytracing = nullptr;

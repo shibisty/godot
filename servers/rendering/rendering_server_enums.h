@@ -755,6 +755,12 @@ enum EnvironmentFogMode {
 	ENV_FOG_MODE_DEPTH,
 };
 
+// Mariner E5c: path tracer (Forward+, Vulkan with ray query). Same values as NVIDIA's Godot fork.
+enum PathtracingDenoiser {
+	PT_DENOISER_NONE = 0,
+	PT_DENOISER_DLSS_RAY_RECONSTRUCTION = 1, // Reserved: not ported, falls back to PT_DENOISER_NONE.
+};
+
 enum SubSurfaceScatteringQuality {
 	SUB_SURFACE_SCATTERING_QUALITY_DISABLED,
 	SUB_SURFACE_SCATTERING_QUALITY_LOW,
