@@ -465,6 +465,9 @@ private:
 			bool flip_cull;
 
 			uint32_t uniform_buffer_index;
+
+			// Mariner E10: copy this depth texture (the directional shadow cache) into `rect` before drawing.
+			RID copy_depth_from;
 		};
 
 		LocalVector<ShadowPass> shadow_passes;
@@ -803,7 +806,52 @@ private:
 
 	/* Render shadows */
 
-	void _render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier = 0, float p_screen_mesh_lod_threshold = 0.0, bool p_open_pass = true, bool p_close_pass = true, bool p_clear_region = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Size2i &p_viewport_size = Size2i(1, 1), const Transform3D &p_main_cam_transform = Transform3D());
+	void _render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier = 0, float p_screen_mesh_lod_threshold = 0.0, bool p_open_pass = true, bool p_close_pass = true, bool p_clear_region = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Size2i &p_viewport_size = Size2i(1, 1), const Transform3D &p_main_cam_transform = Transform3D(), const RenderShadowData *p_cache_data = nullptr);
+
+	/* Mariner E10: directional shadow cache */
+
+	// The static casters of each cascade are drawn into a second depth texture the size of the directional shadow
+	// atlas, at the cascade's own atlas rect, and copied into the atlas every frame before the dynamic casters. A
+	// cascade is redrawn into the cache when its projection, light orientation, rect or static set changed.
+	struct DirectionalShadowCache {
+		bool enabled = false;
+		RID texture;
+		RID framebuffer;
+		Size2i size;
+		RD::DataFormat format = RD::DATA_FORMAT_MAX;
+		uint64_t generation = 0;
+
+		struct Entry {
+			bool valid = false;
+			uint64_t generation = 0;
+			uint64_t static_hash = 0;
+			Rect2i rect;
+			Projection projection;
+			Transform3D transform;
+			float zfar = 0.0;
+			bool reverse_cull_face = false;
+			bool use_pancake = false;
+			uint64_t last_used_frame = 0;
+		};
+		struct LightEntries {
+			Entry cascades[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES];
+		};
+		HashMap<RID, LightEntries> entries; // Per directional light instance.
+
+		uint64_t stats_frame = 0;
+		int hits = 0;
+		int refreshes = 0;
+		int uncached = 0;
+		int static_instances = 0;
+		int dynamic_instances = 0;
+		uint64_t total_hits = 0; // Since the cache was enabled.
+		uint64_t total_refreshes = 0;
+		Dictionary last_stats;
+	} directional_shadow_cache;
+
+	bool _directional_shadow_cache_prepare(); // Allocates the cache texture for the current atlas; false if unusable.
+	void _directional_shadow_cache_free();
+	void _directional_shadow_cache_stats_frame();
 	void _render_shadow_begin();
 	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_reverse_cull_face, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Size2i &p_viewport_size = Size2i(1, 1), const Transform3D &p_main_cam_transform = Transform3D());
 	void _render_shadow_process();
@@ -842,6 +890,9 @@ protected:
 public:
 	virtual bool raytracing_scene_is_supported() const override;
 	virtual bool pathtracing_is_supported() const override;
+
+	virtual void directional_shadow_cache_set_enabled(bool p_enabled) override;
+	virtual Dictionary directional_shadow_cache_get_stats() const override;
 
 protected:
 	virtual void _render_buffers_debug_draw(const RenderDataRD *p_render_data) override;

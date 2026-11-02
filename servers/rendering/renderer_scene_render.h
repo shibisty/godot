@@ -276,6 +276,12 @@ public:
 	// Whether the renderer has a path tracer for this device (Forward+, ray query, raytracing scene buffers).
 	virtual bool pathtracing_is_supported() const { return false; }
 
+	// Mariner E10: directional shadow cache (Forward+). Statistics of the last frame: "enabled", "cascades",
+	// "hits" (static depth copied from the cache), "refreshes" (static depth drawn into the cache), "uncached"
+	// (drawn as without the cache), "static_instances" / "dynamic_instances" (draws of the last frame).
+	virtual void directional_shadow_cache_set_enabled(bool p_enabled) {}
+	virtual Dictionary directional_shadow_cache_get_stats() const { return Dictionary(); }
+
 	virtual Ref<Image> environment_bake_panorama(RID p_env, bool p_bake_irradiance, const Size2i &p_size) = 0;
 
 	virtual void positional_soft_shadow_filter_set_quality(RSE::ShadowQuality p_quality) = 0;
@@ -298,6 +304,14 @@ public:
 		RID light;
 		int pass = 0;
 		PagedArray<RenderGeometryInstance *> instances;
+		// Mariner E10 (directional shadow cache, Forward+). With `cache` set, `instances` is split into the instances
+		// whose depth can be kept between frames (`static_instances`) and the rest (`dynamic_instances`);
+		// `static_hash` identifies the static set (instances and their versions). Renderers without a cache use
+		// `instances` as before.
+		bool cache = false;
+		uint64_t static_hash = 0;
+		PagedArray<RenderGeometryInstance *> static_instances;
+		PagedArray<RenderGeometryInstance *> dynamic_instances;
 	};
 
 	struct RenderSDFGIData {

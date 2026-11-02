@@ -892,6 +892,8 @@ public:
 	FUNC6(environment_set_pathtracing, RID, bool, int, int, int, RSE::PathtracingDenoiser)
 	FUNC4(environment_set_pathtracing_accumulation, RID, bool, int, float)
 	FUNC0RC(bool, pathtracing_is_supported)
+	FUNC1(directional_shadow_cache_set_enabled, bool)
+	FUNC0RC(Dictionary, directional_shadow_cache_get_stats)
 
 	FUNC11(environment_set_fog, RID, bool, const Color &, float, float, float, float, float, float, float, RSE::EnvironmentFogMode)
 
@@ -982,6 +984,7 @@ public:
 
 	FUNC3(instance_geometry_set_flag, RID, RSE::InstanceFlags, bool)
 	FUNC2(instance_geometry_set_cast_shadows_setting, RID, RSE::ShadowCastingSetting)
+	FUNC2(instance_geometry_set_shadow_cache_mode, RID, RSE::ShadowCacheMode)
 	FUNC2(instance_geometry_set_material_override, RID, RID)
 	FUNC2(instance_geometry_set_material_overlay, RID, RID)
 

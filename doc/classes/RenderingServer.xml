@@ -1271,6 +1271,21 @@
 				Sets the [param size] of the directional light shadows in 3D. See also [member ProjectSettings.rendering/lights_and_shadows/directional_shadow/size]. This parameter is global and cannot be set on a per-viewport basis.
 			</description>
 		</method>
+		<method name="directional_shadow_cache_get_stats" qualifiers="const">
+			<return type="Dictionary" />
+			<description>
+				Returns statistics of the directional shadow cache (Forward+ only, see [method directional_shadow_cache_set_enabled]): [code]enabled[/code]; for the last complete frame [code]cascades[/code], [code]hits[/code] (static casters copied from the cache), [code]refreshes[/code] (static casters redrawn into the cache), [code]uncached[/code] (drawn without the cache), [code]static_instances[/code] (drawn into the cache), [code]dynamic_instances[/code] (drawn every frame), [code]memory[/code] (bytes of the cache texture); running totals [code]total_hits[/code] and [code]total_refreshes[/code] since the cache was enabled. Other renderers return an empty dictionary or [code]enabled[/code] only.
+				[b]Note:[/b] Mariner fork (patch E10).
+			</description>
+		</method>
+		<method name="directional_shadow_cache_set_enabled">
+			<return type="void" />
+			<param index="0" name="enabled" type="bool" />
+			<description>
+				Enables the directional shadow cache (Forward+): the static shadow casters of each cascade are drawn once into a second depth texture the size of the directional shadow atlas and copied into the atlas every frame; dynamic casters are drawn on top. A cascade is redrawn into the cache when its projection, the light orientation (see [member ProjectSettings.rendering/lights_and_shadows/directional_shadow/cache_light_angle_threshold]) or its set of static casters changes. Overrides [member ProjectSettings.rendering/lights_and_shadows/directional_shadow/cache]; takes effect at the next frame.
+				[b]Note:[/b] Mariner fork (patch E10).
+			</description>
+		</method>
 		<method name="directional_soft_shadow_filter_set_quality">
 			<return type="void" />
 			<param index="0" name="quality" type="int" enum="RenderingServer.ShadowQuality" />
@@ -1996,6 +2011,15 @@
 			<param index="2" name="value" type="Variant" />
 			<description>
 				Sets the per-instance shader uniform on the specified 3D geometry instance. Equivalent to [method GeometryInstance3D.set_instance_shader_parameter].
+			</description>
+		</method>
+		<method name="instance_geometry_set_shadow_cache_mode">
+			<return type="void" />
+			<param index="0" name="instance" type="RID" />
+			<param index="1" name="mode" type="int" enum="RenderingServer.ShadowCacheMode" />
+			<description>
+				Sets how the instance takes part in the directional shadow cache. Equivalent to [member GeometryInstance3D.shadow_cache_mode].
+				[b]Note:[/b] Mariner fork (patch E10).
 			</description>
 		</method>
 		<method name="instance_geometry_set_transparency">
@@ -6143,6 +6167,15 @@
 		</constant>
 		<constant name="SHADOW_CASTING_SETTING_SHADOWS_ONLY" value="3" enum="ShadowCastingSetting">
 			Only render the shadows from the object. The object itself will not be drawn.
+		</constant>
+		<constant name="SHADOW_CACHE_MODE_AUTO" value="0" enum="ShadowCacheMode">
+			The instance is cached once its transform and base stayed unchanged for [member ProjectSettings.rendering/lights_and_shadows/directional_shadow/cache_static_after_frames] frames, unless it changes its own depth: skinning or blend shapes, [code]TIME[/code] in the vertex shader (or in the fragment shader with [code]discard[/code]), an indirect multimesh, particles.
+		</constant>
+		<constant name="SHADOW_CACHE_MODE_STATIC" value="1" enum="ShadowCacheMode">
+			The instance is always cached, also when it animates its own depth (its shadow then shows the state of the last cache refresh).
+		</constant>
+		<constant name="SHADOW_CACHE_MODE_DYNAMIC" value="2" enum="ShadowCacheMode">
+			The instance is never cached: it is drawn into the directional shadow every frame.
 		</constant>
 		<constant name="VISIBILITY_RANGE_FADE_DISABLED" value="0" enum="VisibilityRangeFadeMode" keywords="LOD_FADE_DISABLED">
 			Disable visibility range fading for the given instance.

@@ -819,6 +819,13 @@ enum ShadowCastingSetting {
 	SHADOW_CASTING_SETTING_SHADOWS_ONLY,
 };
 
+// Mariner E10: how an instance takes part in the directional shadow cache.
+enum ShadowCacheMode {
+	SHADOW_CACHE_MODE_AUTO, // Static once its transform and base stayed unchanged for a while, unless it animates its own depth.
+	SHADOW_CACHE_MODE_STATIC, // Always cached (also with TIME in the shader or GPU-written multimesh data).
+	SHADOW_CACHE_MODE_DYNAMIC, // Never cached: drawn every frame.
+};
+
 enum VisibilityRangeFadeMode {
 	VISIBILITY_RANGE_FADE_DISABLED,
 	VISIBILITY_RANGE_FADE_SELF,

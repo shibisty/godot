@@ -1349,6 +1349,63 @@ void RendererSceneCull::instance_geometry_set_flag(RID p_instance, RSE::Instance
 	}
 }
 
+uint64_t RendererSceneCull::shadow_cache_mix(uint64_t p_value) {
+	// splitmix64 finalizer: a 64-bit mixer for the order-independent hash of a cascade's static set.
+	p_value += 0x9e3779b97f4a7c15ULL;
+	p_value = (p_value ^ (p_value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	p_value = (p_value ^ (p_value >> 27)) * 0x94d049bb133111ebULL;
+	return p_value ^ (p_value >> 31);
+}
+
+real_t RendererSceneCull::shadow_cache_quantize_radius(real_t p_radius, real_t p_previous) {
+	// The radius depends only on the camera projection and the splits, but its float value jitters with the camera
+	// orientation. Keep the previous value while it still covers the radius and is less than 1/64 larger (no flip at
+	// a grid line); otherwise round up to the next multiple of 1/256 of the radius' power of two (at most 1/128
+	// larger).
+	if (p_previous > 0.0 && p_radius <= p_previous && p_radius > p_previous * (1.0 - 1.0 / 64.0)) {
+		return p_previous;
+	}
+	const real_t step = Math::pow(real_t(2.0), Math::floor(Math::log2(MAX(p_radius, real_t(1e-4)))) - real_t(8.0));
+	return Math::ceil(p_radius / step) * step;
+}
+
+void RendererSceneCull::instance_geometry_set_shadow_cache_mode(RID p_instance, RSE::ShadowCacheMode p_mode) {
+	Instance *instance = instance_owner.get_or_null(p_instance);
+	ERR_FAIL_NULL(instance);
+	ERR_FAIL_INDEX(int(p_mode), int(RSE::SHADOW_CACHE_MODE_DYNAMIC) + 1);
+	if (instance->shadow_cache_mode == p_mode) {
+		return;
+	}
+	instance->shadow_cache_mode = p_mode;
+	// The static set of the cascades changes: count it as a change of the instance.
+	instance->version++;
+	instance->version_frame = RSG::rasterizer->get_frame_number();
+}
+
+void RendererSceneCull::_update_instance_shadow_cache_class(Instance *p_instance) const {
+	bool dynamic = false;
+	if (((1 << p_instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) && p_instance->base_data) {
+		if (p_instance->base_type != RSE::INSTANCE_MESH && p_instance->base_type != RSE::INSTANCE_MULTIMESH) {
+			dynamic = true; // Particles.
+		} else if (p_instance->mesh_instance.is_valid()) {
+			dynamic = true; // Skeleton or blend shapes.
+		} else if (static_cast<InstanceGeometryData *>(p_instance->base_data)->material_is_animated) {
+			dynamic = true; // TIME in the vertex shader, or in the fragment shader with discard.
+		} else if (p_instance->base_type == RSE::INSTANCE_MULTIMESH && RSG::mesh_storage->multimesh_get_command_buffer_rd_rid(p_instance->base).is_valid()) {
+			dynamic = true; // Indirect multimesh: instance data and count are written on the GPU.
+		}
+	}
+	p_instance->shadow_cache_dynamic = dynamic;
+}
+
+void RendererSceneCull::directional_shadow_cache_set_enabled(bool p_enabled) {
+	shadow_cache_enabled = p_enabled; // The renderer follows at the next frame (_render_scene).
+}
+
+Dictionary RendererSceneCull::directional_shadow_cache_get_stats() const {
+	return scene_render->directional_shadow_cache_get_stats();
+}
+
 void RendererSceneCull::instance_geometry_set_cast_shadows_setting(RID p_instance, RSE::ShadowCastingSetting p_shadow_casting_setting) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
@@ -1636,6 +1693,7 @@ void RendererSceneCull::instance_geometry_get_shader_parameter_list(RID p_instan
 
 void RendererSceneCull::_update_instance(Instance *p_instance) const {
 	p_instance->version++;
+	p_instance->version_frame = RSG::rasterizer->get_frame_number(); // Mariner E10.
 
 	// When not using interpolation the transform is used straight.
 	const Transform3D *instance_xform = &p_instance->transform;
@@ -2184,6 +2242,20 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 	Transform3D light_transform = p_instance->transform;
 	light_transform.orthonormalize(); //scale does not count on lights
 
+	// Mariner E10: with the shadow cache the cascades are drawn with an orientation that follows the light only
+	// once it turned by more than the threshold, and with positions, sizes and depth ranges on a fixed grid, so that
+	// the same static casters give the same depth from frame to frame.
+	const bool stable = cull.shadow_cache;
+	if (stable) {
+		if (!light->shadow_cache_basis_valid || light->shadow_cache_basis.get_column(Vector3::AXIS_Z).angle_to(light_transform.basis.get_column(Vector3::AXIS_Z)) > shadow_cache_light_angle || light->shadow_cache_basis.get_column(Vector3::AXIS_X).angle_to(light_transform.basis.get_column(Vector3::AXIS_X)) > shadow_cache_light_angle) {
+			light->shadow_cache_basis = light_transform.basis;
+			light->shadow_cache_basis_valid = true;
+		}
+		light_transform.basis = light->shadow_cache_basis;
+	} else {
+		light->shadow_cache_basis_valid = false;
+	}
+
 	real_t max_distance = p_cam_projection.get_z_far();
 	real_t shadow_max = RSG::light_storage->light_get_param(p_instance->base, RSE::LIGHT_PARAM_SHADOW_MAX_DISTANCE);
 	if (shadow_max > 0 && !p_cam_orthogonal) { //its impractical (and leads to unwanted behaviors) to set max distance in orthogonal camera
@@ -2328,6 +2400,13 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 
 			radius *= texture_size / (texture_size - 2.0); //add a texel by each side
 
+			if (stable) {
+				// Mariner E10: the radius depends only on the camera projection and the splits, but its float value
+				// jitters with the camera orientation. Round it up on a grid of 1/256 of its power of two.
+				radius = shadow_cache_quantize_radius(radius, light->shadow_cache_radius[i]);
+				light->shadow_cache_radius[i] = radius;
+			}
+
 			z_min_cam = z_vec.dot(center) - radius;
 
 			{
@@ -2352,6 +2431,11 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 			x_min_cam = Math::snapped(x_vec.dot(center) - radius - soft_shadow_expand, unit);
 			y_max_cam = Math::snapped(y_vec.dot(center) + radius + soft_shadow_expand, unit);
 			y_min_cam = Math::snapped(y_vec.dot(center) - radius - soft_shadow_expand, unit);
+			if (stable) {
+				// Mariner E10: the same size every frame (snapping both ends separately can differ by a step).
+				x_max_cam = x_min_cam + 2.0 * (radius + soft_shadow_expand);
+				y_max_cam = y_min_cam + 2.0 * (radius + soft_shadow_expand);
+			}
 		}
 
 		//now that we know all ranges, we can proceed to make the light frustum planes, for culling octree
@@ -2372,6 +2456,14 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 		// a pre pass will need to be needed to determine the actual z-near to be used
 
 		z_max = z_vec.dot(center) + radius + pancake_size;
+
+		if (stable) {
+			// Mariner E10: the near plane on the same grid as x / y (4 texels) and a constant depth range, one grid
+			// step longer, so that it still covers [z_min_cam, z_max] (depth values of static casters stay the same).
+			const real_t unit = (radius + soft_shadow_expand) * 4.0 / texture_size;
+			z_max = Math::ceil(z_max / unit) * unit;
+			z_min_cam = z_max - (2.0 * radius + pancake_size + unit);
+		}
 
 		{
 			Projection ortho_camera;
@@ -3278,6 +3370,19 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 						if (((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK) && idata.flags & InstanceData::FLAG_CAST_SHADOWS && (LAYER_CHECK & cull_data.cull->shadows[j].caster_mask) && !is_inactive_particle) {
 							cull_result.directional_shadows[j].cascade_geometry_instances[k].push_back(idata.instance_geometry);
 							mesh_visible = true;
+							if (cull_data.cull->shadow_cache) {
+								// Mariner E10: split into the cached (static) and the per-frame (dynamic) part.
+								const Instance *inst = idata.instance;
+								const bool is_static = inst->shadow_cache_mode == RSE::SHADOW_CACHE_MODE_STATIC || (inst->shadow_cache_mode == RSE::SHADOW_CACHE_MODE_AUTO && !inst->shadow_cache_dynamic && cull_data.cull->shadow_cache_frame >= inst->version_frame + shadow_cache_settle_frames);
+								if (is_static) {
+									cull_result.directional_shadows[j].cascade_static_instances[k].push_back(idata.instance_geometry);
+									const uint64_t h = shadow_cache_mix(uint64_t(uintptr_t(idata.instance_geometry)) ^ shadow_cache_mix(inst->version));
+									cull_result.directional_shadows[j].cascade_static_hash_sum[k] += h;
+									cull_result.directional_shadows[j].cascade_static_hash_xor[k] ^= shadow_cache_mix(h);
+								} else {
+									cull_result.directional_shadows[j].cascade_dynamic_instances[k].push_back(idata.instance_geometry);
+								}
+							}
 						}
 					}
 				}
@@ -3418,6 +3523,13 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	// directional lights
 	{
 		cull.shadow_count = 0;
+		// Mariner E10: the cache is only for shadows drawn by a renderer that keeps it (Forward+).
+		if (shadow_cache_render_enabled != shadow_cache_enabled) {
+			shadow_cache_render_enabled = shadow_cache_enabled;
+			scene_render->directional_shadow_cache_set_enabled(shadow_cache_enabled);
+		}
+		cull.shadow_cache = shadow_cache_enabled && p_using_shadows;
+		cull.shadow_cache_frame = RSG::rasterizer->get_frame_number();
 
 		Vector<Instance *> lights_with_shadow;
 
@@ -3550,6 +3662,14 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 				render_shadow_data[max_shadows_used].light = cull.shadows[i].light_instance;
 				render_shadow_data[max_shadows_used].pass = j;
 				render_shadow_data[max_shadows_used].instances.merge_unordered(scene_cull_result.directional_shadows[i].cascade_geometry_instances[j]);
+				render_shadow_data[max_shadows_used].cache = cull.shadow_cache;
+				if (cull.shadow_cache) {
+					render_shadow_data[max_shadows_used].static_instances.merge_unordered(scene_cull_result.directional_shadows[i].cascade_static_instances[j]);
+					render_shadow_data[max_shadows_used].dynamic_instances.merge_unordered(scene_cull_result.directional_shadows[i].cascade_dynamic_instances[j]);
+					const uint64_t sum = scene_cull_result.directional_shadows[i].cascade_static_hash_sum[j];
+					const uint64_t x = scene_cull_result.directional_shadows[i].cascade_static_hash_xor[j];
+					render_shadow_data[max_shadows_used].static_hash = shadow_cache_mix(sum ^ shadow_cache_mix(x ^ shadow_cache_mix(render_shadow_data[max_shadows_used].static_instances.size())));
+				}
 				max_shadows_used++;
 			}
 		}
@@ -3775,6 +3895,9 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	for (uint32_t i = 0; i < max_shadows_used; i++) {
 		render_shadow_data[i].instances.clear();
+		render_shadow_data[i].static_instances.clear();
+		render_shadow_data[i].dynamic_instances.clear();
+		render_shadow_data[i].cache = false;
 	}
 	max_shadows_used = 0;
 
@@ -4411,6 +4534,7 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 
 	_instance_update_list.remove(&p_instance->update_item);
 
+	_update_instance_shadow_cache_class(p_instance); // Mariner E10 (materials, mesh instance, indirect multimesh).
 	_update_instance(p_instance);
 
 	p_instance->teleported = false;
@@ -4565,6 +4689,8 @@ RendererSceneCull::RendererSceneCull() {
 
 	for (uint32_t i = 0; i < MAX_UPDATE_SHADOWS; i++) {
 		render_shadow_data[i].instances.set_page_pool(&geometry_instance_cull_page_pool);
+		render_shadow_data[i].static_instances.set_page_pool(&geometry_instance_cull_page_pool);
+		render_shadow_data[i].dynamic_instances.set_page_pool(&geometry_instance_cull_page_pool);
 	}
 	for (uint32_t i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
 		render_sdfgi_data[i].instances.set_page_pool(&geometry_instance_cull_page_pool);
@@ -4581,6 +4707,11 @@ RendererSceneCull::RendererSceneCull() {
 	thread_cull_threshold = MAX(thread_cull_threshold, (uint32_t)WorkerThreadPool::get_singleton()->get_thread_count()); //make sure there is at least one thread per CPU
 	RendererSceneOcclusionCull::HZBuffer::occlusion_jitter_enabled = GLOBAL_GET("rendering/occlusion_culling/jitter_projection");
 
+	// Mariner E10: directional shadow cache.
+	shadow_cache_enabled = GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/cache");
+	shadow_cache_settle_frames = MAX(1, int(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/cache_static_after_frames")));
+	shadow_cache_light_angle = Math::deg_to_rad(MAX(0.0, double(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/cache_light_angle_threshold"))));
+
 	dummy_occlusion_culling = memnew(RendererSceneOcclusionCull);
 
 	light_culler = memnew(RenderingLightCuller);
@@ -4596,6 +4727,8 @@ RendererSceneCull::~RendererSceneCull() {
 
 	for (uint32_t i = 0; i < MAX_UPDATE_SHADOWS; i++) {
 		render_shadow_data[i].instances.reset();
+		render_shadow_data[i].static_instances.reset();
+		render_shadow_data[i].dynamic_instances.reset();
 	}
 	for (uint32_t i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
 		render_sdfgi_data[i].instances.reset();

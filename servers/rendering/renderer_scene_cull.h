@@ -488,6 +488,13 @@ public:
 
 		uint64_t version; // changes to this, and changes to base increase version
 
+		// Mariner E10 (directional shadow cache): frame of the last version change, the mode, and whether the
+		// instance changes its own depth without a version change (skinning, blend shapes, TIME in the vertex
+		// shader or with discard, GPU-written multimesh, particles).
+		uint64_t version_frame = 0;
+		RSE::ShadowCacheMode shadow_cache_mode = RSE::SHADOW_CACHE_MODE_AUTO;
+		bool shadow_cache_dynamic = false;
+
 		InstanceBaseData *base_data = nullptr;
 
 		SelfList<InstancePair>::List pairs;
@@ -708,6 +715,12 @@ public:
 		uint32_t max_sdfgi_cascade = 2;
 		uint32_t cull_mask = 0xFFFFFFFF;
 
+		// Mariner E10: directional shadow cache - the light orientation the shadow cascades are drawn with. It follows
+		// the light only when it turned by more than the cache threshold (a slowly moving sun keeps the cache).
+		Basis shadow_cache_basis;
+		bool shadow_cache_basis_valid = false;
+		real_t shadow_cache_radius[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES] = {}; // Last radius per cascade.
+
 	private:
 		// Instead of a single dirty flag, we maintain a count
 		// so that we can detect lights that are being made dirty
@@ -901,6 +914,12 @@ public:
 
 		struct DirectionalShadow {
 			PagedArray<RenderGeometryInstance *> cascade_geometry_instances[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES];
+			// Mariner E10: with the shadow cache, the same instances split into static and dynamic, and an
+			// order-independent hash of the static set (sum and xor of mixed instance/version values).
+			PagedArray<RenderGeometryInstance *> cascade_static_instances[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES];
+			PagedArray<RenderGeometryInstance *> cascade_dynamic_instances[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES];
+			uint64_t cascade_static_hash_sum[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES] = {};
+			uint64_t cascade_static_hash_xor[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES] = {};
 		} directional_shadows[RendererSceneRender::MAX_DIRECTIONAL_LIGHTS];
 
 		PagedArray<RenderGeometryInstance *> sdfgi_region_geometry_instances[SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE];
@@ -920,6 +939,10 @@ public:
 			for (int i = 0; i < RendererSceneRender::MAX_DIRECTIONAL_LIGHTS; i++) {
 				for (int j = 0; j < RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES; j++) {
 					directional_shadows[i].cascade_geometry_instances[j].clear();
+					directional_shadows[i].cascade_static_instances[j].clear();
+					directional_shadows[i].cascade_dynamic_instances[j].clear();
+					directional_shadows[i].cascade_static_hash_sum[j] = 0;
+					directional_shadows[i].cascade_static_hash_xor[j] = 0;
 				}
 			}
 
@@ -946,6 +969,8 @@ public:
 			for (int i = 0; i < RendererSceneRender::MAX_DIRECTIONAL_LIGHTS; i++) {
 				for (int j = 0; j < RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES; j++) {
 					directional_shadows[i].cascade_geometry_instances[j].reset();
+					directional_shadows[i].cascade_static_instances[j].reset();
+					directional_shadows[i].cascade_dynamic_instances[j].reset();
 				}
 			}
 
@@ -973,6 +998,10 @@ public:
 			for (int i = 0; i < RendererSceneRender::MAX_DIRECTIONAL_LIGHTS; i++) {
 				for (int j = 0; j < RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES; j++) {
 					directional_shadows[i].cascade_geometry_instances[j].merge_unordered(p_cull_result.directional_shadows[i].cascade_geometry_instances[j]);
+					directional_shadows[i].cascade_static_instances[j].merge_unordered(p_cull_result.directional_shadows[i].cascade_static_instances[j]);
+					directional_shadows[i].cascade_dynamic_instances[j].merge_unordered(p_cull_result.directional_shadows[i].cascade_dynamic_instances[j]);
+					directional_shadows[i].cascade_static_hash_sum[j] += p_cull_result.directional_shadows[i].cascade_static_hash_sum[j];
+					directional_shadows[i].cascade_static_hash_xor[j] ^= p_cull_result.directional_shadows[i].cascade_static_hash_xor[j];
 				}
 			}
 
@@ -999,6 +1028,8 @@ public:
 			for (int i = 0; i < RendererSceneRender::MAX_DIRECTIONAL_LIGHTS; i++) {
 				for (int j = 0; j < RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES; j++) {
 					directional_shadows[i].cascade_geometry_instances[j].set_page_pool(p_geometry_instance_pool);
+					directional_shadows[i].cascade_static_instances[j].set_page_pool(p_geometry_instance_pool);
+					directional_shadows[i].cascade_dynamic_instances[j].set_page_pool(p_geometry_instance_pool);
 				}
 			}
 
@@ -1066,6 +1097,11 @@ public:
 
 	virtual void instance_geometry_set_flag(RID p_instance, RSE::InstanceFlags p_flags, bool p_enabled);
 	virtual void instance_geometry_set_cast_shadows_setting(RID p_instance, RSE::ShadowCastingSetting p_shadow_casting_setting);
+	virtual void instance_geometry_set_shadow_cache_mode(RID p_instance, RSE::ShadowCacheMode p_mode); // Mariner E10.
+
+	// Mariner E10 helpers (public for tests).
+	static uint64_t shadow_cache_mix(uint64_t p_value);
+	static real_t shadow_cache_quantize_radius(real_t p_radius, real_t p_previous = 0.0);
 	virtual void instance_geometry_set_material_override(RID p_instance, RID p_material);
 	virtual void instance_geometry_set_material_overlay(RID p_instance, RID p_material);
 
@@ -1089,6 +1125,13 @@ public:
 	void _unpair_instance(Instance *p_instance);
 
 	void _light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect);
+
+	// Mariner E10: directional shadow cache.
+	bool shadow_cache_enabled = false;
+	bool shadow_cache_render_enabled = false; // What the scene renderer was told last.
+	uint32_t shadow_cache_settle_frames = 30;
+	real_t shadow_cache_light_angle = Math::deg_to_rad(0.1);
+	void _update_instance_shadow_cache_class(Instance *p_instance) const;
 
 	_FORCE_INLINE_ bool _light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers = 0xFFFFFF);
 
@@ -1117,6 +1160,10 @@ public:
 		} shadows[RendererSceneRender::MAX_DIRECTIONAL_LIGHTS];
 
 		uint32_t shadow_count;
+
+		// Mariner E10: directional shadow cache for this frame.
+		bool shadow_cache = false;
+		uint64_t shadow_cache_frame = 0;
 
 		struct SDFGI {
 			//have arrays here because SDFGI functions expects this, plus regions can have areas
@@ -1394,6 +1441,10 @@ public:
 	PASS4(environment_set_pathtracing_accumulation, RID, bool, int, float)
 	PASS1RC(bool, environment_get_pathtracing_enabled, RID)
 	PASS0RC(bool, pathtracing_is_supported)
+
+	// Mariner E10.
+	virtual void directional_shadow_cache_set_enabled(bool p_enabled);
+	virtual Dictionary directional_shadow_cache_get_stats() const;
 
 	PASS3R(Ref<Image>, environment_bake_panorama, RID, bool, const Size2i &)
 
