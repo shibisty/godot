@@ -433,11 +433,13 @@ def generate_scu_files(max_includes_per_scu):
             "/core/templates",
             "/core/threads",
             "/core/variant",
+            "/mariner",
             "/scene",
             "/servers",
             "/servers/rendering",
         ],
-        ["test_macros", "test_main"],
+        # Mariner: tests that include the Vulkan context (X11 headers: "Window") need units of their own.
+        ["test_macros", "test_main", "test_mariner_fixes", "test_mariner_mesh_shaders", "test_mariner_second_gpu"],
     )
 
     # Finally change back the path to the calling folder

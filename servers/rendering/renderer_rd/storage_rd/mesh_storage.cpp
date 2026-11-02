@@ -1610,8 +1610,46 @@ void MeshStorage::_multimesh_free(RID p_rid) {
 	_update_dirty_multimeshes();
 	multimesh_allocate_data(p_rid, 0, RSE::MULTIMESH_TRANSFORM_2D);
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_rid);
+	// Mariner fix: the indirect command buffer is owned by the multimesh (allocate_data() above may return early).
+	_multimesh_free_command_buffer(multimesh);
 	multimesh->dependency.deleted_notify(p_rid);
 	multimesh_owner.free(p_rid);
+}
+
+void MeshStorage::_multimesh_free_command_buffer(MultiMesh *multimesh) {
+	if (multimesh->command_buffer.is_valid()) {
+		// Scripts written for stock Godot free the buffer themselves (from multimesh_get_command_buffer_rd_rid()) to work
+		// around the leak; don't report that as an error.
+		if (RD::get_singleton()->buffer_is_valid(multimesh->command_buffer)) {
+			RD::get_singleton()->free_rid(multimesh->command_buffer);
+		}
+		multimesh->command_buffer = RID();
+	}
+}
+
+void MeshStorage::_multimesh_update_command_buffer(MultiMesh *multimesh) {
+	_multimesh_free_command_buffer(multimesh);
+	if (!multimesh->indirect) {
+		return;
+	}
+	Mesh *mesh = mesh_owner.get_or_null(multimesh->mesh);
+	if (mesh == nullptr || mesh->surface_count == 0) {
+		return;
+	}
+
+	// One command per surface: {vertex or index count, instance count, 0, 0, 0}. The instance count is the visible
+	// instance count if it was set, otherwise 0 - the user writes it (usually from a compute shader).
+	const uint32_t stride = sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE;
+	const uint32_t instance_count = multimesh->visible_instances >= 0 ? uint32_t(multimesh->visible_instances) : 0u;
+	Vector<uint8_t> commands;
+	commands.resize_initialized(stride * mesh->surface_count);
+	uint8_t *w = commands.ptrw();
+	for (uint32_t i = 0; i < mesh->surface_count; i++) {
+		const uint32_t count = mesh_surface_get_vertices_drawn_count(mesh->surfaces[i]);
+		memcpy(w + i * stride, &count, sizeof(uint32_t));
+		memcpy(w + i * stride + sizeof(uint32_t), &instance_count, sizeof(uint32_t));
+	}
+	multimesh->command_buffer = RD::get_singleton()->storage_buffer_create(commands.size(), commands, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 }
 
 void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors, bool p_use_custom_data, bool p_use_indirect) {
@@ -1657,15 +1695,14 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 
 	multimesh->indirect = p_use_indirect;
 
-	if (p_use_indirect && multimesh->mesh.is_valid()) {
-		_multimesh_create_indirect_command_buffer(multimesh);
-	}
-
 	//print_line("allocate, elements: " + itos(p_instances) + " 2D: " + itos(p_transform_format == RSE::MULTIMESH_TRANSFORM_2D) + " colors " + itos(multimesh->uses_colors) + " data " + itos(multimesh->uses_custom_data) + " stride " + itos(multimesh->stride_cache) + " total size " + itos(multimesh->stride_cache * multimesh->instances));
 	multimesh->data_cache = Vector<float>();
 	multimesh->aabb = AABB();
 	multimesh->aabb_dirty = false;
 	multimesh->visible_instances = MIN(multimesh->visible_instances, multimesh->instances);
+	// Mariner fix: the old command buffer was dropped here without being freed (leaked on every reallocation and on
+	// free), and an indirect multimesh lost its command buffer until the mesh was set again.
+	_multimesh_update_command_buffer(multimesh);
 	multimesh->motion_vectors_current_offset = 0;
 	multimesh->motion_vectors_previous_offset = 0;
 	multimesh->motion_vectors_last_change = -1;
@@ -1753,12 +1790,7 @@ void MeshStorage::_multimesh_set_mesh(RID p_multimesh, RID p_mesh) {
 	multimesh->mesh = p_mesh;
 
 	if (multimesh->indirect) {
-		ERR_FAIL_COND(p_mesh.is_null());
-		if (multimesh->command_buffer.is_valid()) {
-			RD::get_singleton()->free_rid(multimesh->command_buffer);
-			multimesh->command_buffer = RID();
-		}
-		_multimesh_create_indirect_command_buffer(multimesh);
+		_multimesh_update_command_buffer(multimesh);
 	}
 
 	if (multimesh->instances == 0) {

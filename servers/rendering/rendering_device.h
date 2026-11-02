@@ -273,6 +273,8 @@ public:
 	Error buffer_update(RID p_buffer, uint32_t p_offset, uint32_t p_size, const void *p_data, bool p_skip_check = false);
 	Error buffer_clear(RID p_buffer, uint32_t p_offset, uint32_t p_size);
 	Vector<uint8_t> buffer_get_data(RID p_buffer, uint32_t p_offset = 0, uint32_t p_size = 0); // This causes stall, only use to retrieve large buffers for saving.
+	// Mariner: true while p_buffer is a live storage, uniform or texture buffer of this device (RIDs are never reused).
+	bool buffer_is_valid(RID p_buffer) const { return storage_buffer_owner.owns(p_buffer) || uniform_buffer_owner.owns(p_buffer) || texture_buffer_owner.owns(p_buffer); }
 	Error buffer_get_data_async(RID p_buffer, const Callable &p_callback, uint32_t p_offset = 0, uint32_t p_size = 0);
 	uint64_t buffer_get_device_address(RID p_buffer);
 	uint8_t *buffer_persistent_map_advance(RID p_buffer);
@@ -475,6 +477,10 @@ public:
 	Error texture_update(RID p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data);
 	Vector<uint8_t> texture_get_data(RID p_texture, uint32_t p_layer); // CPU textures will return immediately, while GPU textures will most likely force a flush
 	Error texture_get_data_async(RID p_texture, uint32_t p_layer, const Callable &p_callback);
+	// Mariner fix: forgets the callbacks of pending buffer_get_data_async() / texture_get_data_async() requests (the copies
+	// still complete, nobody is called). Main::cleanup() calls it before the script languages finish: a pending
+	// callback that is a GDScript lambda must not outlive GDScript (heap corruption on exit).
+	void discard_pending_data_callbacks();
 
 	bool texture_is_format_supported_for_usage(DataFormat p_format, BitField<TextureUsageBits> p_usage) const;
 	bool texture_is_shared(RID p_texture);

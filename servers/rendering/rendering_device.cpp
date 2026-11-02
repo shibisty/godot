@@ -9551,7 +9551,9 @@ void RenderingDevice::_stall_for_frame(uint32_t p_frame) {
 					array_offset += region.size;
 				}
 
-				request.callback.call(packed_byte_array);
+				if (request.callback.is_valid()) {
+					request.callback.call(packed_byte_array);
+				}
 			}
 
 			frames[p_frame].download_buffer_staging_buffers.clear();
@@ -9602,7 +9604,9 @@ void RenderingDevice::_stall_for_frame(uint32_t p_frame) {
 					driver->buffer_unmap(frames[p_frame].download_texture_staging_buffers[local_index]);
 				}
 
-				request.callback.call(packed_byte_array);
+				if (request.callback.is_valid()) {
+					request.callback.call(packed_byte_array);
+				}
 			}
 
 			GodotProfileZoneGrouped(_profile_zone, "clear buffers");
@@ -9610,6 +9614,19 @@ void RenderingDevice::_stall_for_frame(uint32_t p_frame) {
 			frames[p_frame].download_buffer_texture_copy_regions.clear();
 			frames[p_frame].download_texture_mipmap_offsets.clear();
 			frames[p_frame].download_texture_get_data_requests.clear();
+		}
+	}
+}
+
+void RenderingDevice::discard_pending_data_callbacks() {
+	ERR_RENDER_THREAD_GUARD();
+
+	for (Frame &f : frames) {
+		for (BufferGetDataRequest &request : f.download_buffer_get_data_requests) {
+			request.callback = Callable();
+		}
+		for (TextureGetDataRequest &request : f.download_texture_get_data_requests) {
+			request.callback = Callable();
 		}
 	}
 }
