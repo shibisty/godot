@@ -73,6 +73,15 @@ public:
 	virtual void light_directional_set_shadow_mode(RID p_light, RSE::LightDirectionalShadowMode p_mode) = 0;
 	virtual void light_directional_set_blend_splits(RID p_light, bool p_enable) = 0;
 	virtual bool light_directional_get_blend_splits(RID p_light) const = 0;
+
+	// Mariner E10b: object shadow - instances on `p_layers` cast their directional shadow into a separate map fitted to
+	// them (`p_size` texels square) instead of the cascades from `p_from_cascade` on. Renderers without it ignore it.
+	virtual void light_directional_set_object_shadow(RID p_light, uint32_t p_layers, int p_size, int p_from_cascade) {}
+	virtual uint32_t light_directional_get_object_shadow_layers(RID p_light) const { return 0; }
+	virtual int light_directional_get_object_shadow_size(RID p_light) const { return 0; }
+	virtual int light_directional_get_object_shadow_from_cascade(RID p_light) const { return 0; }
+	// Per frame from the scene cull: the object shadow of this light instance is drawn (pass 4, transform in slot 4).
+	virtual void light_instance_set_directional_object_shadow(RID p_light_instance, bool p_enabled) {}
 	virtual void light_directional_set_sky_mode(RID p_light, RSE::LightDirectionalSkyMode p_mode) = 0;
 	virtual RSE::LightDirectionalSkyMode light_directional_get_sky_mode(RID p_light) const = 0;
 

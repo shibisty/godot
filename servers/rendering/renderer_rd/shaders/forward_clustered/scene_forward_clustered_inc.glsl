@@ -492,6 +492,8 @@ layout(set = 1, binding = 36) uniform texture2D ssr_mip_level_buffer;
 layout(set = 1, binding = 37) uniform texture2DArray sscs_buffer;
 #endif // USE_MULTIVIEW
 
+layout(set = 1, binding = 37) uniform texture2D directional_object_shadow; // Mariner E10b.
+
 #endif
 
 vec4 normal_roughness_compatibility(vec4 p_normal_roughness) {

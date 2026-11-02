@@ -77,6 +77,9 @@ private:
 		RSE::LightOmniShadowMode omni_shadow_mode = RSE::LIGHT_OMNI_SHADOW_DUAL_PARABOLOID;
 		RSE::LightDirectionalShadowMode directional_shadow_mode = RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL;
 		bool directional_blend_splits = false;
+		uint32_t directional_object_shadow_layers = 0; // Mariner E10b.
+		int directional_object_shadow_size = 2048;
+		int directional_object_shadow_from_cascade = 1;
 		RSE::LightDirectionalSkyMode directional_sky_mode = RSE::LIGHT_DIRECTIONAL_SKY_MODE_LIGHT_AND_SKY;
 		Vector2 area_size = Vector2(1, 1);
 		bool area_normalize_energy = true;
@@ -125,6 +128,8 @@ private:
 		uint32_t light_directional_index = 0;
 
 		Rect2 directional_rect;
+
+		bool directional_object_shadow = false; // Mariner E10b: shadow_transform[4] holds the object shadow this frame.
 
 		HashSet<RID> shadow_atlases; //shadow atlases where this light is registered
 
@@ -224,6 +229,9 @@ private:
 		float uv_scale2[2];
 		float uv_scale3[2];
 		float uv_scale4[2];
+		// Mariner E10b: object shadow (view space -> object shadow map), params: enabled, bias, normal bias, pixel size.
+		float object_shadow_matrix[16];
+		float object_shadow_params[4];
 	};
 
 	uint32_t max_directional_lights;
@@ -524,6 +532,18 @@ public:
 	virtual void light_directional_set_shadow_mode(RID p_light, RSE::LightDirectionalShadowMode p_mode) override;
 	virtual void light_directional_set_blend_splits(RID p_light, bool p_enable) override;
 	virtual bool light_directional_get_blend_splits(RID p_light) const override;
+
+	// Mariner E10b.
+	virtual void light_directional_set_object_shadow(RID p_light, uint32_t p_layers, int p_size, int p_from_cascade) override;
+	virtual uint32_t light_directional_get_object_shadow_layers(RID p_light) const override;
+	virtual int light_directional_get_object_shadow_size(RID p_light) const override;
+	virtual int light_directional_get_object_shadow_from_cascade(RID p_light) const override;
+	virtual void light_instance_set_directional_object_shadow(RID p_light_instance, bool p_enabled) override;
+	bool light_instance_has_directional_object_shadow(RID p_light_instance) const;
+	// The object shadow map (one, for the first light that uses it), created at the requested size.
+	RID directional_object_shadow_get_texture(int p_size);
+	RID directional_object_shadow_get_fb() const { return directional_object_shadow.fb; }
+	RID directional_object_shadow_get_current_texture() const { return directional_object_shadow.depth; }
 	virtual void light_directional_set_sky_mode(RID p_light, RSE::LightDirectionalSkyMode p_mode) override;
 	virtual RSE::LightDirectionalSkyMode light_directional_get_sky_mode(RID p_light) const override;
 
@@ -1192,6 +1212,15 @@ public:
 		return directional_shadow.fb;
 	}
 
+private:
+	struct DirectionalObjectShadow {
+		RID depth;
+		RID fb;
+		int size = 0;
+		bool use_16_bits = false;
+	} directional_object_shadow;
+
+public:
 	_FORCE_INLINE_ void directional_shadow_increase_current_light() {
 		directional_shadow.current_light++;
 	}

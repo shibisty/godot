@@ -81,6 +81,10 @@ LightStorage::~LightStorage() {
 	free_reflection_data();
 	free_light_data();
 
+	if (directional_object_shadow.depth.is_valid()) { // Mariner E10b.
+		RD::get_singleton()->free_rid(directional_object_shadow.depth);
+	}
+
 	for (const KeyValue<int, ShadowCubemap> &E : shadow_cubemaps) {
 		RD::get_singleton()->free_rid(E.value.cubemap);
 	}
@@ -420,6 +424,73 @@ bool LightStorage::light_directional_get_blend_splits(RID p_light) const {
 	ERR_FAIL_NULL_V(light, false);
 
 	return light->directional_blend_splits;
+}
+
+void LightStorage::light_directional_set_object_shadow(RID p_light, uint32_t p_layers, int p_size, int p_from_cascade) {
+	Light *light = light_owner.get_or_null(p_light);
+	ERR_FAIL_NULL(light);
+
+	light->directional_object_shadow_layers = p_layers;
+	light->directional_object_shadow_size = CLAMP(int(Math::nearest_power_of_2_templated(uint32_t(MAX(p_size, 64)))), 64, 16384);
+	light->directional_object_shadow_from_cascade = CLAMP(p_from_cascade, 0, 4);
+	light->version++;
+	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
+}
+
+uint32_t LightStorage::light_directional_get_object_shadow_layers(RID p_light) const {
+	const Light *light = light_owner.get_or_null(p_light);
+	ERR_FAIL_NULL_V(light, 0);
+	return light->directional_object_shadow_layers;
+}
+
+int LightStorage::light_directional_get_object_shadow_size(RID p_light) const {
+	const Light *light = light_owner.get_or_null(p_light);
+	ERR_FAIL_NULL_V(light, 0);
+	return light->directional_object_shadow_size;
+}
+
+int LightStorage::light_directional_get_object_shadow_from_cascade(RID p_light) const {
+	const Light *light = light_owner.get_or_null(p_light);
+	ERR_FAIL_NULL_V(light, 0);
+	return light->directional_object_shadow_from_cascade;
+}
+
+void LightStorage::light_instance_set_directional_object_shadow(RID p_light_instance, bool p_enabled) {
+	LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
+	ERR_FAIL_NULL(light_instance);
+	light_instance->directional_object_shadow = p_enabled;
+}
+
+bool LightStorage::light_instance_has_directional_object_shadow(RID p_light_instance) const {
+	const LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
+	ERR_FAIL_NULL_V(light_instance, false);
+	return light_instance->directional_object_shadow;
+}
+
+RID LightStorage::directional_object_shadow_get_texture(int p_size) {
+	if (directional_object_shadow.depth.is_valid() && directional_object_shadow.size == p_size && directional_object_shadow.use_16_bits == directional_shadow.use_16_bits) {
+		return directional_object_shadow.depth;
+	}
+	if (directional_object_shadow.depth.is_valid()) {
+		RD::get_singleton()->free_rid(directional_object_shadow.depth); // Frees the framebuffer too (dependency).
+		directional_object_shadow.depth = RID();
+		directional_object_shadow.fb = RID();
+	}
+	RD::TextureFormat tf;
+	tf.format = get_shadow_atlas_depth_format(directional_shadow.use_16_bits);
+	tf.width = p_size;
+	tf.height = p_size;
+	tf.usage_bits = get_shadow_atlas_depth_usage_bits();
+	directional_object_shadow.depth = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	ERR_FAIL_COND_V(directional_object_shadow.depth.is_null(), RID());
+	RD::get_singleton()->set_resource_name(directional_object_shadow.depth, "Directional object shadow");
+	Vector<RID> fb_tex;
+	fb_tex.push_back(directional_object_shadow.depth);
+	directional_object_shadow.fb = RD::get_singleton()->framebuffer_create(fb_tex);
+	directional_object_shadow.size = p_size;
+	directional_object_shadow.use_16_bits = directional_shadow.use_16_bits;
+	// The texture is bound in the render pass uniform set (cached by RID): nothing else to invalidate.
+	return directional_object_shadow.depth;
 }
 
 void LightStorage::light_directional_set_sky_mode(RID p_light, RSE::LightDirectionalSkyMode p_mode) {
@@ -877,8 +948,28 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					}
 
 					float fade_start = light->param[RSE::LIGHT_PARAM_SHADOW_FADE_START];
-					light_data.fade_from = -light_data.shadow_split_offsets[limit] * MIN(fade_start, 0.999); //using 1.0 would break smoothstep
-					light_data.fade_to = -light_data.shadow_split_offsets[limit];
+					light_data.fade_from = -light_data.shadow_split_offsets[3] * MIN(fade_start, 0.999); //using 1.0 would break smoothstep
+					light_data.fade_to = -light_data.shadow_split_offsets[3];
+
+					// Mariner E10b: object shadow map (pass 4), the whole texture.
+					if (light_instance->directional_object_shadow) {
+						const LightInstance::ShadowTransform &ost = light_instance->shadow_transform[4];
+						Projection correction;
+						correction.set_depth_correction(false, true, false);
+						Projection bias;
+						bias.set_light_bias();
+						const Transform3D modelview = (inverse_transform * ost.transform).inverse();
+						const Projection shadow_mtx = bias * (correction * ost.camera) * modelview;
+						RendererRD::MaterialStorage::store_camera(shadow_mtx, light_data.object_shadow_matrix);
+						light_data.object_shadow_params[0] = 1.0;
+						light_data.object_shadow_params[1] = light->param[RSE::LIGHT_PARAM_SHADOW_BIAS] / 100.0 * ost.bias_scale * light_data.soft_shadow_scale;
+						light_data.object_shadow_params[2] = light->param[RSE::LIGHT_PARAM_SHADOW_NORMAL_BIAS] * ost.shadow_texel_size;
+						light_data.object_shadow_params[3] = directional_object_shadow.size > 0 ? 1.0 / directional_object_shadow.size : 0.0;
+					} else {
+						light_data.object_shadow_params[0] = 0.0;
+					}
+				} else {
+					light_data.object_shadow_params[0] = 0.0;
 				}
 
 				r_directional_light_count++;

@@ -281,6 +281,9 @@ public:
 	// (drawn as without the cache), "static_instances" / "dynamic_instances" (draws of the last frame).
 	virtual void directional_shadow_cache_set_enabled(bool p_enabled) {}
 	virtual Dictionary directional_shadow_cache_get_stats() const { return Dictionary(); }
+	// Mariner E10b: the renderer draws and samples the directional object shadow (otherwise its casters stay in the
+	// cascades).
+	virtual bool directional_object_shadow_is_supported() const { return false; }
 
 	virtual Ref<Image> environment_bake_panorama(RID p_env, bool p_bake_irradiance, const Size2i &p_size) = 0;
 

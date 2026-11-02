@@ -893,6 +893,7 @@ public:
 
 	virtual void directional_shadow_cache_set_enabled(bool p_enabled) override;
 	virtual Dictionary directional_shadow_cache_get_stats() const override;
+	virtual bool directional_object_shadow_is_supported() const override { return true; }
 
 protected:
 	virtual void _render_buffers_debug_draw(const RenderDataRD *p_render_data) override;

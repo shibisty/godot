@@ -2983,6 +2983,15 @@ void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas
 
 		atlas_rect = light_storage->light_instance_get_directional_rect(p_light);
 
+		if (p_pass == 4) {
+			// Mariner E10b: object shadow - its own texture, all of it, cleared; casters behind the near plane are
+			// impossible (the map is fitted to them), so no pancaking.
+			const int size = light_storage->light_directional_get_object_shadow_size(base);
+			light_storage->directional_object_shadow_get_texture(size);
+			_render_shadow_append(light_storage->directional_object_shadow_get_fb(), p_instances, light_projection, light_transform, light_storage->light_instance_get_shadow_range(p_light, 4), 0, 0, reverse_cull_face, false, false, false, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, Rect2i(0, 0, size, size), true, true, false, false, p_render_info, p_viewport_size, p_main_cam_transform);
+			return;
+		}
+
 		if (light_storage->light_directional_get_shadow_mode(base) == RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_4_SPLITS) {
 			atlas_rect.size.width /= 2;
 			atlas_rect.size.height /= 2;
@@ -4284,9 +4293,14 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		uniforms.push_back(u);
 	}
 	{
+		// Mariner E10b: directional object shadow (not while drawing shadows: it may be the attachment).
 		RD::Uniform u;
 		u.binding = 37;
 		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		const RID object_shadow = RendererRD::LightStorage::get_singleton()->directional_object_shadow_get_current_texture();
+		u.append_id(p_use_directional_shadow_atlas && object_shadow.is_valid() ? object_shadow : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_DEPTH));
+		uniforms.push_back(u);
+	}
 
 		RID sscs;
 		if (rb_data.is_valid()) {

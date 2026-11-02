@@ -35,6 +35,7 @@ TEST_FORCE_LINK(test_mariner_shadow_cache)
 #include "core/config/project_settings.h"
 #include "core/object/class_db.h"
 #include "core/object/method_bind.h"
+#include "scene/3d/light_3d.h"
 #include "scene/3d/mesh_instance_3d.h"
 #include "servers/rendering/renderer_scene_cull.h"
 #include "servers/rendering/rendering_server.h"
@@ -169,6 +170,53 @@ TEST_CASE("[Mariner][E10] Static set hash: order-independent, sensitive to membe
 	LocalVector<Item> e = { { 0x1000, 1 }, { 0x2000, 7 }, { 0x3000, 3 }, { 0x3000, 3 } };
 	CHECK(set_hash(a) != set_hash(e));
 	CHECK(set_hash(LocalVector<Item>()) != set_hash(a));
+}
+
+TEST_CASE("[Mariner][E10b] DirectionalLight3D object shadow: properties, defaults, RenderingServer method") {
+	struct Prop {
+		const char *name;
+		Variant value;
+		PropertyHint hint;
+	};
+	const Prop props[] = {
+		{ "object_shadow_layers", 0, PROPERTY_HINT_LAYERS_3D_RENDER },
+		{ "object_shadow_size", 2048, PROPERTY_HINT_ENUM },
+		{ "object_shadow_from_cascade", 1, PROPERTY_HINT_RANGE },
+	};
+	for (const Prop &prop : props) {
+		INFO(prop.name);
+		PropertyInfo pi;
+		REQUIRE(ClassDB::get_property_info("DirectionalLight3D", prop.name, &pi));
+		CHECK(pi.type == Variant::INT);
+		CHECK(pi.hint == prop.hint);
+		bool valid = false;
+		CHECK(ClassDB::class_get_default_property_value("DirectionalLight3D", prop.name, &valid) == prop.value);
+		CHECK(valid);
+	}
+
+	MethodBind *m = ClassDB::get_method("RenderingServer", "light_directional_set_object_shadow");
+	REQUIRE(m != nullptr);
+	CHECK(m->get_argument_count() == 4);
+	CHECK(m->get_argument_type(0) == Variant::RID);
+	CHECK(m->get_argument_type(1) == Variant::INT);
+	CHECK(m->get_argument_type(2) == Variant::INT);
+	CHECK(m->get_argument_type(3) == Variant::INT);
+
+	// Setters clamp: power of two 64..16384, cascade 0..4.
+	DirectionalLight3D *light = memnew(DirectionalLight3D);
+	light->set_object_shadow_size(3000);
+	CHECK(light->get_object_shadow_size() == 4096);
+	light->set_object_shadow_size(10);
+	CHECK(light->get_object_shadow_size() == 64);
+	light->set_object_shadow_size(100000);
+	CHECK(light->get_object_shadow_size() == 16384);
+	light->set_object_shadow_from_cascade(9);
+	CHECK(light->get_object_shadow_from_cascade() == 4);
+	light->set_object_shadow_from_cascade(-1);
+	CHECK(light->get_object_shadow_from_cascade() == 0);
+	light->set_object_shadow_layers(1 << 1);
+	CHECK(light->get_object_shadow_layers() == (1u << 1));
+	memdelete(light);
 }
 
 } // namespace TestMarinerShadowCache

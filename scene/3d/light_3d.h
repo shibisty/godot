@@ -183,6 +183,11 @@ private:
 	bool blend_splits;
 	ShadowMode shadow_mode;
 	SkyMode sky_mode = SKY_MODE_LIGHT_AND_SKY;
+	// Mariner E10b: object shadow.
+	uint32_t object_shadow_layers = 0;
+	int object_shadow_size = 2048;
+	int object_shadow_from_cascade = 1;
+	void _update_object_shadow();
 
 protected:
 	static void _bind_methods();
@@ -197,6 +202,13 @@ public:
 
 	void set_sky_mode(SkyMode p_mode);
 	SkyMode get_sky_mode() const;
+
+	void set_object_shadow_layers(uint32_t p_layers);
+	uint32_t get_object_shadow_layers() const;
+	void set_object_shadow_size(int p_size);
+	int get_object_shadow_size() const;
+	void set_object_shadow_from_cascade(int p_cascade);
+	int get_object_shadow_from_cascade() const;
 
 	DirectionalLight3D();
 };

@@ -36,6 +36,18 @@
 		<member name="directional_shadow_split_3" type="float" setter="set_param" getter="get_param" default="0.5">
 			The distance from shadow split 2 to split 3. Relative to [member directional_shadow_max_distance]. Only used when [member directional_shadow_mode] is [constant SHADOW_PARALLEL_4_SPLITS].
 		</member>
+		<member name="object_shadow_from_cascade" type="int" setter="set_object_shadow_from_cascade" getter="get_object_shadow_from_cascade" default="1">
+			The first cascade the [member object_shadow_layers] casters are left out of (0: out of all). With the default 1 they stay in the nearest cascade (finest detail next to the camera) and the object shadow covers the rest.
+			[b]Note:[/b] Mariner fork (patch E10b).
+		</member>
+		<member name="object_shadow_layers" type="int" setter="set_object_shadow_layers" getter="get_object_shadow_layers" default="0">
+			Render layers whose instances cast their shadow into a separate shadow map fitted to them (an object shadow, e.g. for the own ship) instead of the cascades from [member object_shadow_from_cascade] on. The object shadow has the same texel size at any distance, also beyond [member directional_shadow_max_distance], and the cascades do not redraw these (usually moving) casters. Forward+ only; elsewhere the casters stay in the cascades. 0 disables it.
+			[b]Note:[/b] Mariner fork (patch E10b).
+		</member>
+		<member name="object_shadow_size" type="int" setter="set_object_shadow_size" getter="get_object_shadow_size" default="2048">
+			Size of the object shadow map in texels (square, power of two, 64 to 16384). The map is fitted to the bounds of the [member object_shadow_layers] casters along the light: a 150 m ship at 4096 has texels of about 4 cm.
+			[b]Note:[/b] Mariner fork (patch E10b).
+		</member>
 		<member name="sky_mode" type="int" setter="set_sky_mode" getter="get_sky_mode" enum="DirectionalLight3D.SkyMode" default="0">
 			Whether this [DirectionalLight3D] is visible in the sky, in the scene, or both in the sky and in the scene.
 		</member>

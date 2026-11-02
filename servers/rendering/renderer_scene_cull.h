@@ -920,6 +920,10 @@ public:
 			PagedArray<RenderGeometryInstance *> cascade_dynamic_instances[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES];
 			uint64_t cascade_static_hash_sum[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES] = {};
 			uint64_t cascade_static_hash_xor[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES] = {};
+			// Mariner E10b: casters of the object shadow and their bounds.
+			PagedArray<RenderGeometryInstance *> object_instances;
+			AABB object_aabb;
+			bool object_aabb_valid = false;
 		} directional_shadows[RendererSceneRender::MAX_DIRECTIONAL_LIGHTS];
 
 		PagedArray<RenderGeometryInstance *> sdfgi_region_geometry_instances[SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE];
@@ -944,6 +948,9 @@ public:
 					directional_shadows[i].cascade_static_hash_sum[j] = 0;
 					directional_shadows[i].cascade_static_hash_xor[j] = 0;
 				}
+				directional_shadows[i].object_instances.clear();
+				directional_shadows[i].object_aabb = AABB();
+				directional_shadows[i].object_aabb_valid = false;
 			}
 
 			for (int i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
@@ -972,6 +979,7 @@ public:
 					directional_shadows[i].cascade_static_instances[j].reset();
 					directional_shadows[i].cascade_dynamic_instances[j].reset();
 				}
+				directional_shadows[i].object_instances.reset();
 			}
 
 			for (int i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
@@ -1003,6 +1011,15 @@ public:
 					directional_shadows[i].cascade_static_hash_sum[j] += p_cull_result.directional_shadows[i].cascade_static_hash_sum[j];
 					directional_shadows[i].cascade_static_hash_xor[j] ^= p_cull_result.directional_shadows[i].cascade_static_hash_xor[j];
 				}
+				directional_shadows[i].object_instances.merge_unordered(p_cull_result.directional_shadows[i].object_instances);
+				if (p_cull_result.directional_shadows[i].object_aabb_valid) {
+					if (directional_shadows[i].object_aabb_valid) {
+						directional_shadows[i].object_aabb.merge_with(p_cull_result.directional_shadows[i].object_aabb);
+					} else {
+						directional_shadows[i].object_aabb = p_cull_result.directional_shadows[i].object_aabb;
+						directional_shadows[i].object_aabb_valid = true;
+					}
+				}
 			}
 
 			for (int i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
@@ -1031,6 +1048,7 @@ public:
 					directional_shadows[i].cascade_static_instances[j].set_page_pool(p_geometry_instance_pool);
 					directional_shadows[i].cascade_dynamic_instances[j].set_page_pool(p_geometry_instance_pool);
 				}
+				directional_shadows[i].object_instances.set_page_pool(p_geometry_instance_pool);
 			}
 
 			for (int i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
@@ -1142,6 +1160,11 @@ public:
 		struct Shadow {
 			RID light_instance;
 			uint32_t caster_mask;
+			// Mariner E10b: object shadow layers (0 = none) and the first cascade they are left out of.
+			uint32_t object_layers = 0;
+			uint32_t object_from_cascade = 1;
+			int object_size = 2048;
+			Basis basis; // Orientation the cascades were set up with.
 			struct Cascade {
 				Frustum frustum;
 

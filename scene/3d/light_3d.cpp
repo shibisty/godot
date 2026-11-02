@@ -577,6 +577,37 @@ DirectionalLight3D::SkyMode DirectionalLight3D::get_sky_mode() const {
 	return sky_mode;
 }
 
+void DirectionalLight3D::_update_object_shadow() {
+	RS::get_singleton()->light_directional_set_object_shadow(light, object_shadow_layers, object_shadow_size, object_shadow_from_cascade);
+}
+
+void DirectionalLight3D::set_object_shadow_layers(uint32_t p_layers) {
+	object_shadow_layers = p_layers;
+	_update_object_shadow();
+}
+
+uint32_t DirectionalLight3D::get_object_shadow_layers() const {
+	return object_shadow_layers;
+}
+
+void DirectionalLight3D::set_object_shadow_size(int p_size) {
+	object_shadow_size = CLAMP(int(Math::nearest_power_of_2_templated(uint32_t(MAX(p_size, 64)))), 64, 16384);
+	_update_object_shadow();
+}
+
+int DirectionalLight3D::get_object_shadow_size() const {
+	return object_shadow_size;
+}
+
+void DirectionalLight3D::set_object_shadow_from_cascade(int p_cascade) {
+	object_shadow_from_cascade = CLAMP(p_cascade, 0, 4);
+	_update_object_shadow();
+}
+
+int DirectionalLight3D::get_object_shadow_from_cascade() const {
+	return object_shadow_from_cascade;
+}
+
 void DirectionalLight3D::_validate_property(PropertyInfo &p_property) const {
 	if (Engine::get_singleton()->is_editor_hint()) {
 		if (shadow_mode == SHADOW_ORTHOGONAL && (p_property.name == "directional_shadow_split_1" || p_property.name == "directional_shadow_blend_splits")) {
@@ -609,7 +640,12 @@ void DirectionalLight3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_sky_mode", "mode"), &DirectionalLight3D::set_sky_mode);
 	ClassDB::bind_method(D_METHOD("get_sky_mode"), &DirectionalLight3D::get_sky_mode);
 
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "sky_mode", PROPERTY_HINT_ENUM, "Light and Sky,Light Only,Sky Only"), "set_sky_mode", "get_sky_mode");
+	ClassDB::bind_method(D_METHOD("set_object_shadow_layers", "layers"), &DirectionalLight3D::set_object_shadow_layers);
+	ClassDB::bind_method(D_METHOD("get_object_shadow_layers"), &DirectionalLight3D::get_object_shadow_layers);
+	ClassDB::bind_method(D_METHOD("set_object_shadow_size", "size"), &DirectionalLight3D::set_object_shadow_size);
+	ClassDB::bind_method(D_METHOD("get_object_shadow_size"), &DirectionalLight3D::get_object_shadow_size);
+	ClassDB::bind_method(D_METHOD("set_object_shadow_from_cascade", "cascade"), &DirectionalLight3D::set_object_shadow_from_cascade);
+	ClassDB::bind_method(D_METHOD("get_object_shadow_from_cascade"), &DirectionalLight3D::get_object_shadow_from_cascade);
 
 	ADD_GROUP("Directional Shadow", "directional_shadow_");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "directional_shadow_mode", PROPERTY_HINT_ENUM, "Orthogonal (Fast),PSSM 2 Splits (Average),PSSM 4 Splits (Slow)"), "set_shadow_mode", "get_shadow_mode");
@@ -620,6 +656,13 @@ void DirectionalLight3D::_bind_methods() {
 	ADD_PROPERTYI(PropertyInfo(Variant::FLOAT, "directional_shadow_fade_start", PROPERTY_HINT_RANGE, "0,1,0.001"), "set_param", "get_param", PARAM_SHADOW_FADE_START);
 	ADD_PROPERTYI(PropertyInfo(Variant::FLOAT, "directional_shadow_max_distance", PROPERTY_HINT_RANGE, "0,8192,0.1,or_greater,exp"), "set_param", "get_param", PARAM_SHADOW_MAX_DISTANCE);
 	ADD_PROPERTYI(PropertyInfo(Variant::FLOAT, "directional_shadow_pancake_size", PROPERTY_HINT_RANGE, "0,1024,0.1,or_greater,exp"), "set_param", "get_param", PARAM_SHADOW_PANCAKE_SIZE);
+
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "sky_mode", PROPERTY_HINT_ENUM, "Light and Sky,Light Only,Sky Only"), "set_sky_mode", "get_sky_mode");
+
+	ADD_GROUP("Object Shadow", "object_shadow_");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "object_shadow_layers", PROPERTY_HINT_LAYERS_3D_RENDER), "set_object_shadow_layers", "get_object_shadow_layers");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "object_shadow_size", PROPERTY_HINT_ENUM, "512:512,1024:1024,2048:2048,4096:4096,8192:8192"), "set_object_shadow_size", "get_object_shadow_size");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "object_shadow_from_cascade", PROPERTY_HINT_RANGE, "0,4,1"), "set_object_shadow_from_cascade", "get_object_shadow_from_cascade");
 
 	BIND_ENUM_CONSTANT(SHADOW_ORTHOGONAL);
 	BIND_ENUM_CONSTANT(SHADOW_PARALLEL_2_SPLITS);

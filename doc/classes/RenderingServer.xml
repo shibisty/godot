@@ -2209,6 +2209,17 @@
 				If [code]true[/code], this directional light will blend between shadow map splits resulting in a smoother transition between them. Equivalent to [member DirectionalLight3D.directional_shadow_blend_splits].
 			</description>
 		</method>
+		<method name="light_directional_set_object_shadow">
+			<return type="void" />
+			<param index="0" name="light" type="RID" />
+			<param index="1" name="layers" type="int" />
+			<param index="2" name="size" type="int" />
+			<param index="3" name="from_cascade" type="int" />
+			<description>
+				Sets the object shadow of a directional light: instances on [param layers] cast their shadow into a separate map of [param size] texels fitted to them, and are left out of the cascades from [param from_cascade] on. Equivalent to [member DirectionalLight3D.object_shadow_layers], [member DirectionalLight3D.object_shadow_size] and [member DirectionalLight3D.object_shadow_from_cascade].
+				[b]Note:[/b] Mariner fork (patch E10b).
+			</description>
+		</method>
 		<method name="light_directional_set_shadow_mode">
 			<return type="void" />
 			<param index="0" name="light" type="RID" />

@@ -2620,6 +2620,24 @@ void fragment_shader(in SceneData scene_data) {
 					}
 #endif
 
+#ifndef MODE_RENDER_SDF
+					// Mariner E10b: object shadow (e.g. the own ship) - its own map along the light, at any distance.
+					if (directional_lights.data[i].object_shadow_params.x > 0.5) {
+						vec4 v = vec4(vertex, 1.0);
+						v.xyz += light_dir * directional_lights.data[i].object_shadow_params.y;
+						vec3 normal_bias = base_normal_bias * directional_lights.data[i].object_shadow_params.z;
+						normal_bias -= light_dir * dot(light_dir, normal_bias);
+						v.xyz += normal_bias;
+						vec4 object_coord = directional_lights.data[i].object_shadow_matrix * v;
+						object_coord /= object_coord.w;
+						if (all(greaterThan(object_coord.xy, vec2(0.0))) && all(lessThan(object_coord.xy, vec2(1.0)))) {
+							object_coord.z = clamp(object_coord.z, 0.0, 1.0); // Receivers beyond the far plane: as far as possible.
+							float object_shadow = sample_directional_pcf_shadow(directional_object_shadow, vec2(directional_lights.data[i].object_shadow_params.w) * directional_lights.data[i].soft_shadow_scale, object_coord, scene_data.taa_frame_count);
+							shadow = min(shadow, object_shadow);
+						}
+					}
+#endif
+
 #ifdef USE_VERTEX_LIGHTING
 					diffuse_light *= mix(1.0, shadow, diffuse_light_interp.a);
 					direct_specular_light *= mix(1.0, shadow, specular_light_interp.a);
