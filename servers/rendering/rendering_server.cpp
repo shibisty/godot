@@ -2929,6 +2929,8 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("viewport_set_use_taa", "viewport", "enable"), &RenderingServer::viewport_set_use_taa);
 	ClassDB::bind_method(D_METHOD("viewport_set_use_debanding", "viewport", "enable"), &RenderingServer::viewport_set_use_debanding);
 	ClassDB::bind_method(D_METHOD("viewport_set_use_occlusion_culling", "viewport", "enable"), &RenderingServer::viewport_set_use_occlusion_culling);
+	ClassDB::bind_method(D_METHOD("viewport_set_use_hiz_occlusion_culling", "viewport", "enable"), &RenderingServer::viewport_set_use_hiz_occlusion_culling);
+	ClassDB::bind_method(D_METHOD("viewport_set_hiz_occlusion_reference", "viewport", "reference", "radius"), &RenderingServer::viewport_set_hiz_occlusion_reference);
 	ClassDB::bind_method(D_METHOD("viewport_set_raytracing_scene", "viewport", "enable", "cull_mask", "distance"), &RenderingServer::viewport_set_raytracing_scene, DEFVAL(0xFFFFF), DEFVAL(0.0));
 	ClassDB::bind_method(D_METHOD("viewport_get_pathtracing_sample_count", "viewport"), &RenderingServer::viewport_get_pathtracing_sample_count);
 	ClassDB::bind_method(D_METHOD("viewport_reset_pathtracing", "viewport"), &RenderingServer::viewport_reset_pathtracing);
@@ -3852,6 +3854,7 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/textures/light_projectors/filter", PROPERTY_HINT_ENUM, "Nearest (Fast),Linear (Fast),Nearest Mipmap (Fast),Linear Mipmap (Fast),Nearest Mipmap Anisotropic (Average),Linear Mipmap Anisotropic (Average)"), RSE::LIGHT_PROJECTOR_FILTER_LINEAR_MIPMAPS);
 
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/occlusion_culling/occlusion_rays_per_thread", PROPERTY_HINT_RANGE, "1,2048,1,or_greater"), 512);
+	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/occlusion_culling/hiz_buffer_width", PROPERTY_HINT_RANGE, "32,1024,1"), 256); // Mariner E13.
 
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/environment/glow/upscale_mode", PROPERTY_HINT_ENUM, "Linear (Fast),Bicubic (Slow)"), 1);
 	GLOBAL_DEF("rendering/environment/glow/upscale_mode.mobile", 0);

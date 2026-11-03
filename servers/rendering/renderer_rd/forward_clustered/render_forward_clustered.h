@@ -35,6 +35,7 @@
 #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
 #include "servers/rendering/renderer_rd/effects/dlss.h"
 #include "servers/rendering/renderer_rd/effects/fsr2.h"
+#include "servers/rendering/renderer_rd/effects/hiz_occlusion_depth.h"
 #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
 #include "servers/rendering/renderer_rd/effects/taa.h"
@@ -787,6 +788,9 @@ private:
 	RenderDDGI *ddgi = nullptr; // DDGI probes (Mariner E12, Environment.ddgi_enabled).
 	RendererRD::DLSSEffect *dlss_effect = nullptr;
 	RendererRD::SSEffects *ss_effects = nullptr;
+	RendererRD::ContactShadows *contact_shadows = nullptr; // Mariner E11.
+	RendererRD::HiZOcclusionDepth *hiz_occlusion_depth = nullptr; // Mariner E13.
+	RID contact_shadow_mask; // Mariner E11: the mask of the frame being drawn (for the opaque pass), else null.
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	RendererRD::MFXTemporalEffect *mfx_temporal_effect = nullptr;

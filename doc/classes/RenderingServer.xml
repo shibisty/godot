@@ -4517,6 +4517,15 @@
 				Sets the viewport's global transformation matrix.
 			</description>
 		</method>
+		<method name="viewport_set_hiz_occlusion_reference">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<param index="1" name="reference" type="Transform3D" />
+			<param index="2" name="radius" type="float" />
+			<description>
+				Sets the reference frame of the camera's vehicle for [method viewport_set_use_hiz_occlusion_culling], see [member Viewport.hiz_occlusion_reference] and [member Viewport.hiz_occlusion_reference_radius].
+			</description>
+		</method>
 		<method name="viewport_set_measure_render_time">
 			<return type="void" />
 			<param index="0" name="viewport" type="RID" />
@@ -4709,6 +4718,14 @@
 			<description>
 				If [code]true[/code], 2D rendering will use a high dynamic range (HDR) [code]RGBA16[/code] format framebuffer. Additionally, 2D rendering will be performed on linear values and will be converted using the appropriate transfer function immediately before blitting to the screen (if the Viewport is attached to the screen).
 				Practically speaking, this means that the end result of the Viewport will not be clamped to the [code]0-1[/code] range and can be used in 3D rendering without color encoding adjustments. This allows 2D rendering to take advantage of effects requiring high dynamic range (e.g. 2D glow) as well as substantially improves the appearance of effects requiring highly detailed gradients. This setting has the same effect as [member Viewport.use_hdr_2d].
+			</description>
+		</method>
+		<method name="viewport_set_use_hiz_occlusion_culling">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<description>
+				If [code]true[/code], the viewport culls objects hidden behind what it rendered in earlier frames, see [member Viewport.use_hiz_occlusion_culling].
 			</description>
 		</method>
 		<method name="viewport_set_use_occlusion_culling">

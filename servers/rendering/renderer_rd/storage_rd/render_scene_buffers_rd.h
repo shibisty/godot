@@ -610,4 +610,25 @@ public:
 
 	void free_ddgi_volume(uint32_t p_volume);
 	void free_ddgi();
+
+	// Mariner E13: read backs of the reduced depth (RendererSceneHiZOcclusion), several in flight.
+	struct HiZReadback {
+		RID buffer;
+		Size2i size;
+		Transform3D cam_transform;
+		Projection projection;
+		Transform3D reference;
+		float reference_radius = 0.0;
+		uint64_t frame = 0;
+		bool pending = false;
+	};
+	static constexpr uint32_t HIZ_READBACK_SLOTS = 4;
+	HiZReadback hiz_readback[HIZ_READBACK_SLOTS];
+
+	// A free slot with a buffer for p_size cells, or -1 when all are in flight.
+	int hiz_readback_acquire(const Size2i &p_size);
+	// Starts the read back of the slot (after the reduction was recorded); the camera is that of the frame.
+	void hiz_readback_request(int p_slot, const Transform3D &p_cam_transform, const Projection &p_projection, uint64_t p_frame);
+	void _hiz_readback_done(const PackedByteArray &p_data, int p_slot);
+	void free_hiz_readback();
 };

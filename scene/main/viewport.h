@@ -335,6 +335,9 @@ private:
 	bool raytracing_scene = false;
 	uint32_t raytracing_scene_cull_mask = 0xFFFFF;
 	float raytracing_scene_distance = 0.0;
+	bool use_hiz_occlusion_culling = false; // Mariner E13.
+	Transform3D hiz_occlusion_reference;
+	float hiz_occlusion_reference_radius = 0.0;
 
 	Ref<ViewportTexture> default_texture;
 	HashSet<ViewportTexture *> viewport_textures;
@@ -634,6 +637,14 @@ public:
 
 	void set_use_occlusion_culling(bool p_us_occlusion_culling);
 	bool is_using_occlusion_culling() const;
+
+	// Mariner E13: occlusion culling by the depth of earlier frames.
+	void set_use_hiz_occlusion_culling(bool p_enable);
+	bool is_using_hiz_occlusion_culling() const;
+	void set_hiz_occlusion_reference(const Transform3D &p_reference);
+	Transform3D get_hiz_occlusion_reference() const;
+	void set_hiz_occlusion_reference_radius(float p_radius);
+	float get_hiz_occlusion_reference_radius() const;
 
 	void set_raytracing_scene(bool p_enable);
 	bool is_raytracing_scene_enabled() const;

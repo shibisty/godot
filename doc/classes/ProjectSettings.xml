@@ -3299,12 +3299,19 @@
 			The [url=https://en.wikipedia.org/wiki/Bounding_volume_hierarchy]Bounding Volume Hierarchy[/url] quality to use when rendering the occlusion culling buffer. Higher values will result in more accurate occlusion culling, at the cost of higher CPU usage. See also [member rendering/occlusion_culling/occlusion_rays_per_thread].
 			[b]Note:[/b] This property is only read when the project starts. To adjust the BVH build quality at runtime, use [method RenderingServer.viewport_set_occlusion_culling_build_quality].
 		</member>
+		<member name="rendering/occlusion_culling/hiz_buffer_width" type="int" setter="" getter="" default="256">
+			Width of the grid of depth cells used by [member Viewport.use_hiz_occlusion_culling] (the height follows the aspect ratio of the viewport). Higher values cull smaller gaps more precisely, at a higher CPU cost of the reprojection (about [code]width * height[/code] cells per frame). Mariner engine patch E13.
+			[b]Note:[/b] This property is only read when the project starts.
+		</member>
 		<member name="rendering/occlusion_culling/jitter_projection" type="bool" setter="" getter="" default="true">
 			If [code]true[/code], the projection used for rendering the occlusion buffer will be jittered. This can help prevent objects being incorrectly culled when visible through small gaps.
 		</member>
 		<member name="rendering/occlusion_culling/occlusion_rays_per_thread" type="int" setter="" getter="" default="512">
 			The number of occlusion rays traced per CPU thread. Higher values will result in more accurate occlusion culling, at the cost of higher CPU usage. The occlusion culling buffer's pixel count is roughly equal to [code]occlusion_rays_per_thread * number_of_logical_cpu_cores[/code], so it will depend on the system's CPU. Therefore, CPUs with fewer cores will use a lower resolution to attempt keeping performance costs even across devices. See also [member rendering/occlusion_culling/bvh_build_quality].
 			[b]Note:[/b] This property is only read when the project starts. To adjust the number of occlusion rays traced per thread at runtime, use [method RenderingServer.viewport_set_occlusion_rays_per_thread].
+		</member>
+		<member name="rendering/occlusion_culling/use_hiz_occlusion_culling" type="bool" setter="" getter="" default="false">
+			If [code]true[/code], the root viewport culls objects hidden behind what it rendered in earlier frames, see [member Viewport.use_hiz_occlusion_culling]. Mariner engine patch E13.
 		</member>
 		<member name="rendering/occlusion_culling/use_occlusion_culling" type="bool" setter="" getter="" default="false">
 			If [code]true[/code], [OccluderInstance3D] nodes will be usable for occlusion culling in 3D in the root viewport. In custom viewports, [member Viewport.use_occlusion_culling] must be set to [code]true[/code] instead.

@@ -806,6 +806,8 @@ public:
 	FUNC2(viewport_set_force_motion_vectors, RID, bool)
 	FUNC2(viewport_set_use_occlusion_culling, RID, bool)
 	FUNC4(viewport_set_raytracing_scene, RID, bool, uint32_t, float)
+	FUNC2(viewport_set_use_hiz_occlusion_culling, RID, bool)
+	FUNC3(viewport_set_hiz_occlusion_reference, RID, const Transform3D &, float)
 	FUNC1R(int, viewport_get_pathtracing_sample_count, RID)
 	FUNC1(viewport_reset_pathtracing, RID)
 	FUNC1(viewport_set_occlusion_rays_per_thread, int)

@@ -617,6 +617,8 @@ public:
 
 	virtual void viewport_set_use_occlusion_culling(RID p_viewport, bool p_use_occlusion_culling) = 0;
 	virtual void viewport_set_raytracing_scene(RID p_viewport, bool p_enable, uint32_t p_cull_mask = 0xFFFFF, float p_distance = 0.0) = 0;
+	virtual void viewport_set_use_hiz_occlusion_culling(RID p_viewport, bool p_enable) = 0;
+	virtual void viewport_set_hiz_occlusion_reference(RID p_viewport, const Transform3D &p_reference, float p_radius) = 0;
 	// Mariner E5c: path tracer accumulation of the viewport (Environment.pathtracing_enabled).
 	virtual int viewport_get_pathtracing_sample_count(RID p_viewport) = 0;
 	virtual void viewport_reset_pathtracing(RID p_viewport) = 0;

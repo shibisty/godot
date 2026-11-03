@@ -381,6 +381,15 @@ void RendererViewport::_draw_3d(Viewport *p_viewport) {
 		}
 	}
 
+	if (p_viewport->render_buffers.is_valid()) {
+		// Mariner E13: occlusion culling by the depth of earlier frames.
+		RendererSceneHiZOcclusion::State &hiz = p_viewport->render_buffers->hiz_occlusion;
+		hiz.enabled = p_viewport->use_hiz_occlusion_culling;
+		hiz.buffer_width = hiz_occlusion_buffer_width;
+		hiz.reference = p_viewport->hiz_occlusion_reference;
+		hiz.reference_radius = p_viewport->hiz_occlusion_reference_radius;
+	}
+
 	float screen_mesh_lod_threshold = p_viewport->mesh_lod_threshold / float(p_viewport->size.width);
 	RSG::scene->render_camera(p_viewport->render_buffers, p_viewport->camera, p_viewport->scenario, p_viewport->self, p_viewport->internal_size, p_viewport->jitter_phase_count, screen_mesh_lod_threshold, p_viewport->shadow_atlas, p_viewport->window_output_max_value, &p_viewport->render_info);
 
@@ -1345,6 +1354,11 @@ RID RendererViewport::viewport_get_occluder_debug_texture(RID p_viewport) const 
 	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL_V(viewport, RID());
 
+	if (viewport->use_hiz_occlusion_culling && viewport->debug_draw == RSE::VIEWPORT_DEBUG_DRAW_OCCLUDERS && viewport->render_buffers.is_valid()) {
+		// Mariner E13: the reprojected depth of earlier frames.
+		RendererSceneHiZOcclusion::State &hiz = viewport->render_buffers->hiz_occlusion;
+		return hiz.ready ? hiz.buffer.get_debug_texture() : RID();
+	}
 	if (viewport->use_occlusion_culling && viewport->debug_draw == RSE::VIEWPORT_DEBUG_DRAW_OCCLUDERS) {
 		return RendererSceneOcclusionCull::get_singleton()->buffer_get_debug_texture(p_viewport);
 	}
@@ -1663,6 +1677,19 @@ void RendererViewport::viewport_set_use_occlusion_culling(RID p_viewport, bool p
 	viewport->occlusion_buffer_dirty = true;
 }
 
+void RendererViewport::viewport_set_use_hiz_occlusion_culling(RID p_viewport, bool p_enable) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	viewport->use_hiz_occlusion_culling = p_enable;
+}
+
+void RendererViewport::viewport_set_hiz_occlusion_reference(RID p_viewport, const Transform3D &p_reference, float p_radius) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	viewport->hiz_occlusion_reference = p_reference.orthonormalized();
+	viewport->hiz_occlusion_reference_radius = MAX(p_radius, 0.0f);
+}
+
 void RendererViewport::viewport_set_occlusion_rays_per_thread(int p_rays_per_thread) {
 	if (occlusion_rays_per_thread == p_rays_per_thread) {
 		return;
@@ -1886,4 +1913,5 @@ int RendererViewport::get_num_viewports_with_motion_vectors() const {
 
 RendererViewport::RendererViewport() {
 	occlusion_rays_per_thread = GLOBAL_GET("rendering/occlusion_culling/occlusion_rays_per_thread");
+	hiz_occlusion_buffer_width = CLAMP(int(GLOBAL_GET("rendering/occlusion_culling/hiz_buffer_width")), 32, 1024);
 }

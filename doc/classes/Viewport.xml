@@ -385,6 +385,12 @@
 			A [SubViewportContainer] will automatically set this property to [code]false[/code] for the [Viewport] contained inside of it.
 			See also [method set_input_as_handled] and [method is_input_handled].
 		</member>
+		<member name="hiz_occlusion_reference" type="Transform3D" setter="set_hiz_occlusion_reference" getter="get_hiz_occlusion_reference">
+			The global transform of the vehicle the camera is on (a ship), for [member use_hiz_occlusion_culling]: set it every frame. Surfaces nearer to the camera than [member hiz_occlusion_reference_radius] move with it between the frame they were rendered in and the frame being culled.
+		</member>
+		<member name="hiz_occlusion_reference_radius" type="float" setter="set_hiz_occlusion_reference_radius" getter="get_hiz_occlusion_reference_radius" default="0.0">
+			Distance from the camera within which surfaces move with [member hiz_occlusion_reference] (the size of the vehicle). [code]0.0[/code]: everything is treated as part of the static world.
+		</member>
 		<member name="mesh_lod_threshold" type="float" setter="set_mesh_lod_threshold" getter="get_mesh_lod_threshold" default="1.0">
 			The automatic LOD bias to use for meshes rendered within the [Viewport] (this is analogous to [member ReflectionProbe.mesh_lod_threshold]). Higher values will use less detailed versions of meshes that have LOD variations generated. If set to [code]0.0[/code], automatic LOD is disabled. Increase [member mesh_lod_threshold] to improve performance at the cost of geometry detail.
 			To control this property on the root viewport, set the [member ProjectSettings.rendering/mesh_lod/lod_change/threshold_pixels] project setting.
@@ -496,6 +502,10 @@
 		<member name="use_hdr_2d" type="bool" setter="set_use_hdr_2d" getter="is_using_hdr_2d" default="false">
 			If [code]true[/code], 2D rendering will use a high dynamic range (HDR) [code]RGBA16[/code] format framebuffer. Additionally, 2D rendering will be performed on linear values and will be converted using the appropriate transfer function immediately before blitting to the screen (if the Viewport is attached to the screen).
 			Practically speaking, this means that the end result of the Viewport will not be clamped to the [code]0-1[/code] range and can be used in 3D rendering without color encoding adjustments. This allows 2D rendering to take advantage of effects requiring high dynamic range (e.g. 2D glow) as well as substantially improves the appearance of effects requiring highly detailed gradients.
+		</member>
+		<member name="use_hiz_occlusion_culling" type="bool" setter="set_use_hiz_occlusion_culling" getter="is_using_hiz_occlusion_culling" default="false">
+			If [code]true[/code], objects hidden behind what this viewport rendered in earlier frames are not drawn, without [OccluderInstance3D] nodes. The renderer reduces the depth buffer of each frame to a small grid ([member ProjectSettings.rendering/occlusion_culling/hiz_buffer_width]) and reads it back without waiting; before culling, the newest grid that arrived is reprojected into the current camera. Parts of the view that were hidden or outside the view then stay unknown and nothing is culled there, so moving the camera does not make objects pop in late; an object revealed by something that moves on its own (a door, another ship) may appear a few frames late. Replaces the [OccluderInstance3D] culling of this viewport ([member use_occlusion_culling]) while enabled. Forward+ only, one view (not XR), perspective cameras. Mariner engine patch E13.
+			[b]Note:[/b] For a camera on a moving vehicle, set [member hiz_occlusion_reference] to the vehicle's transform every frame and [member hiz_occlusion_reference_radius] to its size: surfaces nearer than the radius are then reprojected with the vehicle, not with the world.
 		</member>
 		<member name="use_occlusion_culling" type="bool" setter="set_use_occlusion_culling" getter="is_using_occlusion_culling" default="false">
 			If [code]true[/code], [OccluderInstance3D] nodes will be usable for occlusion culling in 3D for this viewport. For the root viewport, [member ProjectSettings.rendering/occlusion_culling/use_occlusion_culling] must be set to [code]true[/code] instead.

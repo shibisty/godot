@@ -2957,6 +2957,16 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 	// For now just cull on the first camera
 	RendererSceneOcclusionCull::get_singleton()->buffer_update(p_viewport, camera_data.main_transform, camera_data.main_projection, camera_data.is_orthogonal);
 
+	if (p_render_buffers.is_valid()) {
+		// Mariner E13: the depth of an earlier frame of this viewport, reprojected into this camera.
+		RendererSceneHiZOcclusion::State &hiz = p_render_buffers->hiz_occlusion;
+		hiz.ready = false;
+		if (hiz.enabled && camera_data.view_count == 1 && !camera_data.is_orthogonal && hiz.snapshot.valid && hiz.snapshot.frame + RendererSceneHiZOcclusion::MAX_SNAPSHOT_AGE >= RSG::rasterizer->get_frame_number()) {
+			RENDER_TIMESTAMP("Reproject Hi-Z Occlusion");
+			hiz.ready = hiz.buffer.reproject(hiz.snapshot, camera_data.main_transform, camera_data.main_projection, hiz.reference, hiz.reference_radius);
+		}
+	}
+
 	_render_scene(&camera_data, p_render_buffers, environment, camera->attributes, compositor, camera->visible_layers, p_scenario, p_viewport, p_shadow_atlas, RID(), -1, p_screen_mesh_lod_threshold, p_window_output_max_value, true, r_render_info);
 #endif
 }
@@ -3688,6 +3698,10 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		cull_data.visible_layers = p_visible_layers;
 		cull_data.render_reflection_probe = render_reflection_probe;
 		cull_data.occlusion_buffer = RendererSceneOcclusionCull::get_singleton()->buffer_get_ptr(p_viewport);
+		if (p_reflection_probe.is_null() && p_render_buffers.is_valid() && p_render_buffers->hiz_occlusion.enabled) {
+			// Mariner E13: the reprojected depth of earlier frames replaces the occluder raster of this viewport.
+			cull_data.occlusion_buffer = p_render_buffers->hiz_occlusion.ready ? &p_render_buffers->hiz_occlusion.buffer : nullptr;
+		}
 		cull_data.camera_matrix = &p_camera_data->main_projection;
 		cull_data.visibility_viewport_mask = scenario->viewport_visibility_masks.has(p_viewport) ? scenario->viewport_visibility_masks[p_viewport] : 0;
 #ifdef DEBUG_CULL_TIME

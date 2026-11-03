@@ -80,6 +80,10 @@ public:
 		uint64_t prev_camera_data_frame = 0;
 
 		bool use_occlusion_culling = false;
+		// Mariner E13: occlusion culling by the depth of earlier frames.
+		bool use_hiz_occlusion_culling = false;
+		Transform3D hiz_occlusion_reference;
+		float hiz_occlusion_reference_radius = 0.0;
 
 		// Raytracing scene (TLAS built from the visible scene, for compositor effects).
 		bool raytracing_scene = false;
@@ -223,6 +227,7 @@ private:
 	DisplayServerEnums::WindowID _get_containing_window(Viewport *p_viewport);
 
 	int occlusion_rays_per_thread = 512;
+	int hiz_occlusion_buffer_width = 256; // Mariner E13.
 
 	void _resize_occlusion_culling_buffer(const Size2i &p_size);
 
@@ -297,6 +302,8 @@ public:
 	void viewport_set_force_motion_vectors(RID p_viewport, bool p_force_motion_vectors);
 	void viewport_set_use_occlusion_culling(RID p_viewport, bool p_use_occlusion_culling);
 	void viewport_set_raytracing_scene(RID p_viewport, bool p_enable, uint32_t p_cull_mask, float p_distance);
+	void viewport_set_use_hiz_occlusion_culling(RID p_viewport, bool p_enable);
+	void viewport_set_hiz_occlusion_reference(RID p_viewport, const Transform3D &p_reference, float p_radius);
 	int viewport_get_pathtracing_sample_count(RID p_viewport);
 	void viewport_reset_pathtracing(RID p_viewport);
 	void viewport_set_occlusion_rays_per_thread(int p_rays_per_thread);

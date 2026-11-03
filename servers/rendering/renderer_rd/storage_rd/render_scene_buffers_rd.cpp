@@ -31,6 +31,7 @@
 #include "render_scene_buffers_rd.h"
 #include "render_scene_buffers_rd.compat.inc"
 
+#include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
 #include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -169,6 +170,70 @@ void RenderSceneBuffersRD::free_ddgi_volume(uint32_t p_volume) {
 		}
 	}
 	v = DDGIVolume();
+}
+
+int RenderSceneBuffersRD::hiz_readback_acquire(const Size2i &p_size) {
+	for (uint32_t i = 0; i < HIZ_READBACK_SLOTS; i++) {
+		HiZReadback &slot = hiz_readback[i];
+		if (slot.pending) {
+			continue;
+		}
+		if (slot.buffer.is_valid() && slot.size != p_size) {
+			RD::get_singleton()->free_rid(slot.buffer);
+			slot.buffer = RID();
+		}
+		if (slot.buffer.is_null()) {
+			slot.buffer = RD::get_singleton()->storage_buffer_create(sizeof(float) * p_size.x * p_size.y);
+			slot.size = p_size;
+		}
+		return int(i);
+	}
+	return -1;
+}
+
+void RenderSceneBuffersRD::hiz_readback_request(int p_slot, const Transform3D &p_cam_transform, const Projection &p_projection, uint64_t p_frame) {
+	ERR_FAIL_INDEX(p_slot, int(HIZ_READBACK_SLOTS));
+	HiZReadback &slot = hiz_readback[p_slot];
+	slot.cam_transform = p_cam_transform;
+	slot.projection = p_projection;
+	slot.reference = hiz_occlusion.reference;
+	slot.reference_radius = hiz_occlusion.reference_radius;
+	slot.frame = p_frame;
+	if (RD::get_singleton()->buffer_get_data_async(slot.buffer, callable_mp(this, &RenderSceneBuffersRD::_hiz_readback_done).bind(p_slot)) == OK) {
+		slot.pending = true;
+	}
+}
+
+void RenderSceneBuffersRD::_hiz_readback_done(const PackedByteArray &p_data, int p_slot) {
+	ERR_FAIL_INDEX(p_slot, int(HIZ_READBACK_SLOTS));
+	HiZReadback &slot = hiz_readback[p_slot];
+	if (!slot.pending) {
+		return; // Freed meanwhile.
+	}
+	slot.pending = false;
+	RendererSceneHiZOcclusion::Snapshot &snapshot = hiz_occlusion.snapshot;
+	const int count = slot.size.x * slot.size.y;
+	if (p_data.size() != int64_t(sizeof(float)) * count || (snapshot.valid && snapshot.frame >= slot.frame)) {
+		return; // Not newer than the one we have (they may arrive out of order).
+	}
+	snapshot.distances.resize(count);
+	memcpy(snapshot.distances.ptr(), p_data.ptr(), sizeof(float) * count);
+	snapshot.size = slot.size;
+	snapshot.cam_transform = slot.cam_transform;
+	snapshot.projection = slot.projection;
+	snapshot.reference = slot.reference;
+	snapshot.reference_radius = slot.reference_radius;
+	snapshot.frame = slot.frame;
+	snapshot.valid = true;
+}
+
+void RenderSceneBuffersRD::free_hiz_readback() {
+	for (HiZReadback &slot : hiz_readback) {
+		if (slot.buffer.is_valid()) {
+			RD::get_singleton()->free_rid(slot.buffer);
+		}
+		slot = HiZReadback();
+	}
 }
 
 void RenderSceneBuffersRD::free_ddgi() {
@@ -318,6 +383,7 @@ void RenderSceneBuffersRD::cleanup() {
 	free_raytracing_scene();
 	free_pathtracing();
 	free_ddgi();
+	free_hiz_readback();
 
 	// Clear weight_buffer / blur textures.
 	for (WeightBuffers &weight_buffer : weight_buffers) {
