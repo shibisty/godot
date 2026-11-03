@@ -1410,6 +1410,16 @@
 				Sets the multipliers of the DDGI sky and lights channels, see [member Environment.ddgi_sky_energy] and [member Environment.ddgi_lights_energy].
 			</description>
 		</method>
+		<method name="environment_set_ddgi_sea">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<param index="2" name="level" type="float" />
+			<param index="3" name="color" type="Color" />
+			<description>
+				Sets the endless sea plane seen by the DDGI probe rays, see [member Environment.ddgi_sea_enabled], [member Environment.ddgi_sea_level] and [member Environment.ddgi_sea_color].
+			</description>
+		</method>
 		<method name="environment_set_ddgi_update">
 			<return type="void" />
 			<param index="0" name="env" type="RID" />

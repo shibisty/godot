@@ -1293,10 +1293,38 @@ float Environment::get_ddgi_lights_energy() const {
 	return ddgi_lights_energy;
 }
 
+void Environment::set_ddgi_sea_enabled(bool p_enabled) {
+	ddgi_sea_enabled = p_enabled;
+	_update_ddgi();
+}
+
+bool Environment::is_ddgi_sea_enabled() const {
+	return ddgi_sea_enabled;
+}
+
+void Environment::set_ddgi_sea_level(float p_level) {
+	ddgi_sea_level = p_level;
+	_update_ddgi();
+}
+
+float Environment::get_ddgi_sea_level() const {
+	return ddgi_sea_level;
+}
+
+void Environment::set_ddgi_sea_color(const Color &p_color) {
+	ddgi_sea_color = p_color;
+	_update_ddgi();
+}
+
+Color Environment::get_ddgi_sea_color() const {
+	return ddgi_sea_color;
+}
+
 void Environment::_update_ddgi() {
 	RS::get_singleton()->environment_set_ddgi(environment, ddgi_enabled, ddgi_probe_count, ddgi_probe_spacing, ddgi_rays_per_probe, ddgi_hysteresis, ddgi_energy, ddgi_bias, ddgi_specular_occlusion);
 	RS::get_singleton()->environment_set_ddgi_update(environment, ddgi_probes_per_frame, ddgi_relocation);
 	RS::get_singleton()->environment_set_ddgi_channels(environment, ddgi_sky_energy, ddgi_lights_energy);
+	RS::get_singleton()->environment_set_ddgi_sea(environment, ddgi_sea_enabled, ddgi_sea_level, ddgi_sea_color);
 }
 
 // Private methods, constructor and destructor
@@ -1847,6 +1875,12 @@ void Environment::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_ddgi_sky_energy"), &Environment::get_ddgi_sky_energy);
 	ClassDB::bind_method(D_METHOD("set_ddgi_lights_energy", "energy"), &Environment::set_ddgi_lights_energy);
 	ClassDB::bind_method(D_METHOD("get_ddgi_lights_energy"), &Environment::get_ddgi_lights_energy);
+	ClassDB::bind_method(D_METHOD("set_ddgi_sea_enabled", "enabled"), &Environment::set_ddgi_sea_enabled);
+	ClassDB::bind_method(D_METHOD("is_ddgi_sea_enabled"), &Environment::is_ddgi_sea_enabled);
+	ClassDB::bind_method(D_METHOD("set_ddgi_sea_level", "level"), &Environment::set_ddgi_sea_level);
+	ClassDB::bind_method(D_METHOD("get_ddgi_sea_level"), &Environment::get_ddgi_sea_level);
+	ClassDB::bind_method(D_METHOD("set_ddgi_sea_color", "color"), &Environment::set_ddgi_sea_color);
+	ClassDB::bind_method(D_METHOD("get_ddgi_sea_color"), &Environment::get_ddgi_sea_color);
 
 	ADD_GROUP("DDGI", "ddgi_");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ddgi_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_ddgi_enabled", "is_ddgi_enabled");
@@ -1861,6 +1895,9 @@ void Environment::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ddgi_relocation"), "set_ddgi_relocation", "is_ddgi_relocation_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_sky_energy", PROPERTY_HINT_RANGE, "0,16,0.01,or_greater"), "set_ddgi_sky_energy", "get_ddgi_sky_energy");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_lights_energy", PROPERTY_HINT_RANGE, "0,16,0.01,or_greater"), "set_ddgi_lights_energy", "get_ddgi_lights_energy");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ddgi_sea_enabled"), "set_ddgi_sea_enabled", "is_ddgi_sea_enabled");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_sea_level", PROPERTY_HINT_RANGE, "-100,100,0.01,or_less,or_greater,suffix:m"), "set_ddgi_sea_level", "get_ddgi_sea_level");
+	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "ddgi_sea_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_ddgi_sea_color", "get_ddgi_sea_color");
 
 	// Constants
 

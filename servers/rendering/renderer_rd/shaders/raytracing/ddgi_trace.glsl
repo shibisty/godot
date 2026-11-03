@@ -331,7 +331,41 @@ void main() {
 	float dist;
 	pt_transmission_seed = pcg_hash(slot_index * 7919u + ray_index * 104729u + floatBitsToUint(d.ray_rotation[0][0]));
 	RayHit r = trace_closest_two_sided(origin, dir, params.ray_length);
-	if (!r.hit) {
+
+	// DG4: the sea as an endless plane, where it is closer than the scene's geometry (the ocean mesh, if it is in the
+	// raytracing scene at all, ends near the camera; beyond it rays would see the sky below the horizon).
+	float sea_t = -1.0;
+	bool under_sea = false;
+	if ((d.grid_min.w & DDGI_FLAG_SEA) != 0 && origin.y < d.sea.a && !r.hit && dir.y <= 0.0) {
+		// A probe under the sea level (outside closed hulls), looking down into the water: like the inside of geometry,
+		// so that the probe counts as inactive (no sky light from below the sea) or moves up out of the water.
+		under_sea = true;
+	} else if ((d.grid_min.w & DDGI_FLAG_SEA) != 0 && abs(dir.y) > 1e-4) {
+		float t = (d.sea.a - origin.y) / dir.y;
+		if (t > 0.0 && t < params.ray_length && (!r.hit || t < r.t)) {
+			sea_t = t;
+		}
+	}
+	if (under_sea) {
+		radiance = vec3(0.0);
+		dist = -params.ray_length * 0.2;
+	} else if (sea_t > 0.0) {
+		if (dir.y > 0.0) {
+			// From below the sea level (outside closed geometry): the probe is under water, like inside geometry.
+			radiance = vec3(0.0);
+			dist = -sea_t * 0.2;
+		} else {
+			// Fresnel reflection of the ambient light over the light scattered out of the water body (sea color x the
+			// light from above, the direct part in the lights channel with ray traced shadows of hulls and coasts).
+			const vec3 n = vec3(0.0, 1.0, 0.0);
+			const float f0 = 0.02; // Water, IOR 1.33.
+			float fresnel = schlick_fresnel(max(-dir.y, 0.0), f0);
+			vec3 p = origin + dir * sea_t;
+			radiance = ambient_radiance(reflect(dir, n), 0.2) * fresnel + (1.0 - fresnel) * d.sea.rgb * ambient_radiance(n, 1.0);
+			radiance_lights = (1.0 - fresnel) * d.sea.rgb * direct_diffuse(p, n);
+			dist = sea_t;
+		}
+	} else if (!r.hit) {
 		radiance = ambient_radiance(dir, 0.5); // Prefiltered a little: a sun disk in the sky would flicker.
 		dist = 1e4;
 	} else {

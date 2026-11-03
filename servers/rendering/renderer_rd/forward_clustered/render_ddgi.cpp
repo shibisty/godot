@@ -314,7 +314,10 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
 	DDGI_ParamsBlock block = {};
 	uint32_t slot_counts[RenderSceneBuffersRD::DDGI_VOLUME_MAX] = {};
 	const Basis rotation = ray_rotation(dd.frame_index);
-	const int32_t common_flags = FLAG_ACTIVE | (env_storage->environment_get_ddgi_relocation(env) ? FLAG_RELOCATION : 0);
+	const bool sea = env_storage->environment_get_ddgi_sea(env);
+	const int32_t common_flags = FLAG_ACTIVE | (env_storage->environment_get_ddgi_relocation(env) ? FLAG_RELOCATION : 0) | (sea ? FLAG_SEA : 0);
+	const Color sea_color = env_storage->environment_get_ddgi_sea_color(env).srgb_to_linear();
+	const float sea_level = env_storage->environment_get_ddgi_sea_level(env);
 	for (uint32_t vi = 0; vi < RenderSceneBuffersRD::DDGI_VOLUME_MAX; vi++) {
 		const VolumeSetup &setup = setups[vi];
 		DDGI_Params &params = block.volumes[vi];
@@ -322,6 +325,10 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
 		params.spacing[0] = params.spacing[1] = params.spacing[2] = 1.0f;
 		params.channels[0] = env_storage->environment_get_ddgi_sky_energy(env);
 		params.channels[1] = env_storage->environment_get_ddgi_lights_energy(env);
+		params.sea[0] = sea_color.r;
+		params.sea[1] = sea_color.g;
+		params.sea[2] = sea_color.b;
+		params.sea[3] = sea_level;
 		if (!setup.enabled) {
 			if (rb->ddgi.volumes[vi].irradiance.is_valid()) {
 				rb->free_ddgi_volume(vi);

@@ -24,6 +24,7 @@ struct DDGIData {
 	mat4 grid_to_world;
 	mat4 world_to_grid;
 	vec4 channels; // x: multiplier of the sky channel, y: of the lights channel (DG3); zw: unused.
+	vec4 sea; // DG4: rgb: color of the light scattered out of the sea body (linear), a: sea level (world y).
 };
 
 // DG3: two irradiance channels per probe, each with its own bounces: "sky" (light that came from the ambient light /
@@ -36,6 +37,7 @@ struct DDGIData {
 
 #define DDGI_FLAG_ACTIVE 1
 #define DDGI_FLAG_RELOCATION 2 // Probes move out of geometry (offset per probe, DG1b).
+#define DDGI_FLAG_SEA 4 // DG4: probe rays see an endless sea plane at sea.a (the ocean mesh ends near the camera).
 
 // Per probe slot state (ddgi_update.glsl, read by the ray pass).
 struct DDGIProbeState {

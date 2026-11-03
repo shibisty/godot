@@ -1132,3 +1132,29 @@ float RendererEnvironmentStorage::environment_get_ddgi_lights_energy(RID p_env) 
 	ERR_FAIL_NULL_V(env, 1.0);
 	return env->ddgi_lights_energy;
 }
+
+void RendererEnvironmentStorage::environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->ddgi_sea = p_enable;
+	env->ddgi_sea_level = p_level;
+	env->ddgi_sea_color = p_color;
+}
+
+bool RendererEnvironmentStorage::environment_get_ddgi_sea(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, false);
+	return env->ddgi_sea;
+}
+
+float RendererEnvironmentStorage::environment_get_ddgi_sea_level(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, 0.0);
+	return env->ddgi_sea_level;
+}
+
+Color RendererEnvironmentStorage::environment_get_ddgi_sea_color(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, Color());
+	return env->ddgi_sea_color;
+}

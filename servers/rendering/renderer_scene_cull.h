@@ -1479,6 +1479,7 @@ public:
 	PASS9(environment_set_ddgi, RID, bool, const Vector3i &, float, int, float, float, float, float)
 	PASS3(environment_set_ddgi_update, RID, int, bool)
 	PASS3(environment_set_ddgi_channels, RID, float, float)
+	PASS4(environment_set_ddgi_sea, RID, bool, float, const Color &)
 	PASS1RC(bool, environment_get_pathtracing_enabled, RID)
 	PASS0RC(bool, pathtracing_is_supported)
 

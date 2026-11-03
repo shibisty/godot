@@ -203,6 +203,9 @@ private:
 		bool ddgi_relocation = true;
 		float ddgi_sky_energy = 1.0;
 		float ddgi_lights_energy = 1.0;
+		bool ddgi_sea = false;
+		float ddgi_sea_level = 0.0;
+		Color ddgi_sea_color = Color(0.02, 0.08, 0.1);
 	};
 
 	mutable RID_Owner<Environment, true> environment_owner;
@@ -388,4 +391,8 @@ public:
 	void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy);
 	float environment_get_ddgi_sky_energy(RID p_env) const;
 	float environment_get_ddgi_lights_energy(RID p_env) const;
+	void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color);
+	bool environment_get_ddgi_sea(RID p_env) const;
+	float environment_get_ddgi_sea_level(RID p_env) const;
+	Color environment_get_ddgi_sea_color(RID p_env) const;
 };

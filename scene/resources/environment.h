@@ -277,6 +277,9 @@ private:
 	bool ddgi_relocation = true;
 	float ddgi_sky_energy = 1.0;
 	float ddgi_lights_energy = 1.0;
+	bool ddgi_sea_enabled = false;
+	float ddgi_sea_level = 0.0;
+	Color ddgi_sea_color = Color(0.02, 0.08, 0.1);
 	void _update_ddgi();
 
 protected:
@@ -547,6 +550,12 @@ public:
 	float get_ddgi_sky_energy() const;
 	void set_ddgi_lights_energy(float p_energy);
 	float get_ddgi_lights_energy() const;
+	void set_ddgi_sea_enabled(bool p_enabled);
+	bool is_ddgi_sea_enabled() const;
+	void set_ddgi_sea_level(float p_level);
+	float get_ddgi_sea_level() const;
+	void set_ddgi_sea_color(const Color &p_color);
+	Color get_ddgi_sea_color() const;
 
 	Environment();
 	~Environment();

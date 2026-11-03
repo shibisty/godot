@@ -113,6 +113,15 @@
 		<member name="ddgi_relocation" type="bool" setter="set_ddgi_relocation" getter="is_ddgi_relocation_enabled" default="true">
 			If [code]true[/code], probes move out of geometry: a probe inside a mesh moves through its closest back face, a probe very close to a surface (for example exactly in the plane of a wall or deck) moves away from it, by at most 0.45 probe spacings. Reduces light leaking and stripes along walls; turn off to see the raw grid.
 		</member>
+		<member name="ddgi_sea_color" type="Color" setter="set_ddgi_sea_color" getter="get_ddgi_sea_color" default="Color(0.02, 0.08, 0.1, 1)">
+			Color of the light scattered out of the water body of the [member ddgi_sea_enabled] sea plane (its diffuse reflectance, without the Fresnel reflection of the sky, which is added on top). Darker for deep open ocean, greener and brighter for shallow coastal water.
+		</member>
+		<member name="ddgi_sea_enabled" type="bool" setter="set_ddgi_sea_enabled" getter="is_ddgi_sea_enabled" default="false">
+			If [code]true[/code], the DDGI probe rays see an endless horizontal sea plane at [member ddgi_sea_level], wherever no geometry of the raytracing scene is closer. The ocean mesh, if it is in the raytracing scene at all, ends near the camera; without the plane, probe rays looking down past it see the sky, and hull sides, superstructures and coasts get bright sky light from below. With it they get the dim, Fresnel-weighted light of the sea, and the sun reflected off the water in shade of the hulls (ray traced). Probes below the plane (outside closed hulls) count as under water and move up with [member ddgi_relocation]. Mariner engine patch E12.
+		</member>
+		<member name="ddgi_sea_level" type="float" setter="set_ddgi_sea_level" getter="get_ddgi_sea_level" default="0.0">
+			Height of the [member ddgi_sea_enabled] sea plane (world Y, meters). Set it to the mean water level; waves are not modeled in the probe rays.
+		</member>
 		<member name="ddgi_sky_energy" type="float" setter="set_ddgi_sky_energy" getter="get_ddgi_sky_energy" default="1.0">
 			Multiplier of the DDGI sky channel: light that came from the ambient light / sky, with its bounces (and the sky reflection and the ambient light where no probe grid applies). Acts at once, the probes do not need to converge again: for a lightning flash or quick cloud changes set it every frame. Mariner engine patch E12.
 		</member>
