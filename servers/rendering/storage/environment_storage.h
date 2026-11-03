@@ -189,6 +189,16 @@ private:
 		bool pathtracing_accumulate = true;
 		int pathtracing_max_samples = 0;
 		float pathtracing_firefly_clamp = 0.0;
+
+		// Dynamic diffuse GI probes (Mariner E12).
+		bool ddgi_enabled = false;
+		Vector3i ddgi_probe_count = Vector3i(24, 8, 24);
+		float ddgi_probe_spacing = 2.0;
+		int ddgi_rays_per_probe = 128;
+		float ddgi_hysteresis = 0.97;
+		float ddgi_energy = 1.0;
+		float ddgi_bias = 0.3;
+		float ddgi_specular_occlusion = 1.0;
 	};
 
 	mutable RID_Owner<Environment, true> environment_owner;
@@ -354,4 +364,16 @@ public:
 	bool environment_get_pathtracing_accumulate(RID p_env) const;
 	int environment_get_pathtracing_max_samples(RID p_env) const;
 	float environment_get_pathtracing_firefly_clamp(RID p_env) const;
+
+	// Dynamic diffuse GI probes (Mariner E12)
+	static Vector3i ddgi_clamp_probe_count(const Vector3i &p_count);
+	void environment_set_ddgi(RID p_env, bool p_enable, const Vector3i &p_probe_count, float p_probe_spacing, int p_rays_per_probe, float p_hysteresis, float p_energy, float p_bias, float p_specular_occlusion);
+	bool environment_get_ddgi_enabled(RID p_env) const;
+	Vector3i environment_get_ddgi_probe_count(RID p_env) const;
+	float environment_get_ddgi_probe_spacing(RID p_env) const;
+	int environment_get_ddgi_rays_per_probe(RID p_env) const;
+	float environment_get_ddgi_hysteresis(RID p_env) const;
+	float environment_get_ddgi_energy(RID p_env) const;
+	float environment_get_ddgi_bias(RID p_env) const;
+	float environment_get_ddgi_specular_occlusion(RID p_env) const;
 };

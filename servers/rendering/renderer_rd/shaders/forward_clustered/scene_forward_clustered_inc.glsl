@@ -494,6 +494,20 @@ layout(set = 1, binding = 37) uniform texture2DArray sscs_buffer;
 
 layout(set = 1, binding = 37) uniform texture2D directional_object_shadow; // Mariner E10b.
 
+// Mariner E12: DDGI probes (parameters with DDGI_FLAG_ACTIVE clear when the environment has none this frame).
+#include "../ddgi_data_inc.glsl"
+layout(set = 1, binding = 39, std140) uniform DDGIBlock {
+	DDGIData data;
+}
+ddgi_block;
+layout(set = 1, binding = 40) uniform texture2D ddgi_irradiance;
+layout(set = 1, binding = 41) uniform texture2D ddgi_distance;
+#define DDGI_PARAMS ddgi_block.data
+#define DDGI_IRRADIANCE ddgi_irradiance
+#define DDGI_DISTANCE ddgi_distance
+#define DDGI_SAMPLER SAMPLER_LINEAR_CLAMP
+#include "../ddgi_sample_inc.glsl"
+
 #endif
 
 vec4 normal_roughness_compatibility(vec4 p_normal_roughness) {

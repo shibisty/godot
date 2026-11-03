@@ -573,4 +573,25 @@ public:
 	virtual uint32_t get_pathtracing_sample_count() const override { return pathtracing_published_samples.get(); }
 	virtual void reset_pathtracing() override { pathtracing_reset_requested.set(); }
 	bool consume_pathtracing_reset() { return pathtracing_reset_requested.clear_if_set(); }
+
+	/* Dynamic diffuse GI probes (Mariner E12, Environment.ddgi_enabled), owned by the Forward+ renderer. */
+
+	struct DDGI {
+		RID irradiance; // RGBA16F atlas: 8x8 octahedral irradiance (+1 texel border) per probe, a = probe active.
+		RID distance; // RG16F atlas: 16x16 octahedral mean distance and mean squared distance (+1 texel border).
+		RID rays; // Storage buffer: radiance (half rgb) and signed hit distance (half) per ray.
+		RID probe_state; // Storage buffer: ivec4 per probe slot (world cell, frames since reset).
+		RID params_buffer; // DDGI parameters (scene shader layout).
+		RID light_buffer;
+		Vector3i probe_count;
+		Vector3i grid_min; // World cell of the first probe (the grid follows the camera).
+		bool has_grid = false;
+		float probe_spacing = 0.0;
+		int rays_per_probe = 0;
+		uint32_t frame_index = 0;
+		uint64_t frame = UINT64_MAX; // Frame the probes were last updated in.
+		bool active = false; // Updated this frame, scene shaders sample it.
+	} ddgi;
+
+	void free_ddgi();
 };

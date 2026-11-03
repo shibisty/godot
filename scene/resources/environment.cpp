@@ -38,6 +38,7 @@
 #include "scene/resources/gradient_texture.h"
 #include "scene/resources/sky.h"
 #include "servers/rendering/rendering_server.h"
+#include "servers/rendering/storage/environment_storage.h"
 
 RID Environment::get_rid() const {
 	return environment;
@@ -1182,6 +1183,84 @@ void Environment::_update_pathtracing() {
 	RS::get_singleton()->environment_set_pathtracing_accumulation(environment, pathtracing_accumulate, pathtracing_max_samples, pathtracing_firefly_clamp);
 }
 
+// Dynamic diffuse GI probes (Mariner E12)
+
+void Environment::set_ddgi_enabled(bool p_enabled) {
+	ddgi_enabled = p_enabled;
+	_update_ddgi();
+}
+
+bool Environment::is_ddgi_enabled() const {
+	return ddgi_enabled;
+}
+
+void Environment::set_ddgi_probe_count(const Vector3i &p_count) {
+	ddgi_probe_count = RendererEnvironmentStorage::ddgi_clamp_probe_count(p_count);
+	_update_ddgi();
+}
+
+Vector3i Environment::get_ddgi_probe_count() const {
+	return ddgi_probe_count;
+}
+
+void Environment::set_ddgi_probe_spacing(float p_spacing) {
+	ddgi_probe_spacing = CLAMP(p_spacing, 0.1f, 64.0f);
+	_update_ddgi();
+}
+
+float Environment::get_ddgi_probe_spacing() const {
+	return ddgi_probe_spacing;
+}
+
+void Environment::set_ddgi_rays_per_probe(int p_rays) {
+	ddgi_rays_per_probe = CLAMP((p_rays + 31) / 32 * 32, 32, 256);
+	_update_ddgi();
+}
+
+int Environment::get_ddgi_rays_per_probe() const {
+	return ddgi_rays_per_probe;
+}
+
+void Environment::set_ddgi_hysteresis(float p_hysteresis) {
+	ddgi_hysteresis = CLAMP(p_hysteresis, 0.0f, 0.995f);
+	_update_ddgi();
+}
+
+float Environment::get_ddgi_hysteresis() const {
+	return ddgi_hysteresis;
+}
+
+void Environment::set_ddgi_energy(float p_energy) {
+	ddgi_energy = MAX(p_energy, 0.0f);
+	_update_ddgi();
+}
+
+float Environment::get_ddgi_energy() const {
+	return ddgi_energy;
+}
+
+void Environment::set_ddgi_bias(float p_bias) {
+	ddgi_bias = MAX(p_bias, 0.0f);
+	_update_ddgi();
+}
+
+float Environment::get_ddgi_bias() const {
+	return ddgi_bias;
+}
+
+void Environment::set_ddgi_specular_occlusion(float p_amount) {
+	ddgi_specular_occlusion = CLAMP(p_amount, 0.0f, 1.0f);
+	_update_ddgi();
+}
+
+float Environment::get_ddgi_specular_occlusion() const {
+	return ddgi_specular_occlusion;
+}
+
+void Environment::_update_ddgi() {
+	RS::get_singleton()->environment_set_ddgi(environment, ddgi_enabled, ddgi_probe_count, ddgi_probe_spacing, ddgi_rays_per_probe, ddgi_hysteresis, ddgi_energy, ddgi_bias, ddgi_specular_occlusion);
+}
+
 // Private methods, constructor and destructor
 
 void Environment::_validate_property(PropertyInfo &p_property) const {
@@ -1704,6 +1783,35 @@ void Environment::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "pathtracing_max_samples", PROPERTY_HINT_RANGE, "0,65536,1,or_greater"), "set_pathtracing_max_samples", "get_pathtracing_max_samples");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "pathtracing_firefly_clamp", PROPERTY_HINT_RANGE, "0,1000,0.1,or_greater"), "set_pathtracing_firefly_clamp", "get_pathtracing_firefly_clamp");
 
+	// Dynamic diffuse GI probes (Mariner E12)
+
+	ClassDB::bind_method(D_METHOD("set_ddgi_enabled", "enabled"), &Environment::set_ddgi_enabled);
+	ClassDB::bind_method(D_METHOD("is_ddgi_enabled"), &Environment::is_ddgi_enabled);
+	ClassDB::bind_method(D_METHOD("set_ddgi_probe_count", "count"), &Environment::set_ddgi_probe_count);
+	ClassDB::bind_method(D_METHOD("get_ddgi_probe_count"), &Environment::get_ddgi_probe_count);
+	ClassDB::bind_method(D_METHOD("set_ddgi_probe_spacing", "spacing"), &Environment::set_ddgi_probe_spacing);
+	ClassDB::bind_method(D_METHOD("get_ddgi_probe_spacing"), &Environment::get_ddgi_probe_spacing);
+	ClassDB::bind_method(D_METHOD("set_ddgi_rays_per_probe", "rays"), &Environment::set_ddgi_rays_per_probe);
+	ClassDB::bind_method(D_METHOD("get_ddgi_rays_per_probe"), &Environment::get_ddgi_rays_per_probe);
+	ClassDB::bind_method(D_METHOD("set_ddgi_hysteresis", "hysteresis"), &Environment::set_ddgi_hysteresis);
+	ClassDB::bind_method(D_METHOD("get_ddgi_hysteresis"), &Environment::get_ddgi_hysteresis);
+	ClassDB::bind_method(D_METHOD("set_ddgi_energy", "energy"), &Environment::set_ddgi_energy);
+	ClassDB::bind_method(D_METHOD("get_ddgi_energy"), &Environment::get_ddgi_energy);
+	ClassDB::bind_method(D_METHOD("set_ddgi_bias", "bias"), &Environment::set_ddgi_bias);
+	ClassDB::bind_method(D_METHOD("get_ddgi_bias"), &Environment::get_ddgi_bias);
+	ClassDB::bind_method(D_METHOD("set_ddgi_specular_occlusion", "amount"), &Environment::set_ddgi_specular_occlusion);
+	ClassDB::bind_method(D_METHOD("get_ddgi_specular_occlusion"), &Environment::get_ddgi_specular_occlusion);
+
+	ADD_GROUP("DDGI", "ddgi_");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ddgi_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_ddgi_enabled", "is_ddgi_enabled");
+	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3I, "ddgi_probe_count"), "set_ddgi_probe_count", "get_ddgi_probe_count");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_probe_spacing", PROPERTY_HINT_RANGE, "0.1,64,0.01,suffix:m"), "set_ddgi_probe_spacing", "get_ddgi_probe_spacing");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "ddgi_rays_per_probe", PROPERTY_HINT_RANGE, "32,256,32"), "set_ddgi_rays_per_probe", "get_ddgi_rays_per_probe");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_hysteresis", PROPERTY_HINT_RANGE, "0,0.995,0.001"), "set_ddgi_hysteresis", "get_ddgi_hysteresis");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_energy", PROPERTY_HINT_RANGE, "0,4,0.01,or_greater"), "set_ddgi_energy", "get_ddgi_energy");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_bias", PROPERTY_HINT_RANGE, "0,2,0.01,or_greater,suffix:m"), "set_ddgi_bias", "get_ddgi_bias");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_specular_occlusion", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_ddgi_specular_occlusion", "get_ddgi_specular_occlusion");
+
 	// Constants
 
 	BIND_ENUM_CONSTANT(BG_CLEAR_COLOR);
@@ -1791,6 +1899,7 @@ Environment::Environment() {
 	_update_fog();
 	_update_adjustment();
 	_update_pathtracing();
+	_update_ddgi();
 	_update_volumetric_fog();
 	_update_bg_energy();
 	notify_property_list_changed();

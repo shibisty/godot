@@ -1,0 +1,161 @@
+#[compute]
+
+#version 460
+
+#VERSION_DEFINES
+
+// Mariner E12: DDGI probe update. One work group per probe slot; each invocation writes one texel of the probe's
+// distance tile (18x18 with border) and the first 10x10 also one texel of its irradiance tile. Border texels compute
+// the value of the interior texel they mirror (octahedral wrap), so the tiles filter bilinearly without seams and no
+// separate border pass is needed. New values blend into the old ones with the hysteresis; a slot whose world cell
+// changed (the grid scrolled) or that is new starts over, and the hysteresis ramps up with the age of the probe.
+
+#define DDGI_MAX_RAYS 256
+#define DDGI_TILE 18 // Distance tile with border.
+
+layout(local_size_x = DDGI_TILE, local_size_y = DDGI_TILE, local_size_z = 1) in;
+
+// clang-format off
+#include "../oct_inc.glsl"
+#include "../ddgi_data_inc.glsl"
+// clang-format on
+
+layout(set = 0, binding = 0, std140) uniform DDGIBlock {
+	DDGIData data;
+}
+ddgi_block;
+
+layout(set = 0, binding = 1, std430) restrict readonly buffer RayBuffer {
+	uvec2 rays[];
+}
+ray_buffer;
+
+layout(set = 0, binding = 2, std430) restrict buffer ProbeState {
+	ivec4 probe_state[]; // xyz: world cell of the data in the slot, w: frames accumulated (0 = none).
+}
+probe_buffer;
+
+layout(set = 0, binding = 3, rgba16f) uniform restrict image2D irradiance_image;
+layout(set = 0, binding = 4, rg16f) uniform restrict image2D distance_image;
+
+shared vec3 s_dir[DDGI_MAX_RAYS];
+shared vec4 s_ray[DDGI_MAX_RAYS]; // rgb radiance, a signed distance.
+shared uint s_backfaces;
+shared int s_age;
+
+// Interior texel (0 .. texels - 1) that a texel of the bordered tile (0 .. texels + 1) shows.
+ivec2 ddgi_border_source(ivec2 t, int texels) {
+	ivec2 i = t - 1;
+	bool out_x = i.x < 0 || i.x >= texels;
+	bool out_y = i.y < 0 || i.y >= texels;
+	if (out_x && out_y) {
+		return ivec2(i.x < 0 ? texels - 1 : 0, i.y < 0 ? texels - 1 : 0); // Corners: the opposite corner.
+	}
+	if (out_y) {
+		return ivec2(texels - 1 - i.x, i.y < 0 ? 0 : texels - 1); // Top / bottom row: mirrored horizontally.
+	}
+	if (out_x) {
+		return ivec2(i.x < 0 ? 0 : texels - 1, texels - 1 - i.y); // Left / right column: mirrored vertically.
+	}
+	return i;
+}
+
+vec3 ddgi_texel_direction(ivec2 interior, int texels) {
+	vec2 oct = (vec2(interior) + 0.5) / float(texels) * 2.0 - 1.0;
+	return oct_to_vec3(oct);
+}
+
+void main() {
+	const DDGIData d = ddgi_block.data;
+	const ivec3 count = d.probe_count.xyz;
+	const uint ray_count = min(uint(d.probe_count.w), uint(DDGI_MAX_RAYS));
+	const uint slot_index = gl_WorkGroupID.x;
+	const uint local_index = gl_LocalInvocationIndex;
+	const ivec3 slot = ddgi_slot_from_index(slot_index, count);
+	const ivec3 cell = ddgi_slot_to_cell(slot, d.grid_min.xyz, count);
+
+	if (local_index == 0u) {
+		ivec4 state = probe_buffer.probe_state[slot_index];
+		s_age = (state.xyz == cell) ? state.w : 0;
+		s_backfaces = 0u;
+	}
+	barrier();
+
+	for (uint i = local_index; i < ray_count; i += uint(DDGI_TILE * DDGI_TILE)) {
+		uvec2 packed = ray_buffer.rays[slot_index * uint(d.probe_count.w) + i];
+		vec2 rg = unpackHalf2x16(packed.x);
+		vec2 bd = unpackHalf2x16(packed.y);
+		s_ray[i] = vec4(rg, bd.x, bd.y);
+		s_dir[i] = normalize(mat3(d.ray_rotation) * ddgi_ray_direction(i, uint(d.probe_count.w)));
+		if (bd.y < 0.0) {
+			atomicAdd(s_backfaces, 1u);
+		}
+	}
+	barrier();
+
+	const int age = s_age;
+	const bool probe_active = float(s_backfaces) <= 0.25 * float(ray_count);
+	// New probes converge fast (running average), then blend with the hysteresis.
+	const float hysteresis = age == 0 ? 0.0 : min(d.misc.z, float(age) / float(age + 1));
+	const ivec2 t = ivec2(gl_LocalInvocationID.xy);
+
+	// Distance moments.
+	{
+		ivec2 interior = ddgi_border_source(t, DDGI_DISTANCE_TEXELS);
+		vec3 dir = ddgi_texel_direction(interior, DDGI_DISTANCE_TEXELS);
+		const float max_distance = d.misc.y;
+		vec2 sum = vec2(0.0);
+		float weight_sum = 0.0;
+		for (uint i = 0u; i < ray_count; i++) {
+			float w = max(0.0, dot(dir, s_dir[i]));
+			w = pow(w, 50.0);
+			if (w <= 0.0) {
+				continue;
+			}
+			float dist = min(abs(s_ray[i].a), max_distance);
+			sum += vec2(dist, dist * dist) * w;
+			weight_sum += w;
+		}
+		ivec2 px = ddgi_tile_origin(slot, count, DDGI_DISTANCE_TEXELS) + t;
+		vec2 value = weight_sum > 1e-6 ? sum / weight_sum : vec2(max_distance, max_distance * max_distance);
+		if (hysteresis > 0.0) {
+			value = mix(value, imageLoad(distance_image, px).rg, hysteresis);
+		}
+		imageStore(distance_image, px, vec4(value, 0.0, 0.0));
+	}
+
+	// Irradiance (cosine weighted average radiance).
+	if (t.x < DDGI_IRRADIANCE_TEXELS + 2 && t.y < DDGI_IRRADIANCE_TEXELS + 2) {
+		ivec2 interior = ddgi_border_source(t, DDGI_IRRADIANCE_TEXELS);
+		vec3 dir = ddgi_texel_direction(interior, DDGI_IRRADIANCE_TEXELS);
+		vec3 sum = vec3(0.0);
+		float weight_sum = 0.0;
+		for (uint i = 0u; i < ray_count; i++) {
+			float w = max(0.0, dot(dir, s_dir[i]));
+			if (w <= 0.0 || s_ray[i].a < 0.0) {
+				continue; // Back faces carry no light.
+			}
+			sum += s_ray[i].rgb * w;
+			weight_sum += w;
+		}
+		ivec2 px = ddgi_tile_origin(slot, count, DDGI_IRRADIANCE_TEXELS) + t;
+		vec3 value = weight_sum > 1e-6 ? sum / weight_sum : vec3(0.0);
+		float h = hysteresis;
+		if (h > 0.0) {
+			vec4 old = imageLoad(irradiance_image, px);
+			// Large changes (a light switched, a door opened) blend in faster.
+			vec3 delta = abs(value - old.rgb);
+			float rel = max(delta.r, max(delta.g, delta.b)) / max(max(old.r, max(old.g, old.b)), 0.05);
+			if (rel > 0.8) {
+				h = max(0.0, h - 0.15);
+			}
+			value = mix(value, old.rgb, h);
+		}
+		imageStore(irradiance_image, px, vec4(value, probe_active ? 1.0 : 0.0));
+	}
+
+	barrier();
+	if (local_index == 0u) {
+		probe_buffer.probe_state[slot_index] = ivec4(cell, min(age + 1, 1000));
+	}
+}

@@ -264,6 +264,17 @@ private:
 	float pathtracing_firefly_clamp = 0.0;
 	void _update_pathtracing();
 
+	// Dynamic diffuse GI probes (Mariner E12)
+	bool ddgi_enabled = false;
+	Vector3i ddgi_probe_count = Vector3i(24, 8, 24);
+	float ddgi_probe_spacing = 2.0;
+	int ddgi_rays_per_probe = 128;
+	float ddgi_hysteresis = 0.97;
+	float ddgi_energy = 1.0;
+	float ddgi_bias = 0.3;
+	float ddgi_specular_occlusion = 1.0;
+	void _update_ddgi();
+
 protected:
 	static void _bind_methods();
 	void _validate_property(PropertyInfo &p_property) const;
@@ -506,6 +517,24 @@ public:
 	int get_pathtracing_max_samples() const;
 	void set_pathtracing_firefly_clamp(float p_clamp);
 	float get_pathtracing_firefly_clamp() const;
+
+	// Dynamic diffuse GI probes (Mariner E12)
+	void set_ddgi_enabled(bool p_enabled);
+	bool is_ddgi_enabled() const;
+	void set_ddgi_probe_count(const Vector3i &p_count);
+	Vector3i get_ddgi_probe_count() const;
+	void set_ddgi_probe_spacing(float p_spacing);
+	float get_ddgi_probe_spacing() const;
+	void set_ddgi_rays_per_probe(int p_rays);
+	int get_ddgi_rays_per_probe() const;
+	void set_ddgi_hysteresis(float p_hysteresis);
+	float get_ddgi_hysteresis() const;
+	void set_ddgi_energy(float p_energy);
+	float get_ddgi_energy() const;
+	void set_ddgi_bias(float p_bias);
+	float get_ddgi_bias() const;
+	void set_ddgi_specular_occlusion(float p_amount);
+	float get_ddgi_specular_occlusion() const;
 
 	Environment();
 	~Environment();

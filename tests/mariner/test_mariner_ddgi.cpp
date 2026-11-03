@@ -1,0 +1,173 @@
+/**************************************************************************/
+/*  test_mariner_ddgi.cpp                                                 */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#include "tests/test_macros.h"
+
+TEST_FORCE_LINK(test_mariner_ddgi)
+
+#include "core/object/class_db.h"
+#include "core/object/method_bind.h"
+#include "scene/resources/environment.h"
+#include "servers/rendering/renderer_rd/forward_clustered/render_ddgi.h"
+#include "servers/rendering/rendering_server.h"
+#include "servers/rendering/storage/environment_storage.h"
+
+// Mariner engine patch E12: dynamic diffuse GI probes (DDGI) on the raytracing scene, in place of the ambient light.
+// Here: the Environment API and its clamping, the grid placement / scrolling, the atlas layout and the ray rotations.
+// The image (color bleeding, dark interiors, scrolling with the camera) is checked with a real renderer on lavapipe by
+// engine/tests/e12/ddgi.gd.
+
+namespace TestMarinerDDGI {
+
+using namespace RendererSceneRenderImplementation;
+
+TEST_CASE("[Mariner][E12] Environment DDGI properties") {
+	struct Prop {
+		const char *name;
+		Variant::Type type;
+		Variant value;
+	};
+	const Prop props[] = {
+		{ "ddgi_enabled", Variant::BOOL, false },
+		{ "ddgi_probe_count", Variant::VECTOR3I, Vector3i(24, 8, 24) },
+		{ "ddgi_probe_spacing", Variant::FLOAT, 2.0 },
+		{ "ddgi_rays_per_probe", Variant::INT, 128 },
+		{ "ddgi_hysteresis", Variant::FLOAT, 0.97 },
+		{ "ddgi_energy", Variant::FLOAT, 1.0 },
+		{ "ddgi_bias", Variant::FLOAT, 0.3 },
+		{ "ddgi_specular_occlusion", Variant::FLOAT, 1.0 },
+	};
+	for (const Prop &p : props) {
+		PropertyInfo pi;
+		REQUIRE_MESSAGE(ClassDB::get_property_info("Environment", p.name, &pi), p.name);
+		CHECK_MESSAGE(pi.type == p.type, p.name);
+		bool valid = false;
+		Variant def = ClassDB::class_get_default_property_value("Environment", p.name, &valid);
+		CHECK_MESSAGE(valid, p.name);
+		if (p.type == Variant::FLOAT) {
+			CHECK_MESSAGE(double(def) == doctest::Approx(double(p.value)), p.name);
+		} else {
+			CHECK_MESSAGE(def == p.value, p.name);
+		}
+	}
+
+	MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_ddgi");
+	REQUIRE(m != nullptr);
+	CHECK(m->get_argument_count() == 9);
+	CHECK(m->get_argument_type(2) == Variant::VECTOR3I);
+}
+
+TEST_CASE("[Mariner][E12] Environment DDGI setters clamp and reach the environment storage") {
+	Ref<Environment> env;
+	env.instantiate();
+	RendererEnvironmentStorage *storage = RendererEnvironmentStorage::get_singleton();
+	REQUIRE(storage != nullptr);
+	const RID rid = env->get_rid();
+
+	CHECK_FALSE(storage->environment_get_ddgi_enabled(rid));
+	CHECK(storage->environment_get_ddgi_probe_count(rid) == Vector3i(24, 8, 24));
+
+	env->set_ddgi_enabled(true);
+	env->set_ddgi_probe_count(Vector3i(16, 6, 20));
+	env->set_ddgi_probe_spacing(1.5);
+	env->set_ddgi_rays_per_probe(100); // Rounded up to a multiple of 32.
+	env->set_ddgi_hysteresis(0.9);
+	env->set_ddgi_energy(1.5);
+	env->set_ddgi_bias(0.2);
+	env->set_ddgi_specular_occlusion(0.5);
+	CHECK(storage->environment_get_ddgi_enabled(rid));
+	CHECK(storage->environment_get_ddgi_probe_count(rid) == Vector3i(16, 6, 20));
+	CHECK(storage->environment_get_ddgi_probe_spacing(rid) == doctest::Approx(1.5));
+	CHECK(storage->environment_get_ddgi_rays_per_probe(rid) == 128);
+	CHECK(env->get_ddgi_rays_per_probe() == 128);
+	CHECK(storage->environment_get_ddgi_hysteresis(rid) == doctest::Approx(0.9));
+	CHECK(storage->environment_get_ddgi_energy(rid) == doctest::Approx(1.5));
+	CHECK(storage->environment_get_ddgi_bias(rid) == doctest::Approx(0.2));
+	CHECK(storage->environment_get_ddgi_specular_occlusion(rid) == doctest::Approx(0.5));
+
+	env->set_ddgi_rays_per_probe(1000);
+	CHECK(env->get_ddgi_rays_per_probe() == 256);
+	env->set_ddgi_rays_per_probe(1);
+	CHECK(env->get_ddgi_rays_per_probe() == 32);
+	env->set_ddgi_hysteresis(2.0);
+	CHECK(env->get_ddgi_hysteresis() == doctest::Approx(0.995));
+	env->set_ddgi_probe_spacing(0.0);
+	CHECK(env->get_ddgi_probe_spacing() == doctest::Approx(0.1));
+	env->set_ddgi_energy(-1.0);
+	CHECK(env->get_ddgi_energy() == 0.0);
+	env->set_ddgi_specular_occlusion(3.0);
+	CHECK(env->get_ddgi_specular_occlusion() == 1.0);
+
+	// Probe count: per axis limits, then the atlas limits (x * y tiles in a row, at most 16384 probes).
+	env->set_ddgi_probe_count(Vector3i(1, 1, 1));
+	CHECK(env->get_ddgi_probe_count() == Vector3i(2, 2, 2));
+	env->set_ddgi_probe_count(Vector3i(100, 100, 100));
+	const Vector3i c = env->get_ddgi_probe_count();
+	CHECK(c.x == 64);
+	CHECK(c.x * c.y <= 896);
+	CHECK(c.x * c.y * c.z <= 16384);
+	CHECK(storage->environment_get_ddgi_probe_count(rid) == c);
+	CHECK(RenderDDGI::distance_atlas_size(c).width <= 16384);
+	CHECK(RenderDDGI::distance_atlas_size(c).height <= 16384);
+}
+
+TEST_CASE("[Mariner][E12] Grid placement follows the camera with hysteresis") {
+	const Vector3i count(8, 4, 8);
+	const float spacing = 2.0;
+	// Camera at the origin: the grid is centered (cells -4..3, -2..1, -4..3).
+	Vector3i g = RenderDDGI::grid_min_for(Vector3(), count, spacing, Vector3i(), false);
+	CHECK(g == Vector3i(-4, -2, -4));
+	// Small moves keep the grid (less than 0.75 cells from its center cell).
+	CHECK(RenderDDGI::grid_min_for(Vector3(1.4, -1.4, 0.5), count, spacing, g, true) == g);
+	// A larger move scrolls it to the cell under the camera.
+	Vector3i g2 = RenderDDGI::grid_min_for(Vector3(1.6, 0.0, 0.0), count, spacing, g, true);
+	CHECK(g2 == Vector3i(-3, -2, -4));
+	// Moving back a little does not scroll back (no flicker on a cell boundary).
+	CHECK(RenderDDGI::grid_min_for(Vector3(1.0, 0.0, 0.0), count, spacing, g2, true) == g2);
+	// Far away, negative coordinates.
+	CHECK(RenderDDGI::grid_min_for(Vector3(-101.0, 7.0, 1000.0), count, spacing, g2, true) == Vector3i(-54, 2, 496));
+}
+
+TEST_CASE("[Mariner][E12] Atlas layout and ray rotations") {
+	CHECK(RenderDDGI::irradiance_atlas_size(Vector3i(24, 8, 24)) == Size2i(24 * 8 * 10, 24 * 10));
+	CHECK(RenderDDGI::distance_atlas_size(Vector3i(24, 8, 24)) == Size2i(24 * 8 * 18, 24 * 18));
+
+	// Rotations are orthonormal, differ per frame and are the same for the same frame.
+	for (uint32_t frame = 0; frame < 16; frame++) {
+		const Basis b = RenderDDGI::ray_rotation(frame);
+		CHECK(b.is_orthogonal());
+		CHECK(b.determinant() == doctest::Approx(1.0));
+		CHECK(b.is_equal_approx(RenderDDGI::ray_rotation(frame)));
+		CHECK_FALSE(b.is_equal_approx(RenderDDGI::ray_rotation(frame + 1)));
+	}
+	CHECK(sizeof(DDGI_Params) == 144);
+}
+
+} // namespace TestMarinerDDGI

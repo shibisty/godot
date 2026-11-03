@@ -265,6 +265,8 @@ public:
 	// Path tracing (Mariner E5c)
 	void environment_set_pathtracing(RID p_env, bool p_enable, int p_debug_mode, int p_samples_per_pixel, int p_max_bounces, RSE::PathtracingDenoiser p_denoiser);
 	void environment_set_pathtracing_accumulation(RID p_env, bool p_accumulate, int p_max_samples, float p_firefly_clamp);
+	void environment_set_ddgi(RID p_env, bool p_enable, const Vector3i &p_probe_count, float p_probe_spacing, int p_rays_per_probe, float p_hysteresis, float p_energy, float p_bias, float p_specular_occlusion);
+	bool environment_get_ddgi_enabled(RID p_env) const;
 	bool environment_get_pathtracing_enabled(RID p_env) const;
 	int environment_get_pathtracing_debug_mode(RID p_env) const;
 	int environment_get_pathtracing_samples_per_pixel(RID p_env) const;
@@ -363,6 +365,8 @@ public:
 	// Raytracing scene (TLAS) instances for the next render_scene() call; set by RendererSceneCull for viewports
 	// with the raytracing scene enabled, nullptr otherwise.
 	const PagedArray<RenderGeometryInstance *> *raytracing_instances = nullptr;
+	// Mariner E12: light instances (omni / spot) within the raytracing range, nullptr without a raytracing scene.
+	const PagedArray<RID> *raytracing_lights = nullptr;
 	// Whether the renderer can build a raytracing scene (Forward+, ray query support, project setting on).
 	virtual bool raytracing_scene_is_supported() const { return false; }
 	virtual void set_time(double p_time, double p_step) = 0;

@@ -624,6 +624,14 @@ void RendererSceneRender::environment_set_pathtracing_accumulation(RID p_env, bo
 	environment_storage.environment_set_pathtracing_accumulation(p_env, p_accumulate, p_max_samples, p_firefly_clamp);
 }
 
+void RendererSceneRender::environment_set_ddgi(RID p_env, bool p_enable, const Vector3i &p_probe_count, float p_probe_spacing, int p_rays_per_probe, float p_hysteresis, float p_energy, float p_bias, float p_specular_occlusion) {
+	environment_storage.environment_set_ddgi(p_env, p_enable, p_probe_count, p_probe_spacing, p_rays_per_probe, p_hysteresis, p_energy, p_bias, p_specular_occlusion);
+}
+
+bool RendererSceneRender::environment_get_ddgi_enabled(RID p_env) const {
+	return environment_storage.environment_get_ddgi_enabled(p_env);
+}
+
 bool RendererSceneRender::environment_get_pathtracing_enabled(RID p_env) const {
 	return environment_storage.environment_get_pathtracing_enabled(p_env);
 }

@@ -3431,6 +3431,11 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 						mesh_visible = true; // Skinned / blend shape meshes must be deformed for the TLAS too.
 					}
 				}
+				// Mariner E12: positional lights within the raytracing range light the GI probes (DDGI), also when they
+				// are outside the view frustum.
+				if (base_type == RSE::INSTANCE_LIGHT && (in_frustum || (cull_data.scenario->instance_aabbs[i].in_aabb(cull_data.cull->rt_aabb) && VIS_CHECK))) {
+					cull_result.rt_light_instances.push_back(RID::from_uint64(idata.instance_data_rid));
+				}
 			}
 		}
 
@@ -3955,8 +3960,10 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	RENDER_TIMESTAMP("Render 3D Scene");
 	scene_render->raytracing_instances = cull.rt_enabled ? &scene_cull_result.rt_geometry_instances : nullptr;
+	scene_render->raytracing_lights = cull.rt_enabled ? &scene_cull_result.rt_light_instances : nullptr;
 	scene_render->render_scene(p_render_buffers, p_camera_data, prev_camera_data, scene_cull_result.geometry_instances, scene_cull_result.light_instances, scene_cull_result.reflections, scene_cull_result.voxel_gi_instances, scene_cull_result.decals, scene_cull_result.lightmaps, scene_cull_result.fog_volumes, p_environment, camera_attributes, p_compositor, p_shadow_atlas, occluders_tex, p_reflection_probe.is_valid() ? RID() : scenario->reflection_atlas, p_reflection_probe, p_reflection_probe_pass, p_screen_mesh_lod_threshold, render_shadow_data, max_shadows_used, render_sdfgi_data, cull.sdfgi.region_count, p_window_output_max_value, &sdfgi_update_data, r_render_info);
 	scene_render->raytracing_instances = nullptr;
+	scene_render->raytracing_lights = nullptr;
 
 	if (p_viewport.is_valid()) {
 		RSG::viewport->viewport_set_prev_camera_data(p_viewport, p_camera_data);

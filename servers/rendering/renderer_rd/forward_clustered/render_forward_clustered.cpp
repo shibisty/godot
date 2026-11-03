@@ -30,6 +30,7 @@
 
 #include "render_forward_clustered.h"
 
+#include "render_ddgi.h"
 #include "render_pathtracer.h"
 #include "render_raytracing.h"
 
@@ -2354,6 +2355,28 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	}
 	_pre_opaque_render(p_render_data, using_ssao, using_ssil, using_ssr, using_sscs, using_sdfgi || using_voxelgi, normal_roughness_views, voxel_gi_views);
 
+	// Mariner E12: DDGI probes (Environment.ddgi_enabled) on the raytracing scene, sampled by the color passes.
+	if (rb.is_valid() && !is_reflection_probe) {
+		const bool want_ddgi = !using_pathtracing && is_environment(p_render_data->environment) && environment_get_ddgi_enabled(p_render_data->environment) && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED;
+		bool ddgi_updated = false;
+		if (want_ddgi) {
+			if (!RenderDDGI::is_supported()) {
+				WARN_PRINT_ONCE("DDGI needs Forward+ on Vulkan with ray query support and the rendering/raytracing/scene_acceleration_structures project setting; using the environment's ambient light.");
+			} else if (!p_render_data->rt_instances) {
+				WARN_PRINT_ONCE("DDGI needs Viewport.raytracing_scene_enabled on the viewport; using the environment's ambient light.");
+			} else {
+				RENDER_TIMESTAMP("DDGI");
+				ddgi_updated = ddgi->update(this, p_render_data, scene_state.uniform_buffers[depth_prepass_uniform_buffer_index], radiance_texture);
+			}
+		}
+		if (!ddgi_updated) {
+			if (!want_ddgi && rb->ddgi.irradiance.is_valid()) {
+				rb->free_ddgi();
+			}
+			rb->ddgi.active = false;
+		}
+	}
+
 	if (current_cluster_builder) {
 		base_specialization.cluster_has_area_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_AREA_LIGHT) != 0;
 	}
@@ -4327,7 +4350,27 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 	}
 #endif // MODULE_TEXTURE_STREAMING_ENABLED
 
-	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.get_default_shader_rd(is_multiview), RENDER_PASS_UNIFORM_SET, uniforms);
+	{
+		// Mariner E12: DDGI probes of the viewport when they were updated this frame (color passes), else inactive.
+		const bool use_ddgi = rb.is_valid() && p_render_data != nullptr && p_render_data->reflection_probe.is_null() && rb->ddgi.active && rb->ddgi.frame == RSG::rasterizer->get_frame_number();
+		RD::Uniform u;
+		u.binding = 39;
+		u.uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
+		u.append_id(use_ddgi ? rb->ddgi.params_buffer : ddgi->get_inactive_params_buffer());
+		uniforms.push_back(u);
+		RD::Uniform irradiance;
+		irradiance.binding = 40;
+		irradiance.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		irradiance.append_id(use_ddgi ? rb->ddgi.irradiance : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
+		uniforms.push_back(irradiance);
+		RD::Uniform distance;
+		distance.binding = 41;
+		distance.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		distance.append_id(use_ddgi ? rb->ddgi.distance : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
+		uniforms.push_back(distance);
+	}
+
+	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);
 }
 
 RID RenderForwardClustered::_setup_sdfgi_render_pass_uniform_set(RID p_albedo_texture, RID p_emission_texture, RID p_emission_aniso_texture, RID p_geom_facing_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index) {
@@ -5829,6 +5872,8 @@ RenderForwardClustered::RenderForwardClustered() {
 	fsr2_effect = memnew(RendererRD::FSR2Effect);
 	dlss_effect = memnew(RendererRD::DLSSEffect);
 	ss_effects = memnew(RendererRD::SSEffects);
+	contact_shadows = memnew(RendererRD::ContactShadows); // Mariner E11.
+	ddgi = memnew(RenderDDGI); // Mariner E12 (shaders are created on first use).
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	motion_vectors_store = memnew(RendererRD::MotionVectorsStore);
 	mfx_temporal_effect = memnew(RendererRD::MFXTemporalEffect);
@@ -5848,6 +5893,10 @@ RenderForwardClustered::~RenderForwardClustered() {
 	if (pathtracer) {
 		memdelete(pathtracer);
 		pathtracer = nullptr;
+	}
+	if (ddgi) {
+		memdelete(ddgi); // Mariner E12.
+		ddgi = nullptr;
 	}
 	if (raytracing) {
 		memdelete(raytracing);

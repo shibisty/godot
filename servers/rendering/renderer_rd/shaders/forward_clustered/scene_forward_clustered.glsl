@@ -2095,6 +2095,27 @@ void fragment_shader(in SceneData scene_data) {
 	}
 #endif // !USE_LIGHTMAP
 
+#ifndef USE_LIGHTMAP
+	// Mariner E12: DDGI probes replace the sky / color ambient light (not SDFGI or VoxelGI where those apply). The
+	// probes have no specular part: the sky reflection is darkened where the probes see less light than the sky gives
+	// (interiors, under the deck).
+	if (bool(ddgi_block.data.grid_min.w & DDGI_FLAG_ACTIVE) && !bool(instances.data[instance_index].flags & (INSTANCE_FLAGS_USE_SDFGI | INSTANCE_FLAGS_USE_VOXEL_GI | INSTANCE_FLAGS_USE_GI_BUFFERS))) {
+		vec3 ddgi_world_pos = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
+		vec3 ddgi_world_normal = normalize(mat3(inv_view_matrix) * indirect_normal);
+		vec3 ddgi_world_view = normalize(mat3(inv_view_matrix) * view);
+		float ddgi_inside;
+		vec4 ddgi_gi = ddgi_sample(ddgi_world_pos, ddgi_world_normal, ddgi_world_view, ddgi_inside);
+		if (ddgi_gi.a > 0.0) {
+			const vec3 lum_weights = vec3(0.2126, 0.7152, 0.0722);
+			float ambient_lum = dot(ambient_light, lum_weights);
+			float ddgi_lum = dot(ddgi_gi.rgb, lum_weights);
+			float specular_occlusion = clamp(ddgi_lum / max(ambient_lum, 1e-4), 0.0, 1.0);
+			indirect_specular_light *= mix(1.0, specular_occlusion, ddgi_block.data.misc.x * ddgi_gi.a);
+			ambient_light = mix(ambient_light, ddgi_gi.rgb, ddgi_gi.a);
+		}
+	}
+#endif // !USE_LIGHTMAP
+
 	if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO)) {
 #ifdef USE_MULTIVIEW
 		float ssao = texture(sampler2DArray(ao_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, ViewIndex)).r;

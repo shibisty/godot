@@ -911,6 +911,7 @@ public:
 		PagedArray<RID> fog_volumes;
 		// Raytracing scene (TLAS) instances: frustum-visible plus those within the raytracing range.
 		PagedArray<RenderGeometryInstance *> rt_geometry_instances;
+		PagedArray<RID> rt_light_instances; // Mariner E12: omni / spot lights within the raytracing range.
 
 		struct DirectionalShadow {
 			PagedArray<RenderGeometryInstance *> cascade_geometry_instances[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES];
@@ -940,6 +941,7 @@ public:
 			mesh_instances.clear();
 			fog_volumes.clear();
 			rt_geometry_instances.clear();
+			rt_light_instances.clear();
 			for (int i = 0; i < RendererSceneRender::MAX_DIRECTIONAL_LIGHTS; i++) {
 				for (int j = 0; j < RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES; j++) {
 					directional_shadows[i].cascade_geometry_instances[j].clear();
@@ -973,6 +975,7 @@ public:
 			mesh_instances.reset();
 			fog_volumes.reset();
 			rt_geometry_instances.reset();
+			rt_light_instances.reset();
 			for (int i = 0; i < RendererSceneRender::MAX_DIRECTIONAL_LIGHTS; i++) {
 				for (int j = 0; j < RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES; j++) {
 					directional_shadows[i].cascade_geometry_instances[j].reset();
@@ -1002,6 +1005,7 @@ public:
 			mesh_instances.merge_unordered(p_cull_result.mesh_instances);
 			fog_volumes.merge_unordered(p_cull_result.fog_volumes);
 			rt_geometry_instances.merge_unordered(p_cull_result.rt_geometry_instances);
+			rt_light_instances.merge_unordered(p_cull_result.rt_light_instances);
 
 			for (int i = 0; i < RendererSceneRender::MAX_DIRECTIONAL_LIGHTS; i++) {
 				for (int j = 0; j < RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES; j++) {
@@ -1042,6 +1046,7 @@ public:
 			mesh_instances.set_page_pool(p_rid_pool);
 			fog_volumes.set_page_pool(p_rid_pool);
 			rt_geometry_instances.set_page_pool(p_geometry_instance_pool);
+			rt_light_instances.set_page_pool(p_rid_pool);
 			for (int i = 0; i < RendererSceneRender::MAX_DIRECTIONAL_LIGHTS; i++) {
 				for (int j = 0; j < RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES; j++) {
 					directional_shadows[i].cascade_geometry_instances[j].set_page_pool(p_geometry_instance_pool);
@@ -1462,6 +1467,7 @@ public:
 	// Path tracing (Mariner E5c)
 	PASS6(environment_set_pathtracing, RID, bool, int, int, int, RSE::PathtracingDenoiser)
 	PASS4(environment_set_pathtracing_accumulation, RID, bool, int, float)
+	PASS9(environment_set_ddgi, RID, bool, const Vector3i &, float, int, float, float, float, float)
 	PASS1RC(bool, environment_get_pathtracing_enabled, RID)
 	PASS0RC(bool, pathtracing_is_supported)
 

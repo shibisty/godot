@@ -1386,6 +1386,21 @@
 				Sets the maximum layer to use if using Canvas background mode.
 			</description>
 		</method>
+		<method name="environment_set_ddgi">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<param index="2" name="probe_count" type="Vector3i" />
+			<param index="3" name="probe_spacing" type="float" />
+			<param index="4" name="rays_per_probe" type="int" />
+			<param index="5" name="hysteresis" type="float" />
+			<param index="6" name="energy" type="float" />
+			<param index="7" name="bias" type="float" />
+			<param index="8" name="specular_occlusion" type="float" />
+			<description>
+				Sets the dynamic diffuse global illumination probes (DDGI) of the environment, see [member Environment.ddgi_enabled], [member Environment.ddgi_probe_count], [member Environment.ddgi_probe_spacing], [member Environment.ddgi_rays_per_probe], [member Environment.ddgi_hysteresis], [member Environment.ddgi_energy], [member Environment.ddgi_bias] and [member Environment.ddgi_specular_occlusion].
+			</description>
+		</method>
 		<method name="environment_set_fog">
 			<return type="void" />
 			<param index="0" name="env" type="RID" />

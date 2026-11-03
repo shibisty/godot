@@ -1013,3 +1013,78 @@ float RendererEnvironmentStorage::environment_get_pathtracing_firefly_clamp(RID 
 	ERR_FAIL_NULL_V(env, 0.0);
 	return env->pathtracing_firefly_clamp;
 }
+
+// Dynamic diffuse GI probes (Mariner E12)
+
+Vector3i RendererEnvironmentStorage::ddgi_clamp_probe_count(const Vector3i &p_count) {
+	// Atlas limits: probes of one Z row side by side (x * y tiles of 18 texels, at most 16384), at most 16384 probes.
+	Vector3i c(CLAMP(p_count.x, 2, 64), CLAMP(p_count.y, 2, 32), CLAMP(p_count.z, 2, 64));
+	while (c.x * c.y > 896 && c.y > 2) {
+		c.y--;
+	}
+	while (c.x * c.y * c.z > 16384 && c.z > 2) {
+		c.z--;
+	}
+	return c;
+}
+
+void RendererEnvironmentStorage::environment_set_ddgi(RID p_env, bool p_enable, const Vector3i &p_probe_count, float p_probe_spacing, int p_rays_per_probe, float p_hysteresis, float p_energy, float p_bias, float p_specular_occlusion) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->ddgi_enabled = p_enable;
+	env->ddgi_probe_count = ddgi_clamp_probe_count(p_probe_count);
+	env->ddgi_probe_spacing = CLAMP(p_probe_spacing, 0.1f, 64.0f);
+	env->ddgi_rays_per_probe = CLAMP((p_rays_per_probe + 31) / 32 * 32, 32, 256);
+	env->ddgi_hysteresis = CLAMP(p_hysteresis, 0.0f, 0.995f);
+	env->ddgi_energy = MAX(p_energy, 0.0f);
+	env->ddgi_bias = MAX(p_bias, 0.0f);
+	env->ddgi_specular_occlusion = CLAMP(p_specular_occlusion, 0.0f, 1.0f);
+}
+
+bool RendererEnvironmentStorage::environment_get_ddgi_enabled(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, false);
+	return env->ddgi_enabled;
+}
+
+Vector3i RendererEnvironmentStorage::environment_get_ddgi_probe_count(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, Vector3i(24, 8, 24));
+	return env->ddgi_probe_count;
+}
+
+float RendererEnvironmentStorage::environment_get_ddgi_probe_spacing(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, 2.0);
+	return env->ddgi_probe_spacing;
+}
+
+int RendererEnvironmentStorage::environment_get_ddgi_rays_per_probe(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, 128);
+	return env->ddgi_rays_per_probe;
+}
+
+float RendererEnvironmentStorage::environment_get_ddgi_hysteresis(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, 0.97);
+	return env->ddgi_hysteresis;
+}
+
+float RendererEnvironmentStorage::environment_get_ddgi_energy(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, 1.0);
+	return env->ddgi_energy;
+}
+
+float RendererEnvironmentStorage::environment_get_ddgi_bias(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, 0.3);
+	return env->ddgi_bias;
+}
+
+float RendererEnvironmentStorage::environment_get_ddgi_specular_occlusion(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, 1.0);
+	return env->ddgi_specular_occlusion;
+}

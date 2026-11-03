@@ -59,6 +59,7 @@
 namespace RendererSceneRenderImplementation {
 
 class RenderPathtracer;
+class RenderDDGI;
 class RenderRaytracing;
 
 class RenderForwardClustered : public RendererSceneRenderRD {
@@ -783,6 +784,7 @@ private:
 	RendererRD::FSR2Effect *fsr2_effect = nullptr;
 	RenderRaytracing *raytracing = nullptr; // Raytracing scene (TLAS) for compositor effects, created on first use.
 	RenderPathtracer *pathtracer = nullptr; // Path tracer (Mariner E5c, Environment.pathtracing_enabled), created on first use.
+	RenderDDGI *ddgi = nullptr; // DDGI probes (Mariner E12, Environment.ddgi_enabled).
 	RendererRD::DLSSEffect *dlss_effect = nullptr;
 	RendererRD::SSEffects *ss_effects = nullptr;
 

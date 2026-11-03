@@ -1483,6 +1483,7 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 
 		render_data.render_info = r_render_info;
 		render_data.rt_instances = raytracing_instances;
+		render_data.rt_lights = raytracing_lights;
 
 		if (p_render_buffers.is_valid() && p_reflection_probe.is_null()) {
 			render_data.transparent_bg = texture_storage->render_target_get_transparent(rb->get_render_target());
