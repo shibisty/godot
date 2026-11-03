@@ -826,6 +826,13 @@ enum ShadowCacheMode {
 	SHADOW_CACHE_MODE_DYNAMIC, // Never cached: drawn every frame.
 };
 
+// Mariner E12 DG-F: how a geometry instance takes part in the raytracing scene (TLAS) of viewports.
+enum RaytracingMode {
+	RAYTRACING_MODE_DEFAULT, // Drawn and in the raytracing scene.
+	RAYTRACING_MODE_ONLY, // Only in the raytracing scene: not drawn, no shadow maps (stand-ins for GI / reflections).
+	RAYTRACING_MODE_DISABLED, // Drawn, not in the raytracing scene.
+};
+
 enum VisibilityRangeFadeMode {
 	VISIBILITY_RANGE_FADE_DISABLED,
 	VISIBILITY_RANGE_FADE_SELF,

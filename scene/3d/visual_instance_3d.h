@@ -127,9 +127,18 @@ public:
 		SHADOW_CACHE_MODE_DYNAMIC = RSE::SHADOW_CACHE_MODE_DYNAMIC,
 	};
 
+	// Mariner E12 DG-F: raytracing scene membership.
+	enum RaytracingMode {
+		RAYTRACING_MODE_DEFAULT = RSE::RAYTRACING_MODE_DEFAULT,
+		RAYTRACING_MODE_ONLY = RSE::RAYTRACING_MODE_ONLY,
+		RAYTRACING_MODE_DISABLED = RSE::RAYTRACING_MODE_DISABLED,
+	};
+
 private:
 	ShadowCastingSetting shadow_casting_setting = SHADOW_CASTING_SETTING_ON;
 	ShadowCacheMode shadow_cache_mode = SHADOW_CACHE_MODE_AUTO;
+	RaytracingMode raytracing_mode = RAYTRACING_MODE_DEFAULT;
+	float raytracing_opacity = 1.0;
 	Ref<Material> material_override;
 	Ref<Material> material_overlay;
 
@@ -170,6 +179,10 @@ public:
 
 	void set_shadow_cache_mode(ShadowCacheMode p_mode);
 	ShadowCacheMode get_shadow_cache_mode() const;
+	void set_raytracing_mode(RaytracingMode p_mode);
+	RaytracingMode get_raytracing_mode() const;
+	void set_raytracing_opacity(float p_opacity);
+	float get_raytracing_opacity() const;
 
 	void set_transparency(float p_transparency);
 	float get_transparency() const;
@@ -233,3 +246,4 @@ VARIANT_ENUM_CAST(GeometryInstance3D::GIMode);
 VARIANT_ENUM_CAST(GeometryInstance3D::LightmapScale);
 VARIANT_ENUM_CAST(GeometryInstance3D::VisibilityRangeFadeMode);
 VARIANT_ENUM_CAST(GeometryInstance3D::ShadowCacheMode);
+VARIANT_ENUM_CAST(GeometryInstance3D::RaytracingMode);

@@ -3279,6 +3279,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("instance_geometry_set_flag", "instance", "flag", "enabled"), &RenderingServer::instance_geometry_set_flag);
 	ClassDB::bind_method(D_METHOD("instance_geometry_set_cast_shadows_setting", "instance", "shadow_casting_setting"), &RenderingServer::instance_geometry_set_cast_shadows_setting);
 	ClassDB::bind_method(D_METHOD("instance_geometry_set_shadow_cache_mode", "instance", "mode"), &RenderingServer::instance_geometry_set_shadow_cache_mode);
+	ClassDB::bind_method(D_METHOD("instance_geometry_set_raytracing", "instance", "mode", "opacity"), &RenderingServer::instance_geometry_set_raytracing);
 	ClassDB::bind_method(D_METHOD("instance_geometry_set_material_override", "instance", "material"), &RenderingServer::instance_geometry_set_material_override);
 	ClassDB::bind_method(D_METHOD("instance_geometry_set_material_overlay", "instance", "material"), &RenderingServer::instance_geometry_set_material_overlay);
 	ClassDB::bind_method(D_METHOD("instance_geometry_set_visibility_range", "instance", "min", "max", "min_margin", "max_margin", "fade_mode"), &RenderingServer::instance_geometry_set_visibility_range);
@@ -3325,6 +3326,10 @@ void RenderingServer::_bind_methods() {
 	BIND_ENUM_CONSTANT(RSE::SHADOW_CACHE_MODE_AUTO);
 	BIND_ENUM_CONSTANT(RSE::SHADOW_CACHE_MODE_STATIC);
 	BIND_ENUM_CONSTANT(RSE::SHADOW_CACHE_MODE_DYNAMIC);
+
+	BIND_ENUM_CONSTANT(RSE::RAYTRACING_MODE_DEFAULT);
+	BIND_ENUM_CONSTANT(RSE::RAYTRACING_MODE_ONLY);
+	BIND_ENUM_CONSTANT(RSE::RAYTRACING_MODE_DISABLED);
 
 	BIND_ENUM_CONSTANT(RSE::VISIBILITY_RANGE_FADE_DISABLED);
 	BIND_ENUM_CONSTANT(RSE::VISIBILITY_RANGE_FADE_SELF);

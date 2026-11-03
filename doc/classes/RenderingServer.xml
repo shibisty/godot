@@ -2028,6 +2028,15 @@
 				Sets a material that will override the material for all surfaces on the mesh associated with this instance. Equivalent to [member GeometryInstance3D.material_override].
 			</description>
 		</method>
+		<method name="instance_geometry_set_raytracing">
+			<return type="void" />
+			<param index="0" name="instance" type="RID" />
+			<param index="1" name="mode" type="int" enum="RenderingServer.RaytracingMode" />
+			<param index="2" name="opacity" type="float" />
+			<description>
+				Sets how the instance takes part in raytracing scenes and the share of rays it stops, see [member GeometryInstance3D.raytracing_mode] and [member GeometryInstance3D.raytracing_opacity].
+			</description>
+		</method>
 		<method name="instance_geometry_set_shader_parameter">
 			<return type="void" />
 			<param index="0" name="instance" type="RID" />
@@ -6224,6 +6233,15 @@
 		</constant>
 		<constant name="SHADOW_CACHE_MODE_DYNAMIC" value="2" enum="ShadowCacheMode">
 			The instance is never cached: it is drawn into the directional shadow every frame.
+		</constant>
+		<constant name="RAYTRACING_MODE_DEFAULT" value="0" enum="RaytracingMode">
+			Drawn and in the raytracing scene.
+		</constant>
+		<constant name="RAYTRACING_MODE_ONLY" value="1" enum="RaytracingMode">
+			Only in the raytracing scene: not drawn, no shadow maps.
+		</constant>
+		<constant name="RAYTRACING_MODE_DISABLED" value="2" enum="RaytracingMode">
+			Drawn, not in the raytracing scene.
 		</constant>
 		<constant name="VISIBILITY_RANGE_FADE_DISABLED" value="0" enum="VisibilityRangeFadeMode" keywords="LOD_FADE_DISABLED">
 			Disable visibility range fading for the given instance.

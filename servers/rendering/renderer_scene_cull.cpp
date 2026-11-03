@@ -769,6 +769,7 @@ void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 				geom->geometry_instance = scene_render->geometry_instance_create(p_base);
 
 				ERR_FAIL_NULL(geom->geometry_instance);
+				geom->geometry_instance->set_raytracing_data(instance->raytracing_mode == RSE::RAYTRACING_MODE_ONLY, instance->raytracing_opacity); // Mariner E12 DG-F.
 
 				geom->geometry_instance->set_skeleton(instance->skeleton);
 				geom->geometry_instance->set_material_override(instance->material_override);
@@ -1394,6 +1395,45 @@ void RendererSceneCull::instance_geometry_set_shadow_cache_mode(RID p_instance, 
 	instance->version_frame = RSG::rasterizer->get_frame_number();
 }
 
+void RendererSceneCull::instance_geometry_set_raytracing(RID p_instance, RSE::RaytracingMode p_mode, float p_opacity) {
+	Instance *instance = instance_owner.get_or_null(p_instance);
+	ERR_FAIL_NULL(instance);
+	ERR_FAIL_INDEX(int(p_mode), int(RSE::RAYTRACING_MODE_DISABLED) + 1);
+	const bool only_changed = (instance->raytracing_mode == RSE::RAYTRACING_MODE_ONLY) != (p_mode == RSE::RAYTRACING_MODE_ONLY);
+	instance->raytracing_mode = p_mode;
+	instance->raytracing_opacity = CLAMP(p_opacity, 0.0f, 1.0f);
+	if (instance->scenario && instance->array_index >= 0) {
+		_update_instance_data_raytracing_flags(instance, instance->scenario->instance_data[instance->array_index]);
+	}
+	if (((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) && instance->base_data) {
+		InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(instance->base_data);
+		if (geom->geometry_instance) {
+			geom->geometry_instance->set_raytracing_data(instance->raytracing_mode == RSE::RAYTRACING_MODE_ONLY, instance->raytracing_opacity);
+		}
+	}
+	if (only_changed) {
+		_instance_queue_update(instance, false, true); // Shadow casting (can_cast_shadows) depends on the mode.
+	}
+}
+
+void RendererSceneCull::_update_instance_data_raytracing_flags(const Instance *p_instance, InstanceData &r_idata) {
+	r_idata.flags &= ~(InstanceData::FLAG_RAYTRACING_ONLY | InstanceData::FLAG_RAYTRACING_DISABLED);
+	if (p_instance->raytracing_mode == RSE::RAYTRACING_MODE_ONLY) {
+		r_idata.flags |= InstanceData::FLAG_RAYTRACING_ONLY;
+		r_idata.flags &= ~(InstanceData::FLAG_CAST_SHADOWS | InstanceData::FLAG_CAST_SHADOWS_ONLY);
+	} else {
+		if (p_instance->raytracing_mode == RSE::RAYTRACING_MODE_DISABLED) {
+			r_idata.flags |= InstanceData::FLAG_RAYTRACING_DISABLED;
+		}
+		if (p_instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF) {
+			r_idata.flags |= InstanceData::FLAG_CAST_SHADOWS;
+		}
+		if (p_instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY) {
+			r_idata.flags |= InstanceData::FLAG_CAST_SHADOWS_ONLY;
+		}
+	}
+}
+
 void RendererSceneCull::_update_instance_shadow_cache_class(Instance *p_instance) const {
 	bool dynamic = false;
 	if (((1 << p_instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) && p_instance->base_data) {
@@ -1438,6 +1478,7 @@ void RendererSceneCull::instance_geometry_set_cast_shadows_setting(RID p_instanc
 		} else {
 			idata.flags &= ~InstanceData::FLAG_CAST_SHADOWS_ONLY;
 		}
+		_update_instance_data_raytracing_flags(instance, idata);
 	}
 
 	if ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK && instance->base_data) {
@@ -1931,6 +1972,7 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 		if (p_instance->redraw_if_visible) {
 			idata.flags |= InstanceData::FLAG_REDRAW_IF_VISIBLE;
 		}
+		_update_instance_data_raytracing_flags(p_instance, idata); // Mariner E12 DG-F.
 		// dirty flags should not be set here, since no pairing has happened
 		if (p_instance->baked_light) {
 			idata.flags |= InstanceData::FLAG_USES_BAKED_LIGHT;
@@ -3063,7 +3105,7 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 #define OCCLUSION_CULLED (cull_data.occlusion_buffer != nullptr && (cull_data.scenario->instance_data[i].flags & InstanceData::FLAG_IGNORE_OCCLUSION_CULLING) == 0 && cull_data.occlusion_buffer->is_occluded(cull_data.scenario->instance_aabbs[i].bounds, cull_data.cam_transform.origin, inv_cam_transform, *cull_data.camera_matrix, z_near, is_orthogonal, cull_data.scenario->instance_data[i].occlusion_timeout))
 
 		if (!HIDDEN_BY_VISIBILITY_CHECKS) {
-			if ((LAYER_CHECK && IN_FRUSTUM(cull_data.cull->frustum) && VIS_CHECK && !OCCLUSION_CULLED) || (cull_data.scenario->instance_data[i].flags & InstanceData::FLAG_IGNORE_ALL_CULLING)) {
+			if (!(idata.flags & InstanceData::FLAG_RAYTRACING_ONLY) && ((LAYER_CHECK && IN_FRUSTUM(cull_data.cull->frustum) && VIS_CHECK && !OCCLUSION_CULLED) || (cull_data.scenario->instance_data[i].flags & InstanceData::FLAG_IGNORE_ALL_CULLING))) {
 				in_frustum = true;
 				uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
 				if (base_type == RSE::INSTANCE_LIGHT) {
@@ -3432,7 +3474,7 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 			// cull mask are skipped; visibility ranges are respected like for drawing.
 			if (cull_data.cull->rt_enabled && (idata.layer_mask & cull_data.cull->rt_cull_mask)) {
 				uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
-				if ((base_type == RSE::INSTANCE_MESH || base_type == RSE::INSTANCE_MULTIMESH) && !(idata.flags & InstanceData::FLAG_CAST_SHADOWS_ONLY)) {
+				if ((base_type == RSE::INSTANCE_MESH || base_type == RSE::INSTANCE_MULTIMESH) && !(idata.flags & (InstanceData::FLAG_CAST_SHADOWS_ONLY | InstanceData::FLAG_RAYTRACING_DISABLED))) {
 					bool rt_in_range = in_frustum || (cull_data.scenario->instance_aabbs[i].in_aabb(cull_data.cull->rt_aabb) && VIS_CHECK);
 					// When a visibility parent is still cross-fading its children, keep only the parent (a ray hits one LOD).
 					if (rt_in_range && idata.parent_array_index >= 0 && (cull_data.scenario->instance_data[idata.parent_array_index].flags & InstanceData::FLAG_VISIBILITY_DEPENDENCY_FADE_CHILDREN)) {
@@ -3473,7 +3515,7 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 						}
 					}
 				} else if ((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK) {
-					if ((idata.flags & InstanceData::FLAG_USES_BAKED_LIGHT) && (cull_data.visible_layers & idata.layer_mask)) {
+					if ((idata.flags & InstanceData::FLAG_USES_BAKED_LIGHT) && !(idata.flags & InstanceData::FLAG_RAYTRACING_ONLY) && (cull_data.visible_layers & idata.layer_mask)) {
 						cull_result.sdfgi_region_geometry_instances[j].push_back(idata.instance_geometry);
 						mesh_visible = true;
 					}
@@ -4473,7 +4515,7 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 
 			p_instance->instance_uniforms.materials_start();
 
-			if (p_instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_OFF) {
+			if (p_instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_OFF || p_instance->raytracing_mode == RSE::RAYTRACING_MODE_ONLY) {
 				can_cast_shadows = false;
 			}
 

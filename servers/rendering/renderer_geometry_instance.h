@@ -61,6 +61,8 @@ public:
 	virtual void set_lightmap_capture(const Color *p_sh9) = 0;
 	virtual void set_instance_shader_uniforms_offset(int32_t p_offset) = 0;
 	virtual void set_cast_double_sided_shadows(bool p_enable) = 0;
+	// Mariner E12 DG-F: only in the raytracing scene (not drawn); share of rays the instance stops there (1: opaque).
+	virtual void set_raytracing_data(bool p_only, float p_opacity) {}
 
 	virtual void reset_motion_vectors() = 0;
 
@@ -108,6 +110,8 @@ public:
 
 	float parent_fade_alpha = 1.0;
 	float force_alpha = 1.0;
+	float raytracing_opacity = 1.0; // Mariner E12 DG-F.
+	bool raytracing_only = false;
 
 	int32_t shader_uniforms_offset = -1;
 
@@ -148,6 +152,10 @@ public:
 	virtual void set_use_dynamic_gi(bool p_enable) override;
 	virtual void set_instance_shader_uniforms_offset(int32_t p_offset) override;
 	virtual void set_cast_double_sided_shadows(bool p_enable) override;
+	virtual void set_raytracing_data(bool p_only, float p_opacity) override {
+		raytracing_only = p_only;
+		raytracing_opacity = p_opacity;
+	}
 
 	virtual void reset_motion_vectors() override;
 

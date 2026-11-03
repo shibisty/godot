@@ -37,6 +37,7 @@ TEST_FORCE_LINK(test_mariner_ddgi)
 #include "core/object/method_bind.h"
 #include "core/templates/hash_set.h"
 #include "scene/3d/ddgi_volume_3d.h"
+#include "scene/3d/mesh_instance_3d.h"
 #include "scene/resources/environment.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_ddgi.h"
 #include "servers/rendering/rendering_server.h"
@@ -297,6 +298,28 @@ TEST_CASE("[Mariner][E12] DDGIVolume3D: properties, probe layout and the Renderi
 	// Indirect MultiMesh (GPU culled per camera) stays out of the raytracing scene by default.
 	CHECK(ProjectSettings::get_singleton()->has_setting("rendering/raytracing/include_indirect_multimesh"));
 	CHECK_FALSE(bool(GLOBAL_GET("rendering/raytracing/include_indirect_multimesh")));
+}
+
+TEST_CASE("[Mariner][E12] GeometryInstance3D raytracing mode and opacity") {
+	bool valid = false;
+	CHECK(int(ClassDB::class_get_default_property_value("MeshInstance3D", "raytracing_mode", &valid)) == GeometryInstance3D::RAYTRACING_MODE_DEFAULT);
+	CHECK(valid);
+	CHECK(double(ClassDB::class_get_default_property_value("MeshInstance3D", "raytracing_opacity", &valid)) == 1.0);
+	CHECK(valid);
+	MeshInstance3D *m = memnew(MeshInstance3D);
+	m->set_raytracing_mode(GeometryInstance3D::RAYTRACING_MODE_ONLY);
+	CHECK(m->get_raytracing_mode() == GeometryInstance3D::RAYTRACING_MODE_ONLY);
+	m->set_raytracing_opacity(1.5);
+	CHECK(m->get_raytracing_opacity() == 1.0);
+	m->set_raytracing_opacity(-0.5);
+	CHECK(m->get_raytracing_opacity() == 0.0);
+	memdelete(m);
+	MethodBind *mb = ClassDB::get_method("RenderingServer", "instance_geometry_set_raytracing");
+	REQUIRE(mb != nullptr);
+	CHECK(mb->get_argument_count() == 3);
+	CHECK(int(RSE::RAYTRACING_MODE_DEFAULT) == int(GeometryInstance3D::RAYTRACING_MODE_DEFAULT));
+	CHECK(int(RSE::RAYTRACING_MODE_ONLY) == int(GeometryInstance3D::RAYTRACING_MODE_ONLY));
+	CHECK(int(RSE::RAYTRACING_MODE_DISABLED) == int(GeometryInstance3D::RAYTRACING_MODE_DISABLED));
 }
 
 } // namespace TestMarinerDDGI

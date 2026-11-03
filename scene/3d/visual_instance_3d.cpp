@@ -407,6 +407,24 @@ GeometryInstance3D::ShadowCacheMode GeometryInstance3D::get_shadow_cache_mode() 
 	return shadow_cache_mode;
 }
 
+void GeometryInstance3D::set_raytracing_mode(RaytracingMode p_mode) {
+	raytracing_mode = p_mode;
+	RS::get_singleton()->instance_geometry_set_raytracing(get_instance(), (RSE::RaytracingMode)p_mode, raytracing_opacity);
+}
+
+GeometryInstance3D::RaytracingMode GeometryInstance3D::get_raytracing_mode() const {
+	return raytracing_mode;
+}
+
+void GeometryInstance3D::set_raytracing_opacity(float p_opacity) {
+	raytracing_opacity = CLAMP(p_opacity, 0.0f, 1.0f);
+	RS::get_singleton()->instance_geometry_set_raytracing(get_instance(), (RSE::RaytracingMode)raytracing_mode, raytracing_opacity);
+}
+
+float GeometryInstance3D::get_raytracing_opacity() const {
+	return raytracing_opacity;
+}
+
 void GeometryInstance3D::set_extra_cull_margin(float p_margin) {
 	ERR_FAIL_COND(p_margin < 0);
 	extra_cull_margin = p_margin;
@@ -584,6 +602,10 @@ void GeometryInstance3D::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("set_shadow_cache_mode", "mode"), &GeometryInstance3D::set_shadow_cache_mode);
 	ClassDB::bind_method(D_METHOD("get_shadow_cache_mode"), &GeometryInstance3D::get_shadow_cache_mode);
+	ClassDB::bind_method(D_METHOD("set_raytracing_mode", "mode"), &GeometryInstance3D::set_raytracing_mode);
+	ClassDB::bind_method(D_METHOD("get_raytracing_mode"), &GeometryInstance3D::get_raytracing_mode);
+	ClassDB::bind_method(D_METHOD("set_raytracing_opacity", "opacity"), &GeometryInstance3D::set_raytracing_opacity);
+	ClassDB::bind_method(D_METHOD("get_raytracing_opacity"), &GeometryInstance3D::get_raytracing_opacity);
 
 	ClassDB::bind_method(D_METHOD("set_lod_bias", "bias"), &GeometryInstance3D::set_lod_bias);
 	ClassDB::bind_method(D_METHOD("get_lod_bias"), &GeometryInstance3D::get_lod_bias);
@@ -635,6 +657,8 @@ void GeometryInstance3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "transparency", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_transparency", "get_transparency");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "cast_shadow", PROPERTY_HINT_ENUM, "Off,On,Double-Sided,Shadows Only"), "set_cast_shadows_setting", "get_cast_shadows_setting");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "shadow_cache_mode", PROPERTY_HINT_ENUM, "Auto,Static,Dynamic"), "set_shadow_cache_mode", "get_shadow_cache_mode");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "raytracing_mode", PROPERTY_HINT_ENUM, "Default,Raytracing Only,Disabled"), "set_raytracing_mode", "get_raytracing_mode");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "raytracing_opacity", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_raytracing_opacity", "get_raytracing_opacity");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "extra_cull_margin", PROPERTY_HINT_RANGE, "0,16384,0.01,suffix:m"), "set_extra_cull_margin", "get_extra_cull_margin");
 	ADD_PROPERTY(PropertyInfo(Variant::AABB, "custom_aabb", PROPERTY_HINT_NONE, "suffix:m"), "set_custom_aabb", "get_custom_aabb");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lod_bias", PROPERTY_HINT_RANGE, "0.001,128,0.001"), "set_lod_bias", "get_lod_bias");
@@ -662,6 +686,10 @@ void GeometryInstance3D::_bind_methods() {
 	BIND_ENUM_CONSTANT(SHADOW_CACHE_MODE_AUTO);
 	BIND_ENUM_CONSTANT(SHADOW_CACHE_MODE_STATIC);
 	BIND_ENUM_CONSTANT(SHADOW_CACHE_MODE_DYNAMIC);
+
+	BIND_ENUM_CONSTANT(RAYTRACING_MODE_DEFAULT);
+	BIND_ENUM_CONSTANT(RAYTRACING_MODE_ONLY);
+	BIND_ENUM_CONSTANT(RAYTRACING_MODE_DISABLED);
 
 	BIND_ENUM_CONSTANT(GI_MODE_DISABLED);
 	BIND_ENUM_CONSTANT(GI_MODE_STATIC);

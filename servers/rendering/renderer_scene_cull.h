@@ -283,6 +283,8 @@ public:
 			FLAG_VISIBILITY_DEPENDENCY_FADE_CHILDREN = (1 << 22),
 			FLAG_GEOM_PROJECTOR_SOFTSHADOW_DIRTY = (1 << 23),
 			FLAG_IGNORE_ALL_CULLING = (1 << 24),
+			FLAG_RAYTRACING_ONLY = (1 << 25), // Mariner E12 DG-F: not drawn, no shadows, only in the raytracing scene.
+			FLAG_RAYTRACING_DISABLED = (1 << 26), // Mariner E12 DG-F: not in the raytracing scene.
 		};
 
 		uint32_t flags = 0;
@@ -496,6 +498,9 @@ public:
 		uint64_t version_frame = 0;
 		RSE::ShadowCacheMode shadow_cache_mode = RSE::SHADOW_CACHE_MODE_AUTO;
 		bool shadow_cache_dynamic = false;
+		// Mariner E12 DG-F: raytracing scene membership and the share of rays the instance stops.
+		RSE::RaytracingMode raytracing_mode = RSE::RAYTRACING_MODE_DEFAULT;
+		float raytracing_opacity = 1.0;
 
 		InstanceBaseData *base_data = nullptr;
 
@@ -1123,6 +1128,8 @@ public:
 	virtual void instance_geometry_set_flag(RID p_instance, RSE::InstanceFlags p_flags, bool p_enabled);
 	virtual void instance_geometry_set_cast_shadows_setting(RID p_instance, RSE::ShadowCastingSetting p_shadow_casting_setting);
 	virtual void instance_geometry_set_shadow_cache_mode(RID p_instance, RSE::ShadowCacheMode p_mode); // Mariner E10.
+	static void _update_instance_data_raytracing_flags(const Instance *p_instance, InstanceData &r_idata);
+	virtual void instance_geometry_set_raytracing(RID p_instance, RSE::RaytracingMode p_mode, float p_opacity); // Mariner E12 DG-F.
 
 	// Mariner E10 helpers (public for tests).
 	static uint64_t shadow_cache_mix(uint64_t p_value);

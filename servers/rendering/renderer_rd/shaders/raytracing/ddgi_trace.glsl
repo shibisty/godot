@@ -145,12 +145,26 @@ vec4 sample_material_texture(uint tex_idx, vec2 uv, uint mat_flags, float lod) {
 	return textureLod(sampler2D(rt_textures[nonuniformEXT(tex_idx)], material_sampler), uv, lod);
 }
 
+// Per ray state for pt_alpha_test() (DG-F): seed of the stochastic transmission, camera ray (stand-ins skipped).
+uint pt_transmission_seed = 0u;
+bool pt_camera_ray = false;
+
 bool pt_alpha_test(uint inst, uint prim, vec2 candidate_bary) {
+	// Mariner E12 DG-F: stand-ins only for rays are invisible to camera rays; partly transparent instances
+	// (canopies, nets) let a share of the rays through, decided per ray and triangle.
+	GeometryData g = geometries[inst];
+	if (pt_camera_ray && (g.flags & GEOM_FLAG_RAYTRACING_ONLY) != 0u) {
+		return false;
+	}
+	uint transmission = g.layer_mask >> GEOM_TRANSMISSION_SHIFT;
+	if (transmission != 0u && (pcg_hash(pt_transmission_seed ^ (inst * 0x9E3779B9u) ^ (prim * 0x85EBCA6Bu)) >> 24u) < transmission) {
+		return false;
+	}
 	MaterialData mat = materials[inst];
 	if (mat.alpha_scissor <= 0.0) {
 		return true;
 	}
-	GeometryData geom = geometries[inst];
+	GeometryData geom = g;
 	vec3 bary = vec3(1.0 - candidate_bary.x - candidate_bary.y, candidate_bary.x, candidate_bary.y);
 	uint i0, i1, i2;
 	get_triangle_indices_ex(geom, prim, i0, i1, i2);
@@ -310,6 +324,7 @@ void main() {
 
 	vec3 radiance;
 	float dist;
+	pt_transmission_seed = pcg_hash(slot_index * 7919u + ray_index * 104729u + floatBitsToUint(d.ray_rotation[0][0]));
 	RayHit r = trace_closest_two_sided(origin, dir, params.ray_length);
 	if (!r.hit) {
 		radiance = ambient_radiance(dir, 0.5); // Prefiltered a little: a sun disk in the sky would flicker.
