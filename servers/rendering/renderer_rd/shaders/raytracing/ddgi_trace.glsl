@@ -40,7 +40,7 @@ scene_data_block;
 // (binding 4: lights, raytracing_lights_inc.glsl)
 
 layout(set = 0, binding = 5, std140) uniform DDGIBlock {
-	DDGIData data;
+	DDGIData volumes[DDGI_VOLUME_COUNT];
 }
 ddgi_block;
 
@@ -58,9 +58,13 @@ layout(set = 0, binding = 10, std430) restrict writeonly buffer RayBuffer {
 }
 ray_buffer;
 
-layout(set = 0, binding = 11) uniform texture2D ddgi_irradiance; // Previous frame.
-layout(set = 0, binding = 12) uniform texture2D ddgi_distance;
-layout(set = 0, binding = 13) uniform texture2D ddgi_probe_data; // Probe offsets (previous frame).
+// Both grids (previous frame) for the bounce light at hits.
+layout(set = 0, binding = 11) uniform texture2D ddgi_irradiance_world;
+layout(set = 0, binding = 12) uniform texture2D ddgi_distance_world;
+layout(set = 0, binding = 13) uniform texture2D ddgi_probe_data_world;
+layout(set = 0, binding = 16) uniform texture2D ddgi_irradiance_local;
+layout(set = 0, binding = 17) uniform texture2D ddgi_distance_local;
+layout(set = 0, binding = 18) uniform texture2D ddgi_probe_data_local;
 
 layout(set = 0, binding = 14, std430) restrict readonly buffer ProbeStateBuffer {
 	DDGIProbeState probe_state[];
@@ -82,13 +86,20 @@ layout(push_constant, std430) uniform Params {
 	uint flags;
 	float ray_length;
 	uint slot_count;
+	uint volume; // DDGI_VOLUME_* traced by this dispatch.
+	uint pad0;
+	uint pad1;
+	uint pad2;
 }
 params;
 
-#define DDGI_PARAMS ddgi_block.data
-#define DDGI_IRRADIANCE ddgi_irradiance
-#define DDGI_DISTANCE ddgi_distance
-#define DDGI_PROBE_DATA ddgi_probe_data
+#define DDGI_VOLUMES ddgi_block.volumes
+#define DDGI_IRRADIANCE_0 ddgi_irradiance_world
+#define DDGI_DISTANCE_0 ddgi_distance_world
+#define DDGI_PROBE_DATA_0 ddgi_probe_data_world
+#define DDGI_IRRADIANCE_1 ddgi_irradiance_local
+#define DDGI_DISTANCE_1 ddgi_distance_local
+#define DDGI_PROBE_DATA_1 ddgi_probe_data_local
 #define DDGI_SAMPLER linear_clamp_sampler
 #include "../ddgi_sample_inc.glsl"
 
@@ -281,7 +292,7 @@ void main() {
 		return;
 	}
 	const uint slot_index = slot_list.slots[gl_GlobalInvocationID.y];
-	const DDGIData d = ddgi_block.data;
+	const DDGIData d = ddgi_block.volumes[params.volume];
 	const ivec3 count = d.probe_count.xyz;
 	const uint ray_count = uint(d.probe_count.w);
 	if (ray_index >= ray_count || slot_index >= uint(count.x * count.y * count.z)) {
@@ -293,8 +304,9 @@ void main() {
 	// The offset of this slot's probe, if the slot still holds this cell (else the probe starts over at the cell).
 	DDGIProbeState state = probe_buffer.probe_state[slot_index];
 	vec3 offset = state.cell_age.xyz == cell && (d.grid_min.w & DDGI_FLAG_RELOCATION) != 0 ? state.offset.xyz : vec3(0.0);
-	vec3 origin = (vec3(cell) + offset) * d.spacing.x;
-	vec3 dir = normalize(mat3(d.ray_rotation) * ddgi_ray_direction(ray_index, ray_count));
+	// Grid space -> world (the ship's grid moves with the ship; the ray directions of the maps stay in grid space).
+	vec3 origin = (d.grid_to_world * vec4((vec3(cell) + offset) * d.spacing.xyz, 1.0)).xyz;
+	vec3 dir = normalize(mat3(d.grid_to_world) * (mat3(d.ray_rotation) * ddgi_ray_direction(ray_index, ray_count)));
 
 	vec3 radiance;
 	float dist;
@@ -352,9 +364,8 @@ void main() {
 					// Inside the grid the probes give the bounce light, also while they have none yet (they start dark
 					// and gather the light bounce by bounce, instead of starting at the sky light and taking many
 					// frames to lose it indoors); outside it, the sky / ambient light.
-					float inside;
-					vec4 gi = ddgi_sample(h.hit_pos, n, -dir, inside);
-					indirect = mix(indirect, gi.rgb, inside);
+					float amount;
+					indirect = ddgi_apply(indirect, h.hit_pos, n, -dir, true, amount);
 				}
 				radiance += diffuse_albedo * (light + indirect);
 			}

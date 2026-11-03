@@ -158,13 +158,29 @@ void RenderSceneBuffersRD::free_pathtracing() {
 	pathtracing_published_samples.set(0);
 }
 
-void RenderSceneBuffersRD::free_ddgi() {
+void RenderSceneBuffersRD::free_ddgi_volume(uint32_t p_volume) {
+	ERR_FAIL_UNSIGNED_INDEX(p_volume, uint32_t(DDGI_VOLUME_MAX));
+	DDGIVolume &v = ddgi.volumes[p_volume];
 	RD *rd = RD::get_singleton();
-	RID *rids[] = { &ddgi.irradiance, &ddgi.distance, &ddgi.rays, &ddgi.probe_state, &ddgi.probe_data, &ddgi.slot_list, &ddgi.params_buffer, &ddgi.light_buffer };
+	RID *rids[] = { &v.irradiance, &v.distance, &v.rays, &v.probe_state, &v.probe_data, &v.slot_list };
 	for (RID *r : rids) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 		}
+	}
+	v = DDGIVolume();
+}
+
+void RenderSceneBuffersRD::free_ddgi() {
+	for (uint32_t i = 0; i < DDGI_VOLUME_MAX; i++) {
+		free_ddgi_volume(i);
+	}
+	RD *rd = RD::get_singleton();
+	if (ddgi.params_buffer.is_valid()) {
+		rd->free_rid(ddgi.params_buffer);
+	}
+	if (ddgi.light_buffer.is_valid()) {
+		rd->free_rid(ddgi.light_buffer);
 	}
 	ddgi = DDGI();
 }

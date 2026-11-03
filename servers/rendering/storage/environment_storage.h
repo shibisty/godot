@@ -369,6 +369,8 @@ public:
 
 	// Dynamic diffuse GI probes (Mariner E12)
 	static Vector3i ddgi_clamp_probe_count(const Vector3i &p_count);
+	// Probes per axis of a DDGI volume box (DG2): about one per spacing, corners included, within the atlas limits.
+	static Vector3i ddgi_volume_probe_count(const Vector3 &p_size, float p_spacing);
 	void environment_set_ddgi(RID p_env, bool p_enable, const Vector3i &p_probe_count, float p_probe_spacing, int p_rays_per_probe, float p_hysteresis, float p_energy, float p_bias, float p_specular_occlusion);
 	bool environment_get_ddgi_enabled(RID p_env) const;
 	Vector3i environment_get_ddgi_probe_count(RID p_env) const;

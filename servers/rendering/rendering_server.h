@@ -747,6 +747,7 @@ public:
 	virtual void scenario_set_environment(RID p_scenario, RID p_environment) = 0;
 	virtual void scenario_set_fallback_environment(RID p_scenario, RID p_environment) = 0;
 	virtual void scenario_set_camera_attributes(RID p_scenario, RID p_camera_attributes) = 0;
+	virtual void scenario_set_ddgi_volume(RID p_scenario, bool p_enable, const Transform3D &p_transform, const Vector3 &p_size, float p_probe_spacing, int p_rays_per_probe, int p_probes_per_frame) = 0;
 	virtual void scenario_set_compositor(RID p_scenario, RID p_compositor) = 0;
 
 	/* INSTANCING API */

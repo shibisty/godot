@@ -24,9 +24,17 @@ layout(local_size_x = DDGI_TILE, local_size_y = DDGI_TILE, local_size_z = 1) in;
 // clang-format on
 
 layout(set = 0, binding = 0, std140) uniform DDGIBlock {
-	DDGIData data;
+	DDGIData volumes[DDGI_VOLUME_COUNT];
 }
 ddgi_block;
+
+layout(push_constant, std430) uniform Params {
+	uint volume; // DDGI_VOLUME_* updated by this dispatch.
+	uint pad0;
+	uint pad1;
+	uint pad2;
+}
+params;
 
 layout(set = 0, binding = 1, std430) restrict readonly buffer RayBuffer {
 	uvec2 rays[];
@@ -76,7 +84,7 @@ vec3 ddgi_texel_direction(ivec2 interior, int texels) {
 }
 
 void main() {
-	const DDGIData d = ddgi_block.data;
+	const DDGIData d = ddgi_block.volumes[params.volume];
 	const ivec3 count = d.probe_count.xyz;
 	const uint ray_count = min(uint(d.probe_count.w), uint(DDGI_MAX_RAYS));
 	const uint slot_index = slot_list.slots[gl_WorkGroupID.x];
@@ -170,8 +178,8 @@ void main() {
 	if (local_index == 0u) {
 		vec3 offset = s_offset;
 		if ((d.grid_min.w & DDGI_FLAG_RELOCATION) != 0) {
-			const float spacing = d.spacing.x;
-			const float min_frontface = 0.25 * spacing; // Closest surface a probe may have.
+			const vec3 spacing = d.spacing.xyz;
+			const float min_frontface = 0.25 * min(spacing.x, min(spacing.y, spacing.z)); // Closest surface a probe may have.
 			float closest_back = 1e27;
 			vec3 back_dir = vec3(0.0);
 			float closest_front = 1e27;

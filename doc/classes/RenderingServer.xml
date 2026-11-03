@@ -3713,6 +3713,19 @@
 				Sets the compositor ([param compositor]) that will be used with this scenario. See also [Compositor].
 			</description>
 		</method>
+		<method name="scenario_set_ddgi_volume">
+			<return type="void" />
+			<param index="0" name="scenario" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<param index="2" name="transform" type="Transform3D" />
+			<param index="3" name="size" type="Vector3" />
+			<param index="4" name="probe_spacing" type="float" />
+			<param index="5" name="rays_per_probe" type="int" />
+			<param index="6" name="probes_per_frame" type="int" />
+			<description>
+				Sets the DDGI probe volume of the scenario in a moving frame, see [DDGIVolume3D]: [param transform] is the center and orientation of the box (scale is ignored), [param size] its extent. Used by viewports of the scenario whose [Environment] has [member Environment.ddgi_enabled]. One volume per scenario.
+			</description>
+		</method>
 		<method name="scenario_set_environment">
 			<return type="void" />
 			<param index="0" name="scenario" type="RID" />

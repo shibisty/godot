@@ -103,4 +103,6 @@ public:
 	const PagedArray<RenderGeometryInstance *> *rt_instances = nullptr;
 	/* Mariner E12: omni / spot light instances within the raytracing range (also outside the view frustum). */
 	const PagedArray<RID> *rt_lights = nullptr;
+	/* Mariner E12 DG2: DDGI probe volume of the scenario (ship), nullptr for reflection probes. */
+	const RendererSceneRender::DDGIVolumeData *ddgi_volume = nullptr;
 };

@@ -1175,6 +1175,13 @@ void RenderRaytracing::build_scene(const RenderDataRD *p_render_data) {
 			if (mesh_storage->multimesh_get_transform_format(mm_rid) != RSE::MULTIMESH_TRANSFORM_3D) {
 				continue;
 			}
+			// Mariner E12 DG2: an indirect MultiMesh is usually filled by a compute shader every frame (GPU culling for
+			// this camera: frustum, Hi-Z); its instance buffer then holds only what this view sees, and the count
+			// written by the compute shader is unknown here. Left out of the raytracing scene unless the project says
+			// its contents are complete (GI / reflections would change with the camera and see stale instances).
+			if (mesh_storage->multimesh_uses_indirect(mm_rid) && !GLOBAL_GET_CACHED(bool, "rendering/raytracing/include_indirect_multimesh")) {
+				continue;
+			}
 			uint32_t mm_count = mesh_storage->multimesh_get_instances_to_draw(mm_rid);
 			RID mm_gpu_buffer = mesh_storage->multimesh_get_gpu_buffer(mm_rid);
 			if (mm_count == 0 || mm_gpu_buffer.is_null()) {

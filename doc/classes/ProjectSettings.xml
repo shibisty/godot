@@ -3314,6 +3314,9 @@
 		<member name="rendering/raytracing/deformed_mesh_cache_ttl_frames" type="int" setter="" getter="" default="60">
 			Frames after which the raytracing data of a skinned / blend shape mesh that is no longer in any raytracing scene is freed.
 		</member>
+		<member name="rendering/raytracing/include_indirect_multimesh" type="bool" setter="" getter="" default="false">
+			If [code]true[/code], [MultiMesh]es with indirect drawing are put in raytracing scenes like the others. Off by default: their instance buffers are usually written by compute shaders culling for one camera (frustum, Hi-Z), so they hold only what that view sees and their instance count is not known on the CPU; raytraced GI (DDGI) and reflections would change with the camera and see stale instances. Give such content a stable raytracing stand-in instead (simple meshes on a layer in [member Viewport.raytracing_scene_cull_mask] but not in the camera's cull mask). Mariner engine patch E12.
+		</member>
 		<member name="rendering/raytracing/multimesh_blas_cache_ttl_frames" type="int" setter="" getter="" default="3600">
 			Frames after which the merged raytracing BLAS of a [MultiMesh] that is no longer in any raytracing scene is freed.
 		</member>

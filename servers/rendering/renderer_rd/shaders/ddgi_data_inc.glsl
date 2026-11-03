@@ -11,14 +11,23 @@
 // This file: the parameter block layout and the grid / atlas helpers. ddgi_sample_inc.glsl: sampling the probes.
 // Needs oct_inc.glsl.
 
+// One probe grid ("volume"): the world grid around the camera, or the grid of a DDGIVolume3D in the frame of a ship
+// (DG2). Probes, ray directions and the octahedral maps live in grid space (probe (i, j, k) at (i, j, k) * spacing);
+// grid_to_world is rigid (the world grid: identity), so the data of a ship's grid stays valid when the ship moves.
 struct DDGIData {
-	ivec4 grid_min; // xyz: world cell of the first probe of the grid; w: DDGI_FLAG_*.
+	ivec4 grid_min; // xyz: cell of the first probe of the grid; w: DDGI_FLAG_* (0: volume off).
 	ivec4 probe_count; // xyz: probes per axis; w: rays per probe.
-	vec4 spacing; // x: probe spacing (m), y: 1 / spacing, z: surface bias (m), w: energy.
+	vec4 spacing; // xyz: probe spacing per axis (m), w: energy.
 	vec4 atlas_inv_size; // xy: 1 / irradiance atlas size, zw: 1 / distance atlas size.
-	vec4 misc; // x: specular occlusion, y: max distance of the visibility moments, z: hysteresis, w: frame.
+	vec4 misc; // x: specular occlusion, y: max distance of the visibility moments, z: hysteresis, w: surface bias (m).
 	mat4 ray_rotation; // Random rotation of the ray directions of this frame.
+	mat4 grid_to_world;
+	mat4 world_to_grid;
 };
+
+#define DDGI_VOLUME_WORLD 0
+#define DDGI_VOLUME_LOCAL 1
+#define DDGI_VOLUME_COUNT 2
 
 #define DDGI_FLAG_ACTIVE 1
 #define DDGI_FLAG_RELOCATION 2 // Probes move out of geometry (offset per probe, DG1b).

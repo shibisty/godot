@@ -1028,6 +1028,12 @@ Vector3i RendererEnvironmentStorage::ddgi_clamp_probe_count(const Vector3i &p_co
 	return c;
 }
 
+Vector3i RendererEnvironmentStorage::ddgi_volume_probe_count(const Vector3 &p_size, float p_spacing) {
+	const float spacing = MAX(p_spacing, 0.01f);
+	const Vector3 s = p_size.maxf(0.0);
+	return ddgi_clamp_probe_count(Vector3i(int(Math::round(s.x / spacing)) + 1, int(Math::round(s.y / spacing)) + 1, int(Math::round(s.z / spacing)) + 1));
+}
+
 void RendererEnvironmentStorage::environment_set_ddgi(RID p_env, bool p_enable, const Vector3i &p_probe_count, float p_probe_spacing, int p_rays_per_probe, float p_hysteresis, float p_energy, float p_bias, float p_specular_occlusion) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);

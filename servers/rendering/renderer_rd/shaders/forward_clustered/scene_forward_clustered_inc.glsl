@@ -497,16 +497,22 @@ layout(set = 1, binding = 37) uniform texture2D directional_object_shadow; // Ma
 // Mariner E12: DDGI probes (parameters with DDGI_FLAG_ACTIVE clear when the environment has none this frame).
 #include "../ddgi_data_inc.glsl"
 layout(set = 1, binding = 39, std140) uniform DDGIBlock {
-	DDGIData data;
+	DDGIData volumes[DDGI_VOLUME_COUNT];
 }
 ddgi_block;
-layout(set = 1, binding = 40) uniform texture2D ddgi_irradiance;
-layout(set = 1, binding = 41) uniform texture2D ddgi_distance;
-layout(set = 1, binding = 42) uniform texture2D ddgi_probe_data;
-#define DDGI_PARAMS ddgi_block.data
-#define DDGI_IRRADIANCE ddgi_irradiance
-#define DDGI_DISTANCE ddgi_distance
-#define DDGI_PROBE_DATA ddgi_probe_data
+layout(set = 1, binding = 40) uniform texture2D ddgi_irradiance_world;
+layout(set = 1, binding = 41) uniform texture2D ddgi_distance_world;
+layout(set = 1, binding = 42) uniform texture2D ddgi_probe_data_world;
+layout(set = 1, binding = 43) uniform texture2D ddgi_irradiance_local;
+layout(set = 1, binding = 44) uniform texture2D ddgi_distance_local;
+layout(set = 1, binding = 45) uniform texture2D ddgi_probe_data_local;
+#define DDGI_VOLUMES ddgi_block.volumes
+#define DDGI_IRRADIANCE_0 ddgi_irradiance_world
+#define DDGI_DISTANCE_0 ddgi_distance_world
+#define DDGI_PROBE_DATA_0 ddgi_probe_data_world
+#define DDGI_IRRADIANCE_1 ddgi_irradiance_local
+#define DDGI_DISTANCE_1 ddgi_distance_local
+#define DDGI_PROBE_DATA_1 ddgi_probe_data_local
 #define DDGI_SAMPLER SAMPLER_LINEAR_CLAMP
 #include "../ddgi_sample_inc.glsl"
 

@@ -2370,7 +2370,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 		}
 		if (!ddgi_updated) {
-			if (!want_ddgi && rb->ddgi.irradiance.is_valid()) {
+			if (!want_ddgi && rb->ddgi.params_buffer.is_valid()) {
 				rb->free_ddgi();
 			}
 			rb->ddgi.active = false;
@@ -4358,21 +4358,20 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		u.uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
 		u.append_id(use_ddgi ? rb->ddgi.params_buffer : ddgi->get_inactive_params_buffer());
 		uniforms.push_back(u);
-		RD::Uniform irradiance;
-		irradiance.binding = 40;
-		irradiance.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
-		irradiance.append_id(use_ddgi ? rb->ddgi.irradiance : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
-		uniforms.push_back(irradiance);
-		RD::Uniform distance;
-		distance.binding = 41;
-		distance.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
-		distance.append_id(use_ddgi ? rb->ddgi.distance : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
-		uniforms.push_back(distance);
-		RD::Uniform probe_data;
-		probe_data.binding = 42;
-		probe_data.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
-		probe_data.append_id(use_ddgi ? rb->ddgi.probe_data : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
-		uniforms.push_back(probe_data);
+		// Bindings 40-42: world grid, 43-45: local grid (DDGIVolume3D); black when not updated this frame.
+		const RID black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		for (uint32_t vi = 0; vi < RenderSceneBuffersRD::DDGI_VOLUME_MAX; vi++) {
+			const bool on = use_ddgi && rb->ddgi.volumes[vi].active;
+			const RenderSceneBuffersRD::DDGIVolume *v = on ? &rb->ddgi.volumes[vi] : nullptr;
+			const RID textures[3] = { v ? v->irradiance : black, v ? v->distance : black, v ? v->probe_data : black };
+			for (uint32_t t = 0; t < 3; t++) {
+				RD::Uniform tu;
+				tu.binding = 40 + vi * 3 + t;
+				tu.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+				tu.append_id(textures[t]);
+				uniforms.push_back(tu);
+			}
+		}
 	}
 
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);

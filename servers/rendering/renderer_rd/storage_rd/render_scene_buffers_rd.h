@@ -576,25 +576,37 @@ public:
 
 	/* Dynamic diffuse GI probes (Mariner E12, Environment.ddgi_enabled), owned by the Forward+ renderer. */
 
-	struct DDGI {
+	enum {
+		DDGI_VOLUME_WORLD = 0, // Grid around the camera (Environment).
+		DDGI_VOLUME_LOCAL = 1, // Grid in the frame of a DDGIVolume3D (the ship, DG2).
+		DDGI_VOLUME_MAX = 2,
+	};
+
+	struct DDGIVolume {
 		RID irradiance; // RGBA16F atlas: 8x8 octahedral irradiance (+1 texel border) per probe, a = probe active.
 		RID distance; // RG16F atlas: 16x16 octahedral mean distance and mean squared distance (+1 texel border).
 		RID rays; // Storage buffer: radiance (half rgb) and signed hit distance (half) per ray.
-		RID probe_state; // Storage buffer per probe slot: ivec4 (world cell, frames since reset), vec4 (offset).
+		RID probe_state; // Storage buffer per probe slot: ivec4 (cell, frames since reset), vec4 (offset).
 		RID probe_data; // RGBA16F, one texel per probe slot: offset from the cell (in spacings) for the scene shader.
 		RID slot_list; // Storage buffer: the probe slots updated this frame.
-		uint32_t round_robin = 0; // Next slot of the round robin update (probes per frame).
-		RID params_buffer; // DDGI parameters (scene shader layout).
-		RID light_buffer;
 		Vector3i probe_count;
-		Vector3i grid_min; // World cell of the first probe (the grid follows the camera).
+		Vector3i grid_min; // Cell of the first probe (the world grid follows the camera; 0 for the local grid).
 		bool has_grid = false;
-		float probe_spacing = 0.0;
+		Vector3 spacing;
 		int rays_per_probe = 0;
+		uint32_t round_robin = 0; // Next slot of the round robin update (probes per frame).
+		bool active = false; // Updated this frame, scene shaders sample it.
+	};
+
+	struct DDGI {
+		DDGIVolume volumes[DDGI_VOLUME_MAX];
+		RID params_buffer; // Parameters of both volumes (scene shader layout).
+		RID light_buffer;
 		uint32_t frame_index = 0;
 		uint64_t frame = UINT64_MAX; // Frame the probes were last updated in.
-		bool active = false; // Updated this frame, scene shaders sample it.
+		bool active = false; // Any volume updated this frame.
 	} ddgi;
 
+	void free_ddgi_volume(uint32_t p_volume);
 	void free_ddgi();
 };

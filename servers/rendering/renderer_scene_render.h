@@ -368,6 +368,18 @@ public:
 	const PagedArray<RenderGeometryInstance *> *raytracing_instances = nullptr;
 	// Mariner E12: light instances (omni / spot) within the raytracing range, nullptr without a raytracing scene.
 	const PagedArray<RID> *raytracing_lights = nullptr;
+
+	// Mariner E12 DG2: DDGI probe volume of the scenario in a moving frame (the ship), see
+	// RenderingServer.scenario_set_ddgi_volume(); set by RendererSceneCull for the next render_scene() call.
+	struct DDGIVolumeData {
+		bool enabled = false;
+		Transform3D transform; // Center and orientation (scale ignored).
+		Vector3 size = Vector3(10, 4, 10);
+		float probe_spacing = 1.0;
+		int rays_per_probe = 128;
+		int probes_per_frame = 0;
+	};
+	const DDGIVolumeData *ddgi_volume = nullptr;
 	// Whether the renderer can build a raytracing scene (Forward+, ray query support, project setting on).
 	virtual bool raytracing_scene_is_supported() const { return false; }
 	virtual void set_time(double p_time, double p_step) = 0;

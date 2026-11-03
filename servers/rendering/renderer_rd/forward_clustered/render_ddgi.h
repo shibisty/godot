@@ -46,20 +46,28 @@
 #include "servers/rendering/rendering_device.h"
 
 class RenderDataRD;
+class RenderSceneBuffersRD;
 class RendererSceneRenderRD;
 
 namespace RendererSceneRenderImplementation {
 
 // Must match DDGIData of ddgi_data_inc.glsl (std140).
 struct DDGI_Params {
-	int32_t grid_min[4]; // xyz: world cell of the first probe, w: flags (1 = active).
+	int32_t grid_min[4]; // xyz: cell of the first probe, w: flags (FLAG_*).
 	int32_t probe_count[4]; // xyz: probes per axis, w: rays per probe.
-	float spacing[4]; // spacing, 1 / spacing, bias, energy.
+	float spacing[4]; // xyz: spacing per axis (m), w: energy.
 	float atlas_inv_size[4]; // 1 / irradiance atlas size, 1 / distance atlas size.
-	float misc[4]; // specular occlusion, max distance of the visibility moments, hysteresis, frame.
+	float misc[4]; // specular occlusion, max distance of the visibility moments, hysteresis, surface bias (m).
 	float ray_rotation[16]; // Column major.
+	float grid_to_world[16]; // Column major, rigid: grid space (cell * spacing) -> world.
+	float world_to_grid[16];
 };
-static_assert(sizeof(DDGI_Params) == 144, "DDGI_Params must be 144 bytes for std140");
+static_assert(sizeof(DDGI_Params) == 272, "DDGI_Params must be 272 bytes for std140");
+
+// The parameter block of the scene shader and the passes: the world grid, then the local (ship) grid.
+struct DDGI_ParamsBlock {
+	DDGI_Params volumes[2];
+};
 
 class RenderDDGI {
 public:
@@ -78,6 +86,10 @@ public:
 	static Size2i distance_atlas_size(const Vector3i &p_count);
 	// Random rotation of the ray directions of a frame (deterministic per frame index).
 	static Basis ray_rotation(uint32_t p_frame);
+	// Grid of a DDGIVolume3D (DG2): probes per axis, their spacing per axis (the box is covered corner to corner) and
+	// the grid space -> world transform (grid space: probe (i, j, k) at (i, j, k) * spacing; centered on the box).
+	static void local_volume_layout(const Transform3D &p_transform, const Vector3 &p_size, float p_spacing, Vector3i &r_count, Vector3 &r_spacing, Transform3D &r_grid_to_world);
+	static void store_transform(const Transform3D &p_xform, float *r_mat4);
 	// World cell of the probe stored in a slot of a grid (as ddgi_slot_to_cell() in ddgi_data_inc.glsl).
 	static Vector3i slot_to_cell(uint32_t p_slot, const Vector3i &p_grid_min, const Vector3i &p_count);
 	// Probe slots to update this frame: every slot whose cell entered the grid (they must start over now), then the
@@ -111,6 +123,17 @@ private:
 	RID inactive_params_buffer; // Parameters with the active flag clear (viewports without DDGI).
 	LocalVector<RT_LightData> light_data;
 	LocalVector<uint32_t> slots;
+
+	struct VolumeSetup {
+		bool enabled = false;
+		Vector3i count;
+		Vector3 spacing;
+		int rays = 128;
+		int probes_per_frame = 0;
+		Transform3D grid_to_world;
+		bool follows_camera = false;
+	};
+	void _ensure_volume_resources(RenderSceneBuffersRD *p_rb, uint32_t p_volume, const VolumeSetup &p_setup);
 
 	void _initialize(RendererSceneRenderRD *p_owner);
 

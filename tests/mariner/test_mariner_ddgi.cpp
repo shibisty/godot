@@ -32,9 +32,11 @@
 
 TEST_FORCE_LINK(test_mariner_ddgi)
 
+#include "core/config/project_settings.h"
 #include "core/object/class_db.h"
 #include "core/object/method_bind.h"
 #include "core/templates/hash_set.h"
+#include "scene/3d/ddgi_volume_3d.h"
 #include "scene/resources/environment.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_ddgi.h"
 #include "servers/rendering/rendering_server.h"
@@ -180,7 +182,8 @@ TEST_CASE("[Mariner][E12] Atlas layout and ray rotations") {
 		CHECK(b.is_equal_approx(RenderDDGI::ray_rotation(frame)));
 		CHECK_FALSE(b.is_equal_approx(RenderDDGI::ray_rotation(frame + 1)));
 	}
-	CHECK(sizeof(DDGI_Params) == 144);
+	CHECK(sizeof(DDGI_Params) == 272);
+	CHECK(sizeof(DDGI_ParamsBlock) == 544);
 }
 
 TEST_CASE("[Mariner][E12] Probe slots to update: new cells first, then round robin") {
@@ -234,6 +237,66 @@ TEST_CASE("[Mariner][E12] Probe slots to update: new cells first, then round rob
 		unique.insert(s);
 	}
 	CHECK(unique.size() == 12); // No slot twice (two work groups would write the same texels).
+}
+
+TEST_CASE("[Mariner][E12] DDGIVolume3D: properties, probe layout and the RenderingServer method") {
+	struct Prop {
+		const char *name;
+		Variant value;
+	};
+	const Prop props[] = {
+		{ "size", Vector3(20, 8, 60) },
+		{ "probe_spacing", 1.0 },
+		{ "rays_per_probe", 128 },
+		{ "probes_per_frame", 0 },
+	};
+	for (const Prop &p : props) {
+		bool valid = false;
+		Variant def = ClassDB::class_get_default_property_value("DDGIVolume3D", p.name, &valid);
+		CHECK_MESSAGE(valid, p.name);
+		CHECK_MESSAGE(def == p.value, p.name);
+	}
+	DDGIVolume3D *v = memnew(DDGIVolume3D);
+	v->set_size(Vector3(-1, 4, 10));
+	CHECK(v->get_size() == Vector3(0.1, 4, 10));
+	v->set_rays_per_probe(70);
+	CHECK(v->get_rays_per_probe() == 96);
+	v->set_probe_spacing(0.0);
+	CHECK(v->get_probe_spacing() == doctest::Approx(0.1));
+	CHECK(v->get_aabb() == AABB(Vector3(-0.05, -2, -5), Vector3(0.1, 4, 10)));
+	memdelete(v);
+
+	// About one probe per spacing, corners included; a long ship hits the x limit and the spacing grows.
+	CHECK(DDGIVolume3D::probe_count_for(Vector3(10, 4, 20), 1.0) == Vector3i(11, 5, 21));
+	CHECK(DDGIVolume3D::probe_count_for(Vector3(120, 20, 18), 1.0).x == 64);
+
+	Vector3i count;
+	Vector3 spacing;
+	Transform3D g2w;
+	const Transform3D ship(Basis(Vector3(0, 1, 0), 0.5), Vector3(100, 2, -40));
+	RenderDDGI::local_volume_layout(ship, Vector3(10, 4, 20), 1.0, count, spacing, g2w);
+	CHECK(count == Vector3i(11, 5, 21));
+	CHECK(spacing.is_equal_approx(Vector3(1, 1, 1)));
+	// Probe (0, 0, 0) at the box corner, the last probe at the opposite corner, in the ship's frame.
+	CHECK(g2w.xform(Vector3()).is_equal_approx(ship.xform(Vector3(-5, -2, -10))));
+	CHECK(g2w.xform(Vector3(10, 4, 20)).is_equal_approx(ship.xform(Vector3(5, 2, 10))));
+	RenderDDGI::local_volume_layout(ship, Vector3(120, 20, 18), 1.0, count, spacing, g2w);
+	CHECK(spacing.x == doctest::Approx(120.0 / 63.0));
+	CHECK(count.x * count.y <= 896);
+	CHECK(count.x * count.y * count.z <= 16384);
+	CHECK(spacing.y == doctest::Approx(20.0 / (count.y - 1)));
+	// Scale of the node does not reach the grid (rigid).
+	RenderDDGI::local_volume_layout(Transform3D(Basis().scaled(Vector3(2, 2, 2)), Vector3()), Vector3(4, 4, 4), 1.0, count, spacing, g2w);
+	CHECK(g2w.basis.is_orthonormal());
+
+	MethodBind *m = ClassDB::get_method("RenderingServer", "scenario_set_ddgi_volume");
+	REQUIRE(m != nullptr);
+	CHECK(m->get_argument_count() == 7);
+	CHECK(m->get_argument_type(2) == Variant::TRANSFORM3D);
+
+	// Indirect MultiMesh (GPU culled per camera) stays out of the raytracing scene by default.
+	CHECK(ProjectSettings::get_singleton()->has_setting("rendering/raytracing/include_indirect_multimesh"));
+	CHECK_FALSE(bool(GLOBAL_GET("rendering/raytracing/include_indirect_multimesh")));
 }
 
 } // namespace TestMarinerDDGI

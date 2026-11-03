@@ -497,6 +497,18 @@ void RendererSceneCull::scenario_set_camera_attributes(RID p_scenario, RID p_cam
 	scenario->camera_attributes = p_camera_attributes;
 }
 
+void RendererSceneCull::scenario_set_ddgi_volume(RID p_scenario, bool p_enable, const Transform3D &p_transform, const Vector3 &p_size, float p_probe_spacing, int p_rays_per_probe, int p_probes_per_frame) {
+	Scenario *scenario = scenario_owner.get_or_null(p_scenario);
+	ERR_FAIL_NULL(scenario);
+	RendererSceneRender::DDGIVolumeData &v = scenario->ddgi_volume;
+	v.enabled = p_enable;
+	v.transform = p_transform.orthonormalized();
+	v.size = p_size.maxf(0.1);
+	v.probe_spacing = CLAMP(p_probe_spacing, 0.1f, 64.0f);
+	v.rays_per_probe = CLAMP((p_rays_per_probe + 31) / 32 * 32, 32, 256);
+	v.probes_per_frame = MAX(p_probes_per_frame, 0);
+}
+
 void RendererSceneCull::scenario_set_compositor(RID p_scenario, RID p_compositor) {
 	Scenario *scenario = scenario_owner.get_or_null(p_scenario);
 	ERR_FAIL_NULL(scenario);
@@ -3961,9 +3973,11 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	RENDER_TIMESTAMP("Render 3D Scene");
 	scene_render->raytracing_instances = cull.rt_enabled ? &scene_cull_result.rt_geometry_instances : nullptr;
 	scene_render->raytracing_lights = cull.rt_enabled ? &scene_cull_result.rt_light_instances : nullptr;
+	scene_render->ddgi_volume = p_reflection_probe.is_null() ? &scenario->ddgi_volume : nullptr;
 	scene_render->render_scene(p_render_buffers, p_camera_data, prev_camera_data, scene_cull_result.geometry_instances, scene_cull_result.light_instances, scene_cull_result.reflections, scene_cull_result.voxel_gi_instances, scene_cull_result.decals, scene_cull_result.lightmaps, scene_cull_result.fog_volumes, p_environment, camera_attributes, p_compositor, p_shadow_atlas, occluders_tex, p_reflection_probe.is_valid() ? RID() : scenario->reflection_atlas, p_reflection_probe, p_reflection_probe_pass, p_screen_mesh_lod_threshold, render_shadow_data, max_shadows_used, render_sdfgi_data, cull.sdfgi.region_count, p_window_output_max_value, &sdfgi_update_data, r_render_info);
 	scene_render->raytracing_instances = nullptr;
 	scene_render->raytracing_lights = nullptr;
+	scene_render->ddgi_volume = nullptr;
 
 	if (p_viewport.is_valid()) {
 		RSG::viewport->viewport_set_prev_camera_data(p_viewport, p_camera_data);

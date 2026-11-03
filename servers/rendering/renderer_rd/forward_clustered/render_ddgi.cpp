@@ -127,6 +127,26 @@ uint32_t RenderDDGI::build_slot_list(const Vector3i &p_count, const Vector3i &p_
 	return entered;
 }
 
+void RenderDDGI::local_volume_layout(const Transform3D &p_transform, const Vector3 &p_size, float p_spacing, Vector3i &r_count, Vector3 &r_spacing, Transform3D &r_grid_to_world) {
+	const Vector3 size = p_size.maxf(0.1);
+	r_count = RendererEnvironmentStorage::ddgi_volume_probe_count(size, p_spacing);
+	r_spacing = size / Vector3(r_count - Vector3i(1, 1, 1)).maxf(1.0);
+	r_grid_to_world = p_transform.orthonormalized() * Transform3D(Basis(), -size * 0.5);
+}
+
+void RenderDDGI::store_transform(const Transform3D &p_xform, float *r_mat4) {
+	for (int c = 0; c < 3; c++) {
+		for (int r = 0; r < 3; r++) {
+			r_mat4[c * 4 + r] = p_xform.basis.rows[r][c];
+		}
+		r_mat4[c * 4 + 3] = 0.0f;
+	}
+	r_mat4[12] = p_xform.origin.x;
+	r_mat4[13] = p_xform.origin.y;
+	r_mat4[14] = p_xform.origin.z;
+	r_mat4[15] = 1.0f;
+}
+
 bool RenderDDGI::is_supported() {
 	return RenderPathtracer::is_supported();
 }
@@ -169,16 +189,67 @@ void RenderDDGI::_initialize(RendererSceneRenderRD *p_owner) {
 
 RID RenderDDGI::get_inactive_params_buffer() {
 	if (inactive_params_buffer.is_null()) {
-		DDGI_Params params = {};
-		params.probe_count[0] = params.probe_count[1] = params.probe_count[2] = 2;
-		params.spacing[0] = params.spacing[1] = 1.0f;
+		DDGI_ParamsBlock params = {};
+		for (DDGI_Params &v : params.volumes) {
+			v.probe_count[0] = v.probe_count[1] = v.probe_count[2] = 2;
+			v.spacing[0] = v.spacing[1] = v.spacing[2] = 1.0f;
+		}
 		Vector<uint8_t> data;
-		data.resize(sizeof(DDGI_Params));
-		memcpy(data.ptrw(), &params, sizeof(DDGI_Params));
-		inactive_params_buffer = RD::get_singleton()->uniform_buffer_create(sizeof(DDGI_Params), data);
+		data.resize(sizeof(DDGI_ParamsBlock));
+		memcpy(data.ptrw(), &params, sizeof(DDGI_ParamsBlock));
+		inactive_params_buffer = RD::get_singleton()->uniform_buffer_create(sizeof(DDGI_ParamsBlock), data);
 		RD::get_singleton()->set_resource_name(inactive_params_buffer, "DDGI parameters (inactive)");
 	}
 	return inactive_params_buffer;
+}
+
+void RenderDDGI::_ensure_volume_resources(RenderSceneBuffersRD *p_rb, uint32_t p_volume, const VolumeSetup &p_setup) {
+	RenderSceneBuffersRD::DDGIVolume &v = p_rb->ddgi.volumes[p_volume];
+	if (v.irradiance.is_valid() && v.probe_count == p_setup.count && v.spacing.is_equal_approx(p_setup.spacing) && v.rays_per_probe == p_setup.rays) {
+		return;
+	}
+	p_rb->free_ddgi_volume(p_volume);
+	RD *rd = RD::get_singleton();
+	const Vector3i count = p_setup.count;
+	const uint32_t probes = uint32_t(count.x * count.y * count.z);
+	const String prefix = p_volume == RenderSceneBuffersRD::DDGI_VOLUME_WORLD ? "DDGI world " : "DDGI local ";
+
+	RD::TextureFormat tf;
+	tf.texture_type = RD::TEXTURE_TYPE_2D;
+	tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+	const Size2i irradiance_size = irradiance_atlas_size(count);
+	tf.width = irradiance_size.width;
+	tf.height = irradiance_size.height;
+	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	v.irradiance = rd->texture_create(tf, RD::TextureView());
+	rd->set_resource_name(v.irradiance, prefix + "irradiance");
+	rd->texture_clear(v.irradiance, Color(0, 0, 0, 0), 0, 1, 0, 1);
+	const Size2i distance_size = distance_atlas_size(count);
+	tf.width = distance_size.width;
+	tf.height = distance_size.height;
+	tf.format = RD::DATA_FORMAT_R16G16_SFLOAT;
+	v.distance = rd->texture_create(tf, RD::TextureView());
+	rd->set_resource_name(v.distance, prefix + "distance");
+	rd->texture_clear(v.distance, Color(0, 0, 0, 0), 0, 1, 0, 1);
+	tf.width = count.x * count.y;
+	tf.height = count.z;
+	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	v.probe_data = rd->texture_create(tf, RD::TextureView());
+	rd->set_resource_name(v.probe_data, prefix + "probe offsets");
+	rd->texture_clear(v.probe_data, Color(0, 0, 0, 0), 0, 1, 0, 1);
+
+	v.rays = rd->storage_buffer_create(probes * uint32_t(p_setup.rays) * 8u);
+	rd->set_resource_name(v.rays, prefix + "rays");
+	Vector<uint8_t> zeros;
+	zeros.resize(probes * 32u);
+	zeros.fill(0);
+	v.probe_state = rd->storage_buffer_create(probes * 32u, zeros);
+	rd->set_resource_name(v.probe_state, prefix + "probe state");
+	v.slot_list = rd->storage_buffer_create(probes * 4u);
+	rd->set_resource_name(v.slot_list, prefix + "slots to update");
+	v.probe_count = count;
+	v.spacing = p_setup.spacing;
+	v.rays_per_probe = p_setup.rays;
 }
 
 bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_render_data, RID p_scene_uniform_buffer, RID p_radiance_texture) {
@@ -188,6 +259,9 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
 	ERR_FAIL_COND_V(rb.is_null(), false);
 	RenderSceneBuffersRD::DDGI &dd = rb->ddgi;
 	dd.active = false;
+	for (RenderSceneBuffersRD::DDGIVolume &v : dd.volumes) {
+		v.active = false;
+	}
 	if (!can_update(p_render_data)) {
 		return false;
 	}
@@ -202,99 +276,95 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
 	const RenderSceneBuffersRD::RaytracingScene &rts = rb->raytracing_scene;
 	const RID env = p_render_data->environment;
 
-	const Vector3i count = RendererEnvironmentStorage::ddgi_clamp_probe_count(env_storage->environment_get_ddgi_probe_count(env));
-	const float spacing = env_storage->environment_get_ddgi_probe_spacing(env);
-	const int rays = env_storage->environment_get_ddgi_rays_per_probe(env);
-	const uint32_t probes = uint32_t(count.x * count.y * count.z);
+	// What to update: the world grid around the camera (Environment) and the grid of a DDGIVolume3D (the ship).
+	VolumeSetup setups[RenderSceneBuffersRD::DDGI_VOLUME_MAX];
+	{
+		VolumeSetup &w = setups[RenderSceneBuffersRD::DDGI_VOLUME_WORLD];
+		w.enabled = true;
+		w.count = RendererEnvironmentStorage::ddgi_clamp_probe_count(env_storage->environment_get_ddgi_probe_count(env));
+		const float spacing = env_storage->environment_get_ddgi_probe_spacing(env);
+		w.spacing = Vector3(spacing, spacing, spacing);
+		w.rays = env_storage->environment_get_ddgi_rays_per_probe(env);
+		w.probes_per_frame = env_storage->environment_get_ddgi_probes_per_frame(env);
+		w.follows_camera = true;
+	}
+	if (p_render_data->ddgi_volume && p_render_data->ddgi_volume->enabled) {
+		const RendererSceneRender::DDGIVolumeData &src = *p_render_data->ddgi_volume;
+		VolumeSetup &l = setups[RenderSceneBuffersRD::DDGI_VOLUME_LOCAL];
+		l.enabled = true;
+		local_volume_layout(src.transform, src.size, src.probe_spacing, l.count, l.spacing, l.grid_to_world);
+		l.rays = src.rays_per_probe;
+		l.probes_per_frame = src.probes_per_frame;
+	}
 
 	RD::get_singleton()->draw_command_begin_label("DDGI (Mariner E12)");
 
-	// (Re)create the probe data when the layout changed.
-	if (dd.irradiance.is_null() || dd.probe_count != count || dd.probe_spacing != spacing || dd.rays_per_probe != rays) {
-		rb->free_ddgi();
-		RD::TextureFormat tf;
-		tf.texture_type = RD::TEXTURE_TYPE_2D;
-		tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
-		const Size2i irradiance_size = irradiance_atlas_size(count);
-		tf.width = irradiance_size.width;
-		tf.height = irradiance_size.height;
-		tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-		dd.irradiance = rd->texture_create(tf, RD::TextureView());
-		rd->set_resource_name(dd.irradiance, "DDGI irradiance");
-		rd->texture_clear(dd.irradiance, Color(0, 0, 0, 0), 0, 1, 0, 1);
-		const Size2i distance_size = distance_atlas_size(count);
-		tf.width = distance_size.width;
-		tf.height = distance_size.height;
-		tf.format = RD::DATA_FORMAT_R16G16_SFLOAT;
-		dd.distance = rd->texture_create(tf, RD::TextureView());
-		rd->set_resource_name(dd.distance, "DDGI distance");
-		rd->texture_clear(dd.distance, Color(0, 0, 0, 0), 0, 1, 0, 1);
-
-		dd.rays = rd->storage_buffer_create(probes * uint32_t(rays) * 8u);
-		rd->set_resource_name(dd.rays, "DDGI rays");
-		Vector<uint8_t> zeros;
-		zeros.resize(probes * 32u);
-		zeros.fill(0);
-		dd.probe_state = rd->storage_buffer_create(probes * 32u, zeros);
-		rd->set_resource_name(dd.probe_state, "DDGI probe state");
-		tf.width = count.x * count.y;
-		tf.height = count.z;
-		tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-		dd.probe_data = rd->texture_create(tf, RD::TextureView());
-		rd->set_resource_name(dd.probe_data, "DDGI probe offsets");
-		rd->texture_clear(dd.probe_data, Color(0, 0, 0, 0), 0, 1, 0, 1);
-		dd.slot_list = rd->storage_buffer_create(probes * 4u);
-		rd->set_resource_name(dd.slot_list, "DDGI slots to update");
-		dd.params_buffer = rd->uniform_buffer_create(sizeof(DDGI_Params));
+	if (dd.params_buffer.is_null()) {
+		dd.params_buffer = rd->uniform_buffer_create(sizeof(DDGI_ParamsBlock));
 		rd->set_resource_name(dd.params_buffer, "DDGI parameters");
 		dd.light_buffer = rd->storage_buffer_create(RenderPathtracer::RT_LIGHTS_MAX * sizeof(RT_LightData));
 		rd->set_resource_name(dd.light_buffer, "DDGI lights");
-		dd.probe_count = count;
-		dd.probe_spacing = spacing;
-		dd.rays_per_probe = rays;
 	}
-	const Vector3i old_grid_min = dd.grid_min;
-	const bool had_grid = dd.has_grid;
-	dd.grid_min = grid_min_for(p_render_data->scene_data->cam_transform.origin, count, spacing, dd.grid_min, dd.has_grid);
-	dd.has_grid = true;
 
-	// Slots to update: new cells first, then round robin within the budget.
-	build_slot_list(count, old_grid_min, had_grid, dd.grid_min, uint32_t(env_storage->environment_get_ddgi_probes_per_frame(env)), dd.round_robin, slots);
-	const uint32_t slot_count = slots.size();
-	rd->buffer_update(dd.slot_list, 0, slot_count * sizeof(uint32_t), slots.ptr());
-
-	// Parameters.
-	DDGI_Params params = {};
-	params.grid_min[0] = dd.grid_min.x;
-	params.grid_min[1] = dd.grid_min.y;
-	params.grid_min[2] = dd.grid_min.z;
-	params.grid_min[3] = FLAG_ACTIVE | (env_storage->environment_get_ddgi_relocation(env) ? FLAG_RELOCATION : 0);
-	params.probe_count[0] = count.x;
-	params.probe_count[1] = count.y;
-	params.probe_count[2] = count.z;
-	params.probe_count[3] = rays;
-	params.spacing[0] = spacing;
-	params.spacing[1] = 1.0f / spacing;
-	params.spacing[2] = env_storage->environment_get_ddgi_bias(env);
-	params.spacing[3] = env_storage->environment_get_ddgi_energy(env);
-	const Size2i irradiance_size = irradiance_atlas_size(count);
-	const Size2i distance_size = distance_atlas_size(count);
-	params.atlas_inv_size[0] = 1.0f / irradiance_size.width;
-	params.atlas_inv_size[1] = 1.0f / irradiance_size.height;
-	params.atlas_inv_size[2] = 1.0f / distance_size.width;
-	params.atlas_inv_size[3] = 1.0f / distance_size.height;
-	params.misc[0] = env_storage->environment_get_ddgi_specular_occlusion(env);
-	params.misc[1] = spacing * 2.0f;
-	params.misc[2] = env_storage->environment_get_ddgi_hysteresis(env);
-	params.misc[3] = float(dd.frame_index);
+	// Per volume: resources, grid placement, slots to update, parameters.
+	DDGI_ParamsBlock block = {};
+	uint32_t slot_counts[RenderSceneBuffersRD::DDGI_VOLUME_MAX] = {};
 	const Basis rotation = ray_rotation(dd.frame_index);
-	for (int c = 0; c < 3; c++) {
-		for (int r = 0; r < 3; r++) {
-			params.ray_rotation[c * 4 + r] = rotation.rows[r][c];
+	const int32_t common_flags = FLAG_ACTIVE | (env_storage->environment_get_ddgi_relocation(env) ? FLAG_RELOCATION : 0);
+	for (uint32_t vi = 0; vi < RenderSceneBuffersRD::DDGI_VOLUME_MAX; vi++) {
+		const VolumeSetup &setup = setups[vi];
+		DDGI_Params &params = block.volumes[vi];
+		params.probe_count[0] = params.probe_count[1] = params.probe_count[2] = 2;
+		params.spacing[0] = params.spacing[1] = params.spacing[2] = 1.0f;
+		if (!setup.enabled) {
+			if (rb->ddgi.volumes[vi].irradiance.is_valid()) {
+				rb->free_ddgi_volume(vi);
+			}
+			continue;
 		}
+		_ensure_volume_resources(rb.ptr(), vi, setup);
+		RenderSceneBuffersRD::DDGIVolume &v = dd.volumes[vi];
+		const Vector3i count = setup.count;
+
+		const Vector3i old_grid_min = v.grid_min;
+		const bool had_grid = v.has_grid;
+		if (setup.follows_camera) {
+			v.grid_min = grid_min_for(p_render_data->scene_data->cam_transform.origin, count, setup.spacing.x, v.grid_min, v.has_grid);
+		} else {
+			v.grid_min = Vector3i();
+		}
+		v.has_grid = true;
+		build_slot_list(count, old_grid_min, had_grid, v.grid_min, uint32_t(setup.probes_per_frame), v.round_robin, slots);
+		slot_counts[vi] = slots.size();
+		rd->buffer_update(v.slot_list, 0, slots.size() * sizeof(uint32_t), slots.ptr());
+
+		params.grid_min[0] = v.grid_min.x;
+		params.grid_min[1] = v.grid_min.y;
+		params.grid_min[2] = v.grid_min.z;
+		params.grid_min[3] = common_flags;
+		params.probe_count[0] = count.x;
+		params.probe_count[1] = count.y;
+		params.probe_count[2] = count.z;
+		params.probe_count[3] = setup.rays;
+		params.spacing[0] = setup.spacing.x;
+		params.spacing[1] = setup.spacing.y;
+		params.spacing[2] = setup.spacing.z;
+		params.spacing[3] = env_storage->environment_get_ddgi_energy(env);
+		const Size2i irradiance_size = irradiance_atlas_size(count);
+		const Size2i distance_size = distance_atlas_size(count);
+		params.atlas_inv_size[0] = 1.0f / irradiance_size.width;
+		params.atlas_inv_size[1] = 1.0f / irradiance_size.height;
+		params.atlas_inv_size[2] = 1.0f / distance_size.width;
+		params.atlas_inv_size[3] = 1.0f / distance_size.height;
+		params.misc[0] = env_storage->environment_get_ddgi_specular_occlusion(env);
+		params.misc[1] = MAX(setup.spacing.x, MAX(setup.spacing.y, setup.spacing.z)) * 2.0f;
+		params.misc[2] = env_storage->environment_get_ddgi_hysteresis(env);
+		params.misc[3] = env_storage->environment_get_ddgi_bias(env);
+		store_transform(Transform3D(rotation, Vector3()), params.ray_rotation);
+		store_transform(setup.grid_to_world, params.grid_to_world);
+		store_transform(setup.grid_to_world.affine_inverse(), params.world_to_grid);
 	}
-	params.ray_rotation[15] = 1.0f;
-	rd->buffer_update(dd.params_buffer, 0, sizeof(DDGI_Params), &params);
+	rd->buffer_update(dd.params_buffer, 0, sizeof(DDGI_ParamsBlock), &block);
 
 	// Lights (directional lights and the positional lights within the raytracing range).
 	uint32_t sun_index = 0xFFFFFFFF;
@@ -303,14 +373,14 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
 		rd->buffer_update(dd.light_buffer, 0, light_count * sizeof(RT_LightData), light_data.ptr());
 	}
 
-	// Rays.
 	struct TracePushConstant {
 		uint32_t light_count;
 		uint32_t flags;
 		float ray_length;
 		uint32_t slot_count;
+		uint32_t volume;
+		uint32_t pad[3];
 	} push = {};
-	push.slot_count = slot_count;
 	push.light_count = light_count;
 	RID radiance = p_radiance_texture;
 	if (radiance.is_valid()) {
@@ -325,52 +395,73 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
 	RID linear_clamp = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID linear_repeat = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
 	RID nearest_repeat = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
-
+	const RID black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	auto tex = [&](uint32_t p_volume, RID p_texture) -> RID {
+		return setups[p_volume].enabled && p_texture.is_valid() ? p_texture : black;
+	};
+	const RenderSceneBuffersRD::DDGIVolume &w = dd.volumes[RenderSceneBuffersRD::DDGI_VOLUME_WORLD];
+	const RenderSceneBuffersRD::DDGIVolume &l = dd.volumes[RenderSceneBuffersRD::DDGI_VOLUME_LOCAL];
 	RID trace_rd = trace_shader_rd[variant];
-	RID trace_set0 = cache->get_cache(trace_rd, 0,
-			RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, rts.tlas),
-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, rts.instance_buffer),
-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, rts.material_buffer),
-			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 3, p_scene_uniform_buffer),
-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, dd.light_buffer),
-			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 5, dd.params_buffer),
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, radiance),
-			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 7, linear_clamp),
-			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 8, linear_repeat),
-			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 9, nearest_repeat),
-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, dd.rays),
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 11, dd.irradiance),
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, dd.distance),
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, dd.probe_data),
-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, dd.probe_state),
-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, dd.slot_list));
 	RID trace_set1 = rb->get_raytracing_texture_uniform_set(trace_rd, 1);
-	RID update_set = cache->get_cache(update_shader_rd, 0,
-			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, dd.params_buffer),
-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, dd.rays),
-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, dd.probe_state),
-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, dd.irradiance),
-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, dd.distance),
-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, dd.probe_data),
-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, dd.slot_list));
-	if (trace_set0.is_null() || trace_set1.is_null() || update_set.is_null()) {
-		RD::get_singleton()->draw_command_end_label();
-		ERR_FAIL_V_MSG(false, "DDGI: could not create the uniform sets.");
+
+	for (uint32_t vi = 0; vi < RenderSceneBuffersRD::DDGI_VOLUME_MAX; vi++) {
+		if (!setups[vi].enabled) {
+			continue;
+		}
+		const RenderSceneBuffersRD::DDGIVolume &v = dd.volumes[vi];
+		RID trace_set0 = cache->get_cache(trace_rd, 0,
+				RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, rts.tlas),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, rts.instance_buffer),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, rts.material_buffer),
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 3, p_scene_uniform_buffer),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, dd.light_buffer),
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 5, dd.params_buffer),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, radiance),
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 7, linear_clamp),
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 8, linear_repeat),
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 9, nearest_repeat),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, v.rays),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 11, tex(0, w.irradiance)),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, tex(0, w.distance)),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, tex(0, w.probe_data)),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, v.probe_state),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, v.slot_list),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 16, tex(1, l.irradiance)),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 17, tex(1, l.distance)),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 18, tex(1, l.probe_data)));
+		RID update_set = cache->get_cache(update_shader_rd, 0,
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, dd.params_buffer),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, v.rays),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, v.probe_state),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.irradiance),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.distance),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.probe_data),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, v.slot_list));
+		if (trace_set0.is_null() || trace_set1.is_null() || update_set.is_null()) {
+			RD::get_singleton()->draw_command_end_label();
+			ERR_FAIL_V_MSG(false, "DDGI: could not create the uniform sets.");
+		}
+		push.slot_count = slot_counts[vi];
+		push.volume = vi;
+
+		RD::ComputeListID compute_list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(compute_list, trace_pipeline[variant]);
+		rd->compute_list_bind_uniform_set(compute_list, trace_set0, 0);
+		rd->compute_list_bind_uniform_set(compute_list, trace_set1, 1);
+		rd->compute_list_set_push_constant(compute_list, &push, sizeof(TracePushConstant));
+		rd->compute_list_dispatch_threads(compute_list, uint32_t(setups[vi].rays), slot_counts[vi], 1);
+		rd->compute_list_end();
+
+		uint32_t update_push[4] = { vi, 0, 0, 0 };
+		compute_list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(compute_list, update_pipeline);
+		rd->compute_list_bind_uniform_set(compute_list, update_set, 0);
+		rd->compute_list_set_push_constant(compute_list, update_push, sizeof(update_push));
+		rd->compute_list_dispatch(compute_list, slot_counts[vi], 1, 1);
+		rd->compute_list_end();
+
+		dd.volumes[vi].active = true;
 	}
-
-	RD::ComputeListID compute_list = rd->compute_list_begin();
-	rd->compute_list_bind_compute_pipeline(compute_list, trace_pipeline[variant]);
-	rd->compute_list_bind_uniform_set(compute_list, trace_set0, 0);
-	rd->compute_list_bind_uniform_set(compute_list, trace_set1, 1);
-	rd->compute_list_set_push_constant(compute_list, &push, sizeof(TracePushConstant));
-	rd->compute_list_dispatch_threads(compute_list, uint32_t(rays), slot_count, 1);
-	rd->compute_list_end();
-
-	compute_list = rd->compute_list_begin();
-	rd->compute_list_bind_compute_pipeline(compute_list, update_pipeline);
-	rd->compute_list_bind_uniform_set(compute_list, update_set, 0);
-	rd->compute_list_dispatch(compute_list, slot_count, 1, 1);
-	rd->compute_list_end();
 
 	RD::get_singleton()->draw_command_end_label();
 

@@ -953,6 +953,7 @@ public:
 
 	FUNC2(scenario_set_environment, RID, RID)
 	FUNC2(scenario_set_camera_attributes, RID, RID)
+	FUNC7(scenario_set_ddgi_volume, RID, bool, const Transform3D &, const Vector3 &, float, int, int)
 	FUNC2(scenario_set_fallback_environment, RID, RID)
 	FUNC2(scenario_set_compositor, RID, RID)
 
