@@ -632,6 +632,10 @@ void RendererSceneRender::environment_set_ddgi_update(RID p_env, int p_probes_pe
 	environment_storage.environment_set_ddgi_update(p_env, p_probes_per_frame, p_relocation);
 }
 
+void RendererSceneRender::environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy) {
+	environment_storage.environment_set_ddgi_channels(p_env, p_sky_energy, p_lights_energy);
+}
+
 bool RendererSceneRender::environment_get_ddgi_enabled(RID p_env) const {
 	return environment_storage.environment_get_ddgi_enabled(p_env);
 }

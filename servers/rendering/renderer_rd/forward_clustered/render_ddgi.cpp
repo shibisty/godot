@@ -193,6 +193,7 @@ RID RenderDDGI::get_inactive_params_buffer() {
 		for (DDGI_Params &v : params.volumes) {
 			v.probe_count[0] = v.probe_count[1] = v.probe_count[2] = 2;
 			v.spacing[0] = v.spacing[1] = v.spacing[2] = 1.0f;
+			v.channels[0] = v.channels[1] = 1.0f;
 		}
 		Vector<uint8_t> data;
 		data.resize(sizeof(DDGI_ParamsBlock));
@@ -222,8 +223,11 @@ void RenderDDGI::_ensure_volume_resources(RenderSceneBuffersRD *p_rb, uint32_t p
 	tf.height = irradiance_size.height;
 	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
 	v.irradiance = rd->texture_create(tf, RD::TextureView());
-	rd->set_resource_name(v.irradiance, prefix + "irradiance");
+	rd->set_resource_name(v.irradiance, prefix + "irradiance (sky)");
 	rd->texture_clear(v.irradiance, Color(0, 0, 0, 0), 0, 1, 0, 1);
+	v.irradiance_lights = rd->texture_create(tf, RD::TextureView());
+	rd->set_resource_name(v.irradiance_lights, prefix + "irradiance (lights)");
+	rd->texture_clear(v.irradiance_lights, Color(0, 0, 0, 0), 0, 1, 0, 1);
 	const Size2i distance_size = distance_atlas_size(count);
 	tf.width = distance_size.width;
 	tf.height = distance_size.height;
@@ -238,7 +242,7 @@ void RenderDDGI::_ensure_volume_resources(RenderSceneBuffersRD *p_rb, uint32_t p
 	rd->set_resource_name(v.probe_data, prefix + "probe offsets");
 	rd->texture_clear(v.probe_data, Color(0, 0, 0, 0), 0, 1, 0, 1);
 
-	v.rays = rd->storage_buffer_create(probes * uint32_t(p_setup.rays) * 8u);
+	v.rays = rd->storage_buffer_create(probes * uint32_t(p_setup.rays) * 16u);
 	rd->set_resource_name(v.rays, prefix + "rays");
 	Vector<uint8_t> zeros;
 	zeros.resize(probes * 32u);
@@ -316,6 +320,8 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
 		DDGI_Params &params = block.volumes[vi];
 		params.probe_count[0] = params.probe_count[1] = params.probe_count[2] = 2;
 		params.spacing[0] = params.spacing[1] = params.spacing[2] = 1.0f;
+		params.channels[0] = env_storage->environment_get_ddgi_sky_energy(env);
+		params.channels[1] = env_storage->environment_get_ddgi_lights_energy(env);
 		if (!setup.enabled) {
 			if (rb->ddgi.volumes[vi].irradiance.is_valid()) {
 				rb->free_ddgi_volume(vi);
@@ -428,7 +434,9 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, v.slot_list),
 				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 16, tex(1, l.irradiance)),
 				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 17, tex(1, l.distance)),
-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 18, tex(1, l.probe_data)));
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 18, tex(1, l.probe_data)),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 19, tex(0, w.irradiance_lights)),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 20, tex(1, l.irradiance_lights)));
 		RID update_set = cache->get_cache(update_shader_rd, 0,
 				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, dd.params_buffer),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, v.rays),
@@ -436,7 +444,8 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.irradiance),
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.distance),
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.probe_data),
-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, v.slot_list));
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, v.slot_list),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, v.irradiance_lights));
 		if (trace_set0.is_null() || trace_set1.is_null() || update_set.is_null()) {
 			RD::get_singleton()->draw_command_end_label();
 			ERR_FAIL_V_MSG(false, "DDGI: could not create the uniform sets.");

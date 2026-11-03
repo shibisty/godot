@@ -1275,9 +1275,28 @@ bool Environment::is_ddgi_relocation_enabled() const {
 	return ddgi_relocation;
 }
 
+void Environment::set_ddgi_sky_energy(float p_energy) {
+	ddgi_sky_energy = MAX(p_energy, 0.0f);
+	_update_ddgi();
+}
+
+float Environment::get_ddgi_sky_energy() const {
+	return ddgi_sky_energy;
+}
+
+void Environment::set_ddgi_lights_energy(float p_energy) {
+	ddgi_lights_energy = MAX(p_energy, 0.0f);
+	_update_ddgi();
+}
+
+float Environment::get_ddgi_lights_energy() const {
+	return ddgi_lights_energy;
+}
+
 void Environment::_update_ddgi() {
 	RS::get_singleton()->environment_set_ddgi(environment, ddgi_enabled, ddgi_probe_count, ddgi_probe_spacing, ddgi_rays_per_probe, ddgi_hysteresis, ddgi_energy, ddgi_bias, ddgi_specular_occlusion);
 	RS::get_singleton()->environment_set_ddgi_update(environment, ddgi_probes_per_frame, ddgi_relocation);
+	RS::get_singleton()->environment_set_ddgi_channels(environment, ddgi_sky_energy, ddgi_lights_energy);
 }
 
 // Private methods, constructor and destructor
@@ -1824,6 +1843,10 @@ void Environment::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_ddgi_probes_per_frame"), &Environment::get_ddgi_probes_per_frame);
 	ClassDB::bind_method(D_METHOD("set_ddgi_relocation", "enabled"), &Environment::set_ddgi_relocation);
 	ClassDB::bind_method(D_METHOD("is_ddgi_relocation_enabled"), &Environment::is_ddgi_relocation_enabled);
+	ClassDB::bind_method(D_METHOD("set_ddgi_sky_energy", "energy"), &Environment::set_ddgi_sky_energy);
+	ClassDB::bind_method(D_METHOD("get_ddgi_sky_energy"), &Environment::get_ddgi_sky_energy);
+	ClassDB::bind_method(D_METHOD("set_ddgi_lights_energy", "energy"), &Environment::set_ddgi_lights_energy);
+	ClassDB::bind_method(D_METHOD("get_ddgi_lights_energy"), &Environment::get_ddgi_lights_energy);
 
 	ADD_GROUP("DDGI", "ddgi_");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ddgi_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_ddgi_enabled", "is_ddgi_enabled");
@@ -1836,6 +1859,8 @@ void Environment::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_specular_occlusion", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_ddgi_specular_occlusion", "get_ddgi_specular_occlusion");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "ddgi_probes_per_frame", PROPERTY_HINT_RANGE, "0,16384,1,or_greater"), "set_ddgi_probes_per_frame", "get_ddgi_probes_per_frame");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ddgi_relocation"), "set_ddgi_relocation", "is_ddgi_relocation_enabled");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_sky_energy", PROPERTY_HINT_RANGE, "0,16,0.01,or_greater"), "set_ddgi_sky_energy", "get_ddgi_sky_energy");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_lights_energy", PROPERTY_HINT_RANGE, "0,16,0.01,or_greater"), "set_ddgi_lights_energy", "get_ddgi_lights_energy");
 
 	// Constants
 

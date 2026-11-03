@@ -162,7 +162,7 @@ void RenderSceneBuffersRD::free_ddgi_volume(uint32_t p_volume) {
 	ERR_FAIL_UNSIGNED_INDEX(p_volume, uint32_t(DDGI_VOLUME_MAX));
 	DDGIVolume &v = ddgi.volumes[p_volume];
 	RD *rd = RD::get_singleton();
-	RID *rids[] = { &v.irradiance, &v.distance, &v.rays, &v.probe_state, &v.probe_data, &v.slot_list };
+	RID *rids[] = { &v.irradiance, &v.irradiance_lights, &v.distance, &v.rays, &v.probe_state, &v.probe_data, &v.slot_list };
 	for (RID *r : rids) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);

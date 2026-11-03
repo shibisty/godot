@@ -23,7 +23,12 @@ struct DDGIData {
 	mat4 ray_rotation; // Random rotation of the ray directions of this frame.
 	mat4 grid_to_world;
 	mat4 world_to_grid;
+	vec4 channels; // x: multiplier of the sky channel, y: of the lights channel (DG3); zw: unused.
 };
+
+// DG3: two irradiance channels per probe, each with its own bounces: "sky" (light that came from the ambient light /
+// sky) and "lights" (sun, lamps, emissive materials). The scene shader weights them with channels.xy at once, without
+// waiting for the probes (lightning, clouds, ship lamps).
 
 #define DDGI_VOLUME_WORLD 0
 #define DDGI_VOLUME_LOCAL 1

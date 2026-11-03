@@ -1401,6 +1401,15 @@
 				Sets the dynamic diffuse global illumination probes (DDGI) of the environment, see [member Environment.ddgi_enabled], [member Environment.ddgi_probe_count], [member Environment.ddgi_probe_spacing], [member Environment.ddgi_rays_per_probe], [member Environment.ddgi_hysteresis], [member Environment.ddgi_energy], [member Environment.ddgi_bias] and [member Environment.ddgi_specular_occlusion].
 			</description>
 		</method>
+		<method name="environment_set_ddgi_channels">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="sky_energy" type="float" />
+			<param index="2" name="lights_energy" type="float" />
+			<description>
+				Sets the multipliers of the DDGI sky and lights channels, see [member Environment.ddgi_sky_energy] and [member Environment.ddgi_lights_energy].
+			</description>
+		</method>
 		<method name="environment_set_ddgi_update">
 			<return type="void" />
 			<param index="0" name="env" type="RID" />

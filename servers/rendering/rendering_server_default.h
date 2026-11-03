@@ -894,6 +894,7 @@ public:
 	FUNC4(environment_set_pathtracing_accumulation, RID, bool, int, float)
 	FUNC9(environment_set_ddgi, RID, bool, const Vector3i &, float, int, float, float, float, float)
 	FUNC3(environment_set_ddgi_update, RID, int, bool)
+	FUNC3(environment_set_ddgi_channels, RID, float, float)
 	FUNC0RC(bool, pathtracing_is_supported)
 	FUNC1(directional_shadow_cache_set_enabled, bool)
 	FUNC0RC(Dictionary, directional_shadow_cache_get_stats)

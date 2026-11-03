@@ -583,7 +583,8 @@ public:
 	};
 
 	struct DDGIVolume {
-		RID irradiance; // RGBA16F atlas: 8x8 octahedral irradiance (+1 texel border) per probe, a = probe active.
+		RID irradiance; // RGBA16F atlas: 8x8 octahedral irradiance (+1 texel border) per probe, a = probe active. Sky channel.
+		RID irradiance_lights; // The same for the lights channel (sun, lamps, emission; DG3).
 		RID distance; // RG16F atlas: 16x16 octahedral mean distance and mean squared distance (+1 texel border).
 		RID rays; // Storage buffer: radiance (half rgb) and signed hit distance (half) per ray.
 		RID probe_state; // Storage buffer per probe slot: ivec4 (cell, frames since reset), vec4 (offset).

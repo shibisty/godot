@@ -37,7 +37,7 @@ layout(push_constant, std430) uniform Params {
 params;
 
 layout(set = 0, binding = 1, std430) restrict readonly buffer RayBuffer {
-	uvec2 rays[];
+	uvec4 rays[]; // Sky rgb + signed distance, lights rgb (half floats, ddgi_trace.glsl).
 }
 ray_buffer;
 
@@ -49,6 +49,7 @@ probe_buffer;
 layout(set = 0, binding = 3, rgba16f) uniform restrict image2D irradiance_image;
 layout(set = 0, binding = 4, rg16f) uniform restrict image2D distance_image;
 layout(set = 0, binding = 5, rgba16f) uniform restrict writeonly image2D probe_data_image;
+layout(set = 0, binding = 7, rgba16f) uniform restrict image2D irradiance_lights_image; // DG3: lights channel.
 
 layout(set = 0, binding = 6, std430) restrict readonly buffer SlotList {
 	uint slots[]; // Probe slots updated this frame (one work group each).
@@ -56,7 +57,8 @@ layout(set = 0, binding = 6, std430) restrict readonly buffer SlotList {
 slot_list;
 
 shared vec3 s_dir[DDGI_MAX_RAYS];
-shared vec4 s_ray[DDGI_MAX_RAYS]; // rgb radiance, a signed distance.
+shared vec4 s_ray[DDGI_MAX_RAYS]; // rgb sky radiance, a signed distance.
+shared vec3 s_ray_lights[DDGI_MAX_RAYS]; // Lights radiance.
 shared uint s_backfaces;
 shared int s_age;
 shared vec3 s_offset; // Offset the rays of this frame were traced from (in spacings).
@@ -76,6 +78,16 @@ ivec2 ddgi_border_source(ivec2 t, int texels) {
 		return ivec2(i.x < 0 ? 0 : texels - 1, texels - 1 - i.y); // Left / right column: mirrored vertically.
 	}
 	return i;
+}
+
+// Blend of a new irradiance into the old one; large changes (a light switched, a door opened) blend in faster.
+vec3 ddgi_blend_irradiance(vec3 value, vec3 old, float h) {
+	vec3 delta = abs(value - old);
+	float rel = max(delta.r, max(delta.g, delta.b)) / max(max(old.r, max(old.g, old.b)), 0.05);
+	if (rel > 0.8) {
+		h = max(0.0, h - 0.15);
+	}
+	return mix(value, old, h);
 }
 
 vec3 ddgi_texel_direction(ivec2 interior, int texels) {
@@ -102,10 +114,11 @@ void main() {
 	barrier();
 
 	for (uint i = local_index; i < ray_count; i += uint(DDGI_TILE * DDGI_TILE)) {
-		uvec2 packed = ray_buffer.rays[slot_index * uint(d.probe_count.w) + i];
+		uvec4 packed = ray_buffer.rays[slot_index * uint(d.probe_count.w) + i];
 		vec2 rg = unpackHalf2x16(packed.x);
 		vec2 bd = unpackHalf2x16(packed.y);
 		s_ray[i] = vec4(rg, bd.x, bd.y);
+		s_ray_lights[i] = vec3(unpackHalf2x16(packed.z), unpackHalf2x16(packed.w).x);
 		s_dir[i] = normalize(mat3(d.ray_rotation) * ddgi_ray_direction(i, uint(d.probe_count.w)));
 		if (bd.y < 0.0) {
 			atomicAdd(s_backfaces, 1u);
@@ -149,6 +162,7 @@ void main() {
 		ivec2 interior = ddgi_border_source(t, DDGI_IRRADIANCE_TEXELS);
 		vec3 dir = ddgi_texel_direction(interior, DDGI_IRRADIANCE_TEXELS);
 		vec3 sum = vec3(0.0);
+		vec3 sum_lights = vec3(0.0);
 		float weight_sum = 0.0;
 		for (uint i = 0u; i < ray_count; i++) {
 			float w = max(0.0, dot(dir, s_dir[i]));
@@ -156,22 +170,18 @@ void main() {
 				continue; // Back faces carry no light.
 			}
 			sum += s_ray[i].rgb * w;
+			sum_lights += s_ray_lights[i] * w;
 			weight_sum += w;
 		}
 		ivec2 px = ddgi_tile_origin(slot, count, DDGI_IRRADIANCE_TEXELS) + t;
 		vec3 value = weight_sum > 1e-6 ? sum / weight_sum : vec3(0.0);
-		float h = hysteresis;
-		if (h > 0.0) {
-			vec4 old = imageLoad(irradiance_image, px);
-			// Large changes (a light switched, a door opened) blend in faster.
-			vec3 delta = abs(value - old.rgb);
-			float rel = max(delta.r, max(delta.g, delta.b)) / max(max(old.r, max(old.g, old.b)), 0.05);
-			if (rel > 0.8) {
-				h = max(0.0, h - 0.15);
-			}
-			value = mix(value, old.rgb, h);
+		vec3 value_lights = weight_sum > 1e-6 ? sum_lights / weight_sum : vec3(0.0);
+		if (hysteresis > 0.0) {
+			value = ddgi_blend_irradiance(value, imageLoad(irradiance_image, px).rgb, hysteresis);
+			value_lights = ddgi_blend_irradiance(value_lights, imageLoad(irradiance_lights_image, px).rgb, hysteresis);
 		}
 		imageStore(irradiance_image, px, vec4(value, probe_active ? 1.0 : 0.0));
+		imageStore(irradiance_lights_image, px, vec4(value_lights, 1.0));
 	}
 
 	barrier();

@@ -69,6 +69,8 @@ TEST_CASE("[Mariner][E12] Environment DDGI properties") {
 		{ "ddgi_specular_occlusion", Variant::FLOAT, 1.0 },
 		{ "ddgi_probes_per_frame", Variant::INT, 0 },
 		{ "ddgi_relocation", Variant::BOOL, true },
+		{ "ddgi_sky_energy", Variant::FLOAT, 1.0 },
+		{ "ddgi_lights_energy", Variant::FLOAT, 1.0 },
 	};
 	for (const Prop &p : props) {
 		PropertyInfo pi;
@@ -89,6 +91,9 @@ TEST_CASE("[Mariner][E12] Environment DDGI properties") {
 	CHECK(m->get_argument_count() == 9);
 	CHECK(m->get_argument_type(2) == Variant::VECTOR3I);
 	m = ClassDB::get_method("RenderingServer", "environment_set_ddgi_update");
+	REQUIRE(m != nullptr);
+	CHECK(m->get_argument_count() == 3);
+	m = ClassDB::get_method("RenderingServer", "environment_set_ddgi_channels");
 	REQUIRE(m != nullptr);
 	CHECK(m->get_argument_count() == 3);
 }
@@ -125,6 +130,10 @@ TEST_CASE("[Mariner][E12] Environment DDGI setters clamp and reach the environme
 	env->set_ddgi_relocation(false);
 	CHECK(storage->environment_get_ddgi_probes_per_frame(rid) == 500);
 	CHECK_FALSE(storage->environment_get_ddgi_relocation(rid));
+	env->set_ddgi_sky_energy(4.0);
+	env->set_ddgi_lights_energy(-1.0);
+	CHECK(storage->environment_get_ddgi_sky_energy(rid) == doctest::Approx(4.0));
+	CHECK(storage->environment_get_ddgi_lights_energy(rid) == 0.0);
 	env->set_ddgi_probes_per_frame(-3);
 	CHECK(env->get_ddgi_probes_per_frame() == 0);
 
@@ -183,8 +192,8 @@ TEST_CASE("[Mariner][E12] Atlas layout and ray rotations") {
 		CHECK(b.is_equal_approx(RenderDDGI::ray_rotation(frame)));
 		CHECK_FALSE(b.is_equal_approx(RenderDDGI::ray_rotation(frame + 1)));
 	}
-	CHECK(sizeof(DDGI_Params) == 272);
-	CHECK(sizeof(DDGI_ParamsBlock) == 544);
+	CHECK(sizeof(DDGI_Params) == 288);
+	CHECK(sizeof(DDGI_ParamsBlock) == 576);
 }
 
 TEST_CASE("[Mariner][E12] Probe slots to update: new cells first, then round robin") {

@@ -503,9 +503,11 @@ ddgi_block;
 layout(set = 1, binding = 40) uniform texture2D ddgi_irradiance_world;
 layout(set = 1, binding = 41) uniform texture2D ddgi_distance_world;
 layout(set = 1, binding = 42) uniform texture2D ddgi_probe_data_world;
-layout(set = 1, binding = 43) uniform texture2D ddgi_irradiance_local;
-layout(set = 1, binding = 44) uniform texture2D ddgi_distance_local;
-layout(set = 1, binding = 45) uniform texture2D ddgi_probe_data_local;
+layout(set = 1, binding = 43) uniform texture2D ddgi_irradiance_lights_world;
+layout(set = 1, binding = 44) uniform texture2D ddgi_irradiance_local;
+layout(set = 1, binding = 45) uniform texture2D ddgi_distance_local;
+layout(set = 1, binding = 46) uniform texture2D ddgi_probe_data_local;
+layout(set = 1, binding = 47) uniform texture2D ddgi_irradiance_lights_local;
 #define DDGI_VOLUMES ddgi_block.volumes
 #define DDGI_IRRADIANCE_0 ddgi_irradiance_world
 #define DDGI_DISTANCE_0 ddgi_distance_world
@@ -513,6 +515,8 @@ layout(set = 1, binding = 45) uniform texture2D ddgi_probe_data_local;
 #define DDGI_IRRADIANCE_1 ddgi_irradiance_local
 #define DDGI_DISTANCE_1 ddgi_distance_local
 #define DDGI_PROBE_DATA_1 ddgi_probe_data_local
+#define DDGI_IRRADIANCE_LIGHTS_0 ddgi_irradiance_lights_world
+#define DDGI_IRRADIANCE_LIGHTS_1 ddgi_irradiance_lights_local
 #define DDGI_SAMPLER SAMPLER_LINEAR_CLAMP
 #include "../ddgi_sample_inc.glsl"
 

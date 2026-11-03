@@ -1478,6 +1478,7 @@ public:
 	PASS4(environment_set_pathtracing_accumulation, RID, bool, int, float)
 	PASS9(environment_set_ddgi, RID, bool, const Vector3i &, float, int, float, float, float, float)
 	PASS3(environment_set_ddgi_update, RID, int, bool)
+	PASS3(environment_set_ddgi_channels, RID, float, float)
 	PASS1RC(bool, environment_get_pathtracing_enabled, RID)
 	PASS0RC(bool, pathtracing_is_supported)
 

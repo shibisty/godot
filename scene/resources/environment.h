@@ -275,6 +275,8 @@ private:
 	float ddgi_specular_occlusion = 1.0;
 	int ddgi_probes_per_frame = 0;
 	bool ddgi_relocation = true;
+	float ddgi_sky_energy = 1.0;
+	float ddgi_lights_energy = 1.0;
 	void _update_ddgi();
 
 protected:
@@ -541,6 +543,10 @@ public:
 	int get_ddgi_probes_per_frame() const;
 	void set_ddgi_relocation(bool p_enabled);
 	bool is_ddgi_relocation_enabled() const;
+	void set_ddgi_sky_energy(float p_energy);
+	float get_ddgi_sky_energy() const;
+	void set_ddgi_lights_energy(float p_energy);
+	float get_ddgi_lights_energy() const;
 
 	Environment();
 	~Environment();

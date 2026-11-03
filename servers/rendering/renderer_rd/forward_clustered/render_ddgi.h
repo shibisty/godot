@@ -61,8 +61,9 @@ struct DDGI_Params {
 	float ray_rotation[16]; // Column major.
 	float grid_to_world[16]; // Column major, rigid: grid space (cell * spacing) -> world.
 	float world_to_grid[16];
+	float channels[4]; // Multiplier of the sky channel, of the lights channel (DG3), unused, unused.
 };
-static_assert(sizeof(DDGI_Params) == 272, "DDGI_Params must be 272 bytes for std140");
+static_assert(sizeof(DDGI_Params) == 288, "DDGI_Params must be 288 bytes for std140");
 
 // The parameter block of the scene shader and the passes: the world grid, then the local (ship) grid.
 struct DDGI_ParamsBlock {

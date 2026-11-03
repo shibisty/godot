@@ -54,7 +54,7 @@ layout(set = 0, binding = 8) uniform sampler material_sampler; // Linear, mipmap
 layout(set = 0, binding = 9) uniform sampler material_sampler_nearest;
 
 layout(set = 0, binding = 10, std430) restrict writeonly buffer RayBuffer {
-	uvec2 rays[]; // packHalf2x16(radiance.rg), packHalf2x16(radiance.b, signed distance).
+	uvec4 rays[]; // packHalf2x16: sky radiance rg, (sky b, signed distance), lights radiance rg, (lights b, 0).
 }
 ray_buffer;
 
@@ -65,6 +65,8 @@ layout(set = 0, binding = 13) uniform texture2D ddgi_probe_data_world;
 layout(set = 0, binding = 16) uniform texture2D ddgi_irradiance_local;
 layout(set = 0, binding = 17) uniform texture2D ddgi_distance_local;
 layout(set = 0, binding = 18) uniform texture2D ddgi_probe_data_local;
+layout(set = 0, binding = 19) uniform texture2D ddgi_irradiance_lights_world;
+layout(set = 0, binding = 20) uniform texture2D ddgi_irradiance_lights_local;
 
 layout(set = 0, binding = 14, std430) restrict readonly buffer ProbeStateBuffer {
 	DDGIProbeState probe_state[];
@@ -100,6 +102,8 @@ params;
 #define DDGI_IRRADIANCE_1 ddgi_irradiance_local
 #define DDGI_DISTANCE_1 ddgi_distance_local
 #define DDGI_PROBE_DATA_1 ddgi_probe_data_local
+#define DDGI_IRRADIANCE_LIGHTS_0 ddgi_irradiance_lights_world
+#define DDGI_IRRADIANCE_LIGHTS_1 ddgi_irradiance_lights_local
 #define DDGI_SAMPLER linear_clamp_sampler
 #include "../ddgi_sample_inc.glsl"
 
@@ -322,7 +326,8 @@ void main() {
 	vec3 origin = (d.grid_to_world * vec4((vec3(cell) + offset) * d.spacing.xyz, 1.0)).xyz;
 	vec3 dir = normalize(mat3(d.grid_to_world) * (mat3(d.ray_rotation) * ddgi_ray_direction(ray_index, ray_count)));
 
-	vec3 radiance;
+	vec3 radiance; // Sky channel.
+	vec3 radiance_lights = vec3(0.0); // Lights channel.
 	float dist;
 	pt_transmission_seed = pcg_hash(slot_index * 7919u + ray_index * 104729u + floatBitsToUint(d.ray_rotation[0][0]));
 	RayHit r = trace_closest_two_sided(origin, dir, params.ray_length);
@@ -345,7 +350,8 @@ void main() {
 			vec3 sigma_s = max(vec3(mat.uv1_scale, mat.uv1_offset.x), vec3(0.0));
 			vec3 sigma_t = max(mat.emission_color, vec3(0.0)) + sigma_s;
 			vec3 body = sigma_s / max(sigma_t, vec3(1e-4)) * 0.25; // Single scattering albedo of the medium, rough.
-			radiance = ambient_radiance(reflect(dir, n), 0.2) * fresnel + (1.0 - fresnel) * body * (direct_diffuse(h.hit_pos, vec3(0.0, 1.0, 0.0)) + ambient_radiance(vec3(0.0, 1.0, 0.0), 1.0));
+			radiance = ambient_radiance(reflect(dir, n), 0.2) * fresnel + (1.0 - fresnel) * body * ambient_radiance(vec3(0.0, 1.0, 0.0), 1.0);
+			radiance_lights = (1.0 - fresnel) * body * direct_diffuse(h.hit_pos, vec3(0.0, 1.0, 0.0));
 			dist = r.t;
 		} else {
 			vec2 uv = h.uv * mat.uv1_scale + mat.uv1_offset;
@@ -369,24 +375,28 @@ void main() {
 			vec3 diffuse_albedo = albedo * (1.0 - clamp(metallic, 0.0, 1.0));
 			vec3 n = h.shading_normal;
 
-			radiance = emissive;
+			radiance = vec3(0.0);
+			radiance_lights = emissive;
 			if ((mat.flags & MAT_FLAG_UNSHADED) != 0u) {
-				radiance = albedo;
+				radiance_lights = albedo;
 			} else {
 				vec3 light = direct_diffuse(h.hit_pos, n);
 				vec3 indirect = ambient_radiance(n, 1.0);
+				vec3 indirect_lights = vec3(0.0);
 				if ((params.flags & DDGI_TRACE_FLAG_MULTI_BOUNCE) != 0u) {
 					// Inside the grid the probes give the bounce light, also while they have none yet (they start dark
 					// and gather the light bounce by bounce, instead of starting at the sky light and taking many
-					// frames to lose it indoors); outside it, the sky / ambient light.
+					// frames to lose it indoors); outside it, the sky / ambient light. Each channel bounces in itself.
 					float amount;
-					indirect = ddgi_apply(indirect, h.hit_pos, n, -dir, true, amount);
+					indirect = ddgi_apply(indirect, h.hit_pos, n, -dir, true, amount, indirect_lights);
 				}
-				radiance += diffuse_albedo * (light + indirect);
+				radiance = diffuse_albedo * indirect;
+				radiance_lights += diffuse_albedo * (light + indirect_lights);
 			}
 			dist = r.t;
 		}
 	}
 	radiance = clamp(radiance, vec3(0.0), vec3(65000.0));
-	ray_buffer.rays[slot_index * ray_count + ray_index] = uvec2(packHalf2x16(radiance.rg), packHalf2x16(vec2(radiance.b, clamp(dist, -65000.0, 65000.0))));
+	radiance_lights = clamp(radiance_lights, vec3(0.0), vec3(65000.0));
+	ray_buffer.rays[slot_index * ray_count + ray_index] = uvec4(packHalf2x16(radiance.rg), packHalf2x16(vec2(radiance.b, clamp(dist, -65000.0, 65000.0))), packHalf2x16(radiance_lights.rg), packHalf2x16(vec2(radiance_lights.b, 0.0)));
 }

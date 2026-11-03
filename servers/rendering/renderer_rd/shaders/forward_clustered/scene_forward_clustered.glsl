@@ -2097,22 +2097,27 @@ void fragment_shader(in SceneData scene_data) {
 
 #ifndef USE_LIGHTMAP
 	// Mariner E12: DDGI probes replace the sky / color ambient light (not SDFGI or VoxelGI where those apply). The
-	// probes have no specular part: the sky reflection is darkened where the probes see less light than the sky gives
-	// (interiors, under the deck).
+	// probes have no specular part: the sky reflection is darkened where the probes' sky channel sees less light than
+	// the sky gives (interiors, under the deck; lamps inside do not bring the sky reflection back). DG3: the sky and
+	// lights channels are weighted with their multipliers at once (weather, lightning, ship lamps); the sky multiplier
+	// also scales the sky reflection and the ambient light where no grid applies.
 	if (bool((ddgi_block.volumes[DDGI_VOLUME_WORLD].grid_min.w | ddgi_block.volumes[DDGI_VOLUME_LOCAL].grid_min.w) & DDGI_FLAG_ACTIVE) && !bool(instances.data[instance_index].flags & (INSTANCE_FLAGS_USE_SDFGI | INSTANCE_FLAGS_USE_VOXEL_GI | INSTANCE_FLAGS_USE_GI_BUFFERS))) {
 		vec3 ddgi_world_pos = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
 		vec3 ddgi_world_normal = normalize(mat3(inv_view_matrix) * indirect_normal);
 		vec3 ddgi_world_view = normalize(mat3(inv_view_matrix) * view);
 		float ddgi_amount;
-		vec3 ddgi_ambient = ddgi_apply(ambient_light, ddgi_world_pos, ddgi_world_normal, ddgi_world_view, false, ddgi_amount);
+		vec3 ddgi_lights;
+		vec3 ddgi_sky = ddgi_apply(ambient_light, ddgi_world_pos, ddgi_world_normal, ddgi_world_view, false, ddgi_amount, ddgi_lights);
+		vec2 ddgi_channels = ddgi_block.volumes[DDGI_VOLUME_WORLD].channels.xy;
 		if (ddgi_amount > 0.0) {
 			const vec3 lum_weights = vec3(0.2126, 0.7152, 0.0722);
 			float ambient_lum = dot(ambient_light, lum_weights);
-			float ddgi_lum = dot(ddgi_ambient, lum_weights);
-			float specular_occlusion = clamp(ddgi_lum / max(ambient_lum, 1e-4), 0.0, 1.0);
+			float sky_lum = dot(ddgi_sky, lum_weights);
+			float specular_occlusion = clamp(sky_lum / max(ambient_lum, 1e-4), 0.0, 1.0);
 			indirect_specular_light *= mix(1.0, specular_occlusion, ddgi_block.volumes[DDGI_VOLUME_WORLD].misc.x * ddgi_amount);
-			ambient_light = ddgi_ambient;
 		}
+		indirect_specular_light *= ddgi_channels.x;
+		ambient_light = ddgi_sky * ddgi_channels.x + ddgi_lights * ddgi_channels.y;
 	}
 #endif // !USE_LIGHTMAP
 

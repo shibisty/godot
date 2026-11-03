@@ -1113,3 +1113,22 @@ bool RendererEnvironmentStorage::environment_get_ddgi_relocation(RID p_env) cons
 	ERR_FAIL_NULL_V(env, true);
 	return env->ddgi_relocation;
 }
+
+void RendererEnvironmentStorage::environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->ddgi_sky_energy = MAX(p_sky_energy, 0.0f);
+	env->ddgi_lights_energy = MAX(p_lights_energy, 0.0f);
+}
+
+float RendererEnvironmentStorage::environment_get_ddgi_sky_energy(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, 1.0);
+	return env->ddgi_sky_energy;
+}
+
+float RendererEnvironmentStorage::environment_get_ddgi_lights_energy(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, 1.0);
+	return env->ddgi_lights_energy;
+}

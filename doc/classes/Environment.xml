@@ -95,6 +95,9 @@
 		<member name="ddgi_hysteresis" type="float" setter="set_ddgi_hysteresis" getter="get_ddgi_hysteresis" default="0.97">
 			How much of the probe values of the previous frames is kept each frame. Higher values give less noise and slower reaction to lighting changes (large changes react faster automatically). New probes (when the grid moves with the camera) converge quickly regardless.
 		</member>
+		<member name="ddgi_lights_energy" type="float" setter="set_ddgi_lights_energy" getter="get_ddgi_lights_energy" default="1.0">
+			Multiplier of the DDGI lights channel: light from the sun, lamps and emissive materials, with its bounces. Acts at once, like [member ddgi_sky_energy] (ship lamps dimmed, bridge night mode). Mariner engine patch E12.
+		</member>
 		<member name="ddgi_probe_count" type="Vector3i" setter="set_ddgi_probe_count" getter="get_ddgi_probe_count" default="Vector3i(24, 8, 24)">
 			Number of probes along each axis. The grid covers [code]ddgi_probe_count * ddgi_probe_spacing[/code] meters around the camera and fades to the ambient light over its outermost cell. Limited to 64 x 32 x 64, at most 896 probes in [code]x * y[/code] and 16384 probes in total.
 		</member>
@@ -109,6 +112,9 @@
 		</member>
 		<member name="ddgi_relocation" type="bool" setter="set_ddgi_relocation" getter="is_ddgi_relocation_enabled" default="true">
 			If [code]true[/code], probes move out of geometry: a probe inside a mesh moves through its closest back face, a probe very close to a surface (for example exactly in the plane of a wall or deck) moves away from it, by at most 0.45 probe spacings. Reduces light leaking and stripes along walls; turn off to see the raw grid.
+		</member>
+		<member name="ddgi_sky_energy" type="float" setter="set_ddgi_sky_energy" getter="get_ddgi_sky_energy" default="1.0">
+			Multiplier of the DDGI sky channel: light that came from the ambient light / sky, with its bounces (and the sky reflection and the ambient light where no probe grid applies). Acts at once, the probes do not need to converge again: for a lightning flash or quick cloud changes set it every frame. Mariner engine patch E12.
 		</member>
 		<member name="ddgi_specular_occlusion" type="float" setter="set_ddgi_specular_occlusion" getter="get_ddgi_specular_occlusion" default="1.0">
 			How much the sky reflections are darkened where the probes receive less light than the environment's ambient light gives (indoors, under decks). [code]0.0[/code] keeps the reflections unchanged.
