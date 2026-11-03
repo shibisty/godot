@@ -502,9 +502,11 @@ layout(set = 1, binding = 39, std140) uniform DDGIBlock {
 ddgi_block;
 layout(set = 1, binding = 40) uniform texture2D ddgi_irradiance;
 layout(set = 1, binding = 41) uniform texture2D ddgi_distance;
+layout(set = 1, binding = 42) uniform texture2D ddgi_probe_data;
 #define DDGI_PARAMS ddgi_block.data
 #define DDGI_IRRADIANCE ddgi_irradiance
 #define DDGI_DISTANCE ddgi_distance
+#define DDGI_PROBE_DATA ddgi_probe_data
 #define DDGI_SAMPLER SAMPLER_LINEAR_CLAMP
 #include "../ddgi_sample_inc.glsl"
 

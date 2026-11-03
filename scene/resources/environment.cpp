@@ -1257,8 +1257,27 @@ float Environment::get_ddgi_specular_occlusion() const {
 	return ddgi_specular_occlusion;
 }
 
+void Environment::set_ddgi_probes_per_frame(int p_probes) {
+	ddgi_probes_per_frame = MAX(p_probes, 0);
+	_update_ddgi();
+}
+
+int Environment::get_ddgi_probes_per_frame() const {
+	return ddgi_probes_per_frame;
+}
+
+void Environment::set_ddgi_relocation(bool p_enabled) {
+	ddgi_relocation = p_enabled;
+	_update_ddgi();
+}
+
+bool Environment::is_ddgi_relocation_enabled() const {
+	return ddgi_relocation;
+}
+
 void Environment::_update_ddgi() {
 	RS::get_singleton()->environment_set_ddgi(environment, ddgi_enabled, ddgi_probe_count, ddgi_probe_spacing, ddgi_rays_per_probe, ddgi_hysteresis, ddgi_energy, ddgi_bias, ddgi_specular_occlusion);
+	RS::get_singleton()->environment_set_ddgi_update(environment, ddgi_probes_per_frame, ddgi_relocation);
 }
 
 // Private methods, constructor and destructor
@@ -1801,6 +1820,10 @@ void Environment::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_ddgi_bias"), &Environment::get_ddgi_bias);
 	ClassDB::bind_method(D_METHOD("set_ddgi_specular_occlusion", "amount"), &Environment::set_ddgi_specular_occlusion);
 	ClassDB::bind_method(D_METHOD("get_ddgi_specular_occlusion"), &Environment::get_ddgi_specular_occlusion);
+	ClassDB::bind_method(D_METHOD("set_ddgi_probes_per_frame", "probes"), &Environment::set_ddgi_probes_per_frame);
+	ClassDB::bind_method(D_METHOD("get_ddgi_probes_per_frame"), &Environment::get_ddgi_probes_per_frame);
+	ClassDB::bind_method(D_METHOD("set_ddgi_relocation", "enabled"), &Environment::set_ddgi_relocation);
+	ClassDB::bind_method(D_METHOD("is_ddgi_relocation_enabled"), &Environment::is_ddgi_relocation_enabled);
 
 	ADD_GROUP("DDGI", "ddgi_");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ddgi_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_ddgi_enabled", "is_ddgi_enabled");
@@ -1811,6 +1834,8 @@ void Environment::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_energy", PROPERTY_HINT_RANGE, "0,4,0.01,or_greater"), "set_ddgi_energy", "get_ddgi_energy");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_bias", PROPERTY_HINT_RANGE, "0,2,0.01,or_greater,suffix:m"), "set_ddgi_bias", "get_ddgi_bias");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_specular_occlusion", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_ddgi_specular_occlusion", "get_ddgi_specular_occlusion");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "ddgi_probes_per_frame", PROPERTY_HINT_RANGE, "0,16384,1,or_greater"), "set_ddgi_probes_per_frame", "get_ddgi_probes_per_frame");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ddgi_relocation"), "set_ddgi_relocation", "is_ddgi_relocation_enabled");
 
 	// Constants
 

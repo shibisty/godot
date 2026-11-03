@@ -60,6 +60,17 @@ ray_buffer;
 
 layout(set = 0, binding = 11) uniform texture2D ddgi_irradiance; // Previous frame.
 layout(set = 0, binding = 12) uniform texture2D ddgi_distance;
+layout(set = 0, binding = 13) uniform texture2D ddgi_probe_data; // Probe offsets (previous frame).
+
+layout(set = 0, binding = 14, std430) restrict readonly buffer ProbeStateBuffer {
+	DDGIProbeState probe_state[];
+}
+probe_buffer;
+
+layout(set = 0, binding = 15, std430) restrict readonly buffer SlotList {
+	uint slots[]; // Probe slots updated this frame.
+}
+slot_list;
 
 layout(set = 1, binding = 0) uniform texture2D rt_textures[];
 
@@ -70,13 +81,14 @@ layout(push_constant, std430) uniform Params {
 	uint light_count;
 	uint flags;
 	float ray_length;
-	float pad;
+	uint slot_count;
 }
 params;
 
 #define DDGI_PARAMS ddgi_block.data
 #define DDGI_IRRADIANCE ddgi_irradiance
 #define DDGI_DISTANCE ddgi_distance
+#define DDGI_PROBE_DATA ddgi_probe_data
 #define DDGI_SAMPLER linear_clamp_sampler
 #include "../ddgi_sample_inc.glsl"
 
@@ -265,7 +277,10 @@ vec3 direct_diffuse(vec3 p, vec3 n) {
 
 void main() {
 	const uint ray_index = gl_GlobalInvocationID.x;
-	const uint slot_index = gl_GlobalInvocationID.y;
+	if (gl_GlobalInvocationID.y >= params.slot_count) {
+		return;
+	}
+	const uint slot_index = slot_list.slots[gl_GlobalInvocationID.y];
 	const DDGIData d = ddgi_block.data;
 	const ivec3 count = d.probe_count.xyz;
 	const uint ray_count = uint(d.probe_count.w);
@@ -275,7 +290,10 @@ void main() {
 
 	ivec3 slot = ddgi_slot_from_index(slot_index, count);
 	ivec3 cell = ddgi_slot_to_cell(slot, d.grid_min.xyz, count);
-	vec3 origin = vec3(cell) * d.spacing.x;
+	// The offset of this slot's probe, if the slot still holds this cell (else the probe starts over at the cell).
+	DDGIProbeState state = probe_buffer.probe_state[slot_index];
+	vec3 offset = state.cell_age.xyz == cell && (d.grid_min.w & DDGI_FLAG_RELOCATION) != 0 ? state.offset.xyz : vec3(0.0);
+	vec3 origin = (vec3(cell) + offset) * d.spacing.x;
 	vec3 dir = normalize(mat3(d.ray_rotation) * ddgi_ray_direction(ray_index, ray_count));
 
 	vec3 radiance;

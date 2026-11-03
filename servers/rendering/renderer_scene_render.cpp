@@ -628,6 +628,10 @@ void RendererSceneRender::environment_set_ddgi(RID p_env, bool p_enable, const V
 	environment_storage.environment_set_ddgi(p_env, p_enable, p_probe_count, p_probe_spacing, p_rays_per_probe, p_hysteresis, p_energy, p_bias, p_specular_occlusion);
 }
 
+void RendererSceneRender::environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation) {
+	environment_storage.environment_set_ddgi_update(p_env, p_probes_per_frame, p_relocation);
+}
+
 bool RendererSceneRender::environment_get_ddgi_enabled(RID p_env) const {
 	return environment_storage.environment_get_ddgi_enabled(p_env);
 }

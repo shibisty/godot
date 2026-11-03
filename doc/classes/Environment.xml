@@ -101,8 +101,14 @@
 		<member name="ddgi_probe_spacing" type="float" setter="set_ddgi_probe_spacing" getter="get_ddgi_probe_spacing" default="2.0">
 			Distance between probes in meters. Smaller spacing gives more detailed indirect light over a smaller area.
 		</member>
+		<member name="ddgi_probes_per_frame" type="int" setter="set_ddgi_probes_per_frame" getter="get_ddgi_probes_per_frame" default="0">
+			Probes updated per frame (0: all). Probes of cells that just entered the grid (it follows the camera) are always updated in their first frame; the others take turns round robin. With a budget, the indirect light reacts more slowly to changes ([code]ddgi_probe_count[/code] probes / budget frames per round), at a lower and steady cost.
+		</member>
 		<member name="ddgi_rays_per_probe" type="int" setter="set_ddgi_rays_per_probe" getter="get_ddgi_rays_per_probe" default="128">
 			Rays traced per probe and frame (a multiple of 32, 32 to 256). More rays give less noise at a higher cost.
+		</member>
+		<member name="ddgi_relocation" type="bool" setter="set_ddgi_relocation" getter="is_ddgi_relocation_enabled" default="true">
+			If [code]true[/code], probes move out of geometry: a probe inside a mesh moves through its closest back face, a probe very close to a surface (for example exactly in the plane of a wall or deck) moves away from it, by at most 0.45 probe spacings. Reduces light leaking and stripes along walls; turn off to see the raw grid.
 		</member>
 		<member name="ddgi_specular_occlusion" type="float" setter="set_ddgi_specular_occlusion" getter="get_ddgi_specular_occlusion" default="1.0">
 			How much the sky reflections are darkened where the probes receive less light than the environment's ambient light gives (indoors, under decks). [code]0.0[/code] keeps the reflections unchanged.

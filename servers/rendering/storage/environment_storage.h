@@ -199,6 +199,8 @@ private:
 		float ddgi_energy = 1.0;
 		float ddgi_bias = 0.3;
 		float ddgi_specular_occlusion = 1.0;
+		int ddgi_probes_per_frame = 0; // 0: all.
+		bool ddgi_relocation = true;
 	};
 
 	mutable RID_Owner<Environment, true> environment_owner;
@@ -376,4 +378,7 @@ public:
 	float environment_get_ddgi_energy(RID p_env) const;
 	float environment_get_ddgi_bias(RID p_env) const;
 	float environment_get_ddgi_specular_occlusion(RID p_env) const;
+	void environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation);
+	int environment_get_ddgi_probes_per_frame(RID p_env) const;
+	bool environment_get_ddgi_relocation(RID p_env) const;
 };

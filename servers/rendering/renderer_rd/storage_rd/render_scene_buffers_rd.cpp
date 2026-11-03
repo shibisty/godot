@@ -160,7 +160,7 @@ void RenderSceneBuffersRD::free_pathtracing() {
 
 void RenderSceneBuffersRD::free_ddgi() {
 	RD *rd = RD::get_singleton();
-	RID *rids[] = { &ddgi.irradiance, &ddgi.distance, &ddgi.rays, &ddgi.probe_state, &ddgi.params_buffer, &ddgi.light_buffer };
+	RID *rids[] = { &ddgi.irradiance, &ddgi.distance, &ddgi.rays, &ddgi.probe_state, &ddgi.probe_data, &ddgi.slot_list, &ddgi.params_buffer, &ddgi.light_buffer };
 	for (RID *r : rids) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);

@@ -34,6 +34,7 @@ TEST_FORCE_LINK(test_mariner_ddgi)
 
 #include "core/object/class_db.h"
 #include "core/object/method_bind.h"
+#include "core/templates/hash_set.h"
 #include "scene/resources/environment.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_ddgi.h"
 #include "servers/rendering/rendering_server.h"
@@ -63,6 +64,8 @@ TEST_CASE("[Mariner][E12] Environment DDGI properties") {
 		{ "ddgi_energy", Variant::FLOAT, 1.0 },
 		{ "ddgi_bias", Variant::FLOAT, 0.3 },
 		{ "ddgi_specular_occlusion", Variant::FLOAT, 1.0 },
+		{ "ddgi_probes_per_frame", Variant::INT, 0 },
+		{ "ddgi_relocation", Variant::BOOL, true },
 	};
 	for (const Prop &p : props) {
 		PropertyInfo pi;
@@ -82,6 +85,9 @@ TEST_CASE("[Mariner][E12] Environment DDGI properties") {
 	REQUIRE(m != nullptr);
 	CHECK(m->get_argument_count() == 9);
 	CHECK(m->get_argument_type(2) == Variant::VECTOR3I);
+	m = ClassDB::get_method("RenderingServer", "environment_set_ddgi_update");
+	REQUIRE(m != nullptr);
+	CHECK(m->get_argument_count() == 3);
 }
 
 TEST_CASE("[Mariner][E12] Environment DDGI setters clamp and reach the environment storage") {
@@ -111,6 +117,13 @@ TEST_CASE("[Mariner][E12] Environment DDGI setters clamp and reach the environme
 	CHECK(storage->environment_get_ddgi_energy(rid) == doctest::Approx(1.5));
 	CHECK(storage->environment_get_ddgi_bias(rid) == doctest::Approx(0.2));
 	CHECK(storage->environment_get_ddgi_specular_occlusion(rid) == doctest::Approx(0.5));
+
+	env->set_ddgi_probes_per_frame(500);
+	env->set_ddgi_relocation(false);
+	CHECK(storage->environment_get_ddgi_probes_per_frame(rid) == 500);
+	CHECK_FALSE(storage->environment_get_ddgi_relocation(rid));
+	env->set_ddgi_probes_per_frame(-3);
+	CHECK(env->get_ddgi_probes_per_frame() == 0);
 
 	env->set_ddgi_rays_per_probe(1000);
 	CHECK(env->get_ddgi_rays_per_probe() == 256);
@@ -168,6 +181,59 @@ TEST_CASE("[Mariner][E12] Atlas layout and ray rotations") {
 		CHECK_FALSE(b.is_equal_approx(RenderDDGI::ray_rotation(frame + 1)));
 	}
 	CHECK(sizeof(DDGI_Params) == 144);
+}
+
+TEST_CASE("[Mariner][E12] Probe slots to update: new cells first, then round robin") {
+	const Vector3i count(4, 2, 4); // 32 slots.
+	const Vector3i g(-2, -1, -2);
+	LocalVector<uint32_t> slots;
+	uint32_t rr = 0;
+
+	// Slot <-> cell: every cell of the grid is in exactly one slot, the slot is the cell mod count.
+	HashSet<Vector3i> cells;
+	for (uint32_t i = 0; i < 32; i++) {
+		const Vector3i c = RenderDDGI::slot_to_cell(i, Vector3i(5, -3, 7), count);
+		CHECK(c.x >= 5);
+		CHECK(c.x < 9);
+		CHECK(c.y >= -3);
+		CHECK(c.y < -1);
+		CHECK(c.z >= 7);
+		CHECK(c.z < 11);
+		CHECK(Math::posmod(c.x, 4) + Math::posmod(c.y, 2) * 4 + Math::posmod(c.z, 4) * 8 == int(i));
+		cells.insert(c);
+	}
+	CHECK(cells.size() == 32);
+
+	// No budget: all slots, in order.
+	CHECK(RenderDDGI::build_slot_list(count, g, true, g, 0, rr, slots) == 0);
+	CHECK(slots.size() == 32);
+	CHECK(slots[31] == 31);
+	// First frame: all slots are new, also with a budget.
+	CHECK(RenderDDGI::build_slot_list(count, Vector3i(), false, g, 8, rr, slots) == 32);
+	CHECK(slots.size() == 32);
+	// Budget without movement: 8 slots per frame, round robin, all covered in 4 frames.
+	rr = 0;
+	HashSet<uint32_t> seen;
+	for (int frame = 0; frame < 4; frame++) {
+		CHECK(RenderDDGI::build_slot_list(count, g, true, g, 8, rr, slots) == 0);
+		CHECK(slots.size() == 8);
+		for (uint32_t s : slots) {
+			seen.insert(s);
+		}
+	}
+	CHECK(seen.size() == 32);
+	// The grid moves one cell along +x: the 2 x 4 = 8 slots of the new x plane come first, then the budget is full.
+	const Vector3i g2 = g + Vector3i(1, 0, 0);
+	CHECK(RenderDDGI::build_slot_list(count, g, true, g2, 12, rr, slots) == 8);
+	CHECK(slots.size() == 12);
+	for (uint32_t i = 0; i < 8; i++) {
+		CHECK(RenderDDGI::slot_to_cell(slots[i], g2, count).x == g2.x + 3); // The entered plane.
+	}
+	HashSet<uint32_t> unique;
+	for (uint32_t s : slots) {
+		unique.insert(s);
+	}
+	CHECK(unique.size() == 12); // No slot twice (two work groups would write the same texels).
 }
 
 } // namespace TestMarinerDDGI

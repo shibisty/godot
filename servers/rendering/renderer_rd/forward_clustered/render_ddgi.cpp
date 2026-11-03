@@ -79,6 +79,54 @@ Basis RenderDDGI::ray_rotation(uint32_t p_frame) {
 	return Basis(q.normalized());
 }
 
+static int32_t _ddgi_posmod(int32_t p_a, int32_t p_b) {
+	const int32_t r = p_a % p_b;
+	return r < 0 ? r + p_b : r;
+}
+
+Vector3i RenderDDGI::slot_to_cell(uint32_t p_slot, const Vector3i &p_grid_min, const Vector3i &p_count) {
+	const Vector3i slot(int32_t(p_slot % uint32_t(p_count.x)), int32_t((p_slot / uint32_t(p_count.x)) % uint32_t(p_count.y)), int32_t(p_slot / uint32_t(p_count.x * p_count.y)));
+	return p_grid_min + Vector3i(_ddgi_posmod(slot.x - p_grid_min.x, p_count.x), _ddgi_posmod(slot.y - p_grid_min.y, p_count.y), _ddgi_posmod(slot.z - p_grid_min.z, p_count.z));
+}
+
+uint32_t RenderDDGI::build_slot_list(const Vector3i &p_count, const Vector3i &p_old_grid_min, bool p_has_old, const Vector3i &p_grid_min, uint32_t p_budget, uint32_t &r_round_robin, LocalVector<uint32_t> &r_slots) {
+	const uint32_t total = uint32_t(p_count.x * p_count.y * p_count.z);
+	r_slots.clear();
+	if (p_budget == 0 || p_budget >= total) {
+		r_slots.resize(total);
+		for (uint32_t i = 0; i < total; i++) {
+			r_slots[i] = i;
+		}
+		r_round_robin = 0;
+		return p_has_old && p_old_grid_min == p_grid_min ? 0 : total;
+	}
+	LocalVector<uint8_t> taken;
+	taken.resize(total);
+	memset(taken.ptr(), 0, total);
+	const bool moved = !p_has_old || p_old_grid_min != p_grid_min;
+	if (moved) {
+		const Vector3i old_max = p_old_grid_min + p_count;
+		for (uint32_t i = 0; i < total; i++) {
+			const Vector3i cell = slot_to_cell(i, p_grid_min, p_count);
+			const bool was_inside = p_has_old && cell.x >= p_old_grid_min.x && cell.y >= p_old_grid_min.y && cell.z >= p_old_grid_min.z && cell.x < old_max.x && cell.y < old_max.y && cell.z < old_max.z;
+			if (!was_inside) {
+				r_slots.push_back(i);
+				taken[i] = 1;
+			}
+		}
+	}
+	const uint32_t entered = r_slots.size();
+	r_round_robin %= total;
+	for (uint32_t visited = 0; visited < total && r_slots.size() < p_budget; visited++) {
+		const uint32_t s = r_round_robin;
+		r_round_robin = (r_round_robin + 1) % total;
+		if (!taken[s]) {
+			r_slots.push_back(s);
+		}
+	}
+	return entered;
+}
+
 bool RenderDDGI::is_supported() {
 	return RenderPathtracer::is_supported();
 }
@@ -185,10 +233,18 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
 		dd.rays = rd->storage_buffer_create(probes * uint32_t(rays) * 8u);
 		rd->set_resource_name(dd.rays, "DDGI rays");
 		Vector<uint8_t> zeros;
-		zeros.resize(probes * 16u);
+		zeros.resize(probes * 32u);
 		zeros.fill(0);
-		dd.probe_state = rd->storage_buffer_create(probes * 16u, zeros);
+		dd.probe_state = rd->storage_buffer_create(probes * 32u, zeros);
 		rd->set_resource_name(dd.probe_state, "DDGI probe state");
+		tf.width = count.x * count.y;
+		tf.height = count.z;
+		tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+		dd.probe_data = rd->texture_create(tf, RD::TextureView());
+		rd->set_resource_name(dd.probe_data, "DDGI probe offsets");
+		rd->texture_clear(dd.probe_data, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		dd.slot_list = rd->storage_buffer_create(probes * 4u);
+		rd->set_resource_name(dd.slot_list, "DDGI slots to update");
 		dd.params_buffer = rd->uniform_buffer_create(sizeof(DDGI_Params));
 		rd->set_resource_name(dd.params_buffer, "DDGI parameters");
 		dd.light_buffer = rd->storage_buffer_create(RenderPathtracer::RT_LIGHTS_MAX * sizeof(RT_LightData));
@@ -197,15 +253,22 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
 		dd.probe_spacing = spacing;
 		dd.rays_per_probe = rays;
 	}
+	const Vector3i old_grid_min = dd.grid_min;
+	const bool had_grid = dd.has_grid;
 	dd.grid_min = grid_min_for(p_render_data->scene_data->cam_transform.origin, count, spacing, dd.grid_min, dd.has_grid);
 	dd.has_grid = true;
+
+	// Slots to update: new cells first, then round robin within the budget.
+	build_slot_list(count, old_grid_min, had_grid, dd.grid_min, uint32_t(env_storage->environment_get_ddgi_probes_per_frame(env)), dd.round_robin, slots);
+	const uint32_t slot_count = slots.size();
+	rd->buffer_update(dd.slot_list, 0, slot_count * sizeof(uint32_t), slots.ptr());
 
 	// Parameters.
 	DDGI_Params params = {};
 	params.grid_min[0] = dd.grid_min.x;
 	params.grid_min[1] = dd.grid_min.y;
 	params.grid_min[2] = dd.grid_min.z;
-	params.grid_min[3] = FLAG_ACTIVE;
+	params.grid_min[3] = FLAG_ACTIVE | (env_storage->environment_get_ddgi_relocation(env) ? FLAG_RELOCATION : 0);
 	params.probe_count[0] = count.x;
 	params.probe_count[1] = count.y;
 	params.probe_count[2] = count.z;
@@ -245,8 +308,9 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
 		uint32_t light_count;
 		uint32_t flags;
 		float ray_length;
-		float pad;
+		uint32_t slot_count;
 	} push = {};
+	push.slot_count = slot_count;
 	push.light_count = light_count;
 	RID radiance = p_radiance_texture;
 	if (radiance.is_valid()) {
@@ -276,14 +340,19 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
 			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 9, nearest_repeat),
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, dd.rays),
 			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 11, dd.irradiance),
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, dd.distance));
+			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, dd.distance),
+			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, dd.probe_data),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, dd.probe_state),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, dd.slot_list));
 	RID trace_set1 = rb->get_raytracing_texture_uniform_set(trace_rd, 1);
 	RID update_set = cache->get_cache(update_shader_rd, 0,
 			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, dd.params_buffer),
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, dd.rays),
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, dd.probe_state),
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, dd.irradiance),
-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, dd.distance));
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, dd.distance),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, dd.probe_data),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, dd.slot_list));
 	if (trace_set0.is_null() || trace_set1.is_null() || update_set.is_null()) {
 		RD::get_singleton()->draw_command_end_label();
 		ERR_FAIL_V_MSG(false, "DDGI: could not create the uniform sets.");
@@ -294,13 +363,13 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
 	rd->compute_list_bind_uniform_set(compute_list, trace_set0, 0);
 	rd->compute_list_bind_uniform_set(compute_list, trace_set1, 1);
 	rd->compute_list_set_push_constant(compute_list, &push, sizeof(TracePushConstant));
-	rd->compute_list_dispatch_threads(compute_list, uint32_t(rays), probes, 1);
+	rd->compute_list_dispatch_threads(compute_list, uint32_t(rays), slot_count, 1);
 	rd->compute_list_end();
 
 	compute_list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(compute_list, update_pipeline);
 	rd->compute_list_bind_uniform_set(compute_list, update_set, 0);
-	rd->compute_list_dispatch(compute_list, probes, 1, 1);
+	rd->compute_list_dispatch(compute_list, slot_count, 1, 1);
 	rd->compute_list_end();
 
 	RD::get_singleton()->draw_command_end_label();

@@ -1088,3 +1088,22 @@ float RendererEnvironmentStorage::environment_get_ddgi_specular_occlusion(RID p_
 	ERR_FAIL_NULL_V(env, 1.0);
 	return env->ddgi_specular_occlusion;
 }
+
+void RendererEnvironmentStorage::environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->ddgi_probes_per_frame = MAX(p_probes_per_frame, 0);
+	env->ddgi_relocation = p_relocation;
+}
+
+int RendererEnvironmentStorage::environment_get_ddgi_probes_per_frame(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, 0);
+	return env->ddgi_probes_per_frame;
+}
+
+bool RendererEnvironmentStorage::environment_get_ddgi_relocation(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, true);
+	return env->ddgi_relocation;
+}

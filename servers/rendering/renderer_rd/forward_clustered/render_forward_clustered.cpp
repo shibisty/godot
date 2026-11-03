@@ -4368,6 +4368,11 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		distance.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 		distance.append_id(use_ddgi ? rb->ddgi.distance : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
 		uniforms.push_back(distance);
+		RD::Uniform probe_data;
+		probe_data.binding = 42;
+		probe_data.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		probe_data.append_id(use_ddgi ? rb->ddgi.probe_data : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
+		uniforms.push_back(probe_data);
 	}
 
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);

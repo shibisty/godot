@@ -9,6 +9,9 @@
 // the value of the interior texel they mirror (octahedral wrap), so the tiles filter bilinearly without seams and no
 // separate border pass is needed. New values blend into the old ones with the hysteresis; a slot whose world cell
 // changed (the grid scrolled) or that is new starts over, and the hysteresis ramps up with the age of the probe.
+// Relocation (DG1b): a probe inside geometry (many back face hits) moves through the closest back face, a probe too
+// close to a surface (for example exactly in the plane of a wall or a deck) moves away from it; at most 0.45 spacings
+// from its cell, so the grid stays a grid for the trilinear weights.
 
 #define DDGI_MAX_RAYS 256
 #define DDGI_TILE 18 // Distance tile with border.
@@ -31,17 +34,24 @@ layout(set = 0, binding = 1, std430) restrict readonly buffer RayBuffer {
 ray_buffer;
 
 layout(set = 0, binding = 2, std430) restrict buffer ProbeState {
-	ivec4 probe_state[]; // xyz: world cell of the data in the slot, w: frames accumulated (0 = none).
+	DDGIProbeState probe_state[];
 }
 probe_buffer;
 
 layout(set = 0, binding = 3, rgba16f) uniform restrict image2D irradiance_image;
 layout(set = 0, binding = 4, rg16f) uniform restrict image2D distance_image;
+layout(set = 0, binding = 5, rgba16f) uniform restrict writeonly image2D probe_data_image;
+
+layout(set = 0, binding = 6, std430) restrict readonly buffer SlotList {
+	uint slots[]; // Probe slots updated this frame (one work group each).
+}
+slot_list;
 
 shared vec3 s_dir[DDGI_MAX_RAYS];
 shared vec4 s_ray[DDGI_MAX_RAYS]; // rgb radiance, a signed distance.
 shared uint s_backfaces;
 shared int s_age;
+shared vec3 s_offset; // Offset the rays of this frame were traced from (in spacings).
 
 // Interior texel (0 .. texels - 1) that a texel of the bordered tile (0 .. texels + 1) shows.
 ivec2 ddgi_border_source(ivec2 t, int texels) {
@@ -69,14 +79,16 @@ void main() {
 	const DDGIData d = ddgi_block.data;
 	const ivec3 count = d.probe_count.xyz;
 	const uint ray_count = min(uint(d.probe_count.w), uint(DDGI_MAX_RAYS));
-	const uint slot_index = gl_WorkGroupID.x;
+	const uint slot_index = slot_list.slots[gl_WorkGroupID.x];
 	const uint local_index = gl_LocalInvocationIndex;
 	const ivec3 slot = ddgi_slot_from_index(slot_index, count);
 	const ivec3 cell = ddgi_slot_to_cell(slot, d.grid_min.xyz, count);
 
 	if (local_index == 0u) {
-		ivec4 state = probe_buffer.probe_state[slot_index];
-		s_age = (state.xyz == cell) ? state.w : 0;
+		DDGIProbeState state = probe_buffer.probe_state[slot_index];
+		bool same_cell = state.cell_age.xyz == cell;
+		s_age = same_cell ? state.cell_age.w : 0;
+		s_offset = same_cell && (d.grid_min.w & DDGI_FLAG_RELOCATION) != 0 ? state.offset.xyz : vec3(0.0);
 		s_backfaces = 0u;
 	}
 	barrier();
@@ -156,6 +168,39 @@ void main() {
 
 	barrier();
 	if (local_index == 0u) {
-		probe_buffer.probe_state[slot_index] = ivec4(cell, min(age + 1, 1000));
+		vec3 offset = s_offset;
+		if ((d.grid_min.w & DDGI_FLAG_RELOCATION) != 0) {
+			const float spacing = d.spacing.x;
+			const float min_frontface = 0.25 * spacing; // Closest surface a probe may have.
+			float closest_back = 1e27;
+			vec3 back_dir = vec3(0.0);
+			float closest_front = 1e27;
+			vec3 front_dir = vec3(0.0);
+			for (uint i = 0u; i < ray_count; i++) {
+				float dist = s_ray[i].a;
+				if (dist < 0.0) {
+					float t = -dist * 5.0; // Back face distances are stored at 0.2x (ddgi_trace.glsl).
+					if (t < closest_back) {
+						closest_back = t;
+						back_dir = s_dir[i];
+					}
+				} else if (dist < closest_front) {
+					closest_front = dist;
+					front_dir = s_dir[i];
+				}
+			}
+			vec3 offset_m = offset * spacing;
+			if (float(s_backfaces) > 0.25 * float(ray_count) && closest_back < 1e26) {
+				// Inside geometry: through the closest back face, a little past it.
+				offset_m += back_dir * (closest_back + min_frontface * 0.5);
+			} else if (closest_front < min_frontface) {
+				// Too close to a surface (in the plane of a wall, deck): away from it.
+				offset_m -= front_dir * (min_frontface - closest_front);
+			}
+			offset = clamp(offset_m / spacing, vec3(-0.45), vec3(0.45));
+		}
+		probe_buffer.probe_state[slot_index].cell_age = ivec4(cell, min(age + 1, 1000));
+		probe_buffer.probe_state[slot_index].offset = vec4(offset, 0.0);
+		imageStore(probe_data_image, ddgi_probe_texel(slot, count), vec4(offset, 0.0));
 	}
 }

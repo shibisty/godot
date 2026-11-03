@@ -1,6 +1,6 @@
 // Mariner E12: sampling the DDGI probes (see ddgi_data_inc.glsl). The including shader declares the parameter block
-// and the atlases and defines DDGI_PARAMS (a DDGIData), DDGI_IRRADIANCE, DDGI_DISTANCE (texture2D) and DDGI_SAMPLER
-// (linear, clamp) before including this file.
+// and the atlases and defines DDGI_PARAMS (a DDGIData), DDGI_IRRADIANCE, DDGI_DISTANCE, DDGI_PROBE_DATA (texture2D)
+// and DDGI_SAMPLER (linear, clamp) before including this file.
 
 // Irradiance (rgb, as ambient light, with the energy applied) and coverage (a: 0 outside the grid, or no probe data).
 // r_inside: how far the point is inside the grid (0 outside, 1 more than a cell inside), with or without probe data.
@@ -29,7 +29,7 @@ vec4 ddgi_sample(vec3 p, vec3 n, vec3 to_eye, out float r_inside) {
 		ivec3 offset = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
 		ivec3 cell = d.grid_min.xyz + base + offset;
 		ivec3 slot = ddgi_cell_to_slot(cell, count);
-		vec3 probe_pos = vec3(cell) * spacing;
+		vec3 probe_pos = (vec3(cell) + texelFetch(sampler2D(DDGI_PROBE_DATA, DDGI_SAMPLER), ddgi_probe_texel(slot, count), 0).xyz) * spacing;
 
 		// Smooth backface weight: probes behind the surface count less (but not zero, for thin geometry).
 		vec3 to_probe = normalize(probe_pos - p);

@@ -580,7 +580,10 @@ public:
 		RID irradiance; // RGBA16F atlas: 8x8 octahedral irradiance (+1 texel border) per probe, a = probe active.
 		RID distance; // RG16F atlas: 16x16 octahedral mean distance and mean squared distance (+1 texel border).
 		RID rays; // Storage buffer: radiance (half rgb) and signed hit distance (half) per ray.
-		RID probe_state; // Storage buffer: ivec4 per probe slot (world cell, frames since reset).
+		RID probe_state; // Storage buffer per probe slot: ivec4 (world cell, frames since reset), vec4 (offset).
+		RID probe_data; // RGBA16F, one texel per probe slot: offset from the cell (in spacings) for the scene shader.
+		RID slot_list; // Storage buffer: the probe slots updated this frame.
+		uint32_t round_robin = 0; // Next slot of the round robin update (probes per frame).
 		RID params_buffer; // DDGI parameters (scene shader layout).
 		RID light_buffer;
 		Vector3i probe_count;

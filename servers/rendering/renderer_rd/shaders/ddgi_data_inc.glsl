@@ -21,6 +21,13 @@ struct DDGIData {
 };
 
 #define DDGI_FLAG_ACTIVE 1
+#define DDGI_FLAG_RELOCATION 2 // Probes move out of geometry (offset per probe, DG1b).
+
+// Per probe slot state (ddgi_update.glsl, read by the ray pass).
+struct DDGIProbeState {
+	ivec4 cell_age; // xyz: world cell of the data in the slot, w: frames accumulated (0 = none).
+	vec4 offset; // xyz: probe offset from the cell position, in spacings (|x| <= 0.45); w: unused.
+};
 
 #define DDGI_IRRADIANCE_TEXELS 8
 #define DDGI_DISTANCE_TEXELS 16
@@ -51,6 +58,11 @@ ivec3 ddgi_slot_to_cell(ivec3 slot, ivec3 grid_min, ivec3 count) {
 
 ivec3 ddgi_slot_from_index(uint index, ivec3 count) {
 	return ivec3(int(index % uint(count.x)), int((index / uint(count.x)) % uint(count.y)), int(index / uint(count.x * count.y)));
+}
+
+// Texel of a slot in the probe data texture (offsets).
+ivec2 ddgi_probe_texel(ivec3 slot, ivec3 count) {
+	return ivec2(slot.x + slot.y * count.x, slot.z);
 }
 
 // Top left texel of the tile (with border) of a slot in an atlas with tiles of `texels` + 2.

@@ -273,6 +273,8 @@ private:
 	float ddgi_energy = 1.0;
 	float ddgi_bias = 0.3;
 	float ddgi_specular_occlusion = 1.0;
+	int ddgi_probes_per_frame = 0;
+	bool ddgi_relocation = true;
 	void _update_ddgi();
 
 protected:
@@ -535,6 +537,10 @@ public:
 	float get_ddgi_bias() const;
 	void set_ddgi_specular_occlusion(float p_amount);
 	float get_ddgi_specular_occlusion() const;
+	void set_ddgi_probes_per_frame(int p_probes);
+	int get_ddgi_probes_per_frame() const;
+	void set_ddgi_relocation(bool p_enabled);
+	bool is_ddgi_relocation_enabled() const;
 
 	Environment();
 	~Environment();

@@ -1401,6 +1401,15 @@
 				Sets the dynamic diffuse global illumination probes (DDGI) of the environment, see [member Environment.ddgi_enabled], [member Environment.ddgi_probe_count], [member Environment.ddgi_probe_spacing], [member Environment.ddgi_rays_per_probe], [member Environment.ddgi_hysteresis], [member Environment.ddgi_energy], [member Environment.ddgi_bias] and [member Environment.ddgi_specular_occlusion].
 			</description>
 		</method>
+		<method name="environment_set_ddgi_update">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="probes_per_frame" type="int" />
+			<param index="2" name="relocation" type="bool" />
+			<description>
+				Sets how the DDGI probes of the environment are updated, see [member Environment.ddgi_probes_per_frame] and [member Environment.ddgi_relocation].
+			</description>
+		</method>
 		<method name="environment_set_fog">
 			<return type="void" />
 			<param index="0" name="env" type="RID" />

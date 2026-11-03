@@ -67,6 +67,7 @@ public:
 		IRRADIANCE_TEXELS = 8,
 		DISTANCE_TEXELS = 16,
 		FLAG_ACTIVE = 1,
+		FLAG_RELOCATION = 2,
 	};
 
 	// World cell of the first probe of a grid of p_count probes, p_spacing apart, centered on the camera. The grid
@@ -77,6 +78,12 @@ public:
 	static Size2i distance_atlas_size(const Vector3i &p_count);
 	// Random rotation of the ray directions of a frame (deterministic per frame index).
 	static Basis ray_rotation(uint32_t p_frame);
+	// World cell of the probe stored in a slot of a grid (as ddgi_slot_to_cell() in ddgi_data_inc.glsl).
+	static Vector3i slot_to_cell(uint32_t p_slot, const Vector3i &p_grid_min, const Vector3i &p_count);
+	// Probe slots to update this frame: every slot whose cell entered the grid (they must start over now), then the
+	// others round robin from r_round_robin until p_budget slots (0: all slots, in order). Returns the number of slots
+	// that entered the grid.
+	static uint32_t build_slot_list(const Vector3i &p_count, const Vector3i &p_old_grid_min, bool p_has_old, const Vector3i &p_grid_min, uint32_t p_budget, uint32_t &r_round_robin, LocalVector<uint32_t> &r_slots);
 
 	static bool is_supported();
 	// Whether the probes of this frame of the viewport can be updated (Forward+ main view with a raytracing scene built
@@ -103,6 +110,7 @@ private:
 
 	RID inactive_params_buffer; // Parameters with the active flag clear (viewports without DDGI).
 	LocalVector<RT_LightData> light_data;
+	LocalVector<uint32_t> slots;
 
 	void _initialize(RendererSceneRenderRD *p_owner);
 
