@@ -3563,6 +3563,14 @@
 				Sets the emission randomness ratio. This randomizes the emission of particles within their phase. Equivalent to [member GPUParticles3D.randomness].
 			</description>
 		</method>
+		<method name="particles_set_screen_space_collision">
+			<return type="void" />
+			<param index="0" name="particles" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<description>
+				If [param enable] is [code]true[/code], the particles collide with the depth buffer of the 3D view (screen space collision). Equivalent to [member GPUParticles3D.collision_screen_space].
+			</description>
+		</method>
 		<method name="particles_set_speed_scale">
 			<return type="void" />
 			<param index="0" name="particles" type="RID" />

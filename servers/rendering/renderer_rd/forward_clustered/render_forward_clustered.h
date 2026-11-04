@@ -39,6 +39,7 @@
 #include "servers/rendering/renderer_rd/effects/hiz_occlusion_depth.h"
 #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
 #include "servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h"
+#include "servers/rendering/renderer_rd/effects/particles_screen_collision.h"
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
 #include "servers/rendering/renderer_rd/effects/taa.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
@@ -804,6 +805,7 @@ private:
 	void _process_gtao(Ref<RenderSceneBuffersRD> p_render_buffers, const RenderDataRD *p_render_data, RID p_normal_roughness);
 	RendererRD::ContactShadows *contact_shadows = nullptr; // Mariner E11.
 	RendererRD::HiZOcclusionDepth *hiz_occlusion_depth = nullptr; // Mariner E13.
+	RendererRD::ParticlesScreenCollision *particles_screen_collision = nullptr; // Mariner E22.
 	RendererRD::MultiMeshShadowCull *multimesh_shadow_cull = nullptr; // Mariner E14b.
 	RID contact_shadow_mask; // Mariner E11: the mask of the frame being drawn (for the opaque pass), else null.
 	// Mariner E21: the translucent shadow map of this frame, drawn after the shadow passes.

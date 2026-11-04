@@ -2371,6 +2371,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	contact_shadow_mask = RID();
 
 	// Mariner E13: the depth reduced for occlusion culling of the next frames (Viewport.use_hiz_occlusion_culling).
+	// Mariner E22: the depth of the largest perspective view of the frame feeds the screen space collision of particles.
+	const bool using_particles_collision = depth_pre_pass && rb.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && RendererRD::ParticlesStorage::get_singleton()->screen_collision_wanted() && !p_render_data->scene_data->cam_projection.is_orthogonal();
 	const bool using_hiz_occlusion = depth_pre_pass && rb.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && rb->hiz_occlusion.enabled && hiz_occlusion_depth && !p_render_data->scene_data->cam_projection.is_orthogonal();
 
 	if (depth_pre_pass) { //depth pre pass
@@ -2392,7 +2394,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, nullptr, is_multiview, RID(), samplers, depth_prepass_uniform_buffer_index);
 
-		bool finish_depth = using_ssao || using_ssil || using_sdfgi || using_voxelgi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth || using_contact_shadows || using_hiz_occlusion;
+		bool finish_depth = using_ssao || using_ssil || using_sdfgi || using_voxelgi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth || using_contact_shadows || using_hiz_occlusion || using_particles_collision;
 		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
 		_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
 
@@ -2445,6 +2447,20 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 	}
 	_pre_opaque_render(p_render_data, using_ssao, using_ssil, using_ssr, using_sscs, using_sdfgi || using_voxelgi, normal_roughness_views, voxel_gi_views);
+
+	if (using_particles_collision) {
+		const Size2i size = rb->get_internal_size();
+		const Size2i half((size.width + 1) / 2, (size.height + 1) / 2);
+		RendererRD::ParticlesStorage *particles = RendererRD::ParticlesStorage::get_singleton();
+		const RID dest = particles->screen_collision_begin(RSG::rasterizer->get_frame_number(), uint64_t(size.width) * uint64_t(size.height), half);
+		if (dest.is_valid()) {
+			RENDER_TIMESTAMP("Particles Screen Collision");
+			const Projection projection = p_render_data->scene_data->get_cam_projection();
+			const Transform3D &cam = p_render_data->scene_data->cam_transform;
+			particles_screen_collision->process(rb->get_depth_texture(0), size, projection, cam.basis, dest, half);
+			particles->screen_collision_end(projection * Projection(cam.affine_inverse()), cam.origin);
+		}
+	}
 
 	if (using_hiz_occlusion) {
 		RENDER_TIMESTAMP("Hi-Z Occlusion Depth");
@@ -6105,6 +6121,7 @@ RenderForwardClustered::RenderForwardClustered() {
 	ss_effects = memnew(RendererRD::SSEffects);
 	contact_shadows = memnew(RendererRD::ContactShadows); // Mariner E11.
 	hiz_occlusion_depth = memnew(RendererRD::HiZOcclusionDepth); // Mariner E13.
+	particles_screen_collision = memnew(RendererRD::ParticlesScreenCollision); // Mariner E22.
 	multimesh_shadow_cull = memnew(RendererRD::MultiMeshShadowCull); // Mariner E14b.
 	ddgi = memnew(RenderDDGI); // Mariner E12 (shaders are created on first use).
 #ifdef METAL_MFXTEMPORAL_ENABLED
@@ -6134,6 +6151,10 @@ RenderForwardClustered::~RenderForwardClustered() {
 	if (hiz_occlusion_depth) {
 		memdelete(hiz_occlusion_depth); // Mariner E13.
 		hiz_occlusion_depth = nullptr;
+	}
+	if (particles_screen_collision) {
+		memdelete(particles_screen_collision); // Mariner E22.
+		particles_screen_collision = nullptr;
 	}
 	if (pathtracer) {
 		memdelete(pathtracer);
