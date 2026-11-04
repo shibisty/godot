@@ -636,6 +636,18 @@ void RendererSceneRender::environment_set_ddgi_channels(RID p_env, float p_sky_e
 	environment_storage.environment_set_ddgi_channels(p_env, p_sky_energy, p_lights_energy);
 }
 
+void RendererSceneRender::environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals) {
+	environment_storage.environment_set_ssao_gtao(p_env, p_enable, p_bent_normals);
+}
+
+bool RendererSceneRender::environment_get_ssao_gtao(RID p_env) const {
+	return environment_storage.environment_get_ssao_gtao(p_env);
+}
+
+bool RendererSceneRender::environment_get_ssao_bent_normals(RID p_env) const {
+	return environment_storage.environment_get_ssao_bent_normals(p_env);
+}
+
 void RendererSceneRender::environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) {
 	environment_storage.environment_set_ddgi_sea(p_env, p_enable, p_level, p_color);
 }

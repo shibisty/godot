@@ -807,10 +807,14 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 		scene_state.ubo.ssao_light_affect = environment_get_ssao_direct_light_affect(p_render_data->environment);
 		uint32_t ss_flags = 0;
 		if (p_opaque_render_buffers) {
-			ss_flags |= environment_get_ssao_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO : 0;
-			ss_flags |= environment_get_ssil_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSIL : 0;
-			ss_flags |= environment_get_ssr_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSR : 0;
-			ss_flags |= bool(GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/contact_shadow/enabled")) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS : 0;
+			ss_flags |= environment_get_ssao_enabled(p_render_data->environment) ? (1 << 0) : 0;
+			ss_flags |= environment_get_ssil_enabled(p_render_data->environment) ? (1 << 1) : 0;
+			ss_flags |= environment_get_ssr_enabled(p_render_data->environment) ? (1 << 2) : 0;
+			if (_gtao_active(p_render_data)) {
+				// Mariner E18: the AO texture holds the bent normal (rgb) and the visibility (a).
+				ss_flags |= (1 << 4);
+				ss_flags |= environment_get_ssao_bent_normals(p_render_data->environment) ? (1 << 5) : 0;
+			}
 
 			if (rd.is_valid()) {
 				Ref<RenderBufferDataForwardClustered> rb_data;
@@ -1530,6 +1534,44 @@ void RenderForwardClustered::_process_ssao(Ref<RenderSceneBuffersRD> p_render_bu
 	}
 }
 
+bool RenderForwardClustered::_gtao_active(const RenderDataRD *p_render_data) const {
+	// Mariner E18: GTAO replaces the stock SSAO on single views (no XR) of the scene.
+	if (!p_render_data || p_render_data->reflection_probe.is_valid() || !is_environment(p_render_data->environment) || p_render_data->render_buffers.is_null()) {
+		return false;
+	}
+	return environment_get_ssao_enabled(p_render_data->environment) && environment_get_ssao_gtao(p_render_data->environment) && p_render_data->render_buffers->get_view_count() == 1;
+}
+
+void RenderForwardClustered::_process_gtao(Ref<RenderSceneBuffersRD> p_render_buffers, const RenderDataRD *p_render_data, RID p_normal_roughness) {
+	RENDER_TIMESTAMP("Process GTAO");
+	if (!gtao) {
+		gtao = memnew(RendererRD::GTAO);
+	}
+	const Size2i size = p_render_buffers->get_internal_size();
+	const StringName scope = SNAME("mariner_gtao_out");
+	const StringName name = SNAME("final");
+	if (p_render_buffers->has_texture(scope, name) && (p_render_buffers->get_texture_format(scope, name).width != uint32_t(size.width) || p_render_buffers->get_texture_format(scope, name).height != uint32_t(size.height))) {
+		p_render_buffers->clear_context(scope);
+	}
+	if (!p_render_buffers->has_texture(scope, name)) {
+		p_render_buffers->create_texture(scope, name, RD::DATA_FORMAT_R8G8B8A8_UNORM, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, size);
+	}
+
+	const RenderSceneDataRD *scene_data = p_render_data->scene_data;
+	RendererRD::GTAO::Settings settings;
+	settings.projection = scene_data->get_cam_projection(); // With the depth correction, as rasterized.
+	settings.view_to_world = scene_data->cam_transform.basis.orthonormalized();
+	settings.radius = environment_get_ssao_radius(p_render_data->environment);
+	// The stock intensity (2 by default) maps to the exponent of the visibility (1: as computed).
+	settings.intensity = environment_get_ssao_intensity(p_render_data->environment) * 0.5f;
+	settings.sharpness = environment_get_ssao_sharpness(p_render_data->environment);
+	settings.quality = GLOBAL_GET_CACHED(int, "rendering/environment/ssao/quality");
+	settings.frame = RSG::rasterizer->get_frame_number();
+	// The history is thrown away when the camera moved: there are no motion vectors before the opaque pass.
+	settings.camera_cut = !scene_data->cam_transform.is_equal_approx(scene_data->prev_cam_transform) || scene_data->cam_projection != scene_data->prev_cam_projection;
+	gtao->process(p_render_buffers.ptr(), p_render_buffers->get_depth_texture(), p_normal_roughness, RID(), p_render_buffers->get_texture(scope, name), size, settings);
+}
+
 void RenderForwardClustered::_process_ssil(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const RID *p_normal_buffers, const Projection *p_projections, const Transform3D &p_transform) {
 	ERR_FAIL_NULL(ss_effects);
 	ERR_FAIL_COND(p_render_buffers.is_null());
@@ -1760,7 +1802,11 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			}
 
 			if (p_use_ssao) {
-				_process_ssao(rb, p_render_data->environment, p_normal_roughness_slices, p_render_data->scene_data->view_projection);
+				if (_gtao_active(p_render_data)) {
+					_process_gtao(rb, p_render_data, p_normal_roughness_slices[0]);
+				} else {
+					_process_ssao(rb, p_render_data->environment, p_normal_roughness_slices, p_render_data->scene_data->view_projection);
+				}
 			}
 
 			if (p_use_ssil) {
@@ -4279,6 +4325,9 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		u.binding = 27;
 		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 		RID aot = rb.is_valid() && rb->has_texture(RB_SCOPE_SSAO, RB_FINAL) ? rb->get_texture(RB_SCOPE_SSAO, RB_FINAL) : RID();
+		if (_gtao_active(p_render_data) && rb->has_texture(SNAME("mariner_gtao_out"), SNAME("final"))) {
+			aot = rb->get_texture(SNAME("mariner_gtao_out"), SNAME("final")); // Mariner E18.
+		}
 		RID texture = aot.is_valid() ? aot : texture_storage->texture_rd_get_default(is_multiview ? RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 		u.append_id(texture);
 		uniforms.push_back(u);
@@ -6010,6 +6059,10 @@ RenderForwardClustered::~RenderForwardClustered() {
 	if (ss_effects != nullptr) {
 		memdelete(ss_effects);
 		ss_effects = nullptr;
+	}
+	if (gtao) {
+		memdelete(gtao);
+		gtao = nullptr;
 	}
 
 	if (taa != nullptr) {

@@ -167,6 +167,8 @@ private:
 	float ssao_sharpness = 0.98;
 	float ssao_direct_light_affect = 0.0;
 	float ssao_ao_channel_affect = 0.0;
+	bool ssao_gtao = false; // Mariner E18.
+	bool ssao_bent_normals = true;
 	void _update_ssao();
 
 	// SSIL
@@ -368,6 +370,10 @@ public:
 	float get_ssao_direct_light_affect() const;
 	void set_ssao_ao_channel_affect(float p_ao_channel_affect);
 	float get_ssao_ao_channel_affect() const;
+	void set_ssao_gtao(bool p_enabled);
+	bool is_ssao_gtao() const;
+	void set_ssao_bent_normals(bool p_enabled);
+	bool is_ssao_bent_normals() const;
 
 	// SSIL
 	void set_ssil_enabled(bool p_enabled);

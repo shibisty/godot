@@ -411,6 +411,25 @@ void Environment::_update_ssao() {
 			ssao_sharpness,
 			ssao_direct_light_affect,
 			ssao_ao_channel_affect);
+	RS::get_singleton()->environment_set_ssao_gtao(environment, ssao_gtao, ssao_bent_normals);
+}
+
+void Environment::set_ssao_gtao(bool p_enabled) {
+	ssao_gtao = p_enabled;
+	_update_ssao();
+}
+
+bool Environment::is_ssao_gtao() const {
+	return ssao_gtao;
+}
+
+void Environment::set_ssao_bent_normals(bool p_enabled) {
+	ssao_bent_normals = p_enabled;
+	_update_ssao();
+}
+
+bool Environment::is_ssao_bent_normals() const {
+	return ssao_bent_normals;
 }
 
 // SSIL
@@ -1581,6 +1600,10 @@ void Environment::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_ssao_direct_light_affect"), &Environment::get_ssao_direct_light_affect);
 	ClassDB::bind_method(D_METHOD("set_ssao_ao_channel_affect", "amount"), &Environment::set_ssao_ao_channel_affect);
 	ClassDB::bind_method(D_METHOD("get_ssao_ao_channel_affect"), &Environment::get_ssao_ao_channel_affect);
+	ClassDB::bind_method(D_METHOD("set_ssao_gtao", "enabled"), &Environment::set_ssao_gtao);
+	ClassDB::bind_method(D_METHOD("is_ssao_gtao"), &Environment::is_ssao_gtao);
+	ClassDB::bind_method(D_METHOD("set_ssao_bent_normals", "enabled"), &Environment::set_ssao_bent_normals);
+	ClassDB::bind_method(D_METHOD("is_ssao_bent_normals"), &Environment::is_ssao_bent_normals);
 
 	ADD_GROUP("SSAO", "ssao_");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ssao_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_ssao_enabled", "is_ssao_enabled");
@@ -1592,6 +1615,8 @@ void Environment::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ssao_sharpness", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_ssao_sharpness", "get_ssao_sharpness");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ssao_light_affect", PROPERTY_HINT_RANGE, "0.00,1,0.01"), "set_ssao_direct_light_affect", "get_ssao_direct_light_affect");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ssao_ao_channel_affect", PROPERTY_HINT_RANGE, "0.00,1,0.01"), "set_ssao_ao_channel_affect", "get_ssao_ao_channel_affect");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ssao_gtao"), "set_ssao_gtao", "is_ssao_gtao");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ssao_bent_normals"), "set_ssao_bent_normals", "is_ssao_bent_normals");
 
 	// SSIL
 	ClassDB::bind_method(D_METHOD("set_ssil_enabled", "enabled"), &Environment::set_ssil_enabled);

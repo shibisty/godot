@@ -176,6 +176,11 @@ Comment: Temporal Anti-Aliasing resolve implementation
 Copyright: 2016, Panos Karabelas
 License: Expat
 
+Files: servers/rendering/renderer_rd/shaders/effects/gtao.glsl
+Comment: GTAO with bent normals from Spartan Engine (commit cb258a150, MIT)
+Copyright: 2015-2026, Panos Karabelas
+License: Expat
+
 Files: servers/rendering/renderer_rd/shaders/effects/smaa_blending.glsl
  servers/rendering/renderer_rd/shaders/effects/smaa_weight_calculation.glsl
  servers/rendering/renderer_rd/shaders/effects/smaa_edge_detection.glsl

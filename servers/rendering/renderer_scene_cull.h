@@ -1480,6 +1480,7 @@ public:
 	PASS3(environment_set_ddgi_update, RID, int, bool)
 	PASS3(environment_set_ddgi_channels, RID, float, float)
 	PASS4(environment_set_ddgi_sea, RID, bool, float, const Color &)
+	PASS3(environment_set_ssao_gtao, RID, bool, bool)
 	PASS1RC(bool, environment_get_pathtracing_enabled, RID)
 	PASS0RC(bool, pathtracing_is_supported)
 

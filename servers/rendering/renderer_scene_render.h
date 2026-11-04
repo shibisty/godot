@@ -269,6 +269,9 @@ public:
 	bool environment_get_ddgi_enabled(RID p_env) const;
 	void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy);
 	void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color);
+	void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals);
+	bool environment_get_ssao_gtao(RID p_env) const;
+	bool environment_get_ssao_bent_normals(RID p_env) const;
 	void environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation);
 	bool environment_get_pathtracing_enabled(RID p_env) const;
 	int environment_get_pathtracing_debug_mode(RID p_env) const;

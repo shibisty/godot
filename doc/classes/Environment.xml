@@ -329,12 +329,18 @@
 		<member name="ssao_ao_channel_affect" type="float" setter="set_ssao_ao_channel_affect" getter="get_ssao_ao_channel_affect" default="0.0">
 			The screen-space ambient occlusion intensity on materials that have an AO texture defined. Values higher than [code]0[/code] will make the SSAO effect visible in areas darkened by AO textures.
 		</member>
+		<member name="ssao_bent_normals" type="bool" setter="set_ssao_bent_normals" getter="is_ssao_bent_normals" default="true">
+			If [code]true[/code] and [member ssao_gtao] is on, ambient light from the sky and the reflection probes is looked up along the bent normal (the mean unoccluded direction found by GTAO) and reflections are occluded where that direction turns away from them.
+		</member>
 		<member name="ssao_detail" type="float" setter="set_ssao_detail" getter="get_ssao_detail" default="0.5">
 			Sets the strength of the additional level of detail for the screen-space ambient occlusion effect. A high value makes the detail pass more prominent, but it may contribute to aliasing in your final image.
 		</member>
 		<member name="ssao_enabled" type="bool" setter="set_ssao_enabled" getter="is_ssao_enabled" default="false">
 			If [code]true[/code], the screen-space ambient occlusion effect is enabled. This darkens objects' corners and cavities to simulate ambient light not reaching the entire object as in real life. This works well for small, dynamic objects, but baked lighting or ambient occlusion textures will do a better job at displaying ambient occlusion on large static objects. Godot uses a form of SSAO called Adaptive Screen Space Ambient Occlusion which is itself a form of Horizon Based Ambient Occlusion.
 			[b]Note:[/b] SSAO is only supported in the Forward+ and Compatibility rendering methods, not Mobile.
+		</member>
+		<member name="ssao_gtao" type="bool" setter="set_ssao_gtao" getter="is_ssao_gtao" default="false">
+			If [code]true[/code], screen-space ambient occlusion uses ground truth ambient occlusion (GTAO, ported from Spartan Engine) instead of the default SSAO: the horizons around each pixel give a cosine-weighted visibility and a bent normal (see [member ssao_bent_normals]), accumulated over still frames and filtered by depth and normal; light surfaces keep some brightness in their occlusion (multiple bounces). [member ssao_radius] is the search radius in meters, [member ssao_intensity] divided by 2 is the exponent of the visibility, [member ssao_sharpness] sets how strictly the filter keeps to edges; [member ssao_power], [member ssao_detail] and [member ssao_horizon] are not used. The sample count follows [member ProjectSettings.rendering/environment/ssao/quality]. Forward+ only, single views only (XR uses the default SSAO).
 		</member>
 		<member name="ssao_horizon" type="float" setter="set_ssao_horizon" getter="get_ssao_horizon" default="0.06">
 			The threshold for considering whether a given point on a surface is occluded or not represented as an angle from the horizon mapped into the [code]0.0-1.0[/code] range. A value of [code]1.0[/code] results in no occlusion.

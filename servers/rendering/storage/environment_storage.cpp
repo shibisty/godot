@@ -1158,3 +1158,23 @@ Color RendererEnvironmentStorage::environment_get_ddgi_sea_color(RID p_env) cons
 	ERR_FAIL_NULL_V(env, Color());
 	return env->ddgi_sea_color;
 }
+
+// Mariner E18.
+void RendererEnvironmentStorage::environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->ssao_gtao = p_enable;
+	env->ssao_bent_normals = p_bent_normals;
+}
+
+bool RendererEnvironmentStorage::environment_get_ssao_gtao(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, false);
+	return env->ssao_gtao;
+}
+
+bool RendererEnvironmentStorage::environment_get_ssao_bent_normals(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, true);
+	return env->ssao_bent_normals;
+}
