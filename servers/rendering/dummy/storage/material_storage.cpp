@@ -36,14 +36,18 @@ using namespace RendererDummy;
 
 MaterialStorage *MaterialStorage::singleton = nullptr;
 
-MaterialStorage::MaterialStorage() {
-	singleton = this;
+MaterialStorage::MaterialStorage(bool p_singleton) {
+	if (p_singleton) {
+		singleton = this;
+	}
 	ShaderCompiler::DefaultIdentifierActions actions;
 	dummy_compiler.initialize(actions);
 }
 
 MaterialStorage::~MaterialStorage() {
-	singleton = nullptr;
+	if (singleton == this) {
+		singleton = nullptr;
+	}
 	global_shader_variables.clear();
 }
 

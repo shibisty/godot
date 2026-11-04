@@ -2115,12 +2115,14 @@ GLuint MaterialStorage::global_shader_parameters_get_texture() const {
 	return global_shader_uniforms.texture;
 }
 
-int32_t MaterialStorage::global_shader_parameters_instance_allocate(RID p_instance) {
+int32_t MaterialStorage::global_shader_parameters_instance_allocate(RID p_instance, uint32_t p_elements) {
 	ERR_FAIL_COND_V(global_shader_uniforms.instance_buffer_pos.has(p_instance), -1);
-	int32_t pos = _global_shader_uniform_allocate(ShaderLanguage::MAX_INSTANCE_UNIFORM_INDICES);
-	global_shader_uniforms.instance_buffer_pos[p_instance] = pos; //save anyway
-	ERR_FAIL_COND_V_MSG(pos < 0, -1, vformat("Too many instances using shader instance variables. Consider increasing rendering/limits/global_shader_variables/buffer_size in the Project Settings. Maximum items supported by this hardware is: %d.", uint32_t(Config::get_singleton()->max_texture_size) * GlobalShaderUniforms::TEXTURE_WIDTH));
-	global_shader_uniforms.buffer_usage[pos].elements = ShaderLanguage::MAX_INSTANCE_UNIFORM_INDICES;
+	const uint32_t elements = CLAMP(p_elements, 1u, uint32_t(ShaderLanguage::MAX_INSTANCE_UNIFORM_INDICES));
+	int32_t pos = _global_shader_uniform_allocate(elements);
+	// Mariner E14a: a failed allocation is not recorded (it made the next attempt fail on "has(p_instance)").
+	ERR_FAIL_COND_V_MSG(pos < 0, -1, vformat("Too many instances using shader instance variables. Consider increasing rendering/limits/global_shader_variables/buffer_size in the Project Settings. Maximum items supported by this hardware is: %d.", Config::get_singleton()->max_uniform_buffer_size / sizeof(GlobalShaderUniforms::Value)));
+	global_shader_uniforms.instance_buffer_pos[p_instance] = pos;
+	global_shader_uniforms.buffer_usage[pos].elements = elements;
 	return pos;
 }
 
