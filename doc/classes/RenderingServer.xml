@@ -2971,6 +2971,13 @@
 				Returns the RID of the mesh that will be used in drawing this multimesh.
 			</description>
 		</method>
+		<method name="multimesh_get_shadow_command_buffer_rd_rid" qualifiers="const">
+			<return type="RID" />
+			<param index="0" name="multimesh" type="RID" />
+			<description>
+				Returns the [RenderingDevice] buffer of the shadow pass draw commands of an indirect multimesh with [method multimesh_set_indirect_shadow_culling] enabled: one section per shadow pass of the last batch of shadow passes (the cascades of a directional light in order, ...), each with [code]5[/code] [code]uint32[/code] per surface; the second is the instance count drawn in that pass. For statistics; the buffer is replaced when it grows. Mariner engine patch E14b.
+			</description>
+		</method>
 		<method name="multimesh_get_visible_instances" qualifiers="const">
 			<return type="int" />
 			<param index="0" name="multimesh" type="RID" />
@@ -3103,6 +3110,14 @@
 			<param index="1" name="aabb" type="AABB" />
 			<description>
 				Sets the custom AABB for this MultiMesh resource.
+			</description>
+		</method>
+		<method name="multimesh_set_indirect_shadow_culling">
+			<return type="void" />
+			<param index="0" name="multimesh" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<description>
+				If [code]true[/code], shadow passes (directional cascades, spot lights, faces of omni lights) draw only the instances of this indirect multimesh (allocated with [code]use_indirect[/code]) whose bounding sphere touches the pass, not all of them in every pass. Before the shadows are drawn, the renderer copies those instances into a section per pass, from the instances and the instance count (of the first surface's command) the generator wrote: a generator that culls for the camera needs no change, or it may write all casters within the shadow distance and let each cascade take its own. The bounding sphere is that of the mesh's AABB (its custom AABB if set: leave room for vertex animation such as wind) times the instance's largest scale. 3D transforms only. Mariner engine patch E14b.
 			</description>
 		</method>
 		<method name="multimesh_set_mesh">

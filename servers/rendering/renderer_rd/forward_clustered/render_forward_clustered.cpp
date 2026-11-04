@@ -441,6 +441,22 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 
 		RID xforms_uniform_set = surf->owner->transforms_uniform_set;
 
+		// Mariner E14b: an indirect multimesh culled for this shadow pass draws its own section.
+		const RendererRD::MeshStorage::MultiMeshShadowCull *shadow_cull = nullptr;
+		uint32_t shadow_cull_section = 0;
+		if constexpr (p_pass_mode == PASS_MODE_SHADOW) {
+			if (p_params->shadow_cull_sections && (surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT)) {
+				const uint32_t *section = p_params->shadow_cull_sections->getptr(uint64_t(surf->owner));
+				if (section) {
+					shadow_cull = p_params->shadow_cull_data->getptr(surf->owner->data->base);
+					shadow_cull_section = *section;
+					if (shadow_cull) {
+						xforms_uniform_set = shadow_cull->uniform_set;
+					}
+				}
+			}
+		}
+
 		SceneShaderForwardClustered::ShaderSpecialization pipeline_specialization = p_params->base_specialization;
 		pipeline_specialization.multimesh = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH);
 		pipeline_specialization.multimesh_format_2d = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_FORMAT_2D);
@@ -607,6 +623,11 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 				push_constant.multimesh_motion_vectors_current_offset = 0;
 				push_constant.multimesh_motion_vectors_previous_offset = 0;
 			}
+			if (shadow_cull) {
+				// Mariner E14b: the section's instances.
+				push_constant.multimesh_motion_vectors_current_offset = shadow_cull_section * shadow_cull->capacity;
+				push_constant.multimesh_motion_vectors_previous_offset = push_constant.multimesh_motion_vectors_current_offset;
+			}
 
 			size_t push_constant_size = 0;
 			if (pipeline_key.ubershader) {
@@ -632,6 +653,9 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 					WARN_PRINT("Indirect draws are not supported when emulating point size.");
 				}
 				RD::get_singleton()->draw_list_draw(draw_list, false, mesh_storage->mesh_surface_get_vertex_count(mesh_surface), instance_count * 6);
+			} else if (indirect && shadow_cull) {
+				// Mariner E14b: the section's commands.
+				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), shadow_cull->command_buffer, (shadow_cull_section * shadow_cull->surface_count + surf->surface_index) * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
 			} else if (indirect) {
 				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), mesh_storage->_multimesh_get_command_buffer_rd_rid(surf->owner->data->base), surf->surface_index * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
 			} else {
@@ -3328,6 +3352,8 @@ Dictionary RenderForwardClustered::directional_shadow_cache_get_stats() const {
 
 void RenderForwardClustered::_render_shadow_begin() {
 	scene_state.shadow_passes.clear();
+	scene_state.shadow_cull_passes.clear();
+	scene_state.shadow_cull_data.clear();
 	RD::get_singleton()->draw_command_begin_label("Shadow Setup");
 	_update_render_base_uniform_set();
 
@@ -3408,6 +3434,26 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 
 		shadow_pass.uniform_buffer_index = uniform_buffer_index;
 
+		if (!p_use_dp && multimesh_shadow_cull) {
+			// Mariner E14b: indirect multimeshes that cull their instances per shadow pass get a section of this pass.
+			RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+			const Projection light_clip = p_projection * Projection(p_transform.affine_inverse());
+			for (uint32_t i = 0; i < p_instances.size(); i++) {
+				const GeometryInstanceForwardClustered *inst = static_cast<const GeometryInstanceForwardClustered *>(p_instances[i]);
+				if (!(inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT) || !mesh_storage->multimesh_get_indirect_shadow_culling(inst->data->base)) {
+					continue;
+				}
+				// One section per pass and geometry instance (instances sharing the multimesh have their own transforms).
+				const RID multimesh = inst->data->base;
+				LocalVector<RendererRD::MultiMeshShadowCull::Pass> &passes = scene_state.shadow_cull_passes[multimesh];
+				RendererRD::MultiMeshShadowCull::Pass pass;
+				pass.section = passes.size();
+				RendererRD::MultiMeshShadowCull::get_side_planes(light_clip * Projection(inst->transform), pass.planes);
+				passes.push_back(pass);
+				shadow_pass.shadow_cull_sections[uint64_t(inst)] = pass.section;
+			}
+		}
+
 		scene_state.shadow_passes.push_back(shadow_pass);
 	}
 }
@@ -3426,6 +3472,19 @@ void RenderForwardClustered::_render_shadow_process() {
 		shadow_pass.rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_SECONDARY, nullptr, false, RID(), RendererRD::MaterialStorage::get_singleton()->samplers_rd_get_default(), shadow_pass.uniform_buffer_index, false);
 	}
 
+	// Mariner E14b: the instances of each culled indirect multimesh per pass, before the passes are drawn.
+	if (!scene_state.shadow_cull_passes.is_empty()) {
+		RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+		for (const KeyValue<RID, LocalVector<RendererRD::MultiMeshShadowCull::Pass>> &E : scene_state.shadow_cull_passes) {
+			RendererRD::MeshStorage::MultiMeshShadowCull cull;
+			if (!mesh_storage->multimesh_shadow_cull_prepare(E.key, E.value.size(), scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET, cull)) {
+				continue; // Not drawn from sections (whole, as before).
+			}
+			multimesh_shadow_cull->process(cull, E.value.ptr(), E.value.size(), E.value.size());
+			scene_state.shadow_cull_data[E.key] = cull;
+		}
+	}
+
 	RD::get_singleton()->draw_command_end_label();
 }
 void RenderForwardClustered::_render_shadow_end() {
@@ -3437,6 +3496,10 @@ void RenderForwardClustered::_render_shadow_end() {
 			copy_effects->copy_depth_rect_to_depth_fb(shadow_pass.copy_depth_from, shadow_pass.framebuffer, shadow_pass.rect);
 		}
 		RenderListParameters render_list_parameters(render_list[RENDER_LIST_SECONDARY].elements.ptr() + shadow_pass.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + shadow_pass.element_from, shadow_pass.element_count, shadow_pass.flip_cull, shadow_pass.pass_mode, 0, true, false, shadow_pass.rp_uniform_set, false, Vector2(), shadow_pass.lod_distance_multiplier, shadow_pass.screen_mesh_lod_threshold, 1, shadow_pass.element_from);
+		if (!shadow_pass.shadow_cull_sections.is_empty() && !scene_state.shadow_cull_data.is_empty()) {
+			render_list_parameters.shadow_cull_sections = &shadow_pass.shadow_cull_sections;
+			render_list_parameters.shadow_cull_data = &scene_state.shadow_cull_data;
+		}
 		_render_list_with_draw_list(&render_list_parameters, shadow_pass.framebuffer, shadow_pass.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, shadow_pass.rect);
 	}
 
@@ -5903,6 +5966,7 @@ RenderForwardClustered::RenderForwardClustered() {
 	ss_effects = memnew(RendererRD::SSEffects);
 	contact_shadows = memnew(RendererRD::ContactShadows); // Mariner E11.
 	hiz_occlusion_depth = memnew(RendererRD::HiZOcclusionDepth); // Mariner E13.
+	multimesh_shadow_cull = memnew(RendererRD::MultiMeshShadowCull); // Mariner E14b.
 	ddgi = memnew(RenderDDGI); // Mariner E12 (shaders are created on first use).
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	motion_vectors_store = memnew(RendererRD::MotionVectorsStore);
@@ -5923,6 +5987,10 @@ RenderForwardClustered::~RenderForwardClustered() {
 	if (contact_shadows) {
 		memdelete(contact_shadows); // Mariner E11.
 		contact_shadows = nullptr;
+	}
+	if (multimesh_shadow_cull) {
+		memdelete(multimesh_shadow_cull); // Mariner E14b.
+		multimesh_shadow_cull = nullptr;
 	}
 	if (hiz_occlusion_depth) {
 		memdelete(hiz_occlusion_depth); // Mariner E13.

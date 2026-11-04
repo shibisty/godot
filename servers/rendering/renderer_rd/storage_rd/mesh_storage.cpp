@@ -1612,8 +1612,79 @@ void MeshStorage::_multimesh_free(RID p_rid) {
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_rid);
 	// Mariner fix: the indirect command buffer is owned by the multimesh (allocate_data() above may return early).
 	_multimesh_free_command_buffer(multimesh);
+	_multimesh_free_shadow_cull(multimesh); // Mariner E14b.
 	multimesh->dependency.deleted_notify(p_rid);
 	multimesh_owner.free(p_rid);
+}
+
+void MeshStorage::multimesh_set_indirect_shadow_culling(RID p_multimesh, bool p_enable) {
+	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	ERR_FAIL_NULL(multimesh);
+	multimesh->indirect_shadow_culling = p_enable;
+	if (!p_enable) {
+		_multimesh_free_shadow_cull(multimesh);
+	}
+}
+
+bool MeshStorage::multimesh_get_indirect_shadow_culling(RID p_multimesh) const {
+	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	ERR_FAIL_NULL_V(multimesh, false);
+	return multimesh->indirect_shadow_culling && multimesh->indirect;
+}
+
+RID MeshStorage::multimesh_get_shadow_command_buffer_rd_rid(RID p_multimesh) const {
+	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	ERR_FAIL_NULL_V(multimesh, RID());
+	return multimesh->shadow_command_buffer;
+}
+
+void MeshStorage::_multimesh_free_shadow_cull(MultiMesh *multimesh) {
+	RD *rd = RD::get_singleton();
+	for (RID *rid : { &multimesh->shadow_data_buffer, &multimesh->shadow_command_buffer, &multimesh->shadow_counter_buffer }) {
+		if (rid->is_valid()) {
+			rd->free_rid(*rid);
+			*rid = RID();
+		}
+	}
+	multimesh->shadow_uniform_set = RID(); // Freed with its buffer.
+	multimesh->shadow_sections = 0;
+}
+
+bool MeshStorage::multimesh_shadow_cull_prepare(RID p_multimesh, uint32_t p_sections, RID p_shader, uint32_t p_set, MultiMeshShadowCull &r_cull) {
+	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	ERR_FAIL_NULL_V(multimesh, false);
+	if (!multimesh->indirect || multimesh->instances == 0 || multimesh->buffer.is_null() || multimesh->command_buffer.is_null() || multimesh->xform_format != RSE::MULTIMESH_TRANSFORM_3D) {
+		return false;
+	}
+	Mesh *mesh = mesh_owner.get_or_null(multimesh->mesh);
+	if (mesh == nullptr || mesh->surface_count == 0) {
+		return false;
+	}
+	RD *rd = RD::get_singleton();
+	if (multimesh->shadow_sections < p_sections || multimesh->shadow_data_buffer.is_null()) {
+		_multimesh_free_shadow_cull(multimesh);
+		const uint32_t sections = MAX(p_sections, 4u); // A directional light's cascades at least.
+		multimesh->shadow_sections = sections;
+		multimesh->shadow_data_buffer = rd->storage_buffer_create(sizeof(float) * multimesh->stride_cache * multimesh->instances * sections);
+		multimesh->shadow_command_buffer = rd->storage_buffer_create(sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE * mesh->surface_count * sections, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+		multimesh->shadow_counter_buffer = rd->storage_buffer_create(sizeof(uint32_t) * sections);
+	}
+	if (multimesh->shadow_uniform_set.is_null() || !rd->uniform_set_is_valid(multimesh->shadow_uniform_set)) {
+		RD::Uniform u(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, multimesh->shadow_data_buffer);
+		multimesh->shadow_uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(&u, 1), p_shader, p_set);
+	}
+	r_cull.source_buffer = multimesh->buffer;
+	r_cull.source_command_buffer = multimesh->command_buffer;
+	r_cull.data_buffer = multimesh->shadow_data_buffer;
+	r_cull.command_buffer = multimesh->shadow_command_buffer;
+	r_cull.counter_buffer = multimesh->shadow_counter_buffer;
+	r_cull.uniform_set = multimesh->shadow_uniform_set;
+	r_cull.capacity = multimesh->instances;
+	r_cull.stride = multimesh->stride_cache;
+	r_cull.source_offset = multimesh->motion_vectors_current_offset;
+	r_cull.surface_count = mesh->surface_count;
+	r_cull.mesh_aabb = mesh->custom_aabb != AABB() ? mesh->custom_aabb : mesh->aabb; // Custom: room for wind sway etc.
+	return true;
 }
 
 void MeshStorage::_multimesh_free_command_buffer(MultiMesh *multimesh) {
@@ -1683,6 +1754,8 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 		multimesh->previous_data_cache_dirty_regions = nullptr;
 		multimesh->previous_data_cache_dirty_region_count = 0;
 	}
+
+	_multimesh_free_shadow_cull(multimesh); // Mariner E14b: sized for the old instances / stride.
 
 	multimesh->instances = p_instances;
 	multimesh->xform_format = p_transform_format;

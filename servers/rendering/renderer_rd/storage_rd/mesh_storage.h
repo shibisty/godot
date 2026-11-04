@@ -265,6 +265,14 @@ private:
 		RID uniform_set_2d;
 		RID command_buffer; //used if indirect setting is used
 
+		// Mariner E14b: instances of an indirect multimesh culled per shadow pass (section), by the renderer.
+		bool indirect_shadow_culling = false;
+		uint32_t shadow_sections = 0; // Allocated sections.
+		RID shadow_data_buffer; // Sections x instances x stride floats.
+		RID shadow_command_buffer; // Sections x surfaces x INDIRECT_MULTIMESH_COMMAND_STRIDE.
+		RID shadow_counter_buffer; // One counter per section.
+		RID shadow_uniform_set; // Transforms set of the scene shader over shadow_data_buffer.
+
 		bool dirty = false;
 		MultiMesh *dirty_list = nullptr;
 
@@ -752,6 +760,27 @@ public:
 	void _multimesh_get_motion_vectors_offsets(RID p_multimesh, uint32_t &r_current_offset, uint32_t &r_prev_offset);
 	bool _multimesh_uses_motion_vectors_offsets(RID p_multimesh);
 	bool _multimesh_uses_motion_vectors(RID p_multimesh);
+
+	// Mariner E14b.
+	virtual void multimesh_set_indirect_shadow_culling(RID p_multimesh, bool p_enable) override;
+	virtual bool multimesh_get_indirect_shadow_culling(RID p_multimesh) const override;
+	virtual RID multimesh_get_shadow_command_buffer_rd_rid(RID p_multimesh) const override;
+	struct MultiMeshShadowCull {
+		RID source_buffer; // The multimesh's instance data.
+		RID source_command_buffer;
+		RID data_buffer;
+		RID command_buffer;
+		RID counter_buffer;
+		RID uniform_set;
+		uint32_t capacity = 0; // Instances per section.
+		uint32_t stride = 0; // Floats per instance.
+		uint32_t source_offset = 0; // Instances (motion vectors: the current half).
+		uint32_t surface_count = 0;
+		AABB mesh_aabb;
+	};
+	// Buffers for p_sections sections (grown as needed); false if the multimesh can't be culled (no data, no mesh).
+	bool multimesh_shadow_cull_prepare(RID p_multimesh, uint32_t p_sections, RID p_shader, uint32_t p_set, MultiMeshShadowCull &r_cull);
+	void _multimesh_free_shadow_cull(MultiMesh *multimesh);
 
 	_FORCE_INLINE_ bool multimesh_uses_indirect(RID p_multimesh) const {
 		MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);

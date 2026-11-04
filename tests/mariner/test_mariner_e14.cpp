@@ -32,11 +32,16 @@
 
 TEST_FORCE_LINK(test_mariner_e14)
 
+#include "core/object/class_db.h"
+#include "core/object/method_bind.h"
 #include "servers/rendering/dummy/storage/material_storage.h"
 #include "servers/rendering/instance_uniforms.h"
+#include "servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h"
 #include "servers/rendering/rendering_server_globals.h"
 
 // Mariner engine patch E14a: instance uniforms take only the slots they use, a failed allocation is retried.
+// E14b: indirect multimeshes cull their instances per shadow pass; here the API and the pass planes, the culling and
+// the shadows themselves on lavapipe by engine/tests/e14/shadow_cull.gd.
 // Here: InstanceUniforms against a recording material storage (the slot counts asked for, reallocation, failure). The
 // allocator of the Forward+ renderer (12 000 instances, colors, reallocation, freeing and adding again) is checked
 // on lavapipe by engine/tests/e14/instance_uniforms.gd.
@@ -162,6 +167,55 @@ TEST_CASE("[Mariner][E14a] Instance uniforms allocate the slots they use") {
 	}
 
 	RSG::material_storage = saved;
+}
+
+static float side(const Vector4 &p_plane, const Vector3 &p_point) {
+	return p_plane.x * p_point.x + p_plane.y * p_point.y + p_plane.z * p_point.z + p_plane.w;
+}
+
+static bool inside(const Vector4 p_planes[4], const Vector3 &p_point, float p_radius = 0.0) {
+	for (int i = 0; i < 4; i++) {
+		if (side(p_planes[i], p_point) < -p_radius) {
+			return false;
+		}
+	}
+	return true;
+}
+
+TEST_CASE("[Mariner][E14b] API") {
+	MethodBind *m = ClassDB::get_method("RenderingServer", "multimesh_set_indirect_shadow_culling");
+	REQUIRE(m != nullptr);
+	CHECK(m->get_argument_count() == 2);
+	CHECK(ClassDB::get_method("RenderingServer", "multimesh_get_shadow_command_buffer_rd_rid") != nullptr);
+}
+
+TEST_CASE("[Mariner][E14b] Side planes of shadow passes") {
+	Vector4 planes[4];
+	// A cascade: orthographic, 20 x 10 m.
+	Projection ortho;
+	ortho.set_orthogonal(-10, 10, -5, 5, 0.1, 100);
+	RendererRD::MultiMeshShadowCull::get_side_planes(ortho, planes);
+	CHECK(inside(planes, Vector3(0, 0, -50)));
+	CHECK(inside(planes, Vector3(9.9, 4.9, -500))); // Near / far are not tested (casters before the cascade).
+	CHECK_FALSE(inside(planes, Vector3(11, 0, -50)));
+	CHECK_FALSE(inside(planes, Vector3(-11, 0, -50)));
+	CHECK_FALSE(inside(planes, Vector3(0, 6, -50)));
+	CHECK(inside(planes, Vector3(11, 0, -50), 1.5)); // A sphere reaching in.
+	CHECK(side(planes[1], Vector3(12, 0, -1)) == doctest::Approx(-2.0)); // Normalized: meters.
+
+	// A spot light: perspective 90 degrees.
+	Projection persp;
+	persp.set_perspective(90, 1.0, 0.1, 100);
+	RendererRD::MultiMeshShadowCull::get_side_planes(persp, planes);
+	CHECK(inside(planes, Vector3(0, 0, -10)));
+	CHECK_FALSE(inside(planes, Vector3(12, 0, -10)));
+	CHECK(side(planes[1], Vector3(12, 0, -10)) == doctest::Approx(-Math::SQRT2).epsilon(0.001));
+	CHECK(inside(planes, Vector3(12, 0, -10), 1.5));
+
+	// In the space of a multimesh moved 30 m along X: its point (-25, 0, -50) is (5, 0, -50) in the cascade.
+	RendererRD::MultiMeshShadowCull::get_side_planes(ortho * Projection(Transform3D(Basis(), Vector3(30, 0, 0))), planes);
+	CHECK(inside(planes, Vector3(-25, 0, -50)));
+	CHECK_FALSE(inside(planes, Vector3(0, 0, -50)));
 }
 
 } // namespace TestMarinerE14

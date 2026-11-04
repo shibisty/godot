@@ -37,6 +37,7 @@
 #include "servers/rendering/renderer_rd/effects/fsr2.h"
 #include "servers/rendering/renderer_rd/effects/hiz_occlusion_depth.h"
 #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
+#include "servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h"
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
 #include "servers/rendering/renderer_rd/effects/taa.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
@@ -250,7 +251,9 @@ private:
 		uint32_t element_offset = 0;
 		bool use_directional_soft_shadow = false;
 		SceneShaderForwardClustered::ShaderSpecialization base_specialization = {};
-		bool use_material_feedback = false;
+		// Mariner E14b: shadow pass sections of indirect multimeshes (geometry instance -> section), and their buffers.
+		const HashMap<uint64_t, uint32_t> *shadow_cull_sections = nullptr;
+		const HashMap<RID, RendererRD::MeshStorage::MultiMeshShadowCull> *shadow_cull_data = nullptr;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false) {
 			elements = p_elements;
@@ -470,7 +473,14 @@ private:
 
 			// Mariner E10: copy this depth texture (the directional shadow cache) into `rect` before drawing.
 			RID copy_depth_from;
+
+			// Mariner E14b: indirect multimeshes culled for this pass: geometry instance (pointer) -> section of its multimesh.
+			HashMap<uint64_t, uint32_t> shadow_cull_sections;
 		};
+
+		// Mariner E14b: the passes of each culled indirect multimesh in this batch of shadow passes.
+		HashMap<RID, LocalVector<RendererRD::MultiMeshShadowCull::Pass>> shadow_cull_passes;
+		HashMap<RID, RendererRD::MeshStorage::MultiMeshShadowCull> shadow_cull_data;
 
 		LocalVector<ShadowPass> shadow_passes;
 
@@ -790,6 +800,7 @@ private:
 	RendererRD::SSEffects *ss_effects = nullptr;
 	RendererRD::ContactShadows *contact_shadows = nullptr; // Mariner E11.
 	RendererRD::HiZOcclusionDepth *hiz_occlusion_depth = nullptr; // Mariner E13.
+	RendererRD::MultiMeshShadowCull *multimesh_shadow_cull = nullptr; // Mariner E14b.
 	RID contact_shadow_mask; // Mariner E11: the mask of the frame being drawn (for the opaque pass), else null.
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
