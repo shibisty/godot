@@ -1115,6 +1115,9 @@ void main() {
 #endif
 	vec3 albedo_highp = vec3(1.0);
 	vec3 backlight_highp = vec3(0.0);
+	// Mariner E16: MAIN_LIGHT_DIRECTION / MAIN_LIGHT_SHADOW of the fragment function: the first directional light.
+	vec3 main_light_direction = scene_data.directional_light_count > 0 ? directional_lights.data[0].direction : vec3(0.0, 0.0, 1.0);
+	float main_light_shadow = 1.0;
 	vec4 transmittance_color_highp = vec4(0.0);
 	float transmittance_depth_highp = 0.0;
 	float transmittance_boost_highp = 0.0;
@@ -2186,6 +2189,11 @@ void main() {
 			shadow = mix(half(1.0), shadows[i], half(directional_lights.data[i].shadow_opacity));
 #endif
 			blur_shadow(shadow);
+#ifdef MAIN_LIGHT_SHADOW_USED
+			if (i == 0) {
+				shadow *= half(clamp(main_light_shadow, 0.0, 1.0)); // Mariner E16.
+			}
+#endif
 
 			vec3 tint = vec3(1.0);
 #ifdef DEBUG_DRAW_PSSM_SPLITS

@@ -48,6 +48,7 @@ private:
 
 	struct DummyShader {
 		HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> uniforms;
+		String code; // Mariner E16: kept, for shader_get_code() (tests, converting materials headless).
 	};
 
 	mutable RID_Owner<DummyShader, true> shader_owner;
@@ -97,7 +98,10 @@ public:
 	virtual void shader_set_code(RID p_shader, const String &p_code) override;
 	virtual void shader_set_path_hint(RID p_shader, const String &p_code) override {}
 
-	virtual String shader_get_code(RID p_shader) const override { return ""; }
+	virtual String shader_get_code(RID p_shader) const override {
+		DummyShader *shader = shader_owner.get_or_null(p_shader);
+		return shader ? shader->code : String();
+	}
 	virtual void get_shader_parameter_list(RID p_shader, List<PropertyInfo> *p_param_list) const override;
 
 	virtual void shader_set_default_texture_parameter(RID p_shader, const StringName &p_name, RID p_texture, int p_index) override {}

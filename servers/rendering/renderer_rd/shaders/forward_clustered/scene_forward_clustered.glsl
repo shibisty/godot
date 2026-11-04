@@ -1190,6 +1190,9 @@ void fragment_shader(in SceneData scene_data) {
 #endif
 	vec3 albedo_highp = vec3(1.0);
 	vec3 backlight = vec3(0.0);
+	// Mariner E16: MAIN_LIGHT_DIRECTION / MAIN_LIGHT_SHADOW of the fragment function: the first directional light.
+	vec3 main_light_direction = scene_data.directional_light_count > 0 ? directional_lights.data[0].direction : vec3(0.0, 0.0, 1.0);
+	float main_light_shadow = 1.0;
 	vec4 transmittance_color = vec4(0.0, 0.0, 0.0, 1.0);
 	float transmittance_depth = 0.0;
 	float transmittance_boost = 0.0;
@@ -2783,6 +2786,11 @@ void fragment_shader(in SceneData scene_data) {
 #endif
 
 			blur_shadow(shadow);
+#ifdef MAIN_LIGHT_SHADOW_USED
+			if (i == 0) {
+				shadow *= clamp(main_light_shadow, 0.0, 1.0); // Mariner E16: e.g. self-shadowing of parallax mapping.
+			}
+#endif
 
 #ifdef DEBUG_DRAW_PSSM_SPLITS
 			vec3 tint = vec3(1.0);
