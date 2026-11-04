@@ -84,6 +84,7 @@ LightStorage::~LightStorage() {
 	if (directional_object_shadow.depth.is_valid()) { // Mariner E10b.
 		RD::get_singleton()->free_rid(directional_object_shadow.depth);
 	}
+	_free_directional_translucent_shadow(); // Mariner E21.
 
 	for (const KeyValue<int, ShadowCubemap> &E : shadow_cubemaps) {
 		RD::get_singleton()->free_rid(E.value.cubemap);
@@ -459,6 +460,52 @@ void LightStorage::light_instance_set_directional_object_shadow(RID p_light_inst
 	LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
 	ERR_FAIL_NULL(light_instance);
 	light_instance->directional_object_shadow = p_enabled;
+}
+
+void LightStorage::light_instance_set_directional_translucent_shadow(RID p_light_instance, bool p_enabled) {
+	LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
+	ERR_FAIL_NULL(light_instance);
+	light_instance->directional_translucent_shadow = p_enabled;
+}
+
+void LightStorage::_free_directional_translucent_shadow() {
+	DirectionalTranslucentShadow &ts = directional_translucent_shadow;
+	const RID textures[6] = { ts.color, ts.normal, ts.orm, ts.emission, ts.distance, ts.depth };
+	for (const RID &t : textures) {
+		if (t.is_valid()) {
+			RD::get_singleton()->free_rid(t); // Frees the framebuffer too (dependency).
+		}
+	}
+	ts = DirectionalTranslucentShadow();
+}
+
+const LightStorage::DirectionalTranslucentShadow &LightStorage::directional_translucent_shadow_get(int p_size) {
+	DirectionalTranslucentShadow &ts = directional_translucent_shadow;
+	if (ts.fb.is_valid() && ts.size == p_size) {
+		return ts;
+	}
+	_free_directional_translucent_shadow();
+	RD::TextureFormat tf;
+	tf.width = p_size;
+	tf.height = p_size;
+	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+	tf.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
+	ts.color = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	ts.normal = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	ts.orm = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	ts.emission = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	tf.format = RD::DATA_FORMAT_R32_SFLOAT;
+	ts.distance = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	tf.format = RD::get_singleton()->texture_is_format_supported_for_usage(RD::DATA_FORMAT_D32_SFLOAT, RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ? RD::DATA_FORMAT_D32_SFLOAT : RD::DATA_FORMAT_X8_D24_UNORM_PACK32;
+	tf.usage_bits = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+	ts.depth = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	RD::get_singleton()->set_resource_name(ts.color, "Directional translucent shadow color");
+	RD::get_singleton()->set_resource_name(ts.distance, "Directional translucent shadow distance");
+	Vector<RID> fb = { ts.color, ts.normal, ts.orm, ts.emission, ts.distance, ts.depth };
+	ts.fb = RD::get_singleton()->framebuffer_create(fb);
+	ts.size = p_size;
+	return ts;
 }
 
 bool LightStorage::light_instance_has_directional_object_shadow(RID p_light_instance) const {
@@ -1005,6 +1052,21 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					}
 				} else {
 					light_data.object_shadow_params[0] = 0.0;
+				}
+
+				// Mariner E21: translucent shadow map (pass 5): uv and distance / far along the light.
+				light_data.translucent_shadow_params[0] = 0.0;
+				if (light_instance->directional_translucent_shadow && light_data.shadow_opacity > 0.001 && directional_translucent_shadow.size > 0) {
+					const LightInstance::ShadowTransform &tst = light_instance->shadow_transform[5];
+					Projection bias;
+					bias.set_light_bias();
+					const Transform3D modelview = (inverse_transform * tst.transform).inverse();
+					const Projection mtx = bias * tst.camera * modelview;
+					RendererRD::MaterialStorage::store_camera(mtx, light_data.translucent_shadow_matrix);
+					light_data.translucent_shadow_params[0] = 1.0;
+					light_data.translucent_shadow_params[1] = tst.farplane;
+					light_data.translucent_shadow_params[2] = MAX(0.02f, tst.shadow_texel_size * 2.0f);
+					light_data.translucent_shadow_params[3] = 1.0f / directional_translucent_shadow.size;
 				}
 
 				// Mariner E11: the first shadowed directional light with a contact shadow length reads the mask.

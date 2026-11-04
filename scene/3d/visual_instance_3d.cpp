@@ -425,6 +425,15 @@ float GeometryInstance3D::get_raytracing_opacity() const {
 	return raytracing_opacity;
 }
 
+void GeometryInstance3D::set_shadow_translucent(bool p_enabled) {
+	shadow_translucent = p_enabled;
+	RS::get_singleton()->instance_geometry_set_shadow_translucent(get_instance(), p_enabled);
+}
+
+bool GeometryInstance3D::is_shadow_translucent() const {
+	return shadow_translucent;
+}
+
 void GeometryInstance3D::set_extra_cull_margin(float p_margin) {
 	ERR_FAIL_COND(p_margin < 0);
 	extra_cull_margin = p_margin;
@@ -606,6 +615,8 @@ void GeometryInstance3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_raytracing_mode"), &GeometryInstance3D::get_raytracing_mode);
 	ClassDB::bind_method(D_METHOD("set_raytracing_opacity", "opacity"), &GeometryInstance3D::set_raytracing_opacity);
 	ClassDB::bind_method(D_METHOD("get_raytracing_opacity"), &GeometryInstance3D::get_raytracing_opacity);
+	ClassDB::bind_method(D_METHOD("set_shadow_translucent", "enabled"), &GeometryInstance3D::set_shadow_translucent);
+	ClassDB::bind_method(D_METHOD("is_shadow_translucent"), &GeometryInstance3D::is_shadow_translucent);
 
 	ClassDB::bind_method(D_METHOD("set_lod_bias", "bias"), &GeometryInstance3D::set_lod_bias);
 	ClassDB::bind_method(D_METHOD("get_lod_bias"), &GeometryInstance3D::get_lod_bias);
@@ -657,6 +668,7 @@ void GeometryInstance3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "transparency", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_transparency", "get_transparency");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "cast_shadow", PROPERTY_HINT_ENUM, "Off,On,Double-Sided,Shadows Only"), "set_cast_shadows_setting", "get_cast_shadows_setting");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "shadow_cache_mode", PROPERTY_HINT_ENUM, "Auto,Static,Dynamic"), "set_shadow_cache_mode", "get_shadow_cache_mode");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "shadow_translucent"), "set_shadow_translucent", "is_shadow_translucent");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "raytracing_mode", PROPERTY_HINT_ENUM, "Default,Raytracing Only,Disabled"), "set_raytracing_mode", "get_raytracing_mode");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "raytracing_opacity", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_raytracing_opacity", "get_raytracing_opacity");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "extra_cull_margin", PROPERTY_HINT_RANGE, "0,16384,0.01,suffix:m"), "set_extra_cull_margin", "get_extra_cull_margin");

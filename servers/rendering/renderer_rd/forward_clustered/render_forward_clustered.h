@@ -806,6 +806,13 @@ private:
 	RendererRD::HiZOcclusionDepth *hiz_occlusion_depth = nullptr; // Mariner E13.
 	RendererRD::MultiMeshShadowCull *multimesh_shadow_cull = nullptr; // Mariner E14b.
 	RID contact_shadow_mask; // Mariner E11: the mask of the frame being drawn (for the opaque pass), else null.
+	// Mariner E21: the translucent shadow map of this frame, drawn after the shadow passes.
+	struct TranslucentShadowJob {
+		bool valid = false;
+		RID light;
+		const PagedArray<RenderGeometryInstance *> *instances = nullptr;
+	} translucent_shadow_job;
+	void _render_translucent_shadow();
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	RendererRD::MFXTemporalEffect *mfx_temporal_effect = nullptr;

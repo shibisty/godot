@@ -1002,6 +1002,7 @@ public:
 	FUNC2(instance_geometry_set_cast_shadows_setting, RID, RSE::ShadowCastingSetting)
 	FUNC2(instance_geometry_set_shadow_cache_mode, RID, RSE::ShadowCacheMode)
 	FUNC3(instance_geometry_set_raytracing, RID, RSE::RaytracingMode, float)
+	FUNC2(instance_geometry_set_shadow_translucent, RID, bool)
 	FUNC2(instance_geometry_set_material_override, RID, RID)
 	FUNC2(instance_geometry_set_material_overlay, RID, RID)
 

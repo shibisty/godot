@@ -509,6 +509,8 @@ layout(set = 1, binding = 44) uniform texture2D ddgi_irradiance_local;
 layout(set = 1, binding = 45) uniform texture2D ddgi_distance_local;
 layout(set = 1, binding = 46) uniform texture2D ddgi_probe_data_local;
 layout(set = 1, binding = 47) uniform texture2D ddgi_irradiance_lights_local;
+layout(set = 1, binding = 48) uniform texture2D translucent_shadow_color; // Mariner E21: transmitted colour of the nearest translucent caster.
+layout(set = 1, binding = 49) uniform texture2D translucent_shadow_distance; // Mariner E21: its distance along the light.
 #define DDGI_VOLUMES ddgi_block.volumes
 #define DDGI_IRRADIANCE_0 ddgi_irradiance_world
 #define DDGI_DISTANCE_0 ddgi_distance_world

@@ -285,6 +285,7 @@ public:
 			FLAG_IGNORE_ALL_CULLING = (1 << 24),
 			FLAG_RAYTRACING_ONLY = (1 << 25), // Mariner E12 DG-F: not drawn, no shadows, only in the raytracing scene.
 			FLAG_RAYTRACING_DISABLED = (1 << 26), // Mariner E12 DG-F: not in the raytracing scene.
+			FLAG_SHADOW_TRANSLUCENT = (1 << 27), // Mariner E21: tints the directional light instead of shadowing it.
 		};
 
 		uint32_t flags = 0;
@@ -500,6 +501,7 @@ public:
 		bool shadow_cache_dynamic = false;
 		// Mariner E12 DG-F: raytracing scene membership and the share of rays the instance stops.
 		RSE::RaytracingMode raytracing_mode = RSE::RAYTRACING_MODE_DEFAULT;
+		bool shadow_translucent = false; // Mariner E21.
 		float raytracing_opacity = 1.0;
 
 		InstanceBaseData *base_data = nullptr;
@@ -932,6 +934,10 @@ public:
 			PagedArray<RenderGeometryInstance *> object_instances;
 			AABB object_aabb;
 			bool object_aabb_valid = false;
+			// Mariner E21: translucent casters (in a cascade) and their bounds.
+			PagedArray<RenderGeometryInstance *> translucent_instances;
+			AABB translucent_aabb;
+			bool translucent_aabb_valid = false;
 		} directional_shadows[RendererSceneRender::MAX_DIRECTIONAL_LIGHTS];
 
 		PagedArray<RenderGeometryInstance *> sdfgi_region_geometry_instances[SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE];
@@ -960,6 +966,9 @@ public:
 				directional_shadows[i].object_instances.clear();
 				directional_shadows[i].object_aabb = AABB();
 				directional_shadows[i].object_aabb_valid = false;
+				directional_shadows[i].translucent_instances.clear();
+				directional_shadows[i].translucent_aabb = AABB();
+				directional_shadows[i].translucent_aabb_valid = false;
 			}
 
 			for (int i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
@@ -990,6 +999,7 @@ public:
 					directional_shadows[i].cascade_dynamic_instances[j].reset();
 				}
 				directional_shadows[i].object_instances.reset();
+				directional_shadows[i].translucent_instances.reset();
 			}
 
 			for (int i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
@@ -1023,6 +1033,15 @@ public:
 					directional_shadows[i].cascade_static_hash_xor[j] ^= p_cull_result.directional_shadows[i].cascade_static_hash_xor[j];
 				}
 				directional_shadows[i].object_instances.merge_unordered(p_cull_result.directional_shadows[i].object_instances);
+				directional_shadows[i].translucent_instances.merge_unordered(p_cull_result.directional_shadows[i].translucent_instances);
+				if (p_cull_result.directional_shadows[i].translucent_aabb_valid) {
+					if (directional_shadows[i].translucent_aabb_valid) {
+						directional_shadows[i].translucent_aabb.merge_with(p_cull_result.directional_shadows[i].translucent_aabb);
+					} else {
+						directional_shadows[i].translucent_aabb = p_cull_result.directional_shadows[i].translucent_aabb;
+						directional_shadows[i].translucent_aabb_valid = true;
+					}
+				}
 				if (p_cull_result.directional_shadows[i].object_aabb_valid) {
 					if (directional_shadows[i].object_aabb_valid) {
 						directional_shadows[i].object_aabb.merge_with(p_cull_result.directional_shadows[i].object_aabb);
@@ -1061,6 +1080,7 @@ public:
 					directional_shadows[i].cascade_dynamic_instances[j].set_page_pool(p_geometry_instance_pool);
 				}
 				directional_shadows[i].object_instances.set_page_pool(p_geometry_instance_pool);
+				directional_shadows[i].translucent_instances.set_page_pool(p_geometry_instance_pool);
 			}
 
 			for (int i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
@@ -1130,6 +1150,7 @@ public:
 	virtual void instance_geometry_set_shadow_cache_mode(RID p_instance, RSE::ShadowCacheMode p_mode); // Mariner E10.
 	static void _update_instance_data_raytracing_flags(const Instance *p_instance, InstanceData &r_idata);
 	virtual void instance_geometry_set_raytracing(RID p_instance, RSE::RaytracingMode p_mode, float p_opacity); // Mariner E12 DG-F.
+	virtual void instance_geometry_set_shadow_translucent(RID p_instance, bool p_enabled); // Mariner E21.
 
 	// Mariner E10 helpers (public for tests).
 	static uint64_t shadow_cache_mix(uint64_t p_value);

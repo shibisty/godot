@@ -1416,8 +1416,20 @@ void RendererSceneCull::instance_geometry_set_raytracing(RID p_instance, RSE::Ra
 	}
 }
 
+void RendererSceneCull::instance_geometry_set_shadow_translucent(RID p_instance, bool p_enabled) {
+	Instance *instance = instance_owner.get_or_null(p_instance);
+	ERR_FAIL_NULL(instance);
+	instance->shadow_translucent = p_enabled;
+	if (instance->scenario && instance->array_index >= 0) {
+		_update_instance_data_raytracing_flags(instance, instance->scenario->instance_data[instance->array_index]);
+	}
+}
+
 void RendererSceneCull::_update_instance_data_raytracing_flags(const Instance *p_instance, InstanceData &r_idata) {
-	r_idata.flags &= ~(InstanceData::FLAG_RAYTRACING_ONLY | InstanceData::FLAG_RAYTRACING_DISABLED);
+	r_idata.flags &= ~(InstanceData::FLAG_RAYTRACING_ONLY | InstanceData::FLAG_RAYTRACING_DISABLED | InstanceData::FLAG_SHADOW_TRANSLUCENT);
+	if (p_instance->shadow_translucent) {
+		r_idata.flags |= InstanceData::FLAG_SHADOW_TRANSLUCENT; // Mariner E21.
+	}
 	if (p_instance->raytracing_mode == RSE::RAYTRACING_MODE_ONLY) {
 		r_idata.flags |= InstanceData::FLAG_RAYTRACING_ONLY;
 		r_idata.flags &= ~(InstanceData::FLAG_CAST_SHADOWS | InstanceData::FLAG_CAST_SHADOWS_ONLY);
@@ -3427,6 +3439,29 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 			}
 
 			for (uint32_t j = 0; j < cull_data.cull->shadow_count; j++) {
+				// Mariner E21: translucent casters tint the light instead of shadowing it; they go to their own map when
+				// they are in one of the cascades (the shadowed range around the camera).
+				if (idata.flags & InstanceData::FLAG_SHADOW_TRANSLUCENT) {
+					uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
+					if (j == 0 && ((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK) && (idata.flags & InstanceData::FLAG_CAST_SHADOWS) && (LAYER_CHECK & cull_data.cull->shadows[j].caster_mask) && VIS_CHECK) {
+						for (uint32_t k = 0; k < cull_data.cull->shadows[j].cascade_count; k++) {
+							if (IN_FRUSTUM(cull_data.cull->shadows[j].cascades[k].frustum)) {
+								cull_result.directional_shadows[j].translucent_instances.push_back(idata.instance_geometry);
+								mesh_visible = true;
+								const real_t *b = cull_data.scenario->instance_aabbs[i].bounds;
+								const AABB bounds(Vector3(b[0], b[1], b[2]), Vector3(b[3] - b[0], b[4] - b[1], b[5] - b[2]));
+								if (cull_result.directional_shadows[j].translucent_aabb_valid) {
+									cull_result.directional_shadows[j].translucent_aabb.merge_with(bounds);
+								} else {
+									cull_result.directional_shadows[j].translucent_aabb = bounds;
+									cull_result.directional_shadows[j].translucent_aabb_valid = true;
+								}
+								break;
+							}
+						}
+					}
+					continue;
+				}
 				// Mariner E10b: casters on the object shadow layers go to the object shadow (wherever they are) and
 				// are left out of the cascades from object_from_cascade on.
 				bool object_caster = false;
@@ -3814,6 +3849,47 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 				object_shadow = true;
 			}
 			RSG::light_storage->light_instance_set_directional_object_shadow(cull.shadows[i].light_instance, object_shadow);
+
+			// Mariner E21: translucent shadow - the nearest translucent caster along the light, its transmitted colour and
+			// distance, in an orthographic map fitted to the bounds of the translucent casters.
+			bool translucent_shadow = false;
+			if (ds.translucent_aabb_valid && ds.translucent_instances.size() > 0 && max_shadows_used < MAX_UPDATE_SHADOWS) {
+				const Basis &basis = cull.shadows[i].basis;
+				const Vector3 x_vec = basis.get_column(Vector3::AXIS_X).normalized();
+				const Vector3 y_vec = basis.get_column(Vector3::AXIS_Y).normalized();
+				const Vector3 z_vec = basis.get_column(Vector3::AXIS_Z).normalized(); // Towards the light.
+				real_t mn[3] = { 1e30, 1e30, 1e30 };
+				real_t mx[3] = { -1e30, -1e30, -1e30 };
+				for (int c = 0; c < 8; c++) {
+					const Vector3 p = ds.translucent_aabb.get_endpoint(c);
+					const real_t d[3] = { x_vec.dot(p), y_vec.dot(p), z_vec.dot(p) };
+					for (int a = 0; a < 3; a++) {
+						mn[a] = MIN(mn[a], d[a]);
+						mx[a] = MAX(mx[a], d[a]);
+					}
+				}
+				const int size = MAX(64, int(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/directional_shadow/translucent_shadow_size")));
+				const real_t extent = MAX(mx[0] - mn[0], mx[1] - mn[1]);
+				const real_t margin = extent / size * 2.0 + 0.05;
+				const real_t half_x = (mx[0] - mn[0]) * 0.5 + margin;
+				const real_t half_y = (mx[1] - mn[1]) * 0.5 + margin;
+				const real_t z_top = mx[2] + margin;
+				const real_t zfar = (mx[2] - mn[2]) + margin * 2.0;
+				Projection ortho;
+				ortho.set_orthogonal(-half_x, half_x, -half_y, half_y, 0, zfar);
+				Transform3D xform;
+				xform.basis = Basis(x_vec, y_vec, z_vec);
+				xform.origin = x_vec * ((mn[0] + mx[0]) * 0.5) + y_vec * ((mn[1] + mx[1]) * 0.5) + z_vec * z_top;
+				const real_t texel = MAX(half_x, half_y) * 2.0 / size;
+				RSG::light_storage->light_instance_set_shadow_transform(cull.shadows[i].light_instance, ortho, xform, zfar, 0, 5, texel, zfar, 0, Vector2(1.0 / (2.0 * half_x), 1.0 / (2.0 * half_y)));
+				render_shadow_data[max_shadows_used].light = cull.shadows[i].light_instance;
+				render_shadow_data[max_shadows_used].pass = 5;
+				render_shadow_data[max_shadows_used].instances.merge_unordered(scene_cull_result.directional_shadows[i].translucent_instances);
+				render_shadow_data[max_shadows_used].cache = false;
+				max_shadows_used++;
+				translucent_shadow = true;
+			}
+			RSG::light_storage->light_instance_set_directional_translucent_shadow(cull.shadows[i].light_instance, translucent_shadow);
 		}
 
 		// Positional Shadows

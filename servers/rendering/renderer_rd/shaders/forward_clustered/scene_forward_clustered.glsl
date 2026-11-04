@@ -2816,6 +2816,31 @@ void fragment_shader(in SceneData scene_data) {
 			}
 #endif
 
+			// Mariner E21: translucent shadow - behind the nearest translucent caster along the light, the light is
+			// tinted by what it lets through (2x2 taps, weighted, so the edges are not stair-stepped).
+			vec3 translucent = vec3(1.0);
+#if !defined(SHADOWS_DISABLED) && !defined(MODE_RENDER_SDF)
+			if (directional_lights.data[i].translucent_shadow_params.x > 0.5 && shadow > 0.001) {
+				vec4 tcoord = directional_lights.data[i].translucent_shadow_matrix * vec4(vertex, 1.0);
+				tcoord.xyz /= tcoord.w;
+				if (all(greaterThan(tcoord.xy, vec2(0.0))) && all(lessThan(tcoord.xy, vec2(1.0)))) {
+					float receiver = tcoord.z * directional_lights.data[i].translucent_shadow_params.y - directional_lights.data[i].translucent_shadow_params.z;
+					vec2 texel = tcoord.xy / directional_lights.data[i].translucent_shadow_params.w - 0.5;
+					ivec2 base = ivec2(floor(texel));
+					vec2 f = fract(texel);
+					ivec2 tsize = ivec2(1.0 / directional_lights.data[i].translucent_shadow_params.w);
+					translucent = vec3(0.0);
+					for (int t = 0; t < 4; t++) {
+						ivec2 p = clamp(base + ivec2(t & 1, t >> 1), ivec2(0), tsize - 1);
+						float w = ((t & 1) == 1 ? f.x : 1.0 - f.x) * ((t >> 1) == 1 ? f.y : 1.0 - f.y);
+						float caster = texelFetch(sampler2D(translucent_shadow_distance, SAMPLER_NEAREST_CLAMP), p, 0).r;
+						vec3 through = texelFetch(sampler2D(translucent_shadow_color, SAMPLER_NEAREST_CLAMP), p, 0).rgb;
+						translucent += (receiver > caster ? through : vec3(1.0)) * w;
+					}
+				}
+			}
+#endif
+
 #ifdef DEBUG_DRAW_PSSM_SPLITS
 			vec3 tint = vec3(1.0);
 			if (-vertex.z < directional_lights.data[i].shadow_split_offsets.x) {
@@ -2835,7 +2860,7 @@ void fragment_shader(in SceneData scene_data) {
 
 			light_compute(normal, directional_lights.data[i].direction, normalize(view), size_A,
 #ifndef DEBUG_DRAW_PSSM_SPLITS
-					directional_lights.data[i].color * directional_lights.data[i].energy,
+					directional_lights.data[i].color * directional_lights.data[i].energy * translucent,
 #else
 					directional_lights.data[i].color * directional_lights.data[i].energy * tint,
 #endif
@@ -3177,6 +3202,16 @@ void fragment_shader(in SceneData scene_data) {
 	normal_output_buffer.rgb = encode24(normal) * 0.5 + 0.5;
 	normal_output_buffer.a = 0.0;
 	depth_output_buffer.r = -vertex.z;
+
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_TRANSLUCENT_SHADOW_PASS)) {
+		// Mariner E21: what the caster lets through - its backlight, else white turned towards the albedo by the alpha.
+#ifdef LIGHT_BACKLIGHT_USED
+		vec3 transmitted = backlight;
+#else
+		vec3 transmitted = mix(vec3(1.0), albedo, alpha);
+#endif
+		albedo_output_buffer = vec4(clamp(transmitted, vec3(0.0), vec3(1.0)), 1.0);
+	}
 
 	orm_output_buffer.r = ao;
 	orm_output_buffer.g = roughness;

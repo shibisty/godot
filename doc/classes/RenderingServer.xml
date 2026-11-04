@@ -2119,6 +2119,14 @@
 				[b]Note:[/b] Mariner fork (patch E10).
 			</description>
 		</method>
+		<method name="instance_geometry_set_shadow_translucent">
+			<return type="void" />
+			<param index="0" name="instance" type="RID" />
+			<param index="1" name="enabled" type="bool" />
+			<description>
+				If [param enabled], the instance tints the light of the first shadowed directional light instead of shadowing it. See [member GeometryInstance3D.shadow_translucent].
+			</description>
+		</method>
 		<method name="instance_geometry_set_transparency">
 			<return type="void" />
 			<param index="0" name="instance" type="RID" />

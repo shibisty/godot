@@ -1785,6 +1785,10 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		_render_shadow_end();
 	}
 
+	if (translucent_shadow_job.valid) {
+		_render_translucent_shadow(); // Mariner E21.
+	}
+
 	if (rb_data.is_valid() && ss_effects) {
 		// Note, in multiview we're allocating buffers for each eye/view we're rendering.
 		// This should allow most of the processing to happen in parallel even if we're doing
@@ -3099,6 +3103,14 @@ void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas
 
 		atlas_rect = light_storage->light_instance_get_directional_rect(p_light);
 
+		if (p_pass == 5) {
+			// Mariner E21: the translucent shadow map is drawn by the material pass after the shadow passes.
+			translucent_shadow_job.valid = true;
+			translucent_shadow_job.light = p_light;
+			translucent_shadow_job.instances = &p_instances;
+			return;
+		}
+
 		if (p_pass == 4) {
 			// Mariner E10b: object shadow - its own texture, all of it, cleared; casters behind the near plane are
 			// impossible (the map is fitted to them), so no pancaking.
@@ -3656,6 +3668,70 @@ void RenderForwardClustered::_render_material(const Transform3D &p_cam_transform
 		_render_list(draw_list, RD::get_singleton()->framebuffer_get_format(p_framebuffer), &render_list_params, 0, render_list_params.element_count);
 		RD::get_singleton()->draw_list_end();
 	}
+
+	RD::get_singleton()->draw_command_end_label();
+}
+
+void RenderForwardClustered::_render_translucent_shadow() {
+	// Mariner E21: the material pass along the light writes, for the nearest translucent caster, its transmitted
+	// colour (the material's backlight, else white mixed towards the albedo by the alpha) and its distance from the
+	// near plane of the map. Cleared to white at "infinity".
+	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
+	const TranslucentShadowJob job = translucent_shadow_job;
+	translucent_shadow_job = TranslucentShadowJob();
+	ERR_FAIL_COND(!light_storage->owns_light_instance(job.light) || job.instances == nullptr);
+
+	const int size = MAX(64, int(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/directional_shadow/translucent_shadow_size")));
+	const RendererRD::LightStorage::DirectionalTranslucentShadow &ts = light_storage->directional_translucent_shadow_get(size);
+
+	RD::get_singleton()->draw_command_begin_label("Render Translucent Shadow");
+
+	RenderSceneDataRD scene_data;
+	scene_data.flip_y = false; // As the directional shadow passes.
+	scene_data.cam_projection = light_storage->light_instance_get_shadow_camera(job.light, 5);
+	scene_data.cam_transform = light_storage->light_instance_get_shadow_transform(job.light, 5);
+	scene_data.view_projection[0] = scene_data.cam_projection;
+	scene_data.z_near = 0.0;
+	scene_data.z_far = light_storage->light_instance_get_shadow_range(job.light, 5);
+	scene_data.dual_paraboloid_side = 0;
+	scene_data.material_uv2_mode = false;
+	scene_data.opaque_prepass_threshold = 0.0f;
+	scene_data.emissive_exposure_normalization = 1.0f;
+	scene_data.time = time;
+	scene_data.time_step = time_step;
+	scene_data.main_cam_transform = scene_data.cam_transform;
+	scene_data.translucent_shadow_pass = true;
+
+	RenderDataRD render_data;
+	render_data.scene_data = &scene_data;
+	render_data.cluster_size = 1;
+	render_data.cluster_max_elements = 32;
+	render_data.instances = job.instances;
+
+	scene_shader.enable_advanced_shader_group();
+	_update_render_base_uniform_set();
+
+	const Size2i fb_size(size, size);
+	uint32_t uniform_buffer_index = _setup_environment(&render_data, true, fb_size, fb_size, Color());
+
+	PassMode pass_mode = PASS_MODE_DEPTH_MATERIAL;
+	_fill_render_list(RENDER_LIST_SECONDARY, &render_data, pass_mode);
+	render_list[RENDER_LIST_SECONDARY].sort_by_key();
+	_fill_instance_data(RENDER_LIST_SECONDARY);
+
+	RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_SECONDARY, nullptr, RID(), RendererRD::MaterialStorage::get_singleton()->samplers_rd_get_default(), uniform_buffer_index);
+
+	RenderListParameters render_list_params(render_list[RENDER_LIST_SECONDARY].elements.ptr(), render_list[RENDER_LIST_SECONDARY].element_info.ptr(), render_list[RENDER_LIST_SECONDARY].elements.size(), true, pass_mode, 0, true, false, rp_uniform_set);
+	Vector<Color> clear = {
+		Color(1, 1, 1, 1),
+		Color(0, 0, 0, 0),
+		Color(0, 0, 0, 0),
+		Color(0, 0, 0, 0),
+		Color(1e30, 0, 0, 0)
+	};
+	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(ts.fb, RD::DRAW_CLEAR_ALL, clear, 0.0f, 0, Rect2i(Point2i(), fb_size));
+	_render_list(draw_list, RD::get_singleton()->framebuffer_get_format(ts.fb), &render_list_params, 0, render_list_params.element_count);
+	RD::get_singleton()->draw_list_end();
 
 	RD::get_singleton()->draw_command_end_label();
 }
@@ -4507,6 +4583,22 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 				uniforms.push_back(tu);
 			}
 		}
+	}
+	{
+		// Mariner E21: translucent shadow map (colour, distance); not while drawing shadows or the map itself.
+		const RID color = RendererRD::LightStorage::get_singleton()->directional_translucent_shadow_get_color();
+		const RID distance = RendererRD::LightStorage::get_singleton()->directional_translucent_shadow_get_distance();
+		const bool use = p_use_directional_shadow_atlas && color.is_valid() && distance.is_valid();
+		RD::Uniform u;
+		u.binding = 48;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		u.append_id(use ? color : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
+		uniforms.push_back(u);
+		RD::Uniform d;
+		d.binding = 49;
+		d.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		d.append_id(use ? distance : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
+		uniforms.push_back(d);
 	}
 
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);

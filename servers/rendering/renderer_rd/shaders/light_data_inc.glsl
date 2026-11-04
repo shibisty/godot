@@ -92,4 +92,7 @@ struct DirectionalLightData {
 	vec2 uv_scale4;
 	mat4 object_shadow_matrix; // Mariner E10b: view space -> object shadow map.
 	vec4 object_shadow_params; // Mariner E10b: x enabled, y bias, z normal bias, w pixel size.
+	vec4 contact_shadow_params; // Mariner E11: x reads the contact shadow mask.
+	mat4 translucent_shadow_matrix; // Mariner E21: view space -> translucent shadow map (uv, distance / far).
+	vec4 translucent_shadow_params; // Mariner E21: x enabled, y far distance, z bias, w texel size.
 };

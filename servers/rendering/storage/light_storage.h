@@ -82,6 +82,12 @@ public:
 	virtual int light_directional_get_object_shadow_from_cascade(RID p_light) const { return 0; }
 	// Per frame from the scene cull: the object shadow of this light instance is drawn (pass 4, transform in slot 4).
 	virtual void light_instance_set_directional_object_shadow(RID p_light_instance, bool p_enabled) {}
+	// Mariner E21: shadow_transform[5] holds the translucent shadow map of the light this frame.
+	virtual void light_instance_set_directional_translucent_shadow(RID p_light_instance, bool p_enabled) {}
+
+	// Mariner E11: screen space contact shadows of a directional light, ray length in meters (0: off).
+	virtual void light_directional_set_contact_shadow(RID p_light, float p_length) {}
+	virtual float light_directional_get_contact_shadow(RID p_light) const { return 0.0; }
 	virtual void light_directional_set_sky_mode(RID p_light, RSE::LightDirectionalSkyMode p_mode) = 0;
 	virtual RSE::LightDirectionalSkyMode light_directional_get_sky_mode(RID p_light) const = 0;
 

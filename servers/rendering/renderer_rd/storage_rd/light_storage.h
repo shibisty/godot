@@ -130,6 +130,7 @@ private:
 		Rect2 directional_rect;
 
 		bool directional_object_shadow = false; // Mariner E10b: shadow_transform[4] holds the object shadow this frame.
+		bool directional_translucent_shadow = false; // Mariner E21: shadow_transform[5] holds the translucent shadow.
 
 		HashSet<RID> shadow_atlases; //shadow atlases where this light is registered
 
@@ -232,6 +233,12 @@ private:
 		// Mariner E10b: object shadow (view space -> object shadow map), params: enabled, bias, normal bias, pixel size.
 		float object_shadow_matrix[16];
 		float object_shadow_params[4];
+		// Mariner E11: contact shadows, x: this light reads the contact shadow mask (1) or not (0).
+		float contact_shadow_params[4];
+		// Mariner E21: translucent shadow (view space -> map uv and normalized distance), params: enabled, far
+		// distance, bias, texel size.
+		float translucent_shadow_matrix[16];
+		float translucent_shadow_params[4];
 	};
 
 	uint32_t max_directional_lights;
@@ -539,6 +546,7 @@ public:
 	virtual int light_directional_get_object_shadow_size(RID p_light) const override;
 	virtual int light_directional_get_object_shadow_from_cascade(RID p_light) const override;
 	virtual void light_instance_set_directional_object_shadow(RID p_light_instance, bool p_enabled) override;
+	virtual void light_instance_set_directional_translucent_shadow(RID p_light_instance, bool p_enabled) override;
 
 	// Mariner E11.
 	virtual void light_directional_set_contact_shadow(RID p_light, float p_length) override;
@@ -553,6 +561,21 @@ public:
 	RID directional_object_shadow_get_texture(int p_size);
 	RID directional_object_shadow_get_fb() const { return directional_object_shadow.fb; }
 	RID directional_object_shadow_get_current_texture() const { return directional_object_shadow.depth; }
+	// Mariner E21: the translucent shadow map (one, for the first directional light): transmitted colour and distance
+	// along the light of the nearest translucent caster, rendered by the material pass (5 colour attachments + depth).
+	struct DirectionalTranslucentShadow {
+		RID color; // RGBA8: transmitted colour.
+		RID normal; // RGBA8, unused (material pass layout).
+		RID orm; // RGBA8, unused.
+		RID emission; // RGBA16F, unused.
+		RID distance; // R32F: distance from the map's near plane.
+		RID depth; // Depth attachment.
+		RID fb;
+		int size = 0;
+	};
+	const DirectionalTranslucentShadow &directional_translucent_shadow_get(int p_size);
+	RID directional_translucent_shadow_get_color() const { return directional_translucent_shadow.color; }
+	RID directional_translucent_shadow_get_distance() const { return directional_translucent_shadow.distance; }
 	virtual void light_directional_set_sky_mode(RID p_light, RSE::LightDirectionalSkyMode p_mode) override;
 	virtual RSE::LightDirectionalSkyMode light_directional_get_sky_mode(RID p_light) const override;
 
@@ -1228,6 +1251,8 @@ private:
 		int size = 0;
 		bool use_16_bits = false;
 	} directional_object_shadow;
+	DirectionalTranslucentShadow directional_translucent_shadow;
+	void _free_directional_translucent_shadow();
 
 	struct DirectionalContactShadow {
 		bool active = false;
