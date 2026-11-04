@@ -1944,6 +1944,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	bool using_upscaling = scale_type != SCALE_NONE;
 
+	// Mariner E15a: motion blur reads the motion vectors (objects' own motion needs the viewport to track it: TAA,
+	// a temporal upscaler or RenderingServer.viewport_set_force_motion_vectors).
+	const bool using_motion_blur = rb.is_valid() && rb->get_view_count() == 1 && RSG::camera_attributes->camera_attributes_uses_motion_blur(p_render_data->camera_attributes);
+
 	// check if we need motion vectors
 	bool motion_vectors_required;
 	if (using_debug_mvs) {
@@ -1954,6 +1958,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		motion_vectors_required = true;
 	} else if (!is_reflection_probe && using_upscaling) {
 		motion_vectors_required = true;
+	} else if (!is_reflection_probe && using_motion_blur) {
+		motion_vectors_required = true; // Mariner E15a.
 	} else {
 		motion_vectors_required = false;
 	}
@@ -2776,15 +2782,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	RD::get_singleton()->draw_command_end_label();
 
 	if (rb_data.is_valid() && use_msaa) {
-		RENDER_TIMESTAMP("> Resolve MSAA (Post-Transparent)");
-		RD::get_singleton()->draw_command_begin_label("Resolve MSAA (Post-Transparent)");
-
-		bool compositor_needs_resolved_depth = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH, RSE::CompositorEffectCallbackType::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT);
-		bool using_dof = RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
-		bool resolve_transparent_depth = (using_taa || using_upscaling || using_dof || compositor_needs_resolved_depth);
-		bool resolve_velocity_buffer = (using_taa || using_upscaling || ce_needs_motion_vectors) && rb->has_velocity_buffer(true);
-
-		RENDER_TIMESTAMP("Resolve Color");
+		bool resolve_velocity_buffer = (using_taa || using_upscaling || ce_needs_motion_vectors || using_motion_blur) && rb->has_velocity_buffer(true);
 		for (uint32_t v = 0; v < rb->get_view_count(); v++) {
 			RD::get_singleton()->texture_resolve_multisample(rb->get_color_msaa(v), rb->get_internal_texture(v));
 		}

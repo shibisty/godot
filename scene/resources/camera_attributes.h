@@ -54,6 +54,13 @@ protected:
 	float auto_exposure_scale = 0.4;
 	virtual void _update_auto_exposure() {}
 
+	// Mariner E15a: motion blur.
+	bool motion_blur_enabled = false;
+	float motion_blur_intensity = 0.5;
+	float motion_blur_camera_motion = 1.0;
+	float motion_blur_max_length = 0.04;
+	void _update_motion_blur();
+
 public:
 	virtual RID get_rid() const override;
 	virtual float calculate_exposure_normalization() const { return 1.0; }
@@ -69,6 +76,15 @@ public:
 	float get_auto_exposure_speed() const;
 	void set_auto_exposure_scale(float p_auto_exposure_scale);
 	float get_auto_exposure_scale() const;
+
+	void set_motion_blur_enabled(bool p_enabled);
+	bool is_motion_blur_enabled() const;
+	void set_motion_blur_intensity(float p_intensity);
+	float get_motion_blur_intensity() const;
+	void set_motion_blur_camera_motion(float p_amount);
+	float get_motion_blur_camera_motion() const;
+	void set_motion_blur_max_length(float p_length);
+	float get_motion_blur_max_length() const;
 
 	CameraAttributes();
 	~CameraAttributes();

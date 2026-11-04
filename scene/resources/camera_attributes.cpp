@@ -98,11 +98,57 @@ RID CameraAttributes::get_rid() const {
 	return camera_attributes;
 }
 
+void CameraAttributes::_update_motion_blur() {
+	RS::get_singleton()->camera_attributes_set_motion_blur(get_rid(), motion_blur_enabled, motion_blur_intensity, motion_blur_camera_motion, motion_blur_max_length);
+}
+
+void CameraAttributes::set_motion_blur_enabled(bool p_enabled) {
+	motion_blur_enabled = p_enabled;
+	_update_motion_blur();
+	notify_property_list_changed();
+}
+
+bool CameraAttributes::is_motion_blur_enabled() const {
+	return motion_blur_enabled;
+}
+
+void CameraAttributes::set_motion_blur_intensity(float p_intensity) {
+	motion_blur_intensity = CLAMP(p_intensity, 0.0f, 4.0f);
+	_update_motion_blur();
+}
+
+float CameraAttributes::get_motion_blur_intensity() const {
+	return motion_blur_intensity;
+}
+
+void CameraAttributes::set_motion_blur_camera_motion(float p_amount) {
+	motion_blur_camera_motion = CLAMP(p_amount, 0.0f, 1.0f);
+	_update_motion_blur();
+}
+
+float CameraAttributes::get_motion_blur_camera_motion() const {
+	return motion_blur_camera_motion;
+}
+
+void CameraAttributes::set_motion_blur_max_length(float p_length) {
+	motion_blur_max_length = CLAMP(p_length, 0.0f, 0.25f);
+	_update_motion_blur();
+}
+
+float CameraAttributes::get_motion_blur_max_length() const {
+	return motion_blur_max_length;
+}
+
 void CameraAttributes::_validate_property(PropertyInfo &p_property) const {
 	if (!Engine::get_singleton()->is_editor_hint()) {
 		return;
 	}
 	if (!GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/use_physical_light_units") && p_property.name == "exposure_sensitivity") {
+		p_property.usage = PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL;
+		return;
+	}
+
+	if (p_property.name.begins_with("motion_blur_") && p_property.name != "motion_blur_enabled" && !motion_blur_enabled) {
 		p_property.usage = PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL;
 		return;
 	}
@@ -134,6 +180,21 @@ void CameraAttributes::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "auto_exposure_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_auto_exposure_enabled", "is_auto_exposure_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "auto_exposure_scale", PROPERTY_HINT_RANGE, "0.01,64,0.01"), "set_auto_exposure_scale", "get_auto_exposure_scale");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "auto_exposure_speed", PROPERTY_HINT_RANGE, "0.01,64,0.01"), "set_auto_exposure_speed", "get_auto_exposure_speed");
+
+	ClassDB::bind_method(D_METHOD("set_motion_blur_enabled", "enabled"), &CameraAttributes::set_motion_blur_enabled);
+	ClassDB::bind_method(D_METHOD("is_motion_blur_enabled"), &CameraAttributes::is_motion_blur_enabled);
+	ClassDB::bind_method(D_METHOD("set_motion_blur_intensity", "intensity"), &CameraAttributes::set_motion_blur_intensity);
+	ClassDB::bind_method(D_METHOD("get_motion_blur_intensity"), &CameraAttributes::get_motion_blur_intensity);
+	ClassDB::bind_method(D_METHOD("set_motion_blur_camera_motion", "amount"), &CameraAttributes::set_motion_blur_camera_motion);
+	ClassDB::bind_method(D_METHOD("get_motion_blur_camera_motion"), &CameraAttributes::get_motion_blur_camera_motion);
+	ClassDB::bind_method(D_METHOD("set_motion_blur_max_length", "length"), &CameraAttributes::set_motion_blur_max_length);
+	ClassDB::bind_method(D_METHOD("get_motion_blur_max_length"), &CameraAttributes::get_motion_blur_max_length);
+
+	ADD_GROUP("Motion Blur", "motion_blur_");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "motion_blur_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_motion_blur_enabled", "is_motion_blur_enabled");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_intensity", PROPERTY_HINT_RANGE, "0,2,0.01,or_greater"), "set_motion_blur_intensity", "get_motion_blur_intensity");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_camera_motion", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_motion_blur_camera_motion", "get_motion_blur_camera_motion");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_max_length", PROPERTY_HINT_RANGE, "0,0.25,0.001"), "set_motion_blur_max_length", "get_motion_blur_max_length");
 }
 
 CameraAttributes::CameraAttributes() {

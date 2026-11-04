@@ -85,6 +85,33 @@ void RendererCameraAttributes::camera_attributes_set_dof_blur(RID p_camera_attri
 	cam_attributes->dof_blur_amount = p_amount;
 }
 
+void RendererCameraAttributes::camera_attributes_set_motion_blur(RID p_camera_attributes, bool p_enable, float p_intensity, float p_camera_motion, float p_max_length) {
+	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
+	ERR_FAIL_NULL(cam_attributes);
+	cam_attributes->motion_blur_enabled = p_enable;
+	cam_attributes->motion_blur_intensity = CLAMP(p_intensity, 0.0f, 4.0f);
+	cam_attributes->motion_blur_camera_motion = CLAMP(p_camera_motion, 0.0f, 1.0f);
+	cam_attributes->motion_blur_max_length = CLAMP(p_max_length, 0.0f, 0.25f);
+}
+
+float RendererCameraAttributes::camera_attributes_get_motion_blur_intensity(RID p_camera_attributes) {
+	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
+	ERR_FAIL_NULL_V(cam_attributes, 0.0);
+	return cam_attributes->motion_blur_intensity;
+}
+
+float RendererCameraAttributes::camera_attributes_get_motion_blur_camera_motion(RID p_camera_attributes) {
+	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
+	ERR_FAIL_NULL_V(cam_attributes, 1.0);
+	return cam_attributes->motion_blur_camera_motion;
+}
+
+float RendererCameraAttributes::camera_attributes_get_motion_blur_max_length(RID p_camera_attributes) {
+	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
+	ERR_FAIL_NULL_V(cam_attributes, 0.0);
+	return cam_attributes->motion_blur_max_length;
+}
+
 bool RendererCameraAttributes::camera_attributes_get_dof_far_enabled(RID p_camera_attributes) {
 	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
 	ERR_FAIL_NULL_V(cam_attributes, false);

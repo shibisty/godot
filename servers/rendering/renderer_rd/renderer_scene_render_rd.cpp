@@ -497,6 +497,31 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 
 	bool dest_is_msaa_2d = rb->get_view_count() == 1 && texture_storage->render_target_get_msaa(render_target) != RSE::VIEWPORT_MSAA_DISABLED;
 
+	// Mariner E15a: motion blur by the motion vectors, on the (upscaled) HDR color, before depth of field.
+	if (can_use_effects && can_use_storage && motion_blur && rb->get_view_count() == 1 && RSG::camera_attributes->camera_attributes_uses_motion_blur(p_render_data->camera_attributes)) {
+		RID velocity = _render_buffers_get_velocity_texture(rb);
+		if (velocity.is_null()) {
+			WARN_PRINT_ONCE("Motion blur needs motion vectors: enable TAA, FSR 2 or DLSS, or call RenderingServer.viewport_set_force_motion_vectors(viewport_rid, true).");
+		} else {
+			RENDER_TIMESTAMP("Motion Blur");
+			RD::get_singleton()->draw_command_begin_label("Motion Blur");
+			const RID cam_attributes = p_render_data->camera_attributes;
+			const RenderSceneDataRD *scene_data = p_render_data->scene_data;
+			RendererRD::MotionBlur::Settings settings;
+			settings.projection = scene_data->get_cam_projection();
+			Projection correction;
+			correction.set_depth_correction(true, true, false);
+			settings.reprojection = (correction * scene_data->prev_cam_projection) * Projection(scene_data->prev_cam_transform.affine_inverse() * scene_data->cam_transform) * (correction * scene_data->cam_projection).inverse();
+			settings.intensity = RSG::camera_attributes->camera_attributes_get_motion_blur_intensity(cam_attributes);
+			settings.camera_motion = RSG::camera_attributes->camera_attributes_get_motion_blur_camera_motion(cam_attributes);
+			settings.max_length = RSG::camera_attributes->camera_attributes_get_motion_blur_max_length(cam_attributes);
+			settings.samples = GLOBAL_GET_CACHED(int, "rendering/camera/motion_blur/samples");
+			settings.frame = RSG::rasterizer->get_frame_number();
+			motion_blur->process(rb.ptr(), color_texture, color_size, velocity, rb->get_depth_texture(), settings);
+			RD::get_singleton()->draw_command_end_label();
+		}
+	}
+
 	bool using_dof = RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
 
 	if (using_dof && p_render_data->transparent_bg) {
@@ -1882,6 +1907,9 @@ void RendererSceneRenderRD::init() {
 	}
 
 	bokeh_dof = memnew(RendererRD::BokehDOF(!can_use_storage));
+	if (can_use_storage) {
+		motion_blur = memnew(RendererRD::MotionBlur); // Mariner E15a.
+	}
 	copy_effects = memnew(RendererRD::CopyEffects(raster_effects));
 	debug_effects = memnew(RendererRD::DebugEffects);
 	luminance = memnew(RendererRD::Luminance(!can_use_storage));
@@ -1900,16 +1928,38 @@ void RendererSceneRenderRD::init() {
 }
 
 RendererSceneRenderRD::~RendererSceneRenderRD() {
-	memdelete(forward_id_storage);
+	if (forward_id_storage) {
+		memdelete(forward_id_storage);
+	}
 
-	memdelete(bokeh_dof);
-	memdelete(copy_effects);
-	memdelete(debug_effects);
-	memdelete(luminance);
-	memdelete(smaa);
-	memdelete(tone_mapper);
-	memdelete(vrs);
-	memdelete(fsr);
+	if (motion_blur) {
+		memdelete(motion_blur); // Mariner E15a.
+		motion_blur = nullptr;
+	}
+	if (bokeh_dof) {
+		memdelete(bokeh_dof);
+	}
+	if (copy_effects) {
+		memdelete(copy_effects);
+	}
+	if (debug_effects) {
+		memdelete(debug_effects);
+	}
+	if (luminance) {
+		memdelete(luminance);
+	}
+	if (smaa) {
+		memdelete(smaa);
+	}
+	if (tone_mapper) {
+		memdelete(tone_mapper);
+	}
+	if (vrs) {
+		memdelete(vrs);
+	}
+	if (fsr) {
+		memdelete(fsr);
+	}
 #ifdef METAL_ENABLED
 	memdelete(mfx_spatial);
 #endif

@@ -56,6 +56,12 @@ private:
 		float dof_blur_near_distance = 2;
 		float dof_blur_near_transition = 1;
 		float dof_blur_amount = 0.1;
+
+		// Mariner E15a: motion blur.
+		bool motion_blur_enabled = false;
+		float motion_blur_intensity = 0.5; // Fraction of the motion of one frame (shutter angle / 360).
+		float motion_blur_camera_motion = 1.0; // Weight of the camera's own motion (0: objects only).
+		float motion_blur_max_length = 0.04; // Longest blur, fraction of the view height.
 	};
 
 	RSE::DOFBlurQuality dof_blur_quality = RSE::DOF_BLUR_QUALITY_MEDIUM;
@@ -89,6 +95,16 @@ public:
 	float camera_attributes_get_dof_near_distance(RID p_camera_attributes);
 	float camera_attributes_get_dof_near_transition(RID p_camera_attributes);
 	float camera_attributes_get_dof_blur_amount(RID p_camera_attributes);
+
+	// Mariner E15a.
+	void camera_attributes_set_motion_blur(RID p_camera_attributes, bool p_enable, float p_intensity, float p_camera_motion, float p_max_length);
+	float camera_attributes_get_motion_blur_intensity(RID p_camera_attributes);
+	float camera_attributes_get_motion_blur_camera_motion(RID p_camera_attributes);
+	float camera_attributes_get_motion_blur_max_length(RID p_camera_attributes);
+	_FORCE_INLINE_ bool camera_attributes_uses_motion_blur(RID p_camera_attributes) {
+		CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
+		return cam_attributes && cam_attributes->motion_blur_enabled && cam_attributes->motion_blur_intensity > 0.0 && cam_attributes->motion_blur_max_length > 0.0;
+	}
 
 	_FORCE_INLINE_ bool camera_attributes_uses_dof(RID p_camera_attributes) {
 		CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);

@@ -111,6 +111,17 @@
 				[/codeblock]
 			</description>
 		</method>
+		<method name="camera_attributes_set_motion_blur">
+			<return type="void" />
+			<param index="0" name="camera_attributes" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<param index="2" name="intensity" type="float" />
+			<param index="3" name="camera_motion" type="float" />
+			<param index="4" name="max_length" type="float" />
+			<description>
+				Sets the motion blur of the camera attributes, see [member CameraAttributes.motion_blur_enabled], [member CameraAttributes.motion_blur_intensity], [member CameraAttributes.motion_blur_camera_motion] and [member CameraAttributes.motion_blur_max_length].
+			</description>
+		</method>
 		<method name="camera_create">
 			<return type="RID" />
 			<description>
@@ -4506,6 +4517,14 @@
 			<param index="1" name="mode" type="int" enum="RenderingServer.ViewportEnvironmentMode" />
 			<description>
 				Sets the viewport's environment mode which allows enabling or disabling rendering of 3D environment over 2D canvas. When disabled, 2D will not be affected by the environment. When enabled, 2D will be affected by the environment if the environment background mode is [constant ENV_BG_CANVAS]. The default behavior is to inherit the setting from the viewport's parent. If the topmost parent is also set to [constant VIEWPORT_ENVIRONMENT_INHERIT], then the behavior will be the same as if it was set to [constant VIEWPORT_ENVIRONMENT_ENABLED].
+			</description>
+		</method>
+		<method name="viewport_set_force_motion_vectors">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<param index="1" name="force_motion_vectors" type="bool" />
+			<description>
+				If [code]true[/code], the viewport renders motion vectors even without TAA, FSR 2 or DLSS, for [member CameraAttributes.motion_blur_enabled] (Mariner engine patch E15a: bound for scripts).
 			</description>
 		</method>
 		<method name="viewport_set_frame_generation">
