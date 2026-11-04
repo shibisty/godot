@@ -3237,6 +3237,8 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("camera_attributes_set_dof_blur_quality", "quality", "use_jitter"), &RenderingServer::camera_attributes_set_dof_blur_quality);
 	ClassDB::bind_method(D_METHOD("camera_attributes_set_dof_blur_bokeh_shape", "shape"), &RenderingServer::camera_attributes_set_dof_blur_bokeh_shape);
 
+	ClassDB::bind_method(D_METHOD("camera_attributes_set_lens_flare", "camera_attributes", "enable", "intensity", "threshold", "ghosts", "ghost_spacing", "halo_width", "chromatic", "sun_streaks", "streak_count"), &RenderingServer::camera_attributes_set_lens_flare);
+	ClassDB::bind_method(D_METHOD("camera_attributes_set_lens_dirt", "camera_attributes", "texture", "intensity"), &RenderingServer::camera_attributes_set_lens_dirt);
 	ClassDB::bind_method(D_METHOD("camera_attributes_set_motion_blur", "camera_attributes", "enable", "intensity", "camera_motion", "max_length"), &RenderingServer::camera_attributes_set_motion_blur);
 	ClassDB::bind_method(D_METHOD("camera_attributes_set_dof_blur", "camera_attributes", "far_enable", "far_distance", "far_transition", "near_enable", "near_distance", "near_transition", "amount"), &RenderingServer::camera_attributes_set_dof_blur);
 	ClassDB::bind_method(D_METHOD("camera_attributes_set_exposure", "camera_attributes", "multiplier", "normalization"), &RenderingServer::camera_attributes_set_exposure);

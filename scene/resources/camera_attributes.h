@@ -32,6 +32,7 @@
 
 #include "core/io/resource.h"
 #include "core/templates/rid.h"
+#include "scene/resources/texture.h"
 
 class CameraAttributes : public Resource {
 	GDCLASS(CameraAttributes, Resource);
@@ -61,6 +62,20 @@ protected:
 	float motion_blur_max_length = 0.04;
 	void _update_motion_blur();
 
+	// Mariner E15b: lens flare and lens dirt.
+	bool lens_flare_enabled = false;
+	float lens_flare_intensity = 0.02;
+	float lens_flare_threshold = 4.0;
+	int lens_flare_ghosts = 4;
+	float lens_flare_ghost_spacing = 0.35;
+	float lens_flare_halo_width = 0.45;
+	float lens_flare_chromatic = 0.006;
+	float lens_flare_sun_streaks = 1.0;
+	int lens_flare_streak_count = 6;
+	float lens_dirt_intensity = 1.0;
+	Ref<Texture2D> lens_dirt_texture;
+	void _update_lens_flare();
+
 public:
 	virtual RID get_rid() const override;
 	virtual float calculate_exposure_normalization() const { return 1.0; }
@@ -85,6 +100,29 @@ public:
 	float get_motion_blur_camera_motion() const;
 	void set_motion_blur_max_length(float p_length);
 	float get_motion_blur_max_length() const;
+
+	void set_lens_flare_enabled(bool p_enabled);
+	bool is_lens_flare_enabled() const;
+	void set_lens_flare_intensity(float p_value);
+	float get_lens_flare_intensity() const;
+	void set_lens_flare_threshold(float p_value);
+	float get_lens_flare_threshold() const;
+	void set_lens_flare_ghosts(int p_value);
+	int get_lens_flare_ghosts() const;
+	void set_lens_flare_ghost_spacing(float p_value);
+	float get_lens_flare_ghost_spacing() const;
+	void set_lens_flare_halo_width(float p_value);
+	float get_lens_flare_halo_width() const;
+	void set_lens_flare_chromatic(float p_value);
+	float get_lens_flare_chromatic() const;
+	void set_lens_flare_sun_streaks(float p_value);
+	float get_lens_flare_sun_streaks() const;
+	void set_lens_flare_streak_count(int p_value);
+	int get_lens_flare_streak_count() const;
+	void set_lens_dirt_intensity(float p_value);
+	float get_lens_dirt_intensity() const;
+	void set_lens_dirt_texture(const Ref<Texture2D> &p_texture);
+	Ref<Texture2D> get_lens_dirt_texture() const;
 
 	CameraAttributes();
 	~CameraAttributes();

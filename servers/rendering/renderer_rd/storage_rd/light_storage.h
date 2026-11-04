@@ -539,6 +539,15 @@ public:
 	virtual int light_directional_get_object_shadow_size(RID p_light) const override;
 	virtual int light_directional_get_object_shadow_from_cascade(RID p_light) const override;
 	virtual void light_instance_set_directional_object_shadow(RID p_light_instance, bool p_enabled) override;
+
+	// Mariner E11.
+	virtual void light_directional_set_contact_shadow(RID p_light, float p_length) override;
+	virtual float light_directional_get_contact_shadow(RID p_light) const override;
+	// The directional light with contact shadows chosen by the last update_light_buffers() (the first with shadows
+	// and a ray length): view space direction towards the light and the length. False if none.
+	bool get_directional_contact_shadow(Vector3 &r_direction, float &r_length) const;
+	// Mariner E15b: the brightest directional light of the frame (lens flare of the sun). View space direction.
+	bool get_frame_sun(Vector3 &r_direction, Color &r_color, float &r_angular_diameter) const;
 	bool light_instance_has_directional_object_shadow(RID p_light_instance) const;
 	// The object shadow map (one, for the first light that uses it), created at the requested size.
 	RID directional_object_shadow_get_texture(int p_size);
@@ -1219,6 +1228,19 @@ private:
 		int size = 0;
 		bool use_16_bits = false;
 	} directional_object_shadow;
+
+	struct DirectionalContactShadow {
+		bool active = false;
+		Vector3 direction;
+		float length = 0.0;
+	} directional_contact_shadow; // Mariner E11.
+
+	struct {
+		bool active = false;
+		Vector3 direction; // View space, towards the light.
+		Color color; // Linear color x energy (exposure normalized).
+		float angular_diameter = 0.0; // Degrees.
+	} frame_sun; // Mariner E15b: the brightest directional light of the last light update.
 
 public:
 	_FORCE_INLINE_ void directional_shadow_increase_current_light() {

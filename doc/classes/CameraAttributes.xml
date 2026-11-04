@@ -30,6 +30,39 @@
 			If [member auto_exposure_enabled] is [code]true[/code], this can be used as a method of exposure compensation, doubling the value will increase the exposure value (measured in EV100) by 1 stop.
 			[b]Note:[/b] Only available when [member ProjectSettings.rendering/lights_and_shadows/use_physical_light_units] is enabled.
 		</member>
+		<member name="lens_dirt_intensity" type="float" setter="set_lens_dirt_intensity" getter="get_lens_dirt_intensity" default="1.0">
+			How much [member lens_dirt_texture] brightens the lens flare where it is light (and around the sun).
+		</member>
+		<member name="lens_dirt_texture" type="Texture2D" setter="set_lens_dirt_texture" getter="get_lens_dirt_texture">
+			Dirt, smudges or rain drops on the lens (stretched over the image, black: clean): the lens flare and the glare of the sun are brighter there, as light scattered by the dirt. Swap it for rain or spray at sea.
+		</member>
+		<member name="lens_flare_chromatic" type="float" setter="set_lens_flare_chromatic" getter="get_lens_flare_chromatic" default="0.006">
+			Color fringing of the ghosts and the halo (red and blue shifted apart along the flare's axis), in UV.
+		</member>
+		<member name="lens_flare_enabled" type="bool" setter="set_lens_flare_enabled" getter="is_lens_flare_enabled" default="false">
+			If [code]true[/code], light brighter than [member lens_flare_threshold] makes a lens flare: ghosts along the line through the center of the image and a ring (halo), as reflections between the elements of a lens do, plus a starburst and glare around the sun (the brightest directional light) while its disc is seen. Lamps at night get their ghosts and halos the same way. Added to the HDR image after depth of field (Forward+ only, one view). Mariner engine patch E15b.
+		</member>
+		<member name="lens_flare_ghost_spacing" type="float" setter="set_lens_flare_ghost_spacing" getter="get_lens_flare_ghost_spacing" default="0.35">
+			Distance between the ghosts along the line through the center, as a fraction of the distance from the light to the center.
+		</member>
+		<member name="lens_flare_ghosts" type="int" setter="set_lens_flare_ghosts" getter="get_lens_flare_ghosts" default="4">
+			Number of ghosts (0 to 8).
+		</member>
+		<member name="lens_flare_halo_width" type="float" setter="set_lens_flare_halo_width" getter="get_lens_flare_halo_width" default="0.45">
+			Radius of the halo ring, as a fraction of the image height. [code]0.0[/code]: no halo.
+		</member>
+		<member name="lens_flare_intensity" type="float" setter="set_lens_flare_intensity" getter="get_lens_flare_intensity" default="0.02">
+			Brightness of the ghosts and the halo, relative to the light above the threshold.
+		</member>
+		<member name="lens_flare_streak_count" type="int" setter="set_lens_flare_streak_count" getter="get_lens_flare_streak_count" default="6">
+			Rays of the sun's starburst (twice the number of aperture blades for an odd count, as many for an even one: 6 for a hexagonal aperture).
+		</member>
+		<member name="lens_flare_sun_streaks" type="float" setter="set_lens_flare_sun_streaks" getter="get_lens_flare_sun_streaks" default="1.0">
+			Brightness of the sun's starburst and glare, relative to the sun's light. Scaled by how much of the sun's disc is seen (not behind geometry) and faded at the edges of the image. [code]0.0[/code]: none.
+		</member>
+		<member name="lens_flare_threshold" type="float" setter="set_lens_flare_threshold" getter="get_lens_flare_threshold" default="4.0">
+			Luminance of the HDR image (scene linear, before tonemapping) above which light makes ghosts and a halo.
+		</member>
 		<member name="motion_blur_camera_motion" type="float" setter="set_motion_blur_camera_motion" getter="get_motion_blur_camera_motion" default="1.0">
 			How much the camera's own motion (turning, moving, rolling with a ship) blurs the image. [code]0.0[/code]: only objects moving relative to the world blur; [code]1.0[/code]: the full motion relative to the camera, as a real camera sees it. Geometry moving with the camera (the deck of a ship the camera is on) never blurs from the camera's motion.
 		</member>

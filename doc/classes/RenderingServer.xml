@@ -111,6 +111,31 @@
 				[/codeblock]
 			</description>
 		</method>
+		<method name="camera_attributes_set_lens_dirt">
+			<return type="void" />
+			<param index="0" name="camera_attributes" type="RID" />
+			<param index="1" name="texture" type="RID" />
+			<param index="2" name="intensity" type="float" />
+			<description>
+				Sets the lens dirt texture and its intensity, see [member CameraAttributes.lens_dirt_texture].
+			</description>
+		</method>
+		<method name="camera_attributes_set_lens_flare">
+			<return type="void" />
+			<param index="0" name="camera_attributes" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<param index="2" name="intensity" type="float" />
+			<param index="3" name="threshold" type="float" />
+			<param index="4" name="ghosts" type="int" />
+			<param index="5" name="ghost_spacing" type="float" />
+			<param index="6" name="halo_width" type="float" />
+			<param index="7" name="chromatic" type="float" />
+			<param index="8" name="sun_streaks" type="float" />
+			<param index="9" name="streak_count" type="int" />
+			<description>
+				Sets the lens flare of the camera attributes, see [member CameraAttributes.lens_flare_enabled] and the other [code]lens_flare_*[/code] properties.
+			</description>
+		</method>
 		<method name="camera_attributes_set_motion_blur">
 			<return type="void" />
 			<param index="0" name="camera_attributes" type="RID" />

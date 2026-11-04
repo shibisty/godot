@@ -580,6 +580,41 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		RD::get_singleton()->draw_command_end_label();
 	}
 
+	// Mariner E15b: lens flare and lens dirt, added to the HDR color after depth of field.
+	RendererCameraAttributes::LensFlare lens_flare_settings;
+	if (can_use_effects && can_use_storage && lens_flare && rb->get_view_count() == 1 && RSG::camera_attributes->camera_attributes_get_lens_flare(p_render_data->camera_attributes, lens_flare_settings)) {
+		RENDER_TIMESTAMP("Lens Flare");
+		RD::get_singleton()->draw_command_begin_label("Lens Flare");
+		RendererRD::LensFlare::Settings settings;
+		settings.intensity = lens_flare_settings.intensity;
+		settings.threshold = lens_flare_settings.threshold;
+		settings.ghosts = lens_flare_settings.ghosts;
+		settings.ghost_spacing = lens_flare_settings.ghost_spacing;
+		settings.halo_width = lens_flare_settings.halo_width;
+		settings.chromatic = lens_flare_settings.chromatic;
+		settings.dirt_intensity = lens_flare_settings.dirt_intensity;
+		if (lens_flare_settings.dirt_texture.is_valid()) {
+			settings.dirt_texture = texture_storage->texture_get_rd_texture(lens_flare_settings.dirt_texture);
+		}
+		settings.streak_count = lens_flare_settings.streak_count;
+		Vector3 sun_direction;
+		Color sun_color;
+		float sun_diameter = 0.0;
+		if (lens_flare_settings.sun_streaks > 0.0f && RendererRD::LightStorage::get_singleton()->get_frame_sun(sun_direction, sun_color, sun_diameter)) {
+			const Projection projection = p_render_data->scene_data->get_cam_projection();
+			const Vector4 clip = projection.xform(Vector4(sun_direction.x, sun_direction.y, sun_direction.z, 0.0));
+			settings.sun = true;
+			settings.sun_in_front = clip.w > 0.0;
+			if (settings.sun_in_front) {
+				settings.sun_uv = Vector2(clip.x / clip.w, clip.y / clip.w) * 0.5 + Vector2(0.5, 0.5);
+			}
+			settings.sun_radius = Math::tan(Math::deg_to_rad(MAX(sun_diameter, 0.5f) * 0.5f)) * Math::abs(projection.columns[1][1]) * 0.5f;
+			settings.sun_color = sun_color * (lens_flare_settings.sun_streaks * 0.5f);
+		}
+		lens_flare->process(rb.ptr(), color_texture, color_size, rb->get_depth_texture(), settings);
+		RD::get_singleton()->draw_command_end_label();
+	}
+
 	float auto_exposure_scale = 1.0;
 
 	if (can_use_effects && RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
@@ -1909,6 +1944,7 @@ void RendererSceneRenderRD::init() {
 	bokeh_dof = memnew(RendererRD::BokehDOF(!can_use_storage));
 	if (can_use_storage) {
 		motion_blur = memnew(RendererRD::MotionBlur); // Mariner E15a.
+		lens_flare = memnew(RendererRD::LensFlare); // Mariner E15b.
 	}
 	copy_effects = memnew(RendererRD::CopyEffects(raster_effects));
 	debug_effects = memnew(RendererRD::DebugEffects);
@@ -1932,6 +1968,10 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
 		memdelete(forward_id_storage);
 	}
 
+	if (lens_flare) {
+		memdelete(lens_flare); // Mariner E15b.
+		lens_flare = nullptr;
+	}
 	if (motion_blur) {
 		memdelete(motion_blur); // Mariner E15a.
 		motion_blur = nullptr;
