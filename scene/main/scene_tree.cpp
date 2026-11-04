@@ -2138,6 +2138,13 @@ SceneTree::SceneTree() {
 	const int msaa_mode_3d = GLOBAL_GET("rendering/anti_aliasing/quality/msaa_3d");
 	root->set_msaa_3d(Viewport::MSAA(msaa_mode_3d));
 
+#ifndef _3D_DISABLED
+	// Mariner E19: dynamic resolution of the game window.
+	root->set_dynamic_resolution_target_ms(GLOBAL_GET("rendering/scaling_3d/dynamic_resolution/target_ms"));
+	root->set_dynamic_resolution_min_scale(GLOBAL_GET("rendering/scaling_3d/dynamic_resolution/min_scale"));
+	root->set_dynamic_resolution_enabled(!Engine::get_singleton()->is_editor_hint() && bool(GLOBAL_GET("rendering/scaling_3d/dynamic_resolution/enabled")));
+#endif // _3D_DISABLED
+
 	const bool transparent_background = GLOBAL_DEF("rendering/viewport/transparent_background", false);
 	root->set_transparent_background(transparent_background);
 

@@ -66,6 +66,12 @@
 				Returns an individual bit on the rendering layer mask.
 			</description>
 		</method>
+		<method name="get_dynamic_resolution_scale" qualifiers="const">
+			<return type="float" />
+			<description>
+				Returns the 3D scale in use: the dynamic resolution scale when [member dynamic_resolution_enabled] is [code]true[/code], otherwise [member scaling_3d_scale].
+			</description>
+		</method>
 		<method name="get_embedded_subwindows" qualifiers="const">
 			<return type="Window[]" />
 			<description>
@@ -355,6 +361,15 @@
 		</member>
 		<member name="disable_3d" type="bool" setter="set_disable_3d" getter="is_3d_disabled" default="false">
 			Disable 3D rendering (but keep 2D rendering).
+		</member>
+		<member name="dynamic_resolution_enabled" type="bool" setter="set_dynamic_resolution_enabled" getter="is_dynamic_resolution_enabled" default="false">
+			If [code]true[/code], the 3D resolution scale follows the GPU time of this viewport: when the average time of at least eight frames is over [member dynamic_resolution_target_ms], the scale goes down (taking the pixel count as the cost, by as many 0.05 steps as needed); when it is under 85 % of the target, the scale goes up to the level predicted to stay under 90 % of it. The scale stays between [member dynamic_resolution_min_scale] and [member scaling_3d_scale] and changes at most every half second, since a change resizes the 3D buffers (and restarts the history of TAA and temporal upscalers). Works with every [member scaling_3d_mode]; [constant SCALING_3D_MODE_OFF] scales bilinearly when below 1. The GPU time is measured as with [method RenderingServer.viewport_set_measure_render_time].
+		</member>
+		<member name="dynamic_resolution_min_scale" type="float" setter="set_dynamic_resolution_min_scale" getter="get_dynamic_resolution_min_scale" default="0.5">
+			The lowest 3D scale dynamic resolution goes down to. See [member dynamic_resolution_enabled].
+		</member>
+		<member name="dynamic_resolution_target_ms" type="float" setter="set_dynamic_resolution_target_ms" getter="get_dynamic_resolution_target_ms" default="16.6667">
+			The GPU time per frame (in milliseconds) dynamic resolution keeps this viewport to. See [member dynamic_resolution_enabled].
 		</member>
 		<member name="frame_generation" type="bool" setter="set_frame_generation" getter="get_frame_generation" default="false">
 			If [code]true[/code], NVIDIA DLSS Frame Generation generates frames between the rendered frames of this viewport (Windows, NVIDIA RTX 40 series or newer, Streamline DLLs next to the executable; see [Streamline]). Only used together with [constant SCALING_3D_MODE_DLSS] (DLSS Super Resolution or DLAA), on the viewport that is drawn to a window, and only in the running project (never in the editor). Check [code]Streamline.get_capability(Streamline.STREAMLINE_CAPABILITY_DLSS_G)[/code] first.

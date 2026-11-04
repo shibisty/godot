@@ -4366,6 +4366,13 @@
 				[b]Note:[/b] The equivalent node is [Viewport].
 			</description>
 		</method>
+		<method name="viewport_get_dynamic_resolution_scale" qualifiers="const">
+			<return type="float" />
+			<param index="0" name="viewport" type="RID" />
+			<description>
+				Returns the 3D scale the viewport renders at (the dynamic resolution scale when it is enabled).
+			</description>
+		</method>
 		<method name="viewport_get_measured_render_time_cpu" qualifiers="const">
 			<return type="float" />
 			<param index="0" name="viewport" type="RID" />
@@ -4543,6 +4550,16 @@
 			<param index="1" name="disable" type="bool" />
 			<description>
 				If [code]true[/code], the viewport's 3D elements are not rendered.
+			</description>
+		</method>
+		<method name="viewport_set_dynamic_resolution">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<param index="2" name="target_ms" type="float" />
+			<param index="3" name="min_scale" type="float" />
+			<description>
+				Makes the 3D resolution scale of the viewport follow its GPU time towards [param target_ms], between [param min_scale] and its scaling 3D scale. See [member Viewport.dynamic_resolution_enabled].
 			</description>
 		</method>
 		<method name="viewport_set_environment_mode">

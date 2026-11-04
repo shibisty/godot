@@ -325,6 +325,11 @@ private:
 
 	Scaling3DMode scaling_3d_mode = SCALING_3D_MODE_BILINEAR;
 	float scaling_3d_scale = 1.0;
+	// Mariner E19: dynamic resolution.
+	bool dynamic_resolution_enabled = false;
+	float dynamic_resolution_target_ms = 16.6667;
+	float dynamic_resolution_min_scale = 0.5;
+	void _update_dynamic_resolution();
 	float fsr_sharpness = 0.2f;
 	float texture_mipmap_bias = 0.0f;
 	AnisotropicFiltering anisotropic_filtering_level = ANISOTROPY_4X;
@@ -619,6 +624,14 @@ public:
 
 	void set_scaling_3d_scale(float p_scaling_3d_scale);
 	float get_scaling_3d_scale() const;
+
+	void set_dynamic_resolution_enabled(bool p_enabled);
+	bool is_dynamic_resolution_enabled() const;
+	void set_dynamic_resolution_target_ms(float p_ms);
+	float get_dynamic_resolution_target_ms() const;
+	void set_dynamic_resolution_min_scale(float p_scale);
+	float get_dynamic_resolution_min_scale() const;
+	float get_dynamic_resolution_scale() const;
 
 	void set_fsr_sharpness(float p_fsr_sharpness);
 	float get_fsr_sharpness() const;
