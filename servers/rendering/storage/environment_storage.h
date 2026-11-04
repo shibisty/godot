@@ -56,7 +56,17 @@ public:
 			float awp_slope;
 			float awp_w;
 		};
+
+		// Mariner E23, Gran Turismo 7: display peak in GT7 frame buffer units (1.0 = 100 cd/m^2) and its ICtCp
+		// intensity.
+		struct {
+			float gt7_peak;
+			float gt7_peak_intensity;
+		};
 	};
+
+	// Mariner E23: GT7 curve constants for an output max value (1.0 for SDR; HDR output: peak / paper white).
+	static void gt7_tonemap_parameters(float p_output_max_value, float &r_peak, float &r_peak_intensity);
 
 private:
 	static RendererEnvironmentStorage *singleton;

@@ -233,7 +233,8 @@ float RendererEnvironmentStorage::environment_get_white(RID p_env, bool p_limit_
 
 	// Glow with screen blend mode does not work when white < 1.0, so make sure
 	// it is at least 1.0 for all tonemappers:
-	if (env->tone_mapper == RSE::ENV_TONE_MAPPER_LINEAR) {
+	if (env->tone_mapper == RSE::ENV_TONE_MAPPER_LINEAR || env->tone_mapper == RSE::ENV_TONE_MAPPER_GT7) {
+		// GT7 maps to the display peak by itself; white is not a parameter of it.
 		return p_output_max_value;
 	} else if (env->tone_mapper == RSE::ENV_TONE_MAPPER_FILMIC || env->tone_mapper == RSE::ENV_TONE_MAPPER_ACES) {
 		// Filmic and ACES only support SDR; their white is stable regardless
@@ -338,9 +339,27 @@ RendererEnvironmentStorage::TonemapParameters RendererEnvironmentStorage::enviro
 		tonemap_parameters.awp_toe_a = awp_toe_a;
 		tonemap_parameters.awp_slope = awp_slope;
 		tonemap_parameters.awp_w = awp_w;
+	} else if (env->tone_mapper == RSE::ENV_TONE_MAPPER_GT7) {
+		gt7_tonemap_parameters(p_output_max_value, tonemap_parameters.gt7_peak, tonemap_parameters.gt7_peak_intensity);
 	}
 
 	return tonemap_parameters;
+}
+
+void RendererEnvironmentStorage::gt7_tonemap_parameters(float p_output_max_value, float &r_peak, float &r_peak_intensity) {
+	// GT7 places SDR paper white at 250 cd/m^2 (2.5 frame buffer units); the curve tunings assume a peak of at least
+	// that (Polyphony Digital reference), the PQ range ends at 10000 cd/m^2. Must match tonemap_gt7_inc.glsl.
+	const float paper_white = 2.5f;
+	r_peak = CLAMP(paper_white * MAX(p_output_max_value, 1.0f), paper_white, 100.0f);
+
+	// ICtCp intensity of grey at the peak: the PQ inverse EOTF of the peak (L = M = S for grey).
+	const double m1 = 0.1593017578125;
+	const double m2 = 78.84375;
+	const double c1 = 0.8359375;
+	const double c2 = 18.8515625;
+	const double c3 = 18.6875;
+	double ym = Math::pow(double(r_peak) * 100.0 / 10000.0, m1);
+	r_peak_intensity = float(Math::pow((c1 + c2 * ym) / (1.0 + c3 * ym), m2));
 }
 
 // Fog

@@ -30,6 +30,25 @@
 			If [member auto_exposure_enabled] is [code]true[/code], this can be used as a method of exposure compensation, doubling the value will increase the exposure value (measured in EV100) by 1 stop.
 			[b]Note:[/b] Only available when [member ProjectSettings.rendering/lights_and_shadows/use_physical_light_units] is enabled.
 		</member>
+		<member name="image_chromatic_aberration" type="float" setter="set_image_chromatic_aberration" getter="get_image_chromatic_aberration" default="0.0">
+			Chromatic aberration of the lens: red is shifted towards the center and blue outwards, in proportion to the distance from the center. At [code]1.0[/code] each channel moves by 2% of the image size at the edge of the frame. [code]0.0[/code] disables it.
+			[b]Note:[/b] Only supported by the Forward+ renderer, single view (not XR).
+		</member>
+		<member name="image_film_grain" type="float" setter="set_image_film_grain" getter="get_image_film_grain" default="0.0">
+			Strength of animated film grain. The grain is monochrome, added to the final (perceptual) image and strongest in the mid tones; it changes every frame. [code]0.0[/code] disables it.
+			[b]Note:[/b] Only supported by the Forward+ renderer, single view (not XR).
+		</member>
+		<member name="image_film_grain_size" type="float" setter="set_image_film_grain_size" getter="get_image_film_grain_size" default="1.5">
+			Size of the film grain in pixels of the output.
+		</member>
+		<member name="image_lens_distortion" type="float" setter="set_image_lens_distortion" getter="get_image_lens_distortion" default="0.0">
+			Radial lens distortion. Positive values give barrel distortion (straight lines near the edges bow outwards; the image is zoomed in so that the corners stay covered), negative values pincushion distortion (the edges of the image are cropped). [code]0.0[/code] disables it.
+			[b]Note:[/b] Only supported by the Forward+ renderer, single view (not XR).
+		</member>
+		<member name="image_sharpening" type="float" setter="set_image_sharpening" getter="get_image_sharpening" default="0.0">
+			Strength of contrast adaptive sharpening (AMD FidelityFX CAS) of the final image, after tonemapping, antialiasing and upscaling: edges and fine detail get sharper, flat areas and strong edges are left alone. Useful with TAA, FSR 2 or DLSS, which soften the image. [code]1.0[/code] is the CAS maximum, [code]0.0[/code] disables it.
+			[b]Note:[/b] Only supported by the Forward+ renderer, single view (not XR), without 2D MSAA on the viewport.
+		</member>
 		<member name="lens_dirt_intensity" type="float" setter="set_lens_dirt_intensity" getter="get_lens_dirt_intensity" default="1.0">
 			How much [member lens_dirt_texture] brightens the lens flare where it is light (and around the sun).
 		</member>

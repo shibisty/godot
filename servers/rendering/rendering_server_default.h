@@ -951,6 +951,7 @@ public:
 	FUNC5(camera_attributes_set_motion_blur, RID, bool, float, float, float)
 	FUNC10(camera_attributes_set_lens_flare, RID, bool, float, float, int, float, float, float, float, int)
 	FUNC3(camera_attributes_set_lens_dirt, RID, RID, float)
+	FUNC6(camera_attributes_set_image_effects, RID, float, float, float, float, float)
 	FUNC3(camera_attributes_set_exposure, RID, float, float)
 	FUNC6(camera_attributes_set_auto_exposure, RID, bool, float, float, float, float)
 

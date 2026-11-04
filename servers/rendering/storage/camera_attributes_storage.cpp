@@ -151,6 +151,29 @@ bool RendererCameraAttributes::camera_attributes_get_lens_flare(RID p_camera_att
 	return r_lens_flare.intensity > 0.0f || r_lens_flare.sun_streaks > 0.0f;
 }
 
+void RendererCameraAttributes::camera_attributes_set_image_effects(RID p_camera_attributes, float p_chromatic_aberration, float p_lens_distortion, float p_film_grain, float p_film_grain_size, float p_sharpening) {
+	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
+	ERR_FAIL_NULL(cam_attributes);
+	cam_attributes->chromatic_aberration = CLAMP(p_chromatic_aberration, 0.0f, 1.0f);
+	cam_attributes->lens_distortion = CLAMP(p_lens_distortion, -1.0f, 1.0f);
+	cam_attributes->film_grain = CLAMP(p_film_grain, 0.0f, 1.0f);
+	cam_attributes->film_grain_size = CLAMP(p_film_grain_size, 1.0f, 3.99f);
+	cam_attributes->sharpening = CLAMP(p_sharpening, 0.0f, 1.0f);
+}
+
+RendererCameraAttributes::ImageEffects RendererCameraAttributes::camera_attributes_get_image_effects(RID p_camera_attributes) const {
+	ImageEffects effects;
+	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
+	if (cam_attributes) {
+		effects.chromatic_aberration = cam_attributes->chromatic_aberration;
+		effects.lens_distortion = cam_attributes->lens_distortion;
+		effects.film_grain = cam_attributes->film_grain;
+		effects.film_grain_size = cam_attributes->film_grain_size;
+		effects.sharpening = cam_attributes->sharpening;
+	}
+	return effects;
+}
+
 bool RendererCameraAttributes::camera_attributes_get_dof_far_enabled(RID p_camera_attributes) {
 	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
 	ERR_FAIL_NULL_V(cam_attributes, false);

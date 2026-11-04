@@ -75,6 +75,13 @@ private:
 		int lens_flare_streak_count = 6;
 		RID lens_dirt_texture;
 		float lens_dirt_intensity = 1.0;
+
+		// Mariner E23: image effects (Forward+).
+		float chromatic_aberration = 0.0; // Red/blue offset at the corners, 1.0 = 2 % of the image.
+		float lens_distortion = 0.0; // Barrel > 0, pincushion < 0.
+		float film_grain = 0.0;
+		float film_grain_size = 1.5; // Pixels.
+		float sharpening = 0.0; // AMD FidelityFX CAS, 1.0 = its maximum.
 	};
 
 	RSE::DOFBlurQuality dof_blur_quality = RSE::DOF_BLUR_QUALITY_MEDIUM;
@@ -97,6 +104,15 @@ public:
 		int streak_count;
 		RID dirt_texture;
 		float dirt_intensity;
+	};
+
+	// Mariner E23: image effects of a camera attributes.
+	struct ImageEffects {
+		float chromatic_aberration = 0.0;
+		float lens_distortion = 0.0;
+		float film_grain = 0.0;
+		float film_grain_size = 1.5;
+		float sharpening = 0.0;
 	};
 
 	static RendererCameraAttributes *get_singleton() { return singleton; }
@@ -137,6 +153,10 @@ public:
 	void camera_attributes_set_lens_flare(RID p_camera_attributes, bool p_enable, float p_intensity, float p_threshold, int p_ghosts, float p_ghost_spacing, float p_halo_width, float p_chromatic, float p_sun_streaks, int p_streak_count);
 	void camera_attributes_set_lens_dirt(RID p_camera_attributes, RID p_texture, float p_intensity);
 	bool camera_attributes_get_lens_flare(RID p_camera_attributes, LensFlare &r_lens_flare);
+
+	// Mariner E23.
+	void camera_attributes_set_image_effects(RID p_camera_attributes, float p_chromatic_aberration, float p_lens_distortion, float p_film_grain, float p_film_grain_size, float p_sharpening);
+	ImageEffects camera_attributes_get_image_effects(RID p_camera_attributes) const;
 
 	_FORCE_INLINE_ bool camera_attributes_uses_dof(RID p_camera_attributes) {
 		CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);

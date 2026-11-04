@@ -111,6 +111,18 @@
 				[/codeblock]
 			</description>
 		</method>
+		<method name="camera_attributes_set_image_effects">
+			<return type="void" />
+			<param index="0" name="camera_attributes" type="RID" />
+			<param index="1" name="chromatic_aberration" type="float" />
+			<param index="2" name="lens_distortion" type="float" />
+			<param index="3" name="film_grain" type="float" />
+			<param index="4" name="film_grain_size" type="float" />
+			<param index="5" name="sharpening" type="float" />
+			<description>
+				Sets the image effects of the camera attributes: chromatic aberration, lens distortion, film grain (strength and size in pixels) and contrast adaptive sharpening. See [member CameraAttributes.image_chromatic_aberration], [member CameraAttributes.image_lens_distortion], [member CameraAttributes.image_film_grain], [member CameraAttributes.image_film_grain_size] and [member CameraAttributes.image_sharpening].
+			</description>
+		</method>
 		<method name="camera_attributes_set_lens_dirt">
 			<return type="void" />
 			<param index="0" name="camera_attributes" type="RID" />
@@ -6142,6 +6154,9 @@
 		</constant>
 		<constant name="ENV_TONE_MAPPER_AGX" value="4" enum="EnvironmentToneMapper">
 			Uses an adjustable film-like tonemapping curve and desaturates bright values for a more realistic appearance. Better than other tonemappers at maintaining the hue of colors as they become brighter. The slowest tonemapping option.
+		</constant>
+		<constant name="ENV_TONE_MAPPER_GT7" value="5" enum="EnvironmentToneMapper">
+			The Gran Turismo 7 tonemapper. See [constant Environment.TONE_MAPPER_GT7].
 		</constant>
 		<constant name="ENV_SSR_ROUGHNESS_QUALITY_DISABLED" value="0" enum="EnvironmentSSRRoughnessQuality">
 			Lowest quality of roughness filter for screen-space reflections. Rough materials will not have blurrier screen-space reflections compared to smooth (non-rough) materials. This is the fastest option.

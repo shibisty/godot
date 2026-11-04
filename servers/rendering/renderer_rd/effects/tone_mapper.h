@@ -75,6 +75,8 @@ private:
 		TONEMAP_FLAG_USE_FXAA = (1 << 4),
 		TONEMAP_FLAG_USE_8_BIT_DEBANDING = (1 << 5),
 		TONEMAP_FLAG_CONVERT_TO_SRGB = (1 << 6),
+		TONEMAP_FLAG_USE_LENS_DISTORTION = (1 << 7), // Mariner E23.
+		TONEMAP_FLAG_USE_FILM_GRAIN = (1 << 8),
 	};
 
 	enum FlagsMobile {
@@ -98,7 +100,8 @@ private:
 		TONEMAP_MOBILE_FLAG_GLOW_MODE_SOFTLIGHT = (1 << 15),
 		TONEMAP_MOBILE_FLAG_GLOW_MODE_REPLACE = (1 << 16),
 		TONEMAP_MOBILE_FLAG_GLOW_MODE_MIX = (1 << 17),
-		TONEMAP_MOBILE_ADRENO_BUG = (1 << 18), // Needs to be last so we force the pipeline cache to specify specializations for all variants.
+		TONEMAP_MOBILE_FLAG_TONEMAPPER_GT7 = (1 << 18), // Mariner E23.
+		TONEMAP_MOBILE_ADRENO_BUG = (1 << 19), // Needs to be last so we force the pipeline cache to specify specializations for all variants.
 	};
 
 	struct TonemapPushConstant {
@@ -122,6 +125,8 @@ private:
 		float luminance_multiplier; //  4 - 96
 
 		float tonemapper_params[4]; //  16 - 112
+
+		float image_effects[4]; //  16 - 128, Mariner E23: chromatic aberration, lens distortion, grain, grain seed + size.
 	};
 
 	struct TonemapPushConstantMobile {
@@ -207,6 +212,13 @@ public:
 		bool bilinear_filtering = true;
 
 		bool convert_to_srgb = false;
+
+		// Mariner E23 (Forward+ only, single view): lens and film effects of the camera attributes.
+		float chromatic_aberration = 0.0;
+		float lens_distortion = 0.0;
+		float film_grain = 0.0;
+		float film_grain_size = 1.5;
+		uint32_t frame = 0;
 	};
 
 	void tonemapper(RID p_source_color, RID p_dst_framebuffer, const TonemapSettings &p_settings);

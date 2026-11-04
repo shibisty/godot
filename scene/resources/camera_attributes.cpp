@@ -244,6 +244,55 @@ float CameraAttributes::get_lens_dirt_intensity() const {
 	return lens_dirt_intensity;
 }
 
+void CameraAttributes::_update_image_effects() {
+	RS::get_singleton()->camera_attributes_set_image_effects(get_rid(), image_chromatic_aberration, image_lens_distortion, image_film_grain, image_film_grain_size, image_sharpening);
+}
+
+void CameraAttributes::set_image_chromatic_aberration(float p_value) {
+	image_chromatic_aberration = CLAMP(p_value, 0.0f, 1.0f);
+	_update_image_effects();
+}
+
+float CameraAttributes::get_image_chromatic_aberration() const {
+	return image_chromatic_aberration;
+}
+
+void CameraAttributes::set_image_lens_distortion(float p_value) {
+	image_lens_distortion = CLAMP(p_value, -1.0f, 1.0f);
+	_update_image_effects();
+}
+
+float CameraAttributes::get_image_lens_distortion() const {
+	return image_lens_distortion;
+}
+
+void CameraAttributes::set_image_film_grain(float p_value) {
+	image_film_grain = CLAMP(p_value, 0.0f, 1.0f);
+	_update_image_effects();
+}
+
+float CameraAttributes::get_image_film_grain() const {
+	return image_film_grain;
+}
+
+void CameraAttributes::set_image_film_grain_size(float p_value) {
+	image_film_grain_size = CLAMP(p_value, 1.0f, 3.99f);
+	_update_image_effects();
+}
+
+float CameraAttributes::get_image_film_grain_size() const {
+	return image_film_grain_size;
+}
+
+void CameraAttributes::set_image_sharpening(float p_value) {
+	image_sharpening = CLAMP(p_value, 0.0f, 1.0f);
+	_update_image_effects();
+}
+
+float CameraAttributes::get_image_sharpening() const {
+	return image_sharpening;
+}
+
 void CameraAttributes::_validate_property(PropertyInfo &p_property) const {
 	if (!Engine::get_singleton()->is_editor_hint()) {
 		return;
@@ -305,6 +354,24 @@ void CameraAttributes::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_intensity", PROPERTY_HINT_RANGE, "0,2,0.01,or_greater"), "set_motion_blur_intensity", "get_motion_blur_intensity");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_camera_motion", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_motion_blur_camera_motion", "get_motion_blur_camera_motion");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_max_length", PROPERTY_HINT_RANGE, "0,0.25,0.001"), "set_motion_blur_max_length", "get_motion_blur_max_length");
+
+	ClassDB::bind_method(D_METHOD("set_image_chromatic_aberration", "amount"), &CameraAttributes::set_image_chromatic_aberration);
+	ClassDB::bind_method(D_METHOD("get_image_chromatic_aberration"), &CameraAttributes::get_image_chromatic_aberration);
+	ClassDB::bind_method(D_METHOD("set_image_lens_distortion", "amount"), &CameraAttributes::set_image_lens_distortion);
+	ClassDB::bind_method(D_METHOD("get_image_lens_distortion"), &CameraAttributes::get_image_lens_distortion);
+	ClassDB::bind_method(D_METHOD("set_image_film_grain", "amount"), &CameraAttributes::set_image_film_grain);
+	ClassDB::bind_method(D_METHOD("get_image_film_grain"), &CameraAttributes::get_image_film_grain);
+	ClassDB::bind_method(D_METHOD("set_image_film_grain_size", "size"), &CameraAttributes::set_image_film_grain_size);
+	ClassDB::bind_method(D_METHOD("get_image_film_grain_size"), &CameraAttributes::get_image_film_grain_size);
+	ClassDB::bind_method(D_METHOD("set_image_sharpening", "amount"), &CameraAttributes::set_image_sharpening);
+	ClassDB::bind_method(D_METHOD("get_image_sharpening"), &CameraAttributes::get_image_sharpening);
+
+	ADD_GROUP("Image", "image_");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "image_chromatic_aberration", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_image_chromatic_aberration", "get_image_chromatic_aberration");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "image_lens_distortion", PROPERTY_HINT_RANGE, "-1,1,0.01"), "set_image_lens_distortion", "get_image_lens_distortion");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "image_film_grain", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_image_film_grain", "get_image_film_grain");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "image_film_grain_size", PROPERTY_HINT_RANGE, "1,3.99,0.01,suffix:px"), "set_image_film_grain_size", "get_image_film_grain_size");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "image_sharpening", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_image_sharpening", "get_image_sharpening");
 
 	ClassDB::bind_method(D_METHOD("set_lens_flare_enabled", "enabled"), &CameraAttributes::set_lens_flare_enabled);
 	ClassDB::bind_method(D_METHOD("is_lens_flare_enabled"), &CameraAttributes::is_lens_flare_enabled);

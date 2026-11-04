@@ -689,6 +689,7 @@ enum EnvironmentToneMapper {
 	ENV_TONE_MAPPER_FILMIC,
 	ENV_TONE_MAPPER_ACES,
 	ENV_TONE_MAPPER_AGX,
+	ENV_TONE_MAPPER_GT7, // Mariner E23.
 };
 
 enum EnvironmentSSRRoughnessQuality {

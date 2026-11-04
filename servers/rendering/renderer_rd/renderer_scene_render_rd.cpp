@@ -830,6 +830,16 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		tonemap.luminance_multiplier = rb->get_luminance_multiplier();
 		tonemap.view_count = rb->get_view_count();
 
+		// Mariner E23: lens distortion, chromatic aberration and film grain of the camera attributes (Forward+).
+		if (can_use_effects && can_use_storage) {
+			const RendererCameraAttributes::ImageEffects image_effects = RSG::camera_attributes->camera_attributes_get_image_effects(p_render_data->camera_attributes);
+			tonemap.chromatic_aberration = image_effects.chromatic_aberration;
+			tonemap.lens_distortion = image_effects.lens_distortion;
+			tonemap.film_grain = image_effects.film_grain;
+			tonemap.film_grain_size = image_effects.film_grain_size;
+			tonemap.frame = uint32_t(RSG::rasterizer->get_frame_number());
+		}
+
 		RID dest_fb;
 		RD::DataFormat dest_fb_format;
 		if (using_scaling_pass || use_smaa) {
@@ -961,6 +971,18 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		}
 
 		RD::get_singleton()->draw_command_end_label();
+	}
+
+	// Mariner E23: contrast adaptive sharpening of the final image (after tonemapping, SMAA and spatial upscaling).
+	if (cas && can_use_effects && can_use_storage && rb->get_view_count() == 1 && !dest_is_msaa_2d) {
+		const float sharpening = RSG::camera_attributes->camera_attributes_get_image_effects(p_render_data->camera_attributes).sharpening;
+		if (sharpening > 0.0f) {
+			RENDER_TIMESTAMP("CAS");
+			RD::get_singleton()->draw_command_begin_label("CAS");
+			const bool using_hdr = texture_storage->render_target_is_using_hdr(render_target);
+			cas->process(rb.ptr(), texture_storage->render_target_get_rd_texture(render_target), texture_storage->render_target_get_rd_framebuffer(render_target), target_size, sharpening, using_hdr ? p_render_data->window_output_max_value : 1.0f);
+			RD::get_singleton()->draw_command_end_label();
+		}
 	}
 
 	texture_storage->render_target_disable_clear_request(render_target);
@@ -1945,6 +1967,7 @@ void RendererSceneRenderRD::init() {
 	if (can_use_storage) {
 		motion_blur = memnew(RendererRD::MotionBlur); // Mariner E15a.
 		lens_flare = memnew(RendererRD::LensFlare); // Mariner E15b.
+		cas = memnew(RendererRD::CAS); // Mariner E23.
 	}
 	copy_effects = memnew(RendererRD::CopyEffects(raster_effects));
 	debug_effects = memnew(RendererRD::DebugEffects);
@@ -1968,6 +1991,10 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
 		memdelete(forward_id_storage);
 	}
 
+	if (cas) {
+		memdelete(cas); // Mariner E23.
+		cas = nullptr;
+	}
 	if (lens_flare) {
 		memdelete(lens_flare); // Mariner E15b.
 		lens_flare = nullptr;

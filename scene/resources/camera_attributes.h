@@ -76,6 +76,14 @@ protected:
 	Ref<Texture2D> lens_dirt_texture;
 	void _update_lens_flare();
 
+	// Mariner E23: image effects.
+	float image_chromatic_aberration = 0.0;
+	float image_lens_distortion = 0.0;
+	float image_film_grain = 0.0;
+	float image_film_grain_size = 1.5;
+	float image_sharpening = 0.0;
+	void _update_image_effects();
+
 public:
 	virtual RID get_rid() const override;
 	virtual float calculate_exposure_normalization() const { return 1.0; }
@@ -100,6 +108,17 @@ public:
 	float get_motion_blur_camera_motion() const;
 	void set_motion_blur_max_length(float p_length);
 	float get_motion_blur_max_length() const;
+
+	void set_image_chromatic_aberration(float p_value);
+	float get_image_chromatic_aberration() const;
+	void set_image_lens_distortion(float p_value);
+	float get_image_lens_distortion() const;
+	void set_image_film_grain(float p_value);
+	float get_image_film_grain() const;
+	void set_image_film_grain_size(float p_value);
+	float get_image_film_grain_size() const;
+	void set_image_sharpening(float p_value);
+	float get_image_sharpening() const;
 
 	void set_lens_flare_enabled(bool p_enabled);
 	bool is_lens_flare_enabled() const;

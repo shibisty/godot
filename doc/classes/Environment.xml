@@ -521,6 +521,9 @@
 		<constant name="TONE_MAPPER_AGX" value="4" enum="ToneMapper">
 			Uses an adjustable film-like tonemapping curve and desaturates bright values for a more realistic appearance. Better than other tonemappers at maintaining the hue of colors as they become brighter. The slowest tonemapping option.
 		</constant>
+		<constant name="TONE_MAPPER_GT7" value="5" enum="ToneMapper">
+			The Gran Turismo 7 tonemapper by Polyphony Digital (SIGGRAPH 2025). The darks and mid tones stay close to the input (mid grey [code]0.18[/code] maps to [code]0.179[/code]), the highlights roll off smoothly to the display peak; the saturation and the hue of bright colours are balanced in the ICtCp color space, so very bright colours fade towards white without shifting hue. With HDR output the curve uses the available peak brightness. [member tonemap_white] is not used.
+		</constant>
 		<constant name="GLOW_BLEND_MODE_ADDITIVE" value="0" enum="GlowBlendMode">
 			Adds the glow effect to the scene.
 		</constant>

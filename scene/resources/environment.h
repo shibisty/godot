@@ -69,6 +69,7 @@ public:
 		TONE_MAPPER_FILMIC,
 		TONE_MAPPER_ACES,
 		TONE_MAPPER_AGX,
+		TONE_MAPPER_GT7, // Mariner E23.
 	};
 
 	enum SDFGIYScale {
