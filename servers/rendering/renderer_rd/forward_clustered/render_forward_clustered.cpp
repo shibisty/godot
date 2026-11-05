@@ -2553,6 +2553,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 		rb->restir.diffuse = RID();
 		rb->restir.specular = RID();
+		rb->restir.shadow_mask = RID();
 		restir->update(this, p_render_data, normal_roughness_views[0]);
 	}
 
@@ -4742,6 +4743,12 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		s.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 		s.append_id(use ? restir_rb->restir.specular : black);
 		uniforms.push_back(s);
+		// Mariner E20b: ray traced shadows of directional lights.
+		RD::Uniform m;
+		m.binding = 52;
+		m.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		m.append_id(use && restir_rb->restir.shadow_mask.is_valid() ? restir_rb->restir.shadow_mask : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
+		uniforms.push_back(m);
 	}
 
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);

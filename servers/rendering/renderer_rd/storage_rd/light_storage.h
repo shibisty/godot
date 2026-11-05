@@ -558,6 +558,19 @@ public:
 	// The directional light with contact shadows chosen by the last update_light_buffers() (the first with shadows
 	// and a ray length): view space direction towards the light and the length. False if none.
 	bool get_directional_contact_shadow(Vector3 &r_direction, float &r_length) const;
+	// Mariner E20b: ray traced shadows of directional lights (Light3D.light_restir) of the last update_light_buffers():
+	// the DirectionalLightData of such a light has contact_shadow_params.y = its index + 1 (channel of the mask).
+	enum {
+		MAX_DIRECTIONAL_RT_SHADOWS = 2,
+	};
+	struct DirectionalRtShadow {
+		Vector3 to_light; // World space.
+		float tan_radius = 0.0; // Tangent of the angular radius of the light disk (soft shadows).
+	};
+	uint32_t get_directional_rt_shadows(const DirectionalRtShadow **r_shadows) const {
+		*r_shadows = directional_rt_shadows;
+		return directional_rt_shadow_count;
+	}
 	// Mariner E15b: the brightest directional light of the frame (lens flare of the sun). View space direction.
 	bool get_frame_sun(Vector3 &r_direction, Color &r_color, float &r_angular_diameter) const;
 	bool light_instance_has_directional_object_shadow(RID p_light_instance) const;
@@ -1263,6 +1276,10 @@ private:
 		Vector3 direction;
 		float length = 0.0;
 	} directional_contact_shadow; // Mariner E11.
+
+	// Mariner E20b: directional lights with Light3D.light_restir - shadows ray traced per pixel (ReSTIR pass).
+	DirectionalRtShadow directional_rt_shadows[MAX_DIRECTIONAL_RT_SHADOWS];
+	uint32_t directional_rt_shadow_count = 0;
 
 	struct {
 		bool active = false;

@@ -19,6 +19,9 @@
 //  PASS_SHADE    - the light of the final sample with a shadow ray: demodulated diffuse (the scene shader multiplies
 //                  the albedo) and specular without Fresnel (rgb) with the Fresnel weight in alpha: the scene shader
 //                  adds rgb * (f0 + (f90 - f0) * alpha), as its own lights do.
+//  PASS_SHADOW   - Mariner E20b: ray traced shadows of up to two directional lights (Light3D.light_restir): one ray
+//                  per light towards a random point of the light disk (angular size), visibility and the distance to
+//                  the occluder for the denoiser (rt_shadow_denoise.glsl), which sizes its filter to the penumbra.
 // Same light model as the rasterizer (scene_forward_lights_inc.glsl): Burley diffuse, GGX specular, windowed distance
 // attenuation, spot cone.
 
@@ -27,6 +30,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #define PASS_INITIAL 0
 #define PASS_SPATIAL 1
 #define PASS_SHADE 2
+#define PASS_SHADOW 3
 
 #define FLAG_TEMPORAL 1u
 #define FLAG_HISTORY_VALID 2u
@@ -95,6 +99,16 @@ params;
 layout(set = 0, binding = 13, std430) restrict readonly buffer Remap {
 	uint prev_to_current[]; // Light index of the previous frame -> index of this frame (INVALID_LIGHT: gone).
 };
+
+// Mariner E20b: ray traced shadows of directional lights (PASS_SHADOW).
+layout(rgba16f, set = 0, binding = 14) uniform restrict writeonly image2D shadow_out; // Visibility, occluder distance per light (rg, ba).
+
+layout(set = 0, binding = 15, std140) uniform ShadowParams { // Must match RestirDI::ShadowParams.
+	vec4 lights[2]; // xyz: towards the light (world), w: tangent of the angular radius of its disk.
+	uvec4 info; // x: count, y: history valid (rt_shadow_denoise.glsl).
+	vec4 range; // x: length of the shadow rays.
+}
+shadow_params;
 
 layout(push_constant, std430) uniform PushConstant {
 	uint pass;
@@ -527,6 +541,43 @@ void main() {
 		}
 		float W_out = (r.light != INVALID_LIGHT && r.target > 0.0 && Z > 0.0) ? r.w_sum / (Z * r.target) : 0.0;
 		imageStore(reservoir_out, pixel, reservoir_pack(r, W_out));
+		return;
+	}
+
+	if (push.pass == PASS_SHADOW) {
+		// Per light: visibility (1 lit, 0 occluded), occluder distance (0 lit, -1 facing away: no penumbra estimate).
+		vec4 result = vec4(1.0, 0.0, 1.0, 0.0);
+		if (s.valid) {
+			float scale = max(length(s.position - params.view_to_world[3].xyz), 1.0);
+			for (uint i = 0u; i < min(shadow_params.info.x, 2u); i++) {
+				vec4 sl = shadow_params.lights[i];
+				vec3 axis = sl.xyz;
+				vec3 t = normalize(cross(abs(axis.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), axis));
+				vec3 b = cross(axis, t);
+				float r = sqrt(rand()) * sl.w;
+				float phi = 2.0 * M_PI * rand();
+				vec3 L = normalize(axis + (t * cos(phi) + b * sin(phi)) * r);
+				float vis = 0.0;
+				float hit = -1.0;
+				if (dot(s.normal, L) > 0.0) {
+					vec3 origin = s.position + s.normal * (0.002 * scale) + L * (0.001 * scale);
+					rayQueryEXT q;
+					// Not the first hit: the nearest occluder sizes the penumbra.
+					rayQueryInitializeEXT(q, tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, origin, 0.0, L, shadow_params.range.x);
+					while (rayQueryProceedEXT(q)) {
+					}
+					if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+						vis = 1.0;
+						hit = 0.0;
+					} else {
+						hit = max(rayQueryGetIntersectionTEXT(q, true), 1e-3);
+					}
+				}
+				result[i * 2u] = vis;
+				result[i * 2u + 1u] = hit;
+			}
+		}
+		imageStore(shadow_out, pixel, result);
 		return;
 	}
 

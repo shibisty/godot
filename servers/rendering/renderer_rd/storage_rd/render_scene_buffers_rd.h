@@ -630,6 +630,9 @@ public:
 		bool history_valid = false;
 		RID diffuse; // Results of this frame for the opaque pass.
 		RID specular;
+		RID shadow_mask; // Mariner E20b: ray traced shadows of directional lights (r, g); invalid: none this frame.
+		RID shadow_params_buffer; // RestirDI::ShadowParams (std140).
+		bool shadow_history_valid = false; // Mariner E20b: the shadow history images hold the last frame.
 	} restir;
 
 	void free_restir();

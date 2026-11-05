@@ -514,6 +514,7 @@ layout(set = 1, binding = 48) uniform texture2D translucent_shadow_color; // Mar
 layout(set = 1, binding = 49) uniform texture2D translucent_shadow_distance; // Mariner E21: its distance along the light.
 layout(set = 1, binding = 50) uniform texture2D restir_diffuse; // Mariner E20: demodulated diffuse light of the ReSTIR lights.
 layout(set = 1, binding = 51) uniform texture2D restir_specular; // Mariner E20: specular without Fresnel (rgb), Fresnel weight (a).
+layout(set = 1, binding = 52) uniform texture2D restir_shadow_mask; // Mariner E20b: ray traced shadows of directional lights (r, g).
 #define DDGI_VOLUMES ddgi_block.volumes
 #define DDGI_IRRADIANCE_0 ddgi_irradiance_world
 #define DDGI_DISTANCE_0 ddgi_distance_world

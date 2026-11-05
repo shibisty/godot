@@ -2475,7 +2475,7 @@
 			<param index="0" name="light" type="RID" />
 			<param index="1" name="enable" type="bool" />
 			<description>
-				If [param enable] is [code]true[/code], the direct light of this omni or spot light comes from ReSTIR DI with ray traced shadows. Equivalent to [member Light3D.light_restir].
+				If [param enable] is [code]true[/code], the direct light of this omni or spot light comes from ReSTIR DI with ray traced shadows; a shadowed directional light gets ray traced shadows in the opaque pass. Equivalent to [member Light3D.light_restir].
 			</description>
 		</method>
 		<method name="light_set_reverse_cull_face_mode">

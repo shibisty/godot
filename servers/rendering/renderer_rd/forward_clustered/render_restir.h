@@ -40,6 +40,7 @@
 #include "core/templates/local_vector.h"
 #include "servers/rendering/renderer_rd/shaders/raytracing/restir_denoise.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/raytracing/rt_shadow_denoise.glsl.gen.h"
 #include "servers/rendering/rendering_device.h"
 
 class RenderDataRD;
@@ -97,6 +98,18 @@ public:
 		FLAG_HISTORY_VALID = 2,
 	};
 
+	// Mariner E20b: ray traced shadows of directional lights. Must match ShadowParams of restir_di.glsl /
+	// rt_shadow_denoise.glsl (std140).
+	struct ShadowParams {
+		float lights[2][4]; // xyz: towards the light (world), w: tangent of the angular radius of its disk.
+		uint32_t info[4]; // x: count.
+		float range[4]; // x: length of the shadow rays.
+	};
+	static_assert(sizeof(ShadowParams) == 64, "RestirDI::ShadowParams must be 64 bytes for std140.");
+	enum {
+		PASS_SHADOW = 3,
+	};
+
 	// World grid of light lists over the lit space (the union of the light spheres within p_max_distance of the
 	// camera): each cell lists the lights whose range reaches into it, so a surface point samples only lights that can
 	// light it; points outside the grid get no light. Size 0: no grid fitted, every point samples all lights.
@@ -129,6 +142,10 @@ private:
 	RID denoise_version;
 	RID denoise_shader_rd;
 	RID denoise_pipeline;
+	RtShadowDenoiseShaderRD shadow_denoise_shader; // Mariner E20b.
+	RID shadow_denoise_version;
+	RID shadow_denoise_shader_rd;
+	RID shadow_denoise_pipeline;
 	bool initialized = false;
 
 	LocalVector<Light> lights;

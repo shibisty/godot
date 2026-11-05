@@ -197,12 +197,17 @@ void RenderRestirDI::_initialize() {
 	denoise_version = denoise_shader.version_create();
 	denoise_shader_rd = denoise_shader.version_get_shader(denoise_version, 0);
 	denoise_pipeline = denoise_shader_rd.is_valid() ? rd->compute_pipeline_create(denoise_shader_rd) : RID();
+	shadow_denoise_shader.initialize(variants);
+	shadow_denoise_version = shadow_denoise_shader.version_create();
+	shadow_denoise_shader_rd = shadow_denoise_shader.version_get_shader(shadow_denoise_version, 0);
+	shadow_denoise_pipeline = shadow_denoise_shader_rd.is_valid() ? rd->compute_pipeline_create(shadow_denoise_shader_rd) : RID();
 }
 
 RenderRestirDI::~RenderRestirDI() {
 	if (initialized) {
 		di_shader.version_free(di_version);
 		denoise_shader.version_free(denoise_version);
+		shadow_denoise_shader.version_free(shadow_denoise_version);
 	}
 }
 
@@ -211,7 +216,7 @@ bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
 	ERR_FAIL_COND_V(rb.is_null() || !rb->has_raytracing_scene(), false);
 	_initialize();
-	ERR_FAIL_COND_V(di_pipeline.is_null() || denoise_pipeline.is_null(), false);
+	ERR_FAIL_COND_V(di_pipeline.is_null() || denoise_pipeline.is_null() || shadow_denoise_pipeline.is_null(), false);
 
 	RD *rd = RD::get_singleton();
 	RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton();
@@ -308,6 +313,32 @@ bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *
 	if (st.params_buffer.is_null()) {
 		st.params_buffer = rd->uniform_buffer_create(sizeof(Params));
 	}
+	// Mariner E20b: directional lights with ray traced shadows (chosen by LightStorage::update_light_buffers()).
+	const RendererRD::LightStorage::DirectionalRtShadow *rt_shadows = nullptr;
+	const uint32_t rt_shadow_count = ls->get_directional_rt_shadows(&rt_shadows);
+	if (st.shadow_params_buffer.is_null()) {
+		st.shadow_params_buffer = rd->uniform_buffer_create(sizeof(ShadowParams));
+	}
+	{
+		ShadowParams sp = {};
+		for (uint32_t i = 0; i < rt_shadow_count; i++) {
+			sp.lights[i][0] = rt_shadows[i].to_light.x;
+			sp.lights[i][1] = rt_shadows[i].to_light.y;
+			sp.lights[i][2] = rt_shadows[i].to_light.z;
+			sp.lights[i][3] = rt_shadows[i].tan_radius;
+		}
+		sp.info[0] = rt_shadow_count;
+		// History of the shadows: kept only while they are computed every frame (and the ReSTIR history is valid).
+		const bool shadow_history = st.shadow_history_valid && st.history_valid && st.frame + 1 == frame;
+		sp.info[1] = shadow_history ? 1 : 0;
+		sp.range[0] = 10000.0f; // Occluders up to 10 km (mountains, a tall ship far away).
+		// Size of a pixel in world units: range[1] × distance (perspective) or range[1] (orthogonal).
+		const Projection proj = scene_data->get_cam_projection();
+		const float height = MAX(1.0f, float(rb->get_internal_size().height));
+		sp.range[1] = 2.0f / (MAX(Math::abs(proj.columns[1][1]), 1e-6f) * height);
+		sp.range[2] = proj.is_orthogonal() ? 1.0f : 0.0f;
+		rd->buffer_update(st.shadow_params_buffer, 0, sizeof(ShadowParams), &sp);
+	}
 	if (!lights.is_empty()) {
 		rd->buffer_update(st.light_buffer, 0, lights.size() * sizeof(Light), lights.ptr());
 	}
@@ -349,6 +380,7 @@ bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *
 	const RID surface[2] = { tex("surface0", F32), tex("surface1", F32) };
 	const RID noisy_d = tex("noisy_diffuse", F16);
 	const RID noisy_s = tex("noisy_specular", F16);
+	const RID shadow_raw = tex("shadow_raw", F16); // Mariner E20b.
 
 	// Parameters.
 	const bool history_valid = st.history_valid && st.frame + 1 == frame;
@@ -395,7 +427,9 @@ bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, noisy_d),
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 11, noisy_s),
 				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 12, st.params_buffer),
-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, st.remap_buffer));
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, st.remap_buffer),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, shadow_raw),
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 15, st.shadow_params_buffer));
 	};
 
 	RD::get_singleton()->draw_command_begin_label("ReSTIR DI");
@@ -419,6 +453,35 @@ bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *
 
 	st.diffuse = noisy_d;
 	st.specular = noisy_s;
+
+	// Mariner E20b: ray traced shadows of directional lights - a ray per pixel and light, then the penumbra sized
+	// denoiser (temporal accumulation, spatial filter as wide as the penumbra).
+	if (rt_shadow_count > 0) {
+		dispatch(di_pipeline, di_set(res_final, res_temporal[prev], surface[cur], surface[prev]), PASS_SHADOW, 0);
+		const RID shadow_hist[2] = { tex("shadow_history0", F16), tex("shadow_history1", F16) };
+		const RID shadow_len[2] = { tex("shadow_history_length0", F16), tex("shadow_history_length1", F16) };
+		const RID shadow_mask = tex("shadow_mask", F16);
+		auto sd_set = [&](RID p_hist_in, RID p_len_in, RID p_hist_out, RID p_len_out, RID p_accumulated) -> RID {
+			return cache->get_cache(shadow_denoise_shader_rd, 0,
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, shadow_raw),
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, p_hist_in),
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, p_len_in),
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, p_hist_out),
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, p_len_out),
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, p_accumulated),
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, shadow_mask),
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, surface[cur]),
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, surface[prev]),
+					RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 9, st.params_buffer),
+					RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 10, st.shadow_params_buffer));
+		};
+		// Temporal: raw + previous history -> this frame's history (the accumulated input is unused here).
+		dispatch(shadow_denoise_pipeline, sd_set(shadow_hist[prev], shadow_len[prev], shadow_hist[cur], shadow_len[cur], shadow_raw), 0, 0);
+		// Spatial: this frame's history -> mask (the previous history images take the unused outputs).
+		dispatch(shadow_denoise_pipeline, sd_set(shadow_raw, shadow_len[cur], shadow_hist[prev], shadow_len[prev], shadow_hist[cur]), 1, 0);
+		st.shadow_mask = shadow_mask;
+	}
+	st.shadow_history_valid = rt_shadow_count > 0;
 
 	if (env_storage->environment_get_restir_denoise(env)) {
 		const RID hist_d[2] = { tex("history_diffuse0", F16), tex("history_diffuse1", F16) };

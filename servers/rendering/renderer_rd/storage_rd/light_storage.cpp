@@ -899,6 +899,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 	r_directional_light_count = 0;
 	directional_contact_shadow.active = false; // Mariner E11: chosen below.
+	directional_rt_shadow_count = 0; // Mariner E20b: chosen below.
 	frame_sun.active = false; // Mariner E15b: chosen below.
 	r_positional_light_count = 0;
 
@@ -1090,6 +1091,16 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					directional_contact_shadow.direction = direction;
 					directional_contact_shadow.length = light->directional_contact_shadow_length;
 					light_data.contact_shadow_params[0] = 1.0;
+				}
+
+				// Mariner E20b: ray traced shadow (ReSTIR pass) for a shadowed directional light with light_restir.
+				light_data.contact_shadow_params[1] = 0.0;
+				if (light->restir && !light->negative && p_render_data && p_render_data->restir_active && light_data.shadow_opacity > 0.001 && directional_rt_shadow_count < MAX_DIRECTIONAL_RT_SHADOWS) {
+					DirectionalRtShadow &rt = directional_rt_shadows[directional_rt_shadow_count];
+					rt.to_light = light_transform.basis.xform(Vector3(0, 0, 1)).normalized();
+					rt.tan_radius = Math::tan(Math::deg_to_rad(CLAMP(light->param[RSE::LIGHT_PARAM_SIZE], 0.0f, 90.0f)) * 0.5f);
+					directional_rt_shadow_count++;
+					light_data.contact_shadow_params[1] = float(directional_rt_shadow_count);
 				}
 
 				{

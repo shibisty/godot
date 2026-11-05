@@ -36,6 +36,7 @@ TEST_FORCE_LINK(test_mariner_e20)
 #include "scene/3d/light_3d.h"
 #include "scene/resources/environment.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_restir.h"
+#include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/rendering_server.h"
 
 // Mariner engine patch E20: ReSTIR DI - many omni / spot lights with ray traced shadows (Light3D.light_restir,
@@ -145,6 +146,26 @@ TEST_CASE("[Mariner][E20] ReSTIR light grid and light remapping") {
 	CHECK(remap[0] == 1);
 	CHECK(remap[1] == uint32_t(RenderRestirDI::INVALID_LIGHT));
 	CHECK(remap[2] == 0);
+}
+
+// Mariner E20b: ray traced shadows of directional lights (DirectionalLight3D.light_restir). The image (penumbra as
+// the physics gives it, contact hardening, at any distance, steady) on lavapipe by engine/tests/e20/sun_shadow.gd.
+TEST_CASE("[Mariner][E20b] Ray traced directional shadows: parameters and the light property") {
+	// std140 layout shared with restir_di.glsl and rt_shadow_denoise.glsl.
+	CHECK(sizeof(RenderRestirDI::ShadowParams) == 64);
+	CHECK(offsetof(RenderRestirDI::ShadowParams, lights) == 0);
+	CHECK(offsetof(RenderRestirDI::ShadowParams, info) == 32);
+	CHECK(offsetof(RenderRestirDI::ShadowParams, range) == 48);
+	CHECK(int(RenderRestirDI::PASS_SHADOW) == 3);
+	// Two lights (the sun and the moon): the r and g channels of the mask.
+	CHECK(int(RendererRD::LightStorage::MAX_DIRECTIONAL_RT_SHADOWS) == 2);
+
+	DirectionalLight3D *sun = memnew(DirectionalLight3D);
+	CHECK_FALSE(sun->is_restir());
+	sun->set_restir(true);
+	CHECK(sun->is_restir());
+	CHECK(bool(sun->get("light_restir")));
+	memdelete(sun);
 }
 
 } // namespace TestMarinerE20

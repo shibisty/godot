@@ -2697,6 +2697,18 @@ void fragment_shader(in SceneData scene_data) {
 							shadow = min(shadow, object_shadow);
 						}
 					}
+
+					// Mariner E11: screen space contact shadow (the mask of the depth pre-pass).
+					if (directional_lights.data[i].contact_shadow_params.x > 0.5) {
+						shadow = min(shadow, texelFetch(sampler2D(contact_shadow_mask, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0).r);
+					}
+
+					// Mariner E20b: ray traced shadow (Light3D.light_restir) in place of the shadow maps - opaque pass only,
+					// at any distance; the other passes keep the shadow maps.
+					if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR) && directional_lights.data[i].contact_shadow_params.y > 0.5) {
+						vec4 rt_shadow = texelFetch(sampler2D(restir_shadow_mask, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0);
+						shadow = directional_lights.data[i].contact_shadow_params.y > 1.5 ? rt_shadow.g : rt_shadow.r;
+					}
 #endif
 
 #ifdef USE_VERTEX_LIGHTING
