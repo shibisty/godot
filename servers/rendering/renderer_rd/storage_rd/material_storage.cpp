@@ -997,6 +997,17 @@ void MaterialStorage::MaterialData::update_textures(const HashMap<StringName, Va
 				RID rd_texture;
 
 				if (tex) {
+					if (tex->rd_texture.is_valid() && !RD::get_singleton()->texture_is_valid(tex->rd_texture)) {
+						// The RenderingDevice texture under this texture was freed while still in use (a Texture2DRD
+						// and similar whose RD texture was freed before being unbound): the uniform set could not be
+						// created and the material would not be drawn at all. Stand in a view of the default texture;
+						// it is a texture of its own, so replacing the texture (rebinding the Texture2DRD) frees it and
+						// that invalidates this uniform set again, which picks up the new texture.
+						WARN_PRINT(vformat("Shader uniform '%s' uses a texture whose RenderingDevice texture was freed while still in use (unbind or rebind a Texture2DRD before freeing its RD texture). Using the default texture until the texture is replaced.", String(p_texture_uniforms[i].name)));
+						RID fallback = get_default_texture_id(p_texture_uniforms[i].type, p_texture_uniforms[i].hint);
+						tex->rd_texture = RD::get_singleton()->texture_create_shared(RD::TextureView(), fallback);
+						tex->rd_texture_srgb = RID();
+					}
 					rd_texture = (srgb && tex->rd_texture_srgb.is_valid()) ? tex->rd_texture_srgb : tex->rd_texture;
 					if (tex->streaming_state.is_valid()) {
 						material_feedback_textures.push_back(tex->streaming_state);
