@@ -204,6 +204,7 @@ layout(set = 0, binding = 2) uniform sampler shadow_sampler;
 #define SCREEN_SPACE_EFFECTS_FLAGS_USE_GTAO (1 << 4) // Mariner E18: ao_buffer holds the world bent normal (rgb) and the visibility (a).
 #define SCREEN_SPACE_EFFECTS_FLAGS_GTAO_BENT_NORMALS (1 << 5)
 #define SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR (1 << 6) // Mariner E20: Light3D.light_restir lights come from restir_diffuse / restir_specular.
+#define SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW (1 << 7) // Mariner E20b/c: shadows of Light3D.light_restir directional lights from restir_shadow_mask.
 
 layout(set = 0, binding = 3, std430) restrict readonly buffer OmniLights {
 	LightData data[];

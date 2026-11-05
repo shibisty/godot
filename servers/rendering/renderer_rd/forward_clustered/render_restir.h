@@ -130,6 +130,10 @@ public:
 	// Computes this frame's ReSTIR light of the viewport (after the depth prepass); stores the results in
 	// RenderSceneBuffersRD::restir (diffuse, specular). Returns false if nothing was computed.
 	bool update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_render_data, RID p_normal_roughness);
+	// Mariner E20c: ray traced directional shadows for the late opaque surfaces (water, render_mode opaque_late), after
+	// their depth pre-pass (p_opaque_depth: the depth before them); stores the mask in RenderSceneBuffersRD::restir
+	// (shadow_late_mask). Needs update() of this frame with such lights. Returns false if nothing was computed.
+	bool update_late_shadows(const RenderDataRD *p_render_data, RID p_normal_roughness, RID p_opaque_depth);
 
 	~RenderRestirDI();
 

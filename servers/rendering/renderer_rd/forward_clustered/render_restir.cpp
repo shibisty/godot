@@ -338,6 +338,12 @@ bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *
 		sp.range[1] = 2.0f / (MAX(Math::abs(proj.columns[1][1]), 1e-6f) * height);
 		sp.range[2] = proj.is_orthogonal() ? 1.0f : 0.0f;
 		rd->buffer_update(st.shadow_params_buffer, 0, sizeof(ShadowParams), &sp);
+		// Mariner E20c: the same for the late opaque pass (update_late_shadows()), with its own history flag.
+		if (st.late_shadow_params_buffer.is_null()) {
+			st.late_shadow_params_buffer = rd->uniform_buffer_create(sizeof(ShadowParams));
+		}
+		sp.info[1] = (st.late_shadow_history_valid && st.late_frame + 1 == frame) ? 1 : 0;
+		rd->buffer_update(st.late_shadow_params_buffer, 0, sizeof(ShadowParams), &sp);
 	}
 	if (!lights.is_empty()) {
 		rd->buffer_update(st.light_buffer, 0, lights.size() * sizeof(Light), lights.ptr());
@@ -429,7 +435,8 @@ bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *
 				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 12, st.params_buffer),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, st.remap_buffer),
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, shadow_raw),
-				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 15, st.shadow_params_buffer));
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 15, st.shadow_params_buffer),
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 16, Vector<RID>({ nearest, depth })));
 	};
 
 	RD::get_singleton()->draw_command_begin_label("ReSTIR DI");
@@ -525,10 +532,111 @@ bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *
 	}
 	RD::get_singleton()->draw_command_end_label();
 
+	st.shadow_count = rt_shadow_count;
+	st.shadow_late_mask = RID();
 	st.light_ids = light_ids;
 	st.prev_world_to_clip = projection * Projection(scene_data->cam_transform.affine_inverse());
 	st.frame = frame;
 	st.parity = prev;
 	st.history_valid = true;
+	return true;
+}
+
+bool RenderRestirDI::update_late_shadows(const RenderDataRD *p_render_data, RID p_normal_roughness, RID p_opaque_depth) {
+	ERR_FAIL_NULL_V(p_render_data, false);
+	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
+	ERR_FAIL_COND_V(rb.is_null() || !rb->has_raytracing_scene(), false);
+	RenderSceneBuffersRD::Restir &st = rb->restir;
+	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	// After update() of this frame, with ray traced directional shadows.
+	if (!initialized || st.frame != frame || st.shadow_count == 0 || st.params_buffer.is_null() || st.late_shadow_params_buffer.is_null() || p_opaque_depth.is_null()) {
+		return false;
+	}
+	RD *rd = RD::get_singleton();
+	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
+	UniformSetCacheRD *cache = UniformSetCacheRD::get_singleton();
+	const Size2i size = st.size;
+	const StringName ctx = SNAME("mariner_restir");
+	auto tex = [&](const char *p_name, RD::DataFormat p_format) -> RID {
+		const StringName name = StringName(p_name);
+		if (!rb->has_texture(ctx, name)) {
+			return rb->create_texture(ctx, name, p_format, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, size);
+		}
+		return rb->get_texture(ctx, name);
+	};
+	const RD::DataFormat RES = RD::DATA_FORMAT_R32G32B32A32_UINT;
+	const RD::DataFormat F32 = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
+	const RD::DataFormat F16 = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	// Own ping-pong of the late surfaces and history.
+	const uint32_t cur = st.late_parity;
+	const uint32_t prev = cur ^ 1u;
+	const RID surface[2] = { tex("late_surface0", F32), tex("late_surface1", F32) };
+	const RID shadow_raw = tex("late_shadow_raw", F16);
+	const RID hist[2] = { tex("late_shadow_history0", F16), tex("late_shadow_history1", F16) };
+	const RID len[2] = { tex("late_shadow_history_length0", F16), tex("late_shadow_history_length1", F16) };
+	const RID mask = tex("late_shadow_mask", F16);
+	const RID reservoir = tex("reservoir_final", RES); // Bound, not used by PASS_SHADOW.
+	const RID nearest = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	const RID depth = rb->get_depth_texture();
+	const RenderSceneBuffersRD::RaytracingScene &rts = rb->raytracing_scene;
+
+	// Shadow parameters of the late pass (its own history flag), written by update().
+	const RID shadow_params = st.late_shadow_params_buffer;
+
+	auto dispatch = [&](RID p_pipeline, RID p_set, uint32_t p_pass, int32_t p_step) {
+		PushConstant push = {};
+		push.pass = p_pass;
+		push.step = p_step;
+		RD::ComputeListID list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(list, p_pipeline);
+		rd->compute_list_bind_uniform_set(list, p_set, 0);
+		rd->compute_list_set_push_constant(list, &push, sizeof(PushConstant));
+		rd->compute_list_dispatch_threads(list, size.width, size.height, 1);
+		rd->compute_list_end();
+	};
+
+	RD::get_singleton()->draw_command_begin_label("Ray Traced Shadows (late opaque)");
+	// Rays for the pixels of the late surfaces; their surfaces into late_surface[cur].
+	const RID di = cache->get_cache(di_shader_rd, 0,
+			RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, rts.tlas),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, st.light_buffer),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, st.cell_buffer),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, st.index_buffer),
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ nearest, depth })),
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ nearest, p_normal_roughness })),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, reservoir),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, tex("late_reservoir_unused", RES)),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, surface[prev]),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 9, surface[cur]),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, tex("late_unused_diffuse", F16)),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 11, tex("late_unused_specular", F16)),
+			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 12, st.params_buffer),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, st.remap_buffer),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, shadow_raw),
+			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 15, shadow_params),
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 16, Vector<RID>({ nearest, p_opaque_depth })));
+	dispatch(di_pipeline, di, PASS_SHADOW, 1);
+	auto sd_set = [&](RID p_hist_in, RID p_len_in, RID p_hist_out, RID p_len_out, RID p_accumulated) -> RID {
+		return cache->get_cache(shadow_denoise_shader_rd, 0,
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, shadow_raw),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, p_hist_in),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, p_len_in),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, p_hist_out),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, p_len_out),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, p_accumulated),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, mask),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, surface[cur]),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, surface[prev]),
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 9, st.params_buffer),
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 10, shadow_params));
+	};
+	dispatch(shadow_denoise_pipeline, sd_set(hist[prev], len[prev], hist[cur], len[cur], shadow_raw), 0, 0);
+	dispatch(shadow_denoise_pipeline, sd_set(shadow_raw, len[cur], hist[prev], len[prev], hist[cur]), 1, 0);
+	RD::get_singleton()->draw_command_end_label();
+
+	st.shadow_late_mask = mask;
+	st.late_parity = prev;
+	st.late_frame = frame;
+	st.late_shadow_history_valid = true;
 	return true;
 }

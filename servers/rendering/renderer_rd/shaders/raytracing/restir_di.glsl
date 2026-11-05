@@ -22,6 +22,8 @@
 //  PASS_SHADOW   - Mariner E20b: ray traced shadows of up to two directional lights (Light3D.light_restir): one ray
 //                  per light towards a random point of the light disk (angular size), visibility and the distance to
 //                  the occluder for the denoiser (rt_shadow_denoise.glsl), which sizes its filter to the penumbra.
+//                  Mariner E20c: run again after the depth pre-pass of the late opaque surfaces (water) for the pixels
+//                  they cover (`late`), with its own surfaces and history.
 // Same light model as the rasterizer (scene_forward_lights_inc.glsl): Burley diffuse, GGX specular, windowed distance
 // attenuation, spot cone.
 
@@ -110,9 +112,13 @@ layout(set = 0, binding = 15, std140) uniform ShadowParams { // Must match Resti
 }
 shadow_params;
 
+// Mariner E20c: depth before the late opaque surfaces (water, render_mode opaque_late): PASS_SHADOW for the late pass
+// traces only the pixels the late surfaces cover.
+layout(set = 0, binding = 16) uniform sampler2D opaque_depth;
+
 layout(push_constant, std430) uniform PushConstant {
 	uint pass;
-	uint pad0;
+	uint late; // E20c: PASS_SHADOW for the late opaque surfaces (also writes their surfaces to surface_out).
 	uint pad1;
 	uint pad2;
 }
@@ -547,6 +553,13 @@ void main() {
 	if (push.pass == PASS_SHADOW) {
 		// Per light: visibility (1 lit, 0 occluded), occluder distance (0 lit, -1 facing away: no penumbra estimate).
 		vec4 result = vec4(1.0, 0.0, 1.0, 0.0);
+		if (push.late != 0u) {
+			// Late opaque surfaces only: where the depth changed in the late depth pre-pass.
+			if (s.valid && texelFetch(opaque_depth, pixel, 0).r == texelFetch(depth_buffer, pixel, 0).r) {
+				s.valid = false;
+			}
+			imageStore(surface_out, pixel, s.valid ? vec4(s.position, pack_normal(s.normal)) : vec4(0.0, 0.0, 0.0, -1.0));
+		}
 		if (s.valid) {
 			float scale = max(length(s.position - params.view_to_world[3].xyz), 1.0);
 			for (uint i = 0u; i < min(shadow_params.info.x, 2u); i++) {

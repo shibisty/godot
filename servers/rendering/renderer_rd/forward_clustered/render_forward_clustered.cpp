@@ -824,6 +824,9 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_UNSHADED || p_no_ss_effects) {
 		// Mariner: p_no_ss_effects - late opaque pass; SSAO/SSIL/SSR were computed before it without its geometry.
 		scene_state.ubo.ss_effects_flags = 0;
+		if (p_no_ss_effects && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED && p_render_data->restir_active && p_render_data->render_buffers.is_valid() && p_render_data->render_buffers->restir.shadow_late_mask.is_valid()) {
+			scene_state.ubo.ss_effects_flags = (1 << 7); // Mariner E20c: ray traced directional shadows of the late surfaces.
+		}
 	} else if (p_render_data->reflection_probe.is_null() && is_environment(p_render_data->environment)) {
 		scene_state.ubo.ssao_ao_affect = environment_get_ssao_ao_channel_affect(p_render_data->environment);
 		scene_state.ubo.ssao_light_affect = environment_get_ssao_direct_light_affect(p_render_data->environment);
@@ -839,6 +842,10 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 			}
 			if (p_render_data->restir_active) {
 				ss_flags |= (1 << 6); // Mariner E20: the Light3D.light_restir lights come from the ReSTIR textures.
+				const RendererRD::LightStorage::DirectionalRtShadow *rt_shadows = nullptr;
+				if (RendererRD::LightStorage::get_singleton()->get_directional_rt_shadows(&rt_shadows) > 0) {
+					ss_flags |= (1 << 7); // Mariner E20b: ray traced directional shadows (restir_shadow_mask).
+				}
 			}
 
 			if (rd.is_valid()) {
@@ -2708,6 +2715,14 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			RID late_depth_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE_LATE, nullptr, RID(), samplers, depth_prepass_uniform_buffer_index);
 			RenderListParameters late_depth_params(late_list.elements.ptr(), late_list.element_info.ptr(), late_list.elements.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, late_depth_uniform_set, late_wireframe, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
 			_render_list_with_draw_list(&late_depth_params, depth_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
+		}
+
+		// Mariner E20c: ray traced directional shadows for the late surfaces (their depth and normals are in now).
+		if (rb.is_valid()) {
+			rb->restir.shadow_late_mask = RID();
+			if (p_render_data->restir_active && restir && depth_pre_pass) {
+				restir->update_late_shadows(p_render_data, normal_roughness_views[0], rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_OPAQUE_LATE_DEPTH, 0, 0));
+			}
 		}
 
 		uint32_t late_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, true, using_motion_pass, false, true);
@@ -4747,7 +4762,9 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		RD::Uniform m;
 		m.binding = 52;
 		m.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
-		m.append_id(use && restir_rb->restir.shadow_mask.is_valid() ? restir_rb->restir.shadow_mask : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
+		// Mariner E20c: the late opaque pass has its own mask (its surfaces were not in the depth pre-pass).
+		const RID mask = !use ? RID() : (p_render_list == RENDER_LIST_OPAQUE_LATE ? restir_rb->restir.shadow_late_mask : restir_rb->restir.shadow_mask);
+		m.append_id(use && mask.is_valid() ? mask : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
 		uniforms.push_back(m);
 	}
 

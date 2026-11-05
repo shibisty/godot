@@ -37,6 +37,7 @@ TEST_FORCE_LINK(test_mariner_e20)
 #include "scene/resources/environment.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_restir.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/rendering_server.h"
 
 // Mariner engine patch E20: ReSTIR DI - many omni / spot lights with ray traced shadows (Light3D.light_restir,
@@ -166,6 +167,20 @@ TEST_CASE("[Mariner][E20b] Ray traced directional shadows: parameters and the li
 	CHECK(sun->is_restir());
 	CHECK(bool(sun->get("light_restir")));
 	memdelete(sun);
+}
+
+// Mariner E20c: ray traced directional shadows for the late opaque surfaces (water, render_mode opaque_late) - their
+// own surfaces, history and mask, computed after their depth pre-pass. The image (shadow on a late plane beyond the
+// shadow distance, penumbra as expected) on lavapipe by engine/tests/e20/sun_shadow.gd.
+TEST_CASE("[Mariner][E20c] Ray traced shadows of the late opaque pass: state") {
+	RenderSceneBuffersRD::Restir st;
+	CHECK(st.shadow_late_mask.is_null()); // No mask until computed this frame: the late pass keeps the shadow maps.
+	CHECK(st.late_shadow_params_buffer.is_null());
+	CHECK_FALSE(st.late_shadow_history_valid);
+	CHECK(st.late_frame == UINT64_MAX);
+	CHECK(st.shadow_count == 0);
+	// The late pass reads the same ShadowParams layout (its own copy with its own history flag).
+	CHECK(sizeof(RenderRestirDI::ShadowParams) == 64);
 }
 
 } // namespace TestMarinerE20

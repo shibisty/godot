@@ -633,6 +633,13 @@ public:
 		RID shadow_mask; // Mariner E20b: ray traced shadows of directional lights (r, g); invalid: none this frame.
 		RID shadow_params_buffer; // RestirDI::ShadowParams (std140).
 		bool shadow_history_valid = false; // Mariner E20b: the shadow history images hold the last frame.
+		uint32_t shadow_count = 0; // Mariner E20b: directional lights with ray traced shadows in the last update.
+		// Mariner E20c: the same for the late opaque surfaces (water), after their depth pre-pass.
+		RID shadow_late_mask; // Invalid: none this frame.
+		RID late_shadow_params_buffer;
+		uint32_t late_parity = 0;
+		uint64_t late_frame = UINT64_MAX;
+		bool late_shadow_history_valid = false;
 	} restir;
 
 	void free_restir();

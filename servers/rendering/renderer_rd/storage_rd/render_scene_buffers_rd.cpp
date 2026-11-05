@@ -252,7 +252,7 @@ void RenderSceneBuffersRD::free_ddgi() {
 
 void RenderSceneBuffersRD::free_restir() {
 	RD *rd = RD::get_singleton();
-	RID *buffers[] = { &restir.light_buffer, &restir.cell_buffer, &restir.index_buffer, &restir.remap_buffer, &restir.params_buffer, &restir.shadow_params_buffer };
+	RID *buffers[] = { &restir.light_buffer, &restir.cell_buffer, &restir.index_buffer, &restir.remap_buffer, &restir.params_buffer, &restir.shadow_params_buffer, &restir.late_shadow_params_buffer };
 	for (RID *b : buffers) {
 		if (b->is_valid()) {
 			rd->free_rid(*b);
