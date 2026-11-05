@@ -1270,6 +1270,8 @@ public:
 	/* TESTING */
 
 	virtual double get_frame_setup_time_cpu() const override;
+	virtual uint64_t get_frame_generation_presented_count(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override;
+	virtual RID get_frame_generation_output_texture(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override;
 
 	virtual Color get_default_clear_color() override;
 	virtual void set_default_clear_color(const Color &p_color) override;

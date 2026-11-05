@@ -173,46 +173,46 @@ bool RendererSceneHiZOcclusion::Buffer::reproject(const Snapshot &p_snapshot, co
 
 	// Both passes run in bands of rows on the worker threads: the corners, then the cells, each band of cells into its
 	// own target; then the nearest wins.
-	SplatData data;
-	data.basis[0] = to_view[0].basis;
-	data.basis[1] = to_view[1].basis;
-	data.projection = p_projection;
-	data.frames = frames;
-	data.src = p_snapshot.distances.ptr();
-	data.w = w;
-	data.h = h;
-	data.corner_count = corner_count;
-	data.use_reference = use_reference;
-	data.radius = p_snapshot.reference_radius;
-	data.z_near = p_projection.get_z_near();
+	SplatData splat;
+	splat.basis[0] = to_view[0].basis;
+	splat.basis[1] = to_view[1].basis;
+	splat.projection = p_projection;
+	splat.frames = frames;
+	splat.src = p_snapshot.distances.ptr();
+	splat.w = w;
+	splat.h = h;
+	splat.corner_count = corner_count;
+	splat.use_reference = use_reference;
+	splat.radius = p_snapshot.reference_radius;
+	splat.z_near = p_projection.get_z_near();
 	for (int f = 0; f < 2; f++) {
-		data.origin_view[f] = origin_view[f];
-		data.origin_clip[f] = origin_clip[f];
+		splat.origin_view[f] = origin_view[f];
+		splat.origin_clip[f] = origin_clip[f];
 	}
 	const int chunks = CLAMP(MIN(WorkerThreadPool::get_singleton()->get_thread_count(), h / 8), 1, MAX_CHUNKS);
-	data.chunks = chunks;
+	splat.chunks = chunks;
 	chunk_targets.resize((chunks - 1) * w * h);
 	for (int c = 0; c < chunks; c++) {
-		data.targets[c] = c == 0 ? dst : &chunk_targets[(c - 1) * w * h];
-		data.splats[c] = 0;
+		splat.targets[c] = c == 0 ? dst : &chunk_targets[(c - 1) * w * h];
+		splat.splats[c] = 0;
 	}
 	if (chunks > 1) {
-		WorkerThreadPool::GroupID corners = WorkerThreadPool::get_singleton()->add_template_group_task(this, &Buffer::_corner_chunk, &data, chunks, -1, true, SNAME("HiZOcclusionCorners"));
+		WorkerThreadPool::GroupID corners = WorkerThreadPool::get_singleton()->add_template_group_task(this, &Buffer::_corner_chunk, &splat, chunks, -1, true, SNAME("HiZOcclusionCorners"));
 		WorkerThreadPool::get_singleton()->wait_for_group_task_completion(corners);
-		WorkerThreadPool::GroupID group = WorkerThreadPool::get_singleton()->add_template_group_task(this, &Buffer::_splat_chunk, &data, chunks, -1, true, SNAME("HiZOcclusionReproject"));
+		WorkerThreadPool::GroupID group = WorkerThreadPool::get_singleton()->add_template_group_task(this, &Buffer::_splat_chunk, &splat, chunks, -1, true, SNAME("HiZOcclusionReproject"));
 		WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group);
 		for (int c = 1; c < chunks; c++) {
-			const float *other = data.targets[c];
+			const float *other = splat.targets[c];
 			for (int i = 0; i < w * h; i++) {
 				dst[i] = MIN(dst[i], other[i]);
 			}
 		}
 	} else {
-		_corner_chunk(0, &data);
-		_splat_chunk(0, &data);
+		_corner_chunk(0, &splat);
+		_splat_chunk(0, &splat);
 	}
 	for (int c = 0; c < chunks; c++) {
-		last_splats += data.splats[c];
+		last_splats += splat.splats[c];
 	}
 
 	for (int i = 0; i < w * h; i++) {

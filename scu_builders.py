@@ -410,7 +410,7 @@ def generate_scu_files(max_includes_per_scu):
     process_folder(["servers/rendering/dummy/storage"])
     process_folder(["servers/rendering/storage"])
     process_folder(["servers/rendering/renderer_rd"])
-    process_folder(["servers/rendering/renderer_rd/effects"], ["fsr3_upscaler"])
+    process_folder(["servers/rendering/renderer_rd/effects"], ["fsr3_upscaler", "ffx3_backend", "ffx3_opticalflow_lib", "fsr3_frame_generation"])
     process_folder(["servers/rendering/renderer_rd/environment"])
     process_folder(["servers/rendering/renderer_rd/storage_rd"])
     process_folder(["servers/rendering/renderer_rd/forward_clustered"])

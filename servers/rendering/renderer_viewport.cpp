@@ -158,8 +158,10 @@ void RendererViewport::_capture_frame_generation_hudless(Viewport *p_viewport) {
 	if (!p_viewport->frame_generation || p_viewport->viewport_to_screen == DisplayServerEnums::INVALID_WINDOW_ID || p_viewport->use_xr) {
 		return;
 	}
-	if (p_viewport->scaling_3d_mode != RSE::VIEWPORT_SCALING_3D_MODE_DLSS || !p_viewport->dlss_enabled || !_is_frame_generation_available()) {
-		return; // Frame generation runs with DLSS / DLAA only.
+	// Mariner E24b: AMD FSR 3 frame generation with the FSR 3.1 upscaler (any GPU, Vulkan).
+	const bool fsr3 = p_viewport->scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR3 && OS::get_singleton()->get_current_rendering_method() == "forward_plus";
+	if (!fsr3 && (p_viewport->scaling_3d_mode != RSE::VIEWPORT_SCALING_3D_MODE_DLSS || !p_viewport->dlss_enabled || !_is_frame_generation_available())) {
+		return; // Frame generation runs with DLSS / DLAA or FSR 3.1 only.
 	}
 	RenderingServerTypes::BlitToScreen blit;
 	blit.render_target = p_viewport->render_target;
@@ -169,7 +171,11 @@ void RendererViewport::_capture_frame_generation_hudless(Viewport *p_viewport) {
 		blit.dst_rect.position = Vector2();
 		blit.dst_rect.size = p_viewport->size;
 	}
-	RSG::rasterizer->frame_generation_capture_hudless(p_viewport->viewport_to_screen, blit);
+	if (fsr3) {
+		RSG::rasterizer->fsr3_frame_generation_capture(p_viewport->viewport_to_screen, blit, p_viewport->render_buffers);
+	} else {
+		RSG::rasterizer->frame_generation_capture_hudless(p_viewport->viewport_to_screen, blit);
+	}
 }
 
 void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {

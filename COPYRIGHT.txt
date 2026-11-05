@@ -219,7 +219,7 @@ Copyright: 2022-2023, Advanced Micro Devices, Inc.
 License: Expat
 
 Files: thirdparty/amd-fsr3/*
-Comment: AMD FidelityFX Super Resolution 3.1 (FidelityFX SDK 1.1.4)
+Comment: AMD FidelityFX Super Resolution 3.1 and frame generation (FidelityFX SDK 1.1.4)
 Copyright: 2024, Advanced Micro Devices, Inc.
 License: Expat
 

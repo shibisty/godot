@@ -34,13 +34,14 @@ TEST_FORCE_LINK(test_mariner_e24)
 
 #include "core/object/class_db.h"
 #include "scene/main/viewport.h"
+#include "servers/rendering/renderer_rd/effects/fsr3_frame_generation.h"
 #include "servers/rendering/renderer_rd/effects/fsr3_upscaler.h"
 #include "servers/rendering/rendering_server.h"
 
-// Mariner engine patch E24a: AMD FSR 3.1 upscaler (Viewport.SCALING_3D_MODE_FSR3, FidelityFX SDK 1.1.4 in
-// thirdparty/amd-fsr3). Here: the new scaling mode, the vendored library version, its jitter sequence and the
-// hand-written pass binding layouts; the image (convergence to the native image, a moving object) on lavapipe by
-// engine/tests/e24/fsr3.gd.
+// Mariner engine patches E24a / E24b: AMD FSR 3.1 upscaler (Viewport.SCALING_3D_MODE_FSR3) and FSR 3 frame
+// generation (Viewport.frame_generation in that mode), FidelityFX SDK 1.1.4 in thirdparty/amd-fsr3. Here: the new
+// scaling mode, the vendored components' versions, the jitter sequence and the hand-written pass binding layouts; the
+// images on lavapipe by engine/tests/e24/fsr3.gd (upscaler) and fg.gd (generated frames presented, half-way, UI).
 
 namespace TestMarinerE24 {
 
@@ -76,6 +77,23 @@ TEST_CASE("[Mariner][E24a] FSR 3.1 library") {
 	const String errors = RendererRD::FSR3UpscalerEffect::check_binding_layouts();
 	INFO(errors);
 	CHECK(errors.is_empty());
+}
+
+TEST_CASE("[Mariner][E24b] FSR 3 frame generation library") {
+	// Frame interpolation 1.1.3 and optical flow 1.1.2 of the FidelityFX SDK 1.1.4.
+	CHECK(RendererRD::FSR3FrameGenerationEffect::get_frame_interpolation_version() == ((1u << 22) | (1u << 12) | 3u));
+	CHECK(RendererRD::FSR3FrameGenerationEffect::get_optical_flow_version() == ((1u << 22) | (1u << 12) | 2u));
+
+	const String errors = RendererRD::FSR3FrameGenerationEffect::check_binding_layouts();
+	INFO(errors);
+	CHECK(errors.is_empty());
+
+	// Storage-capable and copyable (the interpolation keeps a copy of the HUD-less frame).
+	CHECK(RendererRD::FSR3FrameGenerationEffect::FORMAT == RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
+
+	// Statistics for the game and the tests.
+	CHECK(ClassDB::has_method("RenderingServer", "get_frame_generation_presented_count"));
+	CHECK(ClassDB::has_method("RenderingServer", "get_frame_generation_output_texture"));
 }
 
 } // namespace TestMarinerE24

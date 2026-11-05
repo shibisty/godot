@@ -108,6 +108,14 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_fsr3(Rende
 	}
 }
 
+const RendererRD::FSR3UpscalerEffect::SharedSurfaces *RenderForwardClustered::get_fsr3_shared_surfaces(const Ref<RenderSceneBuffersRD> &p_render_buffers) const {
+	if (p_render_buffers.is_null() || !p_render_buffers->has_custom_data(RB_SCOPE_FORWARD_CLUSTERED)) {
+		return nullptr;
+	}
+	Ref<RenderBufferDataForwardClustered> rb_data = p_render_buffers->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
+	return rb_data.is_valid() ? RendererRD::FSR3UpscalerEffect::get_shared_surfaces(rb_data->get_fsr3_context()) : nullptr;
+}
+
 void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_dlss(RendererRD::DLSSEffect *p_effect) {
 	if (dlss_context == nullptr) {
 		dlss_context = p_effect->create_context(render_buffers->get_internal_size(), render_buffers->get_target_size());

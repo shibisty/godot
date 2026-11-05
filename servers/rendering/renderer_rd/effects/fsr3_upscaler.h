@@ -65,11 +65,28 @@ public:
 		Projection reprojection;
 	};
 
+	// What the last dispatch of a context left for FSR 3 frame generation: the upscaler's shared surfaces (render
+	// size) and the camera of that frame.
+	struct SharedSurfaces {
+		RID dilated_depth; // R32F
+		RID dilated_motion_vectors; // RG16F, UV units
+		RID reconstructed_prev_nearest_depth; // R32UI
+		bool valid = false;
+		Size2i render_size;
+		float z_near = 0.0f;
+		float z_far = 0.0f;
+		float fovy = 0.0f;
+		float delta_time = 0.0f;
+		bool reset = false;
+		uint64_t frame = 0; // RenderingServer frame number of the dispatch.
+	};
+
 	FSR3UpscalerEffect();
 	~FSR3UpscalerEffect();
 
 	FSR3UpscalerContext *create_context(Size2i p_internal_size, Size2i p_target_size);
 	static void free_context(FSR3UpscalerContext *p_context);
+	static const SharedSurfaces *get_shared_surfaces(const FSR3UpscalerContext *p_context);
 	void upscale(const Parameters &p_params);
 
 	// Version of the vendored FidelityFX SDK, as FFX_SDK_MAKE_VERSION() packs it.

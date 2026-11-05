@@ -803,6 +803,11 @@ private:
 	RendererRD::TAA *taa = nullptr;
 	RendererRD::FSR2Effect *fsr2_effect = nullptr;
 	RendererRD::FSR3UpscalerEffect *fsr3_effect = nullptr; // Mariner E24a: created on first use.
+
+public:
+	virtual const RendererRD::FSR3UpscalerEffect::SharedSurfaces *get_fsr3_shared_surfaces(const Ref<RenderSceneBuffersRD> &p_render_buffers) const override;
+
+private:
 	RenderRaytracing *raytracing = nullptr; // Raytracing scene (TLAS) for compositor effects, created on first use.
 	RenderPathtracer *pathtracer = nullptr; // Path tracer (Mariner E5c, Environment.pathtracing_enabled), created on first use.
 	RenderDDGI *ddgi = nullptr; // DDGI probes (Mariner E12, Environment.ddgi_enabled).
