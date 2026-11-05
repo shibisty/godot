@@ -2707,7 +2707,15 @@ void fragment_shader(in SceneData scene_data) {
 					// opaque passes (water), at any distance; transparent materials keep the shadow maps.
 					if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW) && directional_lights.data[i].contact_shadow_params.y > 0.5) {
 						vec4 rt_shadow = texelFetch(sampler2D(restir_shadow_mask, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0);
-						shadow = directional_lights.data[i].contact_shadow_params.y > 1.5 ? rt_shadow.g : rt_shadow.r;
+						float rt = directional_lights.data[i].contact_shadow_params.y > 1.5 ? rt_shadow.g : rt_shadow.r;
+						if (directional_lights.data[i].contact_shadow_params.z > 0.5) {
+							// Mariner E20d: shadow maps near (casters outside the raytracing scene: GPU-driven foliage,
+							// displaced terrain), the traced shadow where they fade out and beyond.
+							float far_w = smoothstep(directional_lights.data[i].fade_from, directional_lights.data[i].fade_to, vertex.z);
+							shadow = min(shadow, mix(1.0, rt, far_w));
+						} else {
+							shadow = rt;
+						}
 					}
 #endif
 

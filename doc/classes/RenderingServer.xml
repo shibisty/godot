@@ -2363,6 +2363,15 @@
 				[b]Note:[/b] Mariner fork (patch E10b).
 			</description>
 		</method>
+		<method name="light_directional_set_restir_shadow_mode">
+			<return type="void" />
+			<param index="0" name="light" type="RID" />
+			<param index="1" name="mode" type="int" />
+			<description>
+				Sets how the ray traced shadow of a directional light with [method light_set_restir] is used: [code]0[/code] in place of the shadow maps, [code]1[/code] only where the shadow maps fade out and beyond. Equivalent to [member DirectionalLight3D.restir_shadow_mode].
+				[b]Note:[/b] Mariner fork (patch E20d).
+			</description>
+		</method>
 		<method name="light_directional_set_shadow_mode">
 			<return type="void" />
 			<param index="0" name="light" type="RID" />

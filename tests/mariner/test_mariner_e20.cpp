@@ -183,4 +183,20 @@ TEST_CASE("[Mariner][E20c] Ray traced shadows of the late opaque pass: state") {
 	CHECK(sizeof(RenderRestirDI::ShadowParams) == 64);
 }
 
+// Mariner E20d: the traced shadow only beyond the shadow maps (DirectionalLight3D.restir_shadow_mode) - for near casters
+// that are not in the raytracing scene. The image (map shadow near, traced shadow beyond max_distance) on lavapipe by
+// engine/tests/e20/sun_shadow.gd.
+TEST_CASE("[Mariner][E20d] Ray traced directional shadows beyond the shadow maps: the light property") {
+	DirectionalLight3D *sun = memnew(DirectionalLight3D);
+	CHECK(sun->get_restir_shadow_mode() == DirectionalLight3D::RESTIR_SHADOW_REPLACE);
+	sun->set_restir_shadow_mode(DirectionalLight3D::RESTIR_SHADOW_BEYOND_SHADOW_MAPS);
+	CHECK(sun->get_restir_shadow_mode() == DirectionalLight3D::RESTIR_SHADOW_BEYOND_SHADOW_MAPS);
+	CHECK(int(sun->get("restir_shadow_mode")) == 1);
+	sun->set("restir_shadow_mode", 0);
+	CHECK(sun->get_restir_shadow_mode() == DirectionalLight3D::RESTIR_SHADOW_REPLACE);
+	memdelete(sun);
+	CHECK(ClassDB::has_method("RenderingServer", "light_directional_set_restir_shadow_mode"));
+	CHECK(int(DirectionalLight3D::RESTIR_SHADOW_BEYOND_SHADOW_MAPS) == 1);
+}
+
 } // namespace TestMarinerE20

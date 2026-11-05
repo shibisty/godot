@@ -339,6 +339,8 @@ public:
 	virtual void light_directional_set_shadow_mode(RID p_light, RSE::LightDirectionalShadowMode p_mode) = 0;
 	virtual void light_directional_set_blend_splits(RID p_light, bool p_enable) = 0;
 	virtual void light_directional_set_object_shadow(RID p_light, uint32_t p_layers, int p_size, int p_from_cascade) = 0; // Mariner E10b.
+	virtual void light_directional_set_contact_shadow(RID p_light, float p_length) = 0; // Mariner E11.
+	virtual void light_directional_set_restir_shadow_mode(RID p_light, int p_mode) = 0; // Mariner E20d.
 	virtual void light_directional_set_sky_mode(RID p_light, RSE::LightDirectionalSkyMode p_mode) = 0;
 
 	virtual void light_area_set_size(RID p_light, const Vector2 &p_size) = 0;

@@ -542,6 +542,21 @@ float LightStorage::light_directional_get_contact_shadow(RID p_light) const {
 	return light->directional_contact_shadow_length;
 }
 
+void LightStorage::light_directional_set_restir_shadow_mode(RID p_light, int p_mode) {
+	Light *light = light_owner.get_or_null(p_light);
+	ERR_FAIL_NULL(light);
+	ERR_FAIL_INDEX(p_mode, 2);
+	light->directional_restir_shadow_mode = p_mode;
+	light->version++;
+	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
+}
+
+int LightStorage::light_directional_get_restir_shadow_mode(RID p_light) const {
+	const Light *light = light_owner.get_or_null(p_light);
+	ERR_FAIL_NULL_V(light, 0);
+	return light->directional_restir_shadow_mode;
+}
+
 bool LightStorage::get_frame_sun(Vector3 &r_direction, Color &r_color, float &r_angular_diameter) const {
 	if (!frame_sun.active) {
 		return false;
@@ -1095,6 +1110,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 				// Mariner E20b: ray traced shadow (ReSTIR pass) for a shadowed directional light with light_restir.
 				light_data.contact_shadow_params[1] = 0.0;
+				// Mariner E20d: 1 - the traced shadow only takes over where the shadow maps fade out.
+				light_data.contact_shadow_params[2] = light->directional_restir_shadow_mode == 1 ? 1.0 : 0.0;
 				if (light->restir && !light->negative && p_render_data && p_render_data->restir_active && light_data.shadow_opacity > 0.001 && directional_rt_shadow_count < MAX_DIRECTIONAL_RT_SHADOWS) {
 					DirectionalRtShadow &rt = directional_rt_shadows[directional_rt_shadow_count];
 					rt.to_light = light_transform.basis.xform(Vector3(0, 0, 1)).normalized();

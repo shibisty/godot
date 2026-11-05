@@ -174,6 +174,12 @@ public:
 		SHADOW_PARALLEL_4_SPLITS,
 	};
 
+	// Mariner E20d: how the ray traced shadow of a Light3D.light_restir directional light is used.
+	enum RestirShadowMode {
+		RESTIR_SHADOW_REPLACE,
+		RESTIR_SHADOW_BEYOND_SHADOW_MAPS,
+	};
+
 	enum SkyMode {
 		SKY_MODE_LIGHT_AND_SKY,
 		SKY_MODE_LIGHT_ONLY,
@@ -189,6 +195,8 @@ private:
 	int object_shadow_size = 2048;
 	int object_shadow_from_cascade = 1;
 	void _update_object_shadow();
+	float contact_shadow_length = 0.0; // Mariner E11.
+	RestirShadowMode restir_shadow_mode = RESTIR_SHADOW_REPLACE; // Mariner E20d.
 
 protected:
 	static void _bind_methods();
@@ -211,11 +219,18 @@ public:
 	void set_object_shadow_from_cascade(int p_cascade);
 	int get_object_shadow_from_cascade() const;
 
+	void set_contact_shadow_length(float p_length);
+	float get_contact_shadow_length() const;
+
+	void set_restir_shadow_mode(RestirShadowMode p_mode);
+	RestirShadowMode get_restir_shadow_mode() const;
+
 	DirectionalLight3D();
 };
 
 VARIANT_ENUM_CAST(DirectionalLight3D::ShadowMode)
 VARIANT_ENUM_CAST(DirectionalLight3D::SkyMode)
+VARIANT_ENUM_CAST(DirectionalLight3D::RestirShadowMode)
 
 class OmniLight3D : public Light3D {
 	GDCLASS(OmniLight3D, Light3D);
