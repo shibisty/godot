@@ -105,7 +105,7 @@ void RenderRestirDI::build_grid(const LocalVector<Light> &p_lights, const Vector
 	LocalVector<uint32_t> counts;
 	for (int attempt = 0; attempt < 24; attempt++, cell *= 1.5f) {
 		const Vector3i size = Vector3i(Math::ceil(bounds.size.x / cell), Math::ceil(bounds.size.y / cell), Math::ceil(bounds.size.z / cell)).maxi(1);
-		if (size.x > MAX_GRID_AXIS || size.y > MAX_GRID_AXIS || size.z > MAX_GRID_AXIS || uint64_t(size.x) * size.y * size.z > MAX_GRID_CELLS) {
+		if (size.x > int(MAX_GRID_AXIS) || size.y > int(MAX_GRID_AXIS) || size.z > int(MAX_GRID_AXIS) || uint64_t(size.x) * size.y * size.z > MAX_GRID_CELLS) {
 			continue;
 		}
 		const Vector3 origin = bounds.position;
@@ -450,7 +450,7 @@ bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *
 		RID in_d = hist_d[cur];
 		RID in_s = hist_s[cur];
 		RID in_var = var_t;
-		for (int i = 0; i < DENOISE_ITERATIONS; i++) {
+		for (int i = 0; i < int(DENOISE_ITERATIONS); i++) {
 			const int o = i & 1;
 			dispatch(denoise_pipeline, dn_set(in_d, in_s, hist_d[prev], hist_s[prev], moments[prev], filt_d[o], filt_s[o], moments[cur], in_var, var[o]), 1, 1 << i);
 			in_d = filt_d[o];

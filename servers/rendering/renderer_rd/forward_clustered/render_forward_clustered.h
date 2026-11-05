@@ -35,6 +35,7 @@
 #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
 #include "servers/rendering/renderer_rd/effects/dlss.h"
 #include "servers/rendering/renderer_rd/effects/fsr2.h"
+#include "servers/rendering/renderer_rd/effects/fsr3_upscaler.h"
 #include "servers/rendering/renderer_rd/effects/gtao.h"
 #include "servers/rendering/renderer_rd/effects/hiz_occlusion_depth.h"
 #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
@@ -108,6 +109,8 @@ public:
 	private:
 		RenderSceneBuffersRD *render_buffers = nullptr;
 		RendererRD::FSR2Context *fsr2_context = nullptr;
+		RendererRD::FSR3UpscalerContext *fsr3_context = nullptr; // Mariner E24a.
+		bool fsr3_failed = false; // Don't retry a failed context creation every frame.
 		RendererRD::DLSSContext *dlss_context = nullptr;
 #ifdef METAL_MFXTEMPORAL_ENABLED
 		RendererRD::MFXTemporalContext *mfx_temporal_context = nullptr;
@@ -158,6 +161,9 @@ public:
 
 		void ensure_fsr2(RendererRD::FSR2Effect *p_effect);
 		RendererRD::FSR2Context *get_fsr2_context() const { return fsr2_context; }
+
+		void ensure_fsr3(RendererRD::FSR3UpscalerEffect *p_effect);
+		RendererRD::FSR3UpscalerContext *get_fsr3_context() const { return fsr3_context; }
 
 		void ensure_dlss(RendererRD::DLSSEffect *p_effect);
 		RendererRD::DLSSContext *get_dlss_context() const { return dlss_context; }
@@ -796,6 +802,7 @@ private:
 
 	RendererRD::TAA *taa = nullptr;
 	RendererRD::FSR2Effect *fsr2_effect = nullptr;
+	RendererRD::FSR3UpscalerEffect *fsr3_effect = nullptr; // Mariner E24a: created on first use.
 	RenderRaytracing *raytracing = nullptr; // Raytracing scene (TLAS) for compositor effects, created on first use.
 	RenderPathtracer *pathtracer = nullptr; // Path tracer (Mariner E5c, Environment.pathtracing_enabled), created on first use.
 	RenderDDGI *ddgi = nullptr; // DDGI probes (Mariner E12, Environment.ddgi_enabled).

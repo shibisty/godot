@@ -50,6 +50,32 @@ Patches:
 - `0005-missing-force16-includes.patch` ([GH-125150](https://github.com/godotengine/godot/pull/125150))
 
 
+## amd-fsr3
+
+- Upstream: https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
+- Version: FidelityFX SDK 1.1.4, FSR 3.1.4 upscaler (c6efa6bf7f2027b3ec94f28578bb5965eabb9e55, 2025)
+- License: MIT
+
+Files extracted from upstream source (flattened):
+
+- `ffx_assert.*`, `ffx_message.*`, `ffx_object_management.*`, `ffx_error.h`, `ffx_interface.h`, `ffx_types.h`,
+  `ffx_util.h` and `ffx_fsr3upscaler.h` from `sdk/include/FidelityFX/host` and `sdk/src/shared`
+- `ffx_fsr3upscaler.cpp` and `ffx_fsr3upscaler_private.h` from `sdk/src/components/fsr3upscaler`
+- `shaders`: `ffx_core*.h`, `ffx_common_types.h`, `fsr1/ffx_fsr1.h`, `spd/ffx_spd.h` and `fsr3upscaler/*.h` from
+  `sdk/include/FidelityFX/gpu`, plus the GLSL passes from `sdk/src/backends/vk/shaders/fsr3upscaler`
+- `LICENSE.txt`
+
+The host library is compiled inside `namespace FFX3` by
+`servers/rendering/renderer_rd/effects/fsr3_upscaler.cpp` (it shares names with FSR 2).
+
+Patches:
+
+- `0001-build-fixes.patch` (flat include paths, no `windows.h`, C++ linkage, renamed assert symbols, context size
+  for 4-byte `wchar_t`)
+- `0002-godot-fsr3-options.patch` (reprojection matrix for invalid motion vectors, reactive mask clamp, luma history
+  storage format)
+
+
 ## angle
 
 - Upstream: https://chromium.googlesource.com/angle/angle/
