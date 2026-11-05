@@ -2555,6 +2555,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("light_set_distance_fade", "decal", "enabled", "begin", "shadow", "length"), &RenderingServer::light_set_distance_fade);
 	ClassDB::bind_method(D_METHOD("light_set_reverse_cull_face_mode", "light", "enabled"), &RenderingServer::light_set_reverse_cull_face_mode);
 	ClassDB::bind_method(D_METHOD("light_set_shadow_caster_mask", "light", "mask"), &RenderingServer::light_set_shadow_caster_mask);
+	ClassDB::bind_method(D_METHOD("light_set_restir", "light", "enable"), &RenderingServer::light_set_restir);
 	ClassDB::bind_method(D_METHOD("light_set_bake_mode", "light", "bake_mode"), &RenderingServer::light_set_bake_mode);
 	ClassDB::bind_method(D_METHOD("light_set_max_sdfgi_cascade", "light", "cascade"), &RenderingServer::light_set_max_sdfgi_cascade);
 	ClassDB::bind_method(D_METHOD("light_set_allow_contact_shadows", "light", "enable"), &RenderingServer::light_set_allow_contact_shadows);
@@ -3122,6 +3123,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("environment_set_ddgi_channels", "env", "sky_energy", "lights_energy"), &RenderingServer::environment_set_ddgi_channels);
 	ClassDB::bind_method(D_METHOD("environment_set_ddgi_sea", "env", "enable", "level", "color"), &RenderingServer::environment_set_ddgi_sea);
 	ClassDB::bind_method(D_METHOD("environment_set_ssao_gtao", "env", "enable", "bent_normals"), &RenderingServer::environment_set_ssao_gtao);
+	ClassDB::bind_method(D_METHOD("environment_set_restir", "env", "enable", "candidates", "spatial_samples", "temporal", "denoise"), &RenderingServer::environment_set_restir);
 	ClassDB::bind_method(D_METHOD("pathtracing_is_supported"), &RenderingServer::pathtracing_is_supported);
 	ClassDB::bind_method(D_METHOD("directional_shadow_cache_set_enabled", "enabled"), &RenderingServer::directional_shadow_cache_set_enabled);
 	ClassDB::bind_method(D_METHOD("directional_shadow_cache_get_stats"), &RenderingServer::directional_shadow_cache_get_stats);

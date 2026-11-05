@@ -414,6 +414,56 @@ void Environment::_update_ssao() {
 	RS::get_singleton()->environment_set_ssao_gtao(environment, ssao_gtao, ssao_bent_normals);
 }
 
+void Environment::_update_restir() {
+	RS::get_singleton()->environment_set_restir(environment, restir_enabled, restir_candidates, restir_spatial_samples, restir_temporal, restir_denoise);
+}
+
+void Environment::set_restir_enabled(bool p_enabled) {
+	restir_enabled = p_enabled;
+	_update_restir();
+	notify_property_list_changed();
+}
+
+bool Environment::is_restir_enabled() const {
+	return restir_enabled;
+}
+
+void Environment::set_restir_candidates(int p_candidates) {
+	restir_candidates = CLAMP(p_candidates, 1, 32);
+	_update_restir();
+}
+
+int Environment::get_restir_candidates() const {
+	return restir_candidates;
+}
+
+void Environment::set_restir_spatial_samples(int p_samples) {
+	restir_spatial_samples = CLAMP(p_samples, 0, 8);
+	_update_restir();
+}
+
+int Environment::get_restir_spatial_samples() const {
+	return restir_spatial_samples;
+}
+
+void Environment::set_restir_temporal(bool p_enabled) {
+	restir_temporal = p_enabled;
+	_update_restir();
+}
+
+bool Environment::is_restir_temporal() const {
+	return restir_temporal;
+}
+
+void Environment::set_restir_denoise(bool p_enabled) {
+	restir_denoise = p_enabled;
+	_update_restir();
+}
+
+bool Environment::is_restir_denoise() const {
+	return restir_denoise;
+}
+
 void Environment::set_ssao_gtao(bool p_enabled) {
 	ssao_gtao = p_enabled;
 	_update_ssao();
@@ -1617,6 +1667,25 @@ void Environment::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ssao_ao_channel_affect", PROPERTY_HINT_RANGE, "0.00,1,0.01"), "set_ssao_ao_channel_affect", "get_ssao_ao_channel_affect");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ssao_gtao"), "set_ssao_gtao", "is_ssao_gtao");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ssao_bent_normals"), "set_ssao_bent_normals", "is_ssao_bent_normals");
+
+	// Mariner E20: ReSTIR DI.
+	ClassDB::bind_method(D_METHOD("set_restir_enabled", "enabled"), &Environment::set_restir_enabled);
+	ClassDB::bind_method(D_METHOD("is_restir_enabled"), &Environment::is_restir_enabled);
+	ClassDB::bind_method(D_METHOD("set_restir_candidates", "candidates"), &Environment::set_restir_candidates);
+	ClassDB::bind_method(D_METHOD("get_restir_candidates"), &Environment::get_restir_candidates);
+	ClassDB::bind_method(D_METHOD("set_restir_spatial_samples", "samples"), &Environment::set_restir_spatial_samples);
+	ClassDB::bind_method(D_METHOD("get_restir_spatial_samples"), &Environment::get_restir_spatial_samples);
+	ClassDB::bind_method(D_METHOD("set_restir_temporal", "enabled"), &Environment::set_restir_temporal);
+	ClassDB::bind_method(D_METHOD("is_restir_temporal"), &Environment::is_restir_temporal);
+	ClassDB::bind_method(D_METHOD("set_restir_denoise", "enabled"), &Environment::set_restir_denoise);
+	ClassDB::bind_method(D_METHOD("is_restir_denoise"), &Environment::is_restir_denoise);
+
+	ADD_GROUP("ReSTIR", "restir_");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "restir_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_restir_enabled", "is_restir_enabled");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "restir_candidates", PROPERTY_HINT_RANGE, "1,32,1"), "set_restir_candidates", "get_restir_candidates");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "restir_spatial_samples", PROPERTY_HINT_RANGE, "0,8,1"), "set_restir_spatial_samples", "get_restir_spatial_samples");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "restir_temporal"), "set_restir_temporal", "is_restir_temporal");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "restir_denoise"), "set_restir_denoise", "is_restir_denoise");
 
 	// SSIL
 	ClassDB::bind_method(D_METHOD("set_ssil_enabled", "enabled"), &Environment::set_ssil_enabled);

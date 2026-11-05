@@ -274,6 +274,23 @@
 		<member name="reflected_light_source" type="int" setter="set_reflection_source" getter="get_reflection_source" enum="Environment.ReflectionSource" default="0">
 			The reflected (specular) light source.
 		</member>
+		<member name="restir_candidates" type="int" setter="set_restir_candidates" getter="get_restir_candidates" default="8">
+			Light samples considered per pixel and frame, among the lights that can reach the pixel. More candidates find small or distant lights faster, at a higher cost.
+		</member>
+		<member name="restir_denoise" type="bool" setter="set_restir_denoise" getter="is_restir_denoise" default="true">
+			If [code]true[/code], the ReSTIR light is denoised: accumulated over frames on the same surface, then filtered spatially, stopped at edges of depth, normals and brightness (after SVGF). Without it the light is noisy, one sample per pixel.
+		</member>
+		<member name="restir_enabled" type="bool" setter="set_restir_enabled" getter="is_restir_enabled" default="false">
+			If [code]true[/code], the direct light of the omni and spot lights with [member Light3D.light_restir] comes from ReSTIR DI (spatiotemporal reservoir resampling): every pixel of the opaque pass takes one light sample, chosen among many candidates and reused from neighbouring pixels and previous frames, with a ray traced shadow, then the result is denoised. This lets hundreds of lights cast shadows at a fixed cost per pixel, without shadow maps.
+			The light matches the rasterizer's lights (Burley diffuse, GGX specular, distance and spot attenuation) where nothing is in the way. Transparent surfaces and [code]render_mode opaque_late[/code] surfaces still get these lights from the rasterizer, without shadows.
+			[b]Note:[/b] Needs the Forward+ renderer on Vulkan with ray query support, [member ProjectSettings.rendering/raytracing/scene_acceleration_structures] and [member Viewport.raytracing_scene_enabled] on the viewport, a single view and 3D MSAA disabled; otherwise the lights are rasterized as usual.
+		</member>
+		<member name="restir_spatial_samples" type="int" setter="set_restir_spatial_samples" getter="get_restir_spatial_samples" default="3">
+			Neighbouring pixels whose chosen samples are reused per pixel. [code]0[/code] disables the spatial reuse.
+		</member>
+		<member name="restir_temporal" type="bool" setter="set_restir_temporal" getter="is_restir_temporal" default="true">
+			If [code]true[/code], the chosen samples of the same surface point in the previous frames are reused (reprojected with the camera motion).
+		</member>
 		<member name="sdfgi_bounce_feedback" type="float" setter="set_sdfgi_bounce_feedback" getter="get_sdfgi_bounce_feedback" default="0.5">
 			The energy multiplier applied to light every time it bounces from a surface when using SDFGI. Values greater than [code]0.0[/code] will simulate multiple bounces, resulting in a more realistic appearance. Increasing [member sdfgi_bounce_feedback] generally has no performance impact. See also [member sdfgi_energy].
 			[b]Note:[/b] Values greater than [code]0.5[/code] can cause infinite feedback loops and should be avoided in scenes with bright materials.

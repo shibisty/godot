@@ -325,7 +325,7 @@ public:
 	virtual void light_set_distance_fade(RID p_light, bool p_enabled, float p_begin, float p_shadow, float p_length) = 0;
 	virtual void light_set_reverse_cull_face_mode(RID p_light, bool p_enabled) = 0;
 	virtual void light_set_shadow_caster_mask(RID p_light, uint32_t p_caster_mask) = 0;
-	virtual void light_set_allow_contact_shadows(RID p_light, bool p_enable) = 0;
+	virtual void light_set_restir(RID p_light, bool p_enable) = 0; // Mariner E20.
 
 	virtual void light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mode) = 0;
 	virtual void light_set_max_sdfgi_cascade(RID p_light, uint32_t p_cascade) = 0;
@@ -703,6 +703,7 @@ public:
 	virtual void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) = 0;
 	// Mariner E18: ground truth ambient occlusion with bent normals in place of the stock SSAO.
 	virtual void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals) = 0;
+	virtual void environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise) = 0; // Mariner E20.
 
 	virtual void environment_set_ssr(RID p_env, bool p_enable, int p_max_steps, float p_fade_in, float p_fade_out, float p_depth_tolerance) = 0;
 

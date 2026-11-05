@@ -250,6 +250,20 @@ void RenderSceneBuffersRD::free_ddgi() {
 	ddgi = DDGI();
 }
 
+void RenderSceneBuffersRD::free_restir() {
+	RD *rd = RD::get_singleton();
+	RID *buffers[] = { &restir.light_buffer, &restir.cell_buffer, &restir.index_buffer, &restir.remap_buffer, &restir.params_buffer };
+	for (RID *b : buffers) {
+		if (b->is_valid()) {
+			rd->free_rid(*b);
+		}
+	}
+	if (has_texture(SNAME("mariner_restir"), SNAME("surface0"))) {
+		clear_context(SNAME("mariner_restir"));
+	}
+	restir = Restir();
+}
+
 bool RenderSceneBuffersRD::has_raytracing_scene() const {
 	return raytracing_scene.tlas.is_valid() && raytracing_scene.frame == RSG::rasterizer->get_frame_number();
 }
@@ -383,6 +397,7 @@ void RenderSceneBuffersRD::cleanup() {
 	free_raytracing_scene();
 	free_pathtracing();
 	free_ddgi();
+	free_restir(); // Mariner E20.
 	free_hiz_readback();
 
 	// Clear weight_buffer / blur textures.

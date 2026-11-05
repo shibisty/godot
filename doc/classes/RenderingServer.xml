@@ -1545,6 +1545,18 @@
 				Sets the accumulation parameters of the environment's path tracer, see [member Environment.pathtracing_accumulate], [member Environment.pathtracing_max_samples] and [member Environment.pathtracing_firefly_clamp].
 			</description>
 		</method>
+		<method name="environment_set_restir">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<param index="2" name="candidates" type="int" />
+			<param index="3" name="spatial_samples" type="int" />
+			<param index="4" name="temporal" type="bool" />
+			<param index="5" name="denoise" type="bool" />
+			<description>
+				Sets the ReSTIR DI parameters of the environment. See [member Environment.restir_enabled], [member Environment.restir_candidates], [member Environment.restir_spatial_samples], [member Environment.restir_temporal] and [member Environment.restir_denoise].
+			</description>
+		</method>
 		<method name="environment_set_sdfgi">
 			<return type="void" />
 			<param index="0" name="env" type="RID" />
@@ -2442,6 +2454,14 @@
 			<param index="1" name="texture" type="RID" />
 			<description>
 				Sets the projector texture to use for the specified 3D light. Equivalent to [member Light3D.light_projector].
+			</description>
+		</method>
+		<method name="light_set_restir">
+			<return type="void" />
+			<param index="0" name="light" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<description>
+				If [param enable] is [code]true[/code], the direct light of this omni or spot light comes from ReSTIR DI with ray traced shadows. Equivalent to [member Light3D.light_restir].
 			</description>
 		</method>
 		<method name="light_set_reverse_cull_face_mode">

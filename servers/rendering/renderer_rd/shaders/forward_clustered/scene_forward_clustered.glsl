@@ -577,6 +577,10 @@ void vertex_shader(vec3 vertex_input,
 					continue; //not masked
 				}
 
+				if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR) && omni_lights.data[light_index].restir > 0.5) {
+					continue; // Mariner E20: lit by ReSTIR DI (restir_diffuse / restir_specular).
+				}
+
 				if (omni_lights.data[light_index].bake_mode == LIGHT_BAKE_STATIC && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
 					continue; // Statically baked light and object uses lightmap, skip
 				}
@@ -610,6 +614,10 @@ void vertex_shader(vec3 vertex_input,
 
 				if (!bool(spot_lights.data[light_index].mask & instances.data[instance_index].layer_mask)) {
 					continue; //not masked
+				}
+
+				if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR) && spot_lights.data[light_index].restir > 0.5) {
+					continue; // Mariner E20: lit by ReSTIR DI (restir_diffuse / restir_specular).
 				}
 
 				if (spot_lights.data[light_index].bake_mode == LIGHT_BAKE_STATIC && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
@@ -2924,6 +2932,10 @@ void fragment_shader(in SceneData scene_data) {
 					continue; //not masked
 				}
 
+				if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR) && omni_lights.data[light_index].restir > 0.5) {
+					continue; // Mariner E20: lit by ReSTIR DI (restir_diffuse / restir_specular).
+				}
+
 				if (omni_lights.data[light_index].bake_mode == LIGHT_BAKE_STATIC && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
 					continue; // Statically baked light and object uses lightmap, skip
 				}
@@ -2983,6 +2995,10 @@ void fragment_shader(in SceneData scene_data) {
 
 				if (!bool(spot_lights.data[light_index].mask & instances.data[instance_index].layer_mask)) {
 					continue; //not masked
+				}
+
+				if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR) && spot_lights.data[light_index].restir > 0.5) {
+					continue; // Mariner E20: lit by ReSTIR DI (restir_diffuse / restir_specular).
 				}
 
 				if (spot_lights.data[light_index].bake_mode == LIGHT_BAKE_STATIC && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
@@ -3074,6 +3090,18 @@ void fragment_shader(in SceneData scene_data) {
 		}
 	}
 #endif // !USE_VERTEX_LIGHTING
+
+	if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR)) {
+		// Mariner E20: light of the Light3D.light_restir lights with ray traced shadows, from ReSTIR DI (this pixel of the
+		// depth prepass). The specular is stored without Fresnel; alpha is the share weighted by the Schlick term.
+		ivec2 restir_pixel = ivec2(gl_FragCoord.xy);
+		vec3 restir_d = texelFetch(sampler2D(restir_diffuse, SAMPLER_NEAREST_CLAMP), restir_pixel, 0).rgb;
+		vec4 restir_s = texelFetch(sampler2D(restir_specular, SAMPLER_NEAREST_CLAMP), restir_pixel, 0);
+		vec3 restir_f0 = vec3(f0);
+		float restir_f90 = clamp(dot(restir_f0, vec3(50.0 * 0.33)), float(metallic), 1.0);
+		diffuse_light += restir_d;
+		direct_specular_light += vec3(energy_compensation) * restir_s.rgb * (restir_f0 + (restir_f90 - restir_f0) * restir_s.a);
+	}
 #endif //!defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 
 #ifdef USE_SHADOW_TO_OPACITY

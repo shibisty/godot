@@ -165,6 +165,13 @@ private:
 		bool ssao_gtao = false; // Mariner E18.
 		bool ssao_bent_normals = true;
 
+		// Mariner E20: ReSTIR DI.
+		bool restir_enabled = false;
+		int restir_candidates = 8;
+		int restir_spatial_samples = 3;
+		bool restir_temporal = true;
+		bool restir_denoise = true;
+
 		// SSIL
 		bool ssil_enabled = false;
 		float ssil_radius = 5.0;
@@ -343,6 +350,14 @@ public:
 	float environment_get_ssao_ao_channel_affect(RID p_env) const;
 	void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals);
 	bool environment_get_ssao_gtao(RID p_env) const;
+
+	// Mariner E20.
+	void environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise);
+	bool environment_get_restir_enabled(RID p_env) const;
+	int environment_get_restir_candidates(RID p_env) const;
+	int environment_get_restir_spatial_samples(RID p_env) const;
+	bool environment_get_restir_temporal(RID p_env) const;
+	bool environment_get_restir_denoise(RID p_env) const;
 	bool environment_get_ssao_bent_normals(RID p_env) const;
 
 	// SSIL

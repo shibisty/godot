@@ -169,6 +169,14 @@ private:
 	float ssao_direct_light_affect = 0.0;
 	float ssao_ao_channel_affect = 0.0;
 	bool ssao_gtao = false; // Mariner E18.
+
+	// Mariner E20: ReSTIR DI.
+	bool restir_enabled = false;
+	int restir_candidates = 8;
+	int restir_spatial_samples = 3;
+	bool restir_temporal = true;
+	bool restir_denoise = true;
+	void _update_restir();
 	bool ssao_bent_normals = true;
 	void _update_ssao();
 
@@ -373,6 +381,18 @@ public:
 	float get_ssao_ao_channel_affect() const;
 	void set_ssao_gtao(bool p_enabled);
 	bool is_ssao_gtao() const;
+
+	// Mariner E20: ReSTIR DI.
+	void set_restir_enabled(bool p_enabled);
+	bool is_restir_enabled() const;
+	void set_restir_candidates(int p_candidates);
+	int get_restir_candidates() const;
+	void set_restir_spatial_samples(int p_samples);
+	int get_restir_spatial_samples() const;
+	void set_restir_temporal(bool p_enabled);
+	bool is_restir_temporal() const;
+	void set_restir_denoise(bool p_enabled);
+	bool is_restir_denoise() const;
 	void set_ssao_bent_normals(bool p_enabled);
 	bool is_ssao_bent_normals() const;
 

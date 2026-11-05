@@ -33,6 +33,7 @@
 #include "render_ddgi.h"
 #include "render_pathtracer.h"
 #include "render_raytracing.h"
+#include "render_restir.h"
 
 #include "core/config/project_settings.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
@@ -814,6 +815,9 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 				// Mariner E18: the AO texture holds the bent normal (rgb) and the visibility (a).
 				ss_flags |= (1 << 4);
 				ss_flags |= environment_get_ssao_bent_normals(p_render_data->environment) ? (1 << 5) : 0;
+			}
+			if (p_render_data->restir_active) {
+				ss_flags |= (1 << 6); // Mariner E20: the Light3D.light_restir lights come from the ReSTIR textures.
 			}
 
 			if (rd.is_valid()) {
@@ -2140,6 +2144,23 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	if (!using_pathtracing && !is_reflection_probe && rb->pathtracing.accum.is_valid()) {
 		rb->free_pathtracing();
 	}
+
+	// Mariner E20: ReSTIR DI (Environment.restir_enabled). Decided here, after the TLAS build: the light buffers mark
+	// the Light3D.light_restir lights for the opaque pass, which takes their light from ReSTIR.
+	if (rb.is_valid() && !is_reflection_probe && !using_pathtracing && is_environment(p_render_data->environment) && RendererEnvironmentStorage::get_singleton()->environment_get_restir_enabled(p_render_data->environment) && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED) {
+		if (!RenderRestirDI::is_supported()) {
+			WARN_PRINT_ONCE("ReSTIR needs Forward+ on Vulkan with ray query support and the rendering/raytracing/scene_acceleration_structures project setting; Light3D.light_restir lights are rasterized.");
+		} else if (!p_render_data->rt_instances) {
+			WARN_PRINT_ONCE("ReSTIR needs Viewport.raytracing_scene_enabled on the viewport; Light3D.light_restir lights are rasterized.");
+		} else if (rb->get_view_count() != 1 || rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
+			WARN_PRINT_ONCE("ReSTIR needs a single view and 3D MSAA disabled; Light3D.light_restir lights are rasterized.");
+		} else if (rb->has_raytracing_scene()) {
+			p_render_data->restir_active = true;
+		}
+	}
+	if (!p_render_data->restir_active && !is_reflection_probe && rb.is_valid() && rb->restir.params_buffer.is_valid()) {
+		rb->free_restir();
+	}
 	if (using_pathtracing) {
 		using_ssr = false;
 		using_ssil = false;
@@ -2178,6 +2199,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					using_ssil ||
 					using_sscs ||
 					ce_needs_normal_roughness ||
+					p_render_data->restir_active || // Mariner E20: ReSTIR reads the normals and roughness.
 					get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER ||
 					scene_state.used_normal_texture) {
 				depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
@@ -2496,6 +2518,17 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 			rb->ddgi.active = false;
 		}
+	}
+
+	// Mariner E20: ReSTIR DI light of the opaque pass.
+	if (p_render_data->restir_active) {
+		RENDER_TIMESTAMP("ReSTIR DI");
+		if (!restir) {
+			restir = memnew(RenderRestirDI);
+		}
+		rb->restir.diffuse = RID();
+		rb->restir.specular = RID();
+		restir->update(this, p_render_data, normal_roughness_views[0]);
 	}
 
 	if (current_cluster_builder) {
@@ -4616,6 +4649,22 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		d.append_id(use ? distance : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
 		uniforms.push_back(d);
 	}
+	{
+		// Mariner E20: ReSTIR DI light (diffuse, specular) of this frame.
+		Ref<RenderSceneBuffersRD> rb = p_render_data ? p_render_data->render_buffers : Ref<RenderSceneBuffersRD>();
+		const bool use = rb.is_valid() && p_render_data->restir_active && rb->restir.diffuse.is_valid() && rb->restir.frame == RSG::rasterizer->get_frame_number();
+		const RID black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		RD::Uniform u;
+		u.binding = 50;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		u.append_id(use ? rb->restir.diffuse : black);
+		uniforms.push_back(u);
+		RD::Uniform s;
+		s.binding = 51;
+		s.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		s.append_id(use ? rb->restir.specular : black);
+		uniforms.push_back(s);
+	}
 
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);
 }
@@ -6159,6 +6208,10 @@ RenderForwardClustered::~RenderForwardClustered() {
 	if (pathtracer) {
 		memdelete(pathtracer);
 		pathtracer = nullptr;
+	}
+	if (restir) {
+		memdelete(restir); // Mariner E20.
+		restir = nullptr;
 	}
 	if (ddgi) {
 		memdelete(ddgi); // Mariner E12.

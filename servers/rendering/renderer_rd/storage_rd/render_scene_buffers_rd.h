@@ -611,6 +611,29 @@ public:
 	void free_ddgi_volume(uint32_t p_volume);
 	void free_ddgi();
 
+	/* Mariner E20: ReSTIR DI state of the viewport (the textures are named textures of the "mariner_restir" context). */
+	struct Restir {
+		RID light_buffer; // RestirDI::Light[].
+		RID cell_buffer; // uvec2 (offset, count) per grid cell.
+		RID index_buffer; // Light indices of the cells.
+		RID remap_buffer; // Light index of the previous frame -> index of this frame.
+		RID params_buffer; // RestirDI::Params (std140).
+		uint32_t light_capacity = 0;
+		uint32_t cell_capacity = 0;
+		uint32_t index_capacity = 0;
+		uint32_t remap_capacity = 0;
+		LocalVector<uint64_t> light_ids; // Light instance of each light index of the last frame.
+		Projection prev_world_to_clip; // As rasterized.
+		Size2i size;
+		uint32_t parity = 0;
+		uint64_t frame = UINT64_MAX; // Frame of the last update.
+		bool history_valid = false;
+		RID diffuse; // Results of this frame for the opaque pass.
+		RID specular;
+	} restir;
+
+	void free_restir();
+
 	// Mariner E13: read backs of the reduced depth (RendererSceneHiZOcclusion), several in flight.
 	struct HiZReadback {
 		RID buffer;

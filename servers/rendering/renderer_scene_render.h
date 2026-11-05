@@ -270,6 +270,7 @@ public:
 	void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy);
 	void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color);
 	void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals);
+	void environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise); // Mariner E20.
 	bool environment_get_ssao_gtao(RID p_env) const;
 	bool environment_get_ssao_bent_normals(RID p_env) const;
 	void environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation);

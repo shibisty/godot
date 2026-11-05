@@ -76,6 +76,7 @@ private:
 	bool reverse_cull = false;
 	uint32_t cull_mask = 0;
 	uint32_t shadow_caster_mask = 0xFFFFFFFF;
+	bool restir = false; // Mariner E20.
 	bool distance_fade_enabled = false;
 	real_t distance_fade_begin = 40.0;
 	real_t distance_fade_shadow = 50.0;
@@ -140,8 +141,8 @@ public:
 	void set_shadow_caster_mask(uint32_t p_caster_mask);
 	uint32_t get_shadow_caster_mask() const;
 
-	void set_allow_contact_shadows(bool p_enable);
-	bool get_allow_contact_shadows() const;
+	void set_restir(bool p_enable);
+	bool is_restir() const;
 
 	void set_bake_mode(BakeMode p_mode);
 	BakeMode get_bake_mode() const;

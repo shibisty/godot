@@ -1186,6 +1186,46 @@ void RendererEnvironmentStorage::environment_set_ssao_gtao(RID p_env, bool p_ena
 	env->ssao_bent_normals = p_bent_normals;
 }
 
+void RendererEnvironmentStorage::environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->restir_enabled = p_enable;
+	env->restir_candidates = CLAMP(p_candidates, 1, 32);
+	env->restir_spatial_samples = CLAMP(p_spatial_samples, 0, 8);
+	env->restir_temporal = p_temporal;
+	env->restir_denoise = p_denoise;
+}
+
+bool RendererEnvironmentStorage::environment_get_restir_enabled(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, false);
+	return env->restir_enabled;
+}
+
+int RendererEnvironmentStorage::environment_get_restir_candidates(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, 8);
+	return env->restir_candidates;
+}
+
+int RendererEnvironmentStorage::environment_get_restir_spatial_samples(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, 3);
+	return env->restir_spatial_samples;
+}
+
+bool RendererEnvironmentStorage::environment_get_restir_temporal(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, true);
+	return env->restir_temporal;
+}
+
+bool RendererEnvironmentStorage::environment_get_restir_denoise(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, true);
+	return env->restir_denoise;
+}
+
 bool RendererEnvironmentStorage::environment_get_ssao_gtao(RID p_env) const {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL_V(env, false);

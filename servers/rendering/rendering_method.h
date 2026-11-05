@@ -339,6 +339,7 @@ public:
 	virtual void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy) = 0;
 	virtual void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) = 0;
 	virtual void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals) = 0;
+	virtual void environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise) = 0; // Mariner E20.
 	virtual bool environment_get_pathtracing_enabled(RID p_env) const = 0;
 	virtual bool pathtracing_is_supported() const = 0;
 

@@ -640,6 +640,10 @@ void RendererSceneRender::environment_set_ssao_gtao(RID p_env, bool p_enable, bo
 	environment_storage.environment_set_ssao_gtao(p_env, p_enable, p_bent_normals);
 }
 
+void RendererSceneRender::environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise) {
+	environment_storage.environment_set_restir(p_env, p_enable, p_candidates, p_spatial_samples, p_temporal, p_denoise);
+}
+
 bool RendererSceneRender::environment_get_ssao_gtao(RID p_env) const {
 	return environment_storage.environment_get_ssao_gtao(p_env);
 }
