@@ -39,9 +39,11 @@ MultiMeshShadowCull::MultiMeshShadowCull() {
 	shader.initialize(modes);
 	shader_version = shader.version_create();
 	pipeline = RD::get_singleton()->compute_pipeline_create(shader.version_get_shader(shader_version, 0));
+	dummy_buffer = RD::get_singleton()->storage_buffer_create(sizeof(OcclusionHeader) + sizeof(OcclusionPass));
 }
 
 MultiMeshShadowCull::~MultiMeshShadowCull() {
+	RD::get_singleton()->free_rid(dummy_buffer);
 	shader.version_free(shader_version);
 }
 
@@ -59,7 +61,7 @@ void MultiMeshShadowCull::get_side_planes(const Projection &p_clip, Vector4 r_pl
 	}
 }
 
-void MultiMeshShadowCull::process(const MeshStorage::MultiMeshShadowCull &p_cull, const Pass *p_passes, uint32_t p_pass_count, uint32_t p_sections) {
+void MultiMeshShadowCull::process(const MeshStorage::MultiMeshShadowCull &p_cull, const Pass *p_passes, uint32_t p_pass_count, uint32_t p_sections, const Occlusion *p_occlusion) {
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);
 	RD *rd = RD::get_singleton();
@@ -73,7 +75,11 @@ void MultiMeshShadowCull::process(const MeshStorage::MultiMeshShadowCull &p_cull
 	RD::Uniform u_source_commands(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, p_cull.source_command_buffer);
 	RD::Uniform u_counters(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, p_cull.counter_buffer);
 	RD::Uniform u_dest_commands(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_cull.command_buffer);
-	const RID uniform_set = uniform_set_cache->get_cache(shader_rd, 0, u_source, u_dest, u_source_commands, u_counters, u_dest_commands);
+	const bool occlusion = p_occlusion != nullptr && p_occlusion->depth_buffer.is_valid() && p_occlusion->pass_buffer.is_valid() && p_occlusion->timeout_buffer.is_valid();
+	RD::Uniform u_occlusion_depth(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, occlusion ? p_occlusion->depth_buffer : dummy_buffer);
+	RD::Uniform u_occlusion(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, occlusion ? p_occlusion->pass_buffer : dummy_buffer);
+	RD::Uniform u_occlusion_timeouts(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, occlusion ? p_occlusion->timeout_buffer : dummy_buffer);
+	const RID uniform_set = uniform_set_cache->get_cache(shader_rd, 0, u_source, u_dest, u_source_commands, u_counters, u_dest_commands, u_occlusion_depth, u_occlusion, u_occlusion_timeouts);
 
 	PushConstant push_constant = {};
 	const Vector3 center = p_cull.mesh_aabb.get_center();
@@ -86,6 +92,7 @@ void MultiMeshShadowCull::process(const MeshStorage::MultiMeshShadowCull &p_cull
 	push_constant.capacity = p_cull.capacity;
 	push_constant.surface_count = p_cull.surface_count;
 	push_constant.sections = p_sections;
+	push_constant.occlusion = occlusion ? p_occlusion->first_pass + 1 : 0;
 
 	RD::ComputeListID compute_list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(compute_list, pipeline);

@@ -48,18 +48,41 @@ class MultiMeshShadowCull {
 		uint32_t mode;
 		uint32_t surface_count;
 		uint32_t sections;
-		uint32_t pad;
+		uint32_t occlusion;
 	};
 	static_assert(sizeof(PushConstant) == 112);
 
 	MultimeshShadowCullShaderRD shader;
 	RID shader_version;
 	RID pipeline;
+	RID dummy_buffer; // Occlusion bindings of the passes without occlusion culling.
 
 public:
 	struct Pass {
 		Vector4 planes[4]; // Side planes of the pass in the multimesh's space: inside where dot(xyz, p) + w >= 0.
 		uint32_t section = 0;
+	};
+
+	// Mariner E25b: occlusion culling of camera sections (see multimesh_shadow_cull.glsl).
+	static constexpr uint32_t OCCLUSION_MAX_MIPS = 24;
+	struct OcclusionHeader {
+		uint32_t mips[OCCLUSION_MAX_MIPS][4];
+		uint32_t info[4]; // Mip count, frame, timers, orthogonal.
+		float misc[4]; // Z near.
+	};
+	static_assert(sizeof(OcclusionHeader) == 416);
+	struct OcclusionPass {
+		float view_rows[3][4];
+		float projection[16];
+		float aabb_min[4]; // w: 1 to cull by occlusion.
+		float aabb_max[4];
+	};
+	static_assert(sizeof(OcclusionPass) == 144);
+	struct Occlusion {
+		RID depth_buffer; // Floats: the pyramid.
+		RID pass_buffer; // OcclusionHeader followed by OcclusionPass[].
+		uint32_t first_pass = 0; // The OcclusionPass of section 0.
+		RID timeout_buffer; // Per instance (MeshStorage::MultiMeshShadowCull::timeout_buffer).
 	};
 
 	MultiMeshShadowCull();
@@ -69,7 +92,8 @@ public:
 	static void get_side_planes(const Projection &p_clip, Vector4 r_planes[4]);
 
 	// Fills p_sections sections of p_cull: one per pass.
-	void process(const MeshStorage::MultiMeshShadowCull &p_cull, const Pass *p_passes, uint32_t p_pass_count, uint32_t p_sections);
+	// p_occlusion: also cull the instances hidden in the depth pyramid (camera sections), nullptr: no.
+	void process(const MeshStorage::MultiMeshShadowCull &p_cull, const Pass *p_passes, uint32_t p_pass_count, uint32_t p_sections, const Occlusion *p_occlusion = nullptr);
 };
 
 } // namespace RendererRD

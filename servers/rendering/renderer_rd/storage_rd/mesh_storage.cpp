@@ -1681,7 +1681,7 @@ RID MeshStorage::multimesh_get_view_command_buffer_rd_rid(RID p_multimesh) const
 
 void MeshStorage::_multimesh_free_view_cull(MultiMesh *multimesh) {
 	RD *rd = RD::get_singleton();
-	for (RID *rid : { &multimesh->view_data_buffer, &multimesh->view_command_buffer, &multimesh->view_counter_buffer }) {
+	for (RID *rid : { &multimesh->view_data_buffer, &multimesh->view_command_buffer, &multimesh->view_counter_buffer, &multimesh->view_timeout_buffer }) {
 		if (rid->is_valid()) {
 			rd->free_rid(*rid);
 			*rid = RID();
@@ -1694,7 +1694,16 @@ void MeshStorage::_multimesh_free_view_cull(MultiMesh *multimesh) {
 bool MeshStorage::multimesh_view_cull_prepare(RID p_multimesh, uint32_t p_sections, RID p_shader, uint32_t p_set, MultiMeshShadowCull &r_cull) {
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
 	ERR_FAIL_NULL_V(multimesh, false);
-	return _multimesh_cull_prepare(multimesh, p_sections, 1, multimesh->view_sections, multimesh->view_data_buffer, multimesh->view_command_buffer, multimesh->view_counter_buffer, multimesh->view_uniform_set, p_shader, p_set, r_cull);
+	if (!_multimesh_cull_prepare(multimesh, p_sections, 1, multimesh->view_sections, multimesh->view_data_buffer, multimesh->view_command_buffer, multimesh->view_counter_buffer, multimesh->view_uniform_set, p_shader, p_set, r_cull)) {
+		return false;
+	}
+	if (multimesh->view_timeout_buffer.is_null()) {
+		// Zeroed: no timer runs (instances found occluded are culled at once, as on the CPU).
+		multimesh->view_timeout_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * multimesh->instances);
+		RD::get_singleton()->buffer_clear(multimesh->view_timeout_buffer, 0, sizeof(uint32_t) * multimesh->instances);
+	}
+	r_cull.timeout_buffer = multimesh->view_timeout_buffer;
+	return true;
 }
 
 bool MeshStorage::_multimesh_cull_prepare(MultiMesh *multimesh, uint32_t p_sections, uint32_t p_min_sections, uint32_t &r_sections, RID &r_data, RID &r_commands, RID &r_counters, RID &r_uniform_set, RID p_shader, uint32_t p_set, MultiMeshShadowCull &r_cull) {

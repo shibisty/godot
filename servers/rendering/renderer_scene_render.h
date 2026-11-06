@@ -33,6 +33,7 @@
 #include "core/math/projection.h"
 #include "core/templates/paged_array.h"
 #include "servers/rendering/renderer_geometry_instance.h"
+#include "servers/rendering/renderer_scene_occlusion_cull.h"
 #include "servers/rendering/rendering_server_types.h"
 #include "servers/rendering/storage/compositor_storage.h"
 #include "servers/rendering/storage/environment_storage.h"
@@ -374,6 +375,20 @@ public:
 	const PagedArray<RenderGeometryInstance *> *raytracing_instances = nullptr;
 	// Mariner E12: light instances (omni / spot) within the raytracing range, nullptr without a raytracing scene.
 	const PagedArray<RID> *raytracing_lights = nullptr;
+
+	// Mariner E25b: the occlusion depth pyramid the instances of the next render_scene() call were culled with (the
+	// occluder raster of the viewport or the reprojected depth of Viewport.use_hiz_occlusion_culling) and the camera it
+	// is tested with, for culling instances on the GPU (indirect multimeshes with view culling, GPU static batches);
+	// set by RendererSceneCull for camera renders, nullptr otherwise.
+	struct GPUOcclusionData {
+		const RendererSceneOcclusionCull::HZBuffer *buffer = nullptr;
+		Transform3D cam_transform;
+		Projection cam_projection;
+		float z_near = 0.0;
+		bool is_orthogonal = false;
+		bool jitter = false; // Occlusion timers (rendering/occlusion_culling/jitter_projection).
+	};
+	const GPUOcclusionData *gpu_occlusion = nullptr;
 
 	// Mariner E12 DG2: DDGI probe volume of the scenario in a moving frame (the ship), see
 	// RenderingServer.scenario_set_ddgi_volume(); set by RendererSceneCull for the next render_scene() call.

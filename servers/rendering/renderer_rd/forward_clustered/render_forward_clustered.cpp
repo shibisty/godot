@@ -3583,16 +3583,110 @@ void RenderForwardClustered::_view_cull_indirect_multimeshes(const RenderDataRD 
 	if (passes.is_empty()) {
 		return;
 	}
-	RD::get_singleton()->draw_command_begin_label("Cull Indirect MultiMeshes (Camera)");
+	RD *rd = RD::get_singleton();
+	rd->draw_command_begin_label("Cull Indirect MultiMeshes (Camera)");
+
+	HashMap<RID, RendererRD::MeshStorage::MultiMeshShadowCull> culls;
 	for (const KeyValue<RID, LocalVector<RendererRD::MultiMeshShadowCull::Pass>> &E : passes) {
 		RendererRD::MeshStorage::MultiMeshShadowCull cull;
-		if (!mesh_storage->multimesh_view_cull_prepare(E.key, E.value.size(), scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET, cull)) {
-			continue; // Drawn whole, as before.
-		}
-		multimesh_shadow_cull->process(cull, E.value.ptr(), E.value.size(), E.value.size());
-		scene_state.view_cull_data[E.key] = cull;
+		if (mesh_storage->multimesh_view_cull_prepare(E.key, E.value.size(), scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET, cull)) {
+			culls[E.key] = cull;
+		} // Otherwise drawn whole, as before.
 	}
-	RD::get_singleton()->draw_command_end_label();
+
+	// Mariner E25b: also by the occlusion pyramid the CPU culled the other instances with, if there is one.
+	const GPUOcclusionData *occ = gpu_occlusion;
+	const bool use_occlusion = !culls.is_empty() && occ != nullptr && occ->buffer != nullptr && !occ->buffer->is_empty() && occ->buffer->get_mip_sizes().size() <= RendererRD::MultiMeshShadowCull::OCCLUSION_MAX_MIPS;
+	LocalVector<RendererRD::MultiMeshShadowCull::OcclusionPass> occlusion_passes;
+	HashMap<RID, uint32_t> occlusion_first_pass;
+	if (use_occlusion) {
+		const Transform3D cam_inv = occ->cam_transform.affine_inverse();
+		for (const KeyValue<RID, LocalVector<RendererRD::MultiMeshShadowCull::Pass>> &E : passes) {
+			if (culls.has(E.key)) {
+				occlusion_first_pass[E.key] = occlusion_passes.size();
+				occlusion_passes.resize(occlusion_passes.size() + E.value.size());
+			}
+		}
+		for (uint32_t i = 0; i < p_render_data->instances->size(); i++) {
+			const GeometryInstanceForwardClustered *inst = static_cast<const GeometryInstanceForwardClustered *>((*p_render_data->instances)[i]);
+			const uint32_t *section = scene_state.view_cull_sections.getptr(uint64_t(inst));
+			const RendererRD::MeshStorage::MultiMeshShadowCull *cull = culls.getptr(inst->data->base);
+			if (section == nullptr || cull == nullptr) {
+				continue;
+			}
+			RendererRD::MultiMeshShadowCull::OcclusionPass &op = occlusion_passes[occlusion_first_pass[inst->data->base] + *section];
+			const Transform3D view_from_mm = cam_inv * inst->transform;
+			for (int r = 0; r < 3; r++) {
+				op.view_rows[r][0] = view_from_mm.basis.rows[r].x;
+				op.view_rows[r][1] = view_from_mm.basis.rows[r].y;
+				op.view_rows[r][2] = view_from_mm.basis.rows[r].z;
+				op.view_rows[r][3] = view_from_mm.origin[r];
+			}
+			RendererRD::MaterialStorage::store_camera(occ->cam_projection, op.projection);
+			const AABB &aabb = cull->mesh_aabb;
+			op.aabb_min[0] = aabb.position.x;
+			op.aabb_min[1] = aabb.position.y;
+			op.aabb_min[2] = aabb.position.z;
+			op.aabb_min[3] = inst->ignore_occlusion_culling ? 0.0f : 1.0f;
+			op.aabb_max[0] = aabb.position.x + aabb.size.x;
+			op.aabb_max[1] = aabb.position.y + aabb.size.y;
+			op.aabb_max[2] = aabb.position.z + aabb.size.z;
+			op.aabb_max[3] = 0.0f;
+		}
+
+		// The pyramid.
+		const LocalVector<float> &depth = occ->buffer->get_data();
+		const uint32_t depth_size = depth.size() * sizeof(float);
+		if (scene_state.occlusion_depth_buffer.is_null() || scene_state.occlusion_depth_size < depth_size) {
+			if (scene_state.occlusion_depth_buffer.is_valid()) {
+				rd->free_rid(scene_state.occlusion_depth_buffer);
+			}
+			scene_state.occlusion_depth_size = depth_size;
+			scene_state.occlusion_depth_buffer = rd->storage_buffer_create(depth_size);
+		}
+		rd->buffer_update(scene_state.occlusion_depth_buffer, 0, depth_size, depth.ptr());
+
+		// Header and passes.
+		RendererRD::MultiMeshShadowCull::OcclusionHeader header = {};
+		const LocalVector<Size2i> &mip_sizes = occ->buffer->get_mip_sizes();
+		for (uint32_t m = 0; m < mip_sizes.size(); m++) {
+			header.mips[m][0] = mip_sizes[m].x;
+			header.mips[m][1] = mip_sizes[m].y;
+			header.mips[m][2] = occ->buffer->get_mip_offset(m);
+		}
+		header.info[0] = mip_sizes.size();
+		header.info[1] = uint32_t(occ->buffer->get_occlusion_frame());
+		header.info[2] = occ->jitter ? 1 : 0;
+		header.info[3] = occ->is_orthogonal ? 1 : 0;
+		header.misc[0] = occ->z_near;
+		const uint32_t pass_size = sizeof(header) + occlusion_passes.size() * sizeof(RendererRD::MultiMeshShadowCull::OcclusionPass);
+		if (scene_state.occlusion_pass_buffer.is_null() || scene_state.occlusion_pass_size < pass_size) {
+			if (scene_state.occlusion_pass_buffer.is_valid()) {
+				rd->free_rid(scene_state.occlusion_pass_buffer);
+			}
+			scene_state.occlusion_pass_size = MAX(pass_size, uint32_t(sizeof(header) + 64 * sizeof(RendererRD::MultiMeshShadowCull::OcclusionPass)));
+			scene_state.occlusion_pass_buffer = rd->storage_buffer_create(scene_state.occlusion_pass_size);
+		}
+		rd->buffer_update(scene_state.occlusion_pass_buffer, 0, sizeof(header), &header);
+		rd->buffer_update(scene_state.occlusion_pass_buffer, sizeof(header), occlusion_passes.size() * sizeof(RendererRD::MultiMeshShadowCull::OcclusionPass), occlusion_passes.ptr());
+	}
+
+	for (const KeyValue<RID, RendererRD::MeshStorage::MultiMeshShadowCull> &C : culls) {
+		const RendererRD::MeshStorage::MultiMeshShadowCull &cull = C.value;
+		const LocalVector<RendererRD::MultiMeshShadowCull::Pass> &list = passes[C.key];
+		if (use_occlusion) {
+			RendererRD::MultiMeshShadowCull::Occlusion occlusion;
+			occlusion.depth_buffer = scene_state.occlusion_depth_buffer;
+			occlusion.pass_buffer = scene_state.occlusion_pass_buffer;
+			occlusion.first_pass = occlusion_first_pass[C.key];
+			occlusion.timeout_buffer = cull.timeout_buffer;
+			multimesh_shadow_cull->process(cull, list.ptr(), list.size(), list.size(), &occlusion);
+		} else {
+			multimesh_shadow_cull->process(cull, list.ptr(), list.size(), list.size());
+		}
+		scene_state.view_cull_data[C.key] = cull;
+	}
+	rd->draw_command_end_label();
 }
 
 void RenderForwardClustered::_apply_view_cull(RenderListParameters &r_params) const {
@@ -6347,6 +6441,11 @@ RenderForwardClustered::~RenderForwardClustered() {
 	if (contact_shadows) {
 		memdelete(contact_shadows); // Mariner E11.
 		contact_shadows = nullptr;
+	}
+	for (RID rid : { scene_state.occlusion_depth_buffer, scene_state.occlusion_pass_buffer }) {
+		if (rid.is_valid()) {
+			RD::get_singleton()->free_rid(rid); // Mariner E25b.
+		}
 	}
 	if (multimesh_shadow_cull) {
 		memdelete(multimesh_shadow_cull); // Mariner E14b.

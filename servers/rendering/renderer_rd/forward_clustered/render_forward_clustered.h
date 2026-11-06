@@ -496,6 +496,11 @@ private:
 		// section of its multimesh), and their buffers.
 		HashMap<uint64_t, uint32_t> view_cull_sections;
 		HashMap<RID, RendererRD::MeshStorage::MultiMeshShadowCull> view_cull_data;
+		// Mariner E25b: the occlusion pyramid of RendererSceneRender::gpu_occlusion and the occlusion passes.
+		RID occlusion_depth_buffer;
+		uint32_t occlusion_depth_size = 0; // Bytes.
+		RID occlusion_pass_buffer;
+		uint32_t occlusion_pass_size = 0;
 
 		LocalVector<ShadowPass> shadow_passes;
 

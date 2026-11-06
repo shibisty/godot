@@ -35,7 +35,9 @@ TEST_FORCE_LINK(test_mariner_e25)
 
 #include "core/object/class_db.h"
 #include "scene/3d/mesh_instance_3d.h"
+#include "servers/rendering/renderer_geometry_instance.h"
 #include "servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h"
+#include "servers/rendering/renderer_scene_occlusion_cull.h"
 
 // Mariner engine patch E25a: GPU static batches. Geometry instances with GeometryInstance3D.gpu_static go into
 // indirect multimeshes of the scenario that the renderer culls on the GPU per camera (and per shadow pass, E14b).
@@ -105,6 +107,65 @@ TEST_CASE("[Mariner][E25a] GeometryInstance3D.gpu_static") {
 	CHECK(bool(mi->get("gpu_static")));
 	CHECK_FALSE(mi->is_gpu_static_active()); // Not in a scenario, no mesh.
 	memdelete(mi);
+}
+
+// Mariner E25b: the camera sections of GPU static batches are also culled by the occlusion depth pyramid the CPU
+// culls the other instances with (RendererSceneOcclusionCull::HZBuffer), uploaded as is. Here: the layout the renderer
+// uploads (mips back to back, offsets as the shader reads them) and the size limits. The culling itself (as many
+// hidden as on the CPU, the same frame, above the wall all drawn, ignore_occlusion_culling, the depth of earlier
+// frames) on lavapipe by engine/tests/e25/gpu_occlusion.gd.
+
+class TestHZBuffer : public RendererSceneOcclusionCull::HZBuffer {
+public:
+	void fill(float p_value) {
+		for (float &f : data) {
+			f = p_value;
+		}
+	}
+};
+
+TEST_CASE("[Mariner][E25b] Occlusion pyramid layout for the GPU") {
+	TestHZBuffer hz;
+	CHECK(hz.is_empty());
+	hz.resize(Size2i(320, 180));
+	REQUIRE_FALSE(hz.is_empty());
+	const LocalVector<Size2i> &sizes = hz.get_mip_sizes();
+	CHECK(sizes[0] == Size2i(320, 180));
+	CHECK(sizes[sizes.size() - 1] == Size2i(1, 1));
+	CHECK(sizes.size() <= RendererRD::MultiMeshShadowCull::OCCLUSION_MAX_MIPS);
+	uint32_t offset = 0;
+	for (uint32_t i = 0; i < sizes.size(); i++) {
+		CHECK(hz.get_mip_offset(i) == offset); // Back to back from the start.
+		offset += sizes[i].x * sizes[i].y;
+	}
+	CHECK(offset == hz.get_data().size());
+	hz.fill(7.0f);
+	CHECK(hz.get_data()[hz.get_mip_offset(sizes.size() - 1)] == 7.0f);
+
+	// The largest viewport occlusion buffer still fits the shader's mip table.
+	TestHZBuffer big;
+	big.resize(Size2i(8192, 8192));
+	CHECK(big.get_mip_sizes().size() <= RendererRD::MultiMeshShadowCull::OCCLUSION_MAX_MIPS);
+}
+
+TEST_CASE("[Mariner][E25b] ignore_occlusion_culling reaches the renderer's geometry instance") {
+	class TestInstance : public RenderGeometryInstanceBase {
+	public:
+		virtual void _mark_dirty() override {}
+		virtual void set_use_lightmap(RID, const Rect2 &, int) override {}
+		virtual void set_lightmap_capture(const Color *) override {}
+		virtual void clear_light_instances() override {}
+		virtual void pair_light_instance(const RID, RSE::LightType, uint32_t) override {}
+		virtual void pair_reflection_probe_instances(const RID *, uint32_t) override {}
+		virtual void pair_decal_instances(const RID *, uint32_t) override {}
+		virtual void pair_voxel_gi_instances(const RID *, uint32_t) override {}
+		virtual void set_softshadow_projector_pairing(bool, bool) override {}
+	};
+	TestInstance inst;
+	CHECK_FALSE(inst.ignore_occlusion_culling);
+	RenderGeometryInstance *base = &inst;
+	base->set_ignore_occlusion_culling(true);
+	CHECK(inst.ignore_occlusion_culling);
 }
 
 } // namespace TestMarinerE25

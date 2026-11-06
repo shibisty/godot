@@ -770,6 +770,7 @@ void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 
 				ERR_FAIL_NULL(geom->geometry_instance);
 				geom->geometry_instance->set_raytracing_data(instance->raytracing_mode == RSE::RAYTRACING_MODE_ONLY, instance->raytracing_opacity); // Mariner E12 DG-F.
+				geom->geometry_instance->set_ignore_occlusion_culling(instance->ignore_occlusion_culling); // Mariner E25b.
 
 				geom->geometry_instance->set_skeleton(instance->skeleton);
 				geom->geometry_instance->set_material_override(instance->material_override);
@@ -1356,6 +1357,12 @@ void RendererSceneCull::instance_geometry_set_flag(RID p_instance, RSE::Instance
 		} break;
 		case RSE::INSTANCE_FLAG_IGNORE_OCCLUSION_CULLING: {
 			instance->ignore_occlusion_culling = p_enabled;
+			if (((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) && instance->base_data) {
+				InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(instance->base_data);
+				if (geom->geometry_instance) {
+					geom->geometry_instance->set_ignore_occlusion_culling(p_enabled); // Mariner E25b.
+				}
+			}
 
 			if (instance->scenario && instance->array_index >= 0) {
 				InstanceData &idata = instance->scenario->instance_data[instance->array_index];
@@ -3757,6 +3764,9 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	scene_cull_result.clear();
 
+	// Mariner E25b: the occlusion buffer this render is culled with, for the renderer's GPU instance culling.
+	RendererSceneRender::GPUOcclusionData gpu_occlusion;
+
 	{
 		uint64_t cull_from = 0;
 		uint64_t cull_to = scenario->instance_data.size();
@@ -3776,6 +3786,14 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			cull_data.occlusion_buffer = p_render_buffers->hiz_occlusion.ready ? &p_render_buffers->hiz_occlusion.buffer : nullptr;
 		}
 		cull_data.camera_matrix = &p_camera_data->main_projection;
+		if (p_reflection_probe.is_null() && cull_data.occlusion_buffer && !cull_data.occlusion_buffer->is_empty()) {
+			gpu_occlusion.buffer = cull_data.occlusion_buffer;
+			gpu_occlusion.cam_transform = p_camera_data->main_transform;
+			gpu_occlusion.cam_projection = p_camera_data->main_projection;
+			gpu_occlusion.z_near = p_camera_data->main_projection.get_z_near();
+			gpu_occlusion.is_orthogonal = p_camera_data->main_projection.is_orthogonal();
+			gpu_occlusion.jitter = RendererSceneOcclusionCull::HZBuffer::occlusion_jitter_enabled;
+		}
 		cull_data.visibility_viewport_mask = scenario->viewport_visibility_masks.has(p_viewport) ? scenario->viewport_visibility_masks[p_viewport] : 0;
 #ifdef DEBUG_CULL_TIME
 		uint64_t time_from = OS::get_singleton()->get_ticks_usec();
@@ -4142,10 +4160,12 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	RENDER_TIMESTAMP("Render 3D Scene");
 	scene_render->raytracing_instances = cull.rt_enabled ? &scene_cull_result.rt_geometry_instances : nullptr;
+	scene_render->gpu_occlusion = gpu_occlusion.buffer ? &gpu_occlusion : nullptr; // Mariner E25b.
 	scene_render->raytracing_lights = cull.rt_enabled ? &scene_cull_result.rt_light_instances : nullptr;
 	scene_render->ddgi_volume = p_reflection_probe.is_null() ? &scenario->ddgi_volume : nullptr;
 	scene_render->render_scene(p_render_buffers, p_camera_data, prev_camera_data, scene_cull_result.geometry_instances, scene_cull_result.light_instances, scene_cull_result.reflections, scene_cull_result.voxel_gi_instances, scene_cull_result.decals, scene_cull_result.lightmaps, scene_cull_result.fog_volumes, p_environment, camera_attributes, p_compositor, p_shadow_atlas, occluders_tex, p_reflection_probe.is_valid() ? RID() : scenario->reflection_atlas, p_reflection_probe, p_reflection_probe_pass, p_screen_mesh_lod_threshold, render_shadow_data, max_shadows_used, render_sdfgi_data, cull.sdfgi.region_count, p_window_output_max_value, &sdfgi_update_data, r_render_info);
 	scene_render->raytracing_instances = nullptr;
+	scene_render->gpu_occlusion = nullptr;
 	scene_render->raytracing_lights = nullptr;
 	scene_render->ddgi_volume = nullptr;
 

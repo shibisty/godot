@@ -280,6 +280,7 @@ private:
 		RID view_command_buffer;
 		RID view_counter_buffer;
 		RID view_uniform_set;
+		RID view_timeout_buffer; // Mariner E25b: occlusion timers, one per instance.
 
 		bool dirty = false;
 		MultiMesh *dirty_list = nullptr;
@@ -780,6 +781,7 @@ public:
 		RID command_buffer;
 		RID counter_buffer;
 		RID uniform_set;
+		RID timeout_buffer; // Mariner E25b: view culling only.
 		uint32_t capacity = 0; // Instances per section.
 		uint32_t stride = 0; // Floats per instance.
 		uint32_t source_offset = 0; // Instances (motion vectors: the current half).

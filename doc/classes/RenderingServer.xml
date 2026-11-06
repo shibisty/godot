@@ -3259,7 +3259,8 @@
 			<param index="1" name="enable" type="bool" />
 			<description>
 				If [param enable], the instances of an indirect multimesh are culled on the GPU for the camera of each scene render: before the depth pre-pass a compute pass copies the instances whose bounding sphere is inside the camera's side planes into a section of their own with draw commands of their own, which the camera's passes (depth pre-pass, opaque, motion vectors, late opaque, transparent) draw. Instances and count are read as for drawing (the first surface's command); the section holds the current transforms only (no per-instance motion vectors). Multiview renders draw all instances. Used by GPU static batches ([method instance_geometry_set_gpu_static]); combines with [method multimesh_set_indirect_shadow_culling].
-				[b]Note:[/b] Mariner fork (patch E25a). Forward+ only.
+				When the scene render is occlusion culled (occluders with [member Viewport.use_occlusion_culling], or [member Viewport.use_hiz_occlusion_culling]), the compute pass also drops the instances the same occlusion buffer hides, with the CPU's test applied to each instance's box (unless the multimesh's instance ignores occlusion culling, see [constant INSTANCE_FLAG_IGNORE_OCCLUSION_CULLING]); with [code]rendering/occlusion_culling/jitter_projection[/code] an instance once seen stays drawn for some frames, as on the CPU.
+				[b]Note:[/b] Mariner fork (patches E25a, E25b). Forward+ only.
 			</description>
 		</method>
 		<method name="multimesh_set_mesh">
