@@ -2079,6 +2079,14 @@
 				Returns a dictionary of per-instance shader uniform names of the per-instance shader uniform from the specified 3D geometry instance. The returned dictionary is in PropertyInfo format, with the keys [code]name[/code], [code]class_name[/code], [code]type[/code], [code]hint[/code], [code]hint_string[/code] and [code]usage[/code]. Equivalent to [method GeometryInstance3D.get_instance_shader_parameter].
 			</description>
 		</method>
+		<method name="instance_geometry_is_gpu_static_active" qualifiers="const">
+			<return type="bool" />
+			<param index="0" name="instance" type="RID" />
+			<description>
+				Returns [code]true[/code] if the instance is drawn by a GPU static batch. Equivalent to [method GeometryInstance3D.is_gpu_static_active].
+				[b]Note:[/b] Mariner fork (patch E25a).
+			</description>
+		</method>
 		<method name="instance_geometry_set_cast_shadows_setting">
 			<return type="void" />
 			<param index="0" name="instance" type="RID" />
@@ -2094,6 +2102,15 @@
 			<param index="2" name="enabled" type="bool" />
 			<description>
 				Sets the [param flag] for a given [param instance] to [param enabled].
+			</description>
+		</method>
+		<method name="instance_geometry_set_gpu_static">
+			<return type="void" />
+			<param index="0" name="instance" type="RID" />
+			<param index="1" name="enabled" type="bool" />
+			<description>
+				If [param enabled], the instance is drawn by a GPU static batch of its scenario when eligible. Equivalent to [member GeometryInstance3D.gpu_static].
+				[b]Note:[/b] Mariner fork (patch E25a).
 			</description>
 		</method>
 		<method name="instance_geometry_set_lightmap">
@@ -3086,6 +3103,14 @@
 				Returns the [RenderingDevice] buffer of the shadow pass draw commands of an indirect multimesh with [method multimesh_set_indirect_shadow_culling] enabled: one section per shadow pass of the last batch of shadow passes (the cascades of a directional light in order, ...), each with [code]5[/code] [code]uint32[/code] per surface; the second is the instance count drawn in that pass. For statistics; the buffer is replaced when it grows. Mariner engine patch E14b.
 			</description>
 		</method>
+		<method name="multimesh_get_view_command_buffer_rd_rid" qualifiers="const">
+			<return type="RID" />
+			<param index="0" name="multimesh" type="RID" />
+			<description>
+				Returns the [RenderingDevice] buffer of the camera draw commands of an indirect multimesh with [method multimesh_set_indirect_view_culling] enabled: [code]5[/code] [code]uint32[/code] per surface for each geometry instance using the multimesh, the second being the instance count the last scene render drew. For statistics; the buffer is replaced when it grows.
+				[b]Note:[/b] Mariner fork (patch E25a).
+			</description>
+		</method>
 		<method name="multimesh_get_visible_instances" qualifiers="const">
 			<return type="int" />
 			<param index="0" name="multimesh" type="RID" />
@@ -3226,6 +3251,15 @@
 			<param index="1" name="enable" type="bool" />
 			<description>
 				If [code]true[/code], shadow passes (directional cascades, spot lights, faces of omni lights) draw only the instances of this indirect multimesh (allocated with [code]use_indirect[/code]) whose bounding sphere touches the pass, not all of them in every pass. Before the shadows are drawn, the renderer copies those instances into a section per pass, from the instances and the instance count (of the first surface's command) the generator wrote: a generator that culls for the camera needs no change, or it may write all casters within the shadow distance and let each cascade take its own. The bounding sphere is that of the mesh's AABB (its custom AABB if set: leave room for vertex animation such as wind) times the instance's largest scale. 3D transforms only. Mariner engine patch E14b.
+			</description>
+		</method>
+		<method name="multimesh_set_indirect_view_culling">
+			<return type="void" />
+			<param index="0" name="multimesh" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<description>
+				If [param enable], the instances of an indirect multimesh are culled on the GPU for the camera of each scene render: before the depth pre-pass a compute pass copies the instances whose bounding sphere is inside the camera's side planes into a section of their own with draw commands of their own, which the camera's passes (depth pre-pass, opaque, motion vectors, late opaque, transparent) draw. Instances and count are read as for drawing (the first surface's command); the section holds the current transforms only (no per-instance motion vectors). Multiview renders draw all instances. Used by GPU static batches ([method instance_geometry_set_gpu_static]); combines with [method multimesh_set_indirect_shadow_culling].
+				[b]Note:[/b] Mariner fork (patch E25a). Forward+ only.
 			</description>
 		</method>
 		<method name="multimesh_set_mesh">
@@ -3854,6 +3888,14 @@
 				Creates a scenario and adds it to the RenderingServer. It can be accessed with the RID that is returned. This RID will be used in all [code]scenario_*[/code] RenderingServer functions.
 				Once finished with your RID, you will want to free the RID using the RenderingServer's [method free_rid] method.
 				The scenario is the 3D world that all the visual instances exist in.
+			</description>
+		</method>
+		<method name="scenario_get_gpu_static_info" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="scenario" type="RID" />
+			<description>
+				Returns the GPU static batches of the scenario: [code]batches[/code] (count), [code]instances[/code] (batched instances) and [code]multimeshes[/code] (the indirect multimesh of each batch, for [method multimesh_get_view_command_buffer_rd_rid] and statistics).
+				[b]Note:[/b] Mariner fork (patch E25a).
 			</description>
 		</method>
 		<method name="scenario_set_camera_attributes">

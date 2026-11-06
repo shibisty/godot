@@ -260,9 +260,10 @@ private:
 		uint32_t element_offset = 0;
 		bool use_directional_soft_shadow = false;
 		SceneShaderForwardClustered::ShaderSpecialization base_specialization = {};
-		// Mariner E14b: shadow pass sections of indirect multimeshes (geometry instance -> section), and their buffers.
-		const HashMap<uint64_t, uint32_t> *shadow_cull_sections = nullptr;
-		const HashMap<RID, RendererRD::MeshStorage::MultiMeshShadowCull> *shadow_cull_data = nullptr;
+		// Mariner E14b / E25a: shadow pass or camera sections of indirect multimeshes (geometry instance -> section), and
+		// their buffers.
+		const HashMap<uint64_t, uint32_t> *cull_sections = nullptr;
+		const HashMap<RID, RendererRD::MeshStorage::MultiMeshShadowCull> *cull_data = nullptr;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false) {
 			elements = p_elements;
@@ -490,6 +491,11 @@ private:
 		// Mariner E14b: the passes of each culled indirect multimesh in this batch of shadow passes.
 		HashMap<RID, LocalVector<RendererRD::MultiMeshShadowCull::Pass>> shadow_cull_passes;
 		HashMap<RID, RendererRD::MeshStorage::MultiMeshShadowCull> shadow_cull_data;
+
+		// Mariner E25a: indirect multimeshes culled for the camera of the scene render being drawn (geometry instance ->
+		// section of its multimesh), and their buffers.
+		HashMap<uint64_t, uint32_t> view_cull_sections;
+		HashMap<RID, RendererRD::MeshStorage::MultiMeshShadowCull> view_cull_data;
 
 		LocalVector<ShadowPass> shadow_passes;
 
@@ -897,6 +903,8 @@ private:
 	void _directional_shadow_cache_free();
 	void _directional_shadow_cache_stats_frame();
 	void _render_shadow_begin();
+	void _view_cull_indirect_multimeshes(const RenderDataRD *p_render_data); // Mariner E25a.
+	void _apply_view_cull(RenderListParameters &r_params) const; // Mariner E25a.
 	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_reverse_cull_face, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Size2i &p_viewport_size = Size2i(1, 1), const Transform3D &p_main_cam_transform = Transform3D());
 	void _render_shadow_process();
 	void _render_shadow_end();

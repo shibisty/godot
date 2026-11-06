@@ -17,6 +17,13 @@
 				Get the value of a shader parameter as set on this instance.
 			</description>
 		</method>
+		<method name="is_gpu_static_active" qualifiers="const">
+			<return type="bool" />
+			<description>
+				Returns [code]true[/code] if the instance is currently drawn by a GPU static batch ([member gpu_static] is on and the instance is eligible). Updated when the rendering server processes the change (the next frame).
+				[b]Note:[/b] Mariner fork (patch E25a).
+			</description>
+		</method>
 		<method name="set_instance_shader_parameter">
 			<return type="void" />
 			<param index="0" name="name" type="StringName" />
@@ -49,6 +56,11 @@
 		<member name="gi_mode" type="int" setter="set_gi_mode" getter="get_gi_mode" enum="GeometryInstance3D.GIMode" default="1" keywords="global_illumination_mode, light_bake_mode">
 			The global illumination mode to use for the whole geometry. To avoid inconsistent results, use a mode that matches the purpose of the mesh during gameplay (static/dynamic).
 			[b]Note:[/b] Lights' bake mode will also affect the global illumination rendering. See [member Light3D.light_bake_mode].
+		</member>
+		<member name="gpu_static" type="bool" setter="set_gpu_static" getter="is_gpu_static" default="false">
+			If [code]true[/code], the instance is drawn by a GPU static batch: instances of the same scenario that share everything drawn per instance (mesh, material override and overlay, surface materials, layers, shadow casting, GI flags, LOD bias, sorting) go into one indirect [MultiMesh] that the renderer culls on the GPU for each camera and each shadow pass. The CPU no longer culls, sorts and uploads these instances one by one every frame: for maps with thousands of static objects (rocks, buildings, props). Picking and [method RenderingServer.instances_cull_ray] still find them.
+			Only a [MeshInstance3D] without skeleton, blend shapes, instance shader parameters ([code]instance uniform[/code]), visibility range, [member transparency], baked lightmap and mirroring (negative scale) is batched; others are drawn as usual ([method is_gpu_static_active] tells which). Moving or editing a batched instance rebuilds its batch's data: meant for instances that rarely change. Batched instances are not in the raytracing scene (indirect multimeshes are not), and per-instance occlusion culling and mesh LOD are not applied yet (Mariner E25b / E25c).
+			[b]Note:[/b] Mariner fork (patch E25a). Forward+ only; on other renderers the instance is drawn whole as a multimesh.
 		</member>
 		<member name="ignore_occlusion_culling" type="bool" setter="set_ignore_occlusion_culling" getter="is_ignoring_occlusion_culling" default="false">
 			If [code]true[/code], disables occlusion culling for this instance. Useful for gizmos that must be rendered even when occlusion culling is in use.

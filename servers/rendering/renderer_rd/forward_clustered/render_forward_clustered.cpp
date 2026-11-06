@@ -463,18 +463,16 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 
 		RID xforms_uniform_set = surf->owner->transforms_uniform_set;
 
-		// Mariner E14b: an indirect multimesh culled for this shadow pass draws its own section.
+		// Mariner E14b / E25a: an indirect multimesh culled for this shadow pass (or this camera) draws its own section.
 		const RendererRD::MeshStorage::MultiMeshShadowCull *shadow_cull = nullptr;
 		uint32_t shadow_cull_section = 0;
-		if constexpr (p_pass_mode == PASS_MODE_SHADOW) {
-			if (p_params->shadow_cull_sections && (surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT)) {
-				const uint32_t *section = p_params->shadow_cull_sections->getptr(uint64_t(surf->owner));
-				if (section) {
-					shadow_cull = p_params->shadow_cull_data->getptr(surf->owner->data->base);
-					shadow_cull_section = *section;
-					if (shadow_cull) {
-						xforms_uniform_set = shadow_cull->uniform_set;
-					}
+		if (p_params->cull_sections && (surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT)) {
+			const uint32_t *section = p_params->cull_sections->getptr(uint64_t(surf->owner));
+			if (section) {
+				shadow_cull = p_params->cull_data->getptr(surf->owner->data->base);
+				shadow_cull_section = *section;
+				if (shadow_cull) {
+					xforms_uniform_set = shadow_cull->uniform_set;
 				}
 			}
 		}
@@ -2204,6 +2202,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// textures; with MSAA they stay in the regular opaque pass).
 	scene_state.opaque_late_allowed = rb_data.is_valid() && !is_reflection_probe && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && rb->has_internal_texture() && rb->has_depth_texture() && !using_pathtracing;
 	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, PASS_MODE_COLOR, using_sdfgi, using_sdfgi || using_voxelgi, using_motion_pass);
+	_view_cull_indirect_multimeshes(p_render_data); // Mariner E25a.
 	render_list[RENDER_LIST_OPAQUE].sort_by_key();
 	render_list[RENDER_LIST_MOTION].sort_by_key();
 	render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
@@ -2450,6 +2449,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		bool finish_depth = using_ssao || using_ssil || using_sdfgi || using_voxelgi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth || using_contact_shadows || using_hiz_occlusion || using_particles_collision;
 		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
+		_apply_view_cull(render_list_params); // Mariner E25a.
 		_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
 
 		RD::get_singleton()->draw_command_end_label();
@@ -2663,7 +2663,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 			uint32_t opaque_color_pass_flags = using_motion_pass ? (color_pass_flags & ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS)) : color_pass_flags;
 			RID opaque_framebuffer = using_motion_pass ? rb_data->get_color_pass_fb(opaque_color_pass_flags) : color_framebuffer;
-			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
+			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
+			_apply_view_cull(render_list_params); // Mariner E25a.
 			_render_list_with_draw_list(&render_list_params, opaque_framebuffer, RD::DrawFlags(load_color ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_COLOR_ALL) | (depth_pre_pass ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_DEPTH), c, 0.0f, 0u, p_render_data->render_region);
 		}
 
@@ -2689,7 +2690,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 			rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_MOTION, p_render_data, is_multiview, radiance_texture, samplers, opaque_pass_uniform_buffer_index, true);
 
-			RenderListParameters render_list_params(render_list[RENDER_LIST_MOTION].elements.ptr(), render_list[RENDER_LIST_MOTION].element_info.ptr(), render_list[RENDER_LIST_MOTION].elements.size(), reverse_cull, PASS_MODE_COLOR, color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
+			RenderListParameters render_list_params(render_list[RENDER_LIST_MOTION].elements.ptr(), render_list[RENDER_LIST_MOTION].element_info.ptr(), render_list[RENDER_LIST_MOTION].elements.size(), reverse_cull, PASS_MODE_COLOR, color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
+			_apply_view_cull(render_list_params); // Mariner E25a.
 			_render_list_with_draw_list(&render_list_params, color_framebuffer);
 
 			RD::get_singleton()->draw_command_end_label();
@@ -2714,6 +2716,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		if (depth_pre_pass) {
 			RID late_depth_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE_LATE, nullptr, RID(), samplers, depth_prepass_uniform_buffer_index);
 			RenderListParameters late_depth_params(late_list.elements.ptr(), late_list.element_info.ptr(), late_list.elements.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, late_depth_uniform_set, late_wireframe, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
+			_apply_view_cull(late_depth_params); // Mariner E25a.
 			_render_list_with_draw_list(&late_depth_params, depth_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
 		}
 
@@ -2728,6 +2731,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		uint32_t late_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, true, using_motion_pass, false, true);
 		RID late_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE_LATE, p_render_data, radiance_texture, samplers, late_uniform_buffer_index, true);
 		RenderListParameters late_params(late_list.elements.ptr(), late_list.element_info.ptr(), late_list.elements.size(), reverse_cull, PASS_MODE_COLOR, color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, late_uniform_set, late_wireframe, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
+		_apply_view_cull(late_params); // Mariner E25a.
 		_render_list_with_draw_list(&late_params, color_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
 
 		RD::get_singleton()->draw_command_end_label();
@@ -2915,7 +2919,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 
 		RID alpha_framebuffer = rb_data.is_valid() ? rb_data->get_color_pass_fb(transparent_color_pass_flags) : color_only_framebuffer;
-		RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR, transparent_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
+		RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR, transparent_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
+		_apply_view_cull(render_list_params); // Mariner E25a.
 		_render_list_with_draw_list(&render_list_params, alpha_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
 	}
 
@@ -3549,6 +3554,54 @@ Dictionary RenderForwardClustered::directional_shadow_cache_get_stats() const {
 	return stats;
 }
 
+// Mariner E25a: indirect multimeshes with view culling (MultiMesh / RenderingServer.multimesh_set_indirect_view_culling,
+// GPU static batches): their instances inside the camera's side planes are copied into a section of their own (one per
+// geometry instance), with draw commands of their own, before the depth pre-pass; the camera's passes draw the section.
+// Several renders a frame (viewports, probes) reuse the buffers in order (the render graph orders the writes after the
+// earlier draws). Multiview renders draw all instances.
+void RenderForwardClustered::_view_cull_indirect_multimeshes(const RenderDataRD *p_render_data) {
+	scene_state.view_cull_sections.clear();
+	scene_state.view_cull_data.clear();
+	if (!multimesh_shadow_cull || p_render_data->scene_data->view_count != 1) {
+		return;
+	}
+	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+	HashMap<RID, LocalVector<RendererRD::MultiMeshShadowCull::Pass>> passes;
+	const Projection view_clip = p_render_data->scene_data->cam_projection * Projection(p_render_data->scene_data->cam_transform.affine_inverse());
+	for (uint32_t i = 0; i < p_render_data->instances->size(); i++) {
+		const GeometryInstanceForwardClustered *inst = static_cast<const GeometryInstanceForwardClustered *>((*p_render_data->instances)[i]);
+		if (!(inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT) || !mesh_storage->multimesh_get_indirect_view_culling(inst->data->base)) {
+			continue;
+		}
+		LocalVector<RendererRD::MultiMeshShadowCull::Pass> &list = passes[inst->data->base];
+		RendererRD::MultiMeshShadowCull::Pass pass;
+		pass.section = list.size();
+		RendererRD::MultiMeshShadowCull::get_side_planes(view_clip * Projection(inst->transform), pass.planes);
+		list.push_back(pass);
+		scene_state.view_cull_sections[uint64_t(inst)] = pass.section;
+	}
+	if (passes.is_empty()) {
+		return;
+	}
+	RD::get_singleton()->draw_command_begin_label("Cull Indirect MultiMeshes (Camera)");
+	for (const KeyValue<RID, LocalVector<RendererRD::MultiMeshShadowCull::Pass>> &E : passes) {
+		RendererRD::MeshStorage::MultiMeshShadowCull cull;
+		if (!mesh_storage->multimesh_view_cull_prepare(E.key, E.value.size(), scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET, cull)) {
+			continue; // Drawn whole, as before.
+		}
+		multimesh_shadow_cull->process(cull, E.value.ptr(), E.value.size(), E.value.size());
+		scene_state.view_cull_data[E.key] = cull;
+	}
+	RD::get_singleton()->draw_command_end_label();
+}
+
+void RenderForwardClustered::_apply_view_cull(RenderListParameters &r_params) const {
+	if (!scene_state.view_cull_data.is_empty()) {
+		r_params.cull_sections = &scene_state.view_cull_sections;
+		r_params.cull_data = &scene_state.view_cull_data;
+	}
+}
+
 void RenderForwardClustered::_render_shadow_begin() {
 	scene_state.shadow_passes.clear();
 	scene_state.shadow_cull_passes.clear();
@@ -3696,8 +3749,8 @@ void RenderForwardClustered::_render_shadow_end() {
 		}
 		RenderListParameters render_list_parameters(render_list[RENDER_LIST_SECONDARY].elements.ptr() + shadow_pass.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + shadow_pass.element_from, shadow_pass.element_count, shadow_pass.flip_cull, shadow_pass.pass_mode, 0, true, false, shadow_pass.rp_uniform_set, false, Vector2(), shadow_pass.lod_distance_multiplier, shadow_pass.screen_mesh_lod_threshold, 1, shadow_pass.element_from);
 		if (!shadow_pass.shadow_cull_sections.is_empty() && !scene_state.shadow_cull_data.is_empty()) {
-			render_list_parameters.shadow_cull_sections = &shadow_pass.shadow_cull_sections;
-			render_list_parameters.shadow_cull_data = &scene_state.shadow_cull_data;
+			render_list_parameters.cull_sections = &shadow_pass.shadow_cull_sections;
+			render_list_parameters.cull_data = &scene_state.shadow_cull_data;
 		}
 		_render_list_with_draw_list(&render_list_parameters, shadow_pass.framebuffer, shadow_pass.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, shadow_pass.rect);
 	}

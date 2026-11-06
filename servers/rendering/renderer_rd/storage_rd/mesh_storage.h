@@ -273,6 +273,14 @@ private:
 		RID shadow_counter_buffer; // One counter per section.
 		RID shadow_uniform_set; // Transforms set of the scene shader over shadow_data_buffer.
 
+		// Mariner E25a: the same for the camera of each scene render (one section per geometry instance).
+		bool indirect_view_culling = false;
+		uint32_t view_sections = 0;
+		RID view_data_buffer;
+		RID view_command_buffer;
+		RID view_counter_buffer;
+		RID view_uniform_set;
+
 		bool dirty = false;
 		MultiMesh *dirty_list = nullptr;
 
@@ -781,6 +789,14 @@ public:
 	// Buffers for p_sections sections (grown as needed); false if the multimesh can't be culled (no data, no mesh).
 	bool multimesh_shadow_cull_prepare(RID p_multimesh, uint32_t p_sections, RID p_shader, uint32_t p_set, MultiMeshShadowCull &r_cull);
 	void _multimesh_free_shadow_cull(MultiMesh *multimesh);
+
+	// Mariner E25a: instances of an indirect multimesh culled for the camera of each scene render.
+	virtual void multimesh_set_indirect_view_culling(RID p_multimesh, bool p_enable) override;
+	virtual bool multimesh_get_indirect_view_culling(RID p_multimesh) const override;
+	virtual RID multimesh_get_view_command_buffer_rd_rid(RID p_multimesh) const override;
+	bool multimesh_view_cull_prepare(RID p_multimesh, uint32_t p_sections, RID p_shader, uint32_t p_set, MultiMeshShadowCull &r_cull);
+	void _multimesh_free_view_cull(MultiMesh *multimesh);
+	bool _multimesh_cull_prepare(MultiMesh *multimesh, uint32_t p_sections, uint32_t p_min_sections, uint32_t &r_sections, RID &r_data, RID &r_commands, RID &r_counters, RID &r_uniform_set, RID p_shader, uint32_t p_set, MultiMeshShadowCull &r_cull);
 
 	_FORCE_INLINE_ bool multimesh_uses_indirect(RID p_multimesh) const {
 		MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);

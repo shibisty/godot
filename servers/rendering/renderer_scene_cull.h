@@ -334,6 +334,37 @@ public:
 	PagedArrayPool<InstanceData> instance_data_page_pool;
 	PagedArrayPool<InstanceVisibilityData> instance_visibility_data_page_pool;
 
+	// Mariner E25a: GPU static batches. Geometry instances with GeometryInstance3D.gpu_static (a mesh without skeleton,
+	// blend shapes, instance shader parameters, visibility ranges, transparency, lightmap or mirroring) are not culled
+	// and drawn one by one: those that share everything that is drawn per instance (mesh, materials, layers, shadow and
+	// GI settings) go into one indirect multimesh of the scenario, which the renderer culls on the GPU per camera
+	// (E25a) and per shadow pass (E14b). The CPU work per frame is per batch, not per instance.
+	struct GPUStaticBatch;
+	struct GPUStaticKey {
+		RID mesh;
+		RID material_override;
+		RID material_overlay;
+		Vector<RID> materials;
+		uint32_t layer_mask = 0;
+		RSE::ShadowCastingSetting cast_shadows = RSE::SHADOW_CASTING_SETTING_ON;
+		RSE::ShadowCacheMode shadow_cache_mode = RSE::SHADOW_CACHE_MODE_AUTO;
+		RSE::RaytracingMode raytracing_mode = RSE::RAYTRACING_MODE_DEFAULT;
+		float raytracing_opacity = 1.0;
+		float lod_bias = 1.0;
+		float sorting_offset = 0.0;
+		bool use_aabb_center = true;
+		bool baked_light = false;
+		bool dynamic_gi = false;
+		bool ignore_occlusion_culling = false;
+		bool shadow_translucent = false;
+
+		bool operator==(const GPUStaticKey &p_other) const;
+		uint32_t hash() const;
+	};
+	struct GPUStaticKeyHasher {
+		static _FORCE_INLINE_ uint32_t hash(const GPUStaticKey &p_key) { return p_key.hash(); }
+	};
+
 	struct Scenario {
 		enum IndexerType {
 			INDEXER_GEOMETRY, //for geometry
@@ -342,6 +373,10 @@ public:
 		};
 
 		DynamicBVH indexers[INDEXER_MAX];
+
+		// Mariner E25a: instances drawn by GPU static batches, for queries only (picking, instances_cull_*).
+		DynamicBVH gpu_static_indexer;
+		HashMap<GPUStaticKey, GPUStaticBatch *, GPUStaticKeyHasher> gpu_static_batches;
 
 		RID self;
 
@@ -503,6 +538,11 @@ public:
 		RSE::RaytracingMode raytracing_mode = RSE::RAYTRACING_MODE_DEFAULT;
 		bool shadow_translucent = false; // Mariner E21.
 		float raytracing_opacity = 1.0;
+		// Mariner E25a: asked to be drawn by a GPU static batch; the batch and slot it is in (null: drawn on its own).
+		bool gpu_static = false;
+		GPUStaticBatch *gpu_batch = nullptr;
+		uint32_t gpu_slot = 0;
+		DynamicBVH::ID gpu_query_id; // In Scenario::gpu_static_indexer.
 
 		InstanceBaseData *base_data = nullptr;
 
@@ -1151,6 +1191,29 @@ public:
 	static void _update_instance_data_raytracing_flags(const Instance *p_instance, InstanceData &r_idata);
 	virtual void instance_geometry_set_raytracing(RID p_instance, RSE::RaytracingMode p_mode, float p_opacity); // Mariner E12 DG-F.
 	virtual void instance_geometry_set_shadow_translucent(RID p_instance, bool p_enabled); // Mariner E21.
+
+	// Mariner E25a.
+	struct GPUStaticBatch {
+		GPUStaticKey key;
+		Scenario *scenario = nullptr;
+		RID multimesh;
+		RID instance; // The batch's own instance in the scenario (base: multimesh).
+		LocalVector<Instance *> members;
+		uint32_t capacity = 0;
+		bool dirty = false;
+		bool queued = false;
+	};
+	mutable LocalVector<GPUStaticBatch *> gpu_static_dirty;
+	virtual void instance_geometry_set_gpu_static(RID p_instance, bool p_enabled);
+	virtual bool instance_geometry_is_gpu_static_active(RID p_instance) const;
+	virtual Dictionary scenario_get_gpu_static_info(RID p_scenario) const;
+	bool _gpu_static_eligible(const Instance *p_instance) const;
+	void _gpu_static_make_key(const Instance *p_instance, GPUStaticKey &r_key) const;
+	void _gpu_static_add(Instance *p_instance) const;
+	void _gpu_static_remove(Instance *p_instance) const;
+	void _gpu_static_mark_dirty(GPUStaticBatch *p_batch) const;
+	void _gpu_static_flush() const;
+	void _gpu_static_touch(Instance *p_instance) const;
 
 	// Mariner E10 helpers (public for tests).
 	static uint64_t shadow_cache_mix(uint64_t p_value);

@@ -458,6 +458,8 @@ public:
 	FUNC1RC(RID, multimesh_get_command_buffer_rd_rid, RID)
 	FUNC2(multimesh_set_indirect_shadow_culling, RID, bool)
 	FUNC1RC(RID, multimesh_get_shadow_command_buffer_rd_rid, RID)
+	FUNC2(multimesh_set_indirect_view_culling, RID, bool)
+	FUNC1RC(RID, multimesh_get_view_command_buffer_rd_rid, RID)
 	FUNC1RC(RID, multimesh_get_buffer_rd_rid, RID)
 	FUNC1RC(Vector<float>, multimesh_get_buffer, RID)
 
@@ -1009,6 +1011,9 @@ public:
 	FUNC2(instance_geometry_set_shadow_cache_mode, RID, RSE::ShadowCacheMode)
 	FUNC3(instance_geometry_set_raytracing, RID, RSE::RaytracingMode, float)
 	FUNC2(instance_geometry_set_shadow_translucent, RID, bool)
+	FUNC2(instance_geometry_set_gpu_static, RID, bool)
+	FUNC1RC(bool, instance_geometry_is_gpu_static_active, RID)
+	FUNC1RC(Dictionary, scenario_get_gpu_static_info, RID)
 	FUNC2(instance_geometry_set_material_override, RID, RID)
 	FUNC2(instance_geometry_set_material_overlay, RID, RID)
 

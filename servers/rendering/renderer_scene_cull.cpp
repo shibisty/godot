@@ -632,7 +632,7 @@ void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 	if (instance->base_type != RSE::INSTANCE_NONE) {
 		//free anything related to that base
 
-		if (scenario && instance->indexer_id.is_valid()) {
+		if (scenario && (instance->indexer_id.is_valid() || instance->gpu_batch)) { // Mariner E25a: batched too.
 			_unpair_instance(instance);
 		}
 
@@ -874,7 +874,7 @@ void RendererSceneCull::instance_set_scenario(RID p_instance, RID p_scenario) {
 	if (instance->scenario) {
 		instance->scenario->instances.remove(&instance->scenario_item);
 
-		if (instance->indexer_id.is_valid()) {
+		if (instance->indexer_id.is_valid() || instance->gpu_batch) { // Mariner E25a: batched too.
 			_unpair_instance(instance);
 		}
 
@@ -969,6 +969,7 @@ void RendererSceneCull::instance_set_scenario(RID p_instance, RID p_scenario) {
 void RendererSceneCull::instance_set_layer_mask(RID p_instance, uint32_t p_mask) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	_gpu_static_touch(instance); // Mariner E25a: batch key or eligibility may change.
 
 	if (instance->layer_mask == p_mask) {
 		return;
@@ -1003,6 +1004,7 @@ void RendererSceneCull::instance_set_layer_mask(RID p_instance, uint32_t p_mask)
 void RendererSceneCull::instance_set_pivot_data(RID p_instance, float p_sorting_offset, bool p_use_aabb_center) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	_gpu_static_touch(instance); // Mariner E25a: batch key or eligibility may change.
 
 	instance->sorting_offset = p_sorting_offset;
 	instance->use_aabb_center = p_use_aabb_center;
@@ -1020,6 +1022,7 @@ void RendererSceneCull::instance_set_pivot_data(RID p_instance, float p_sorting_
 void RendererSceneCull::instance_geometry_set_transparency(RID p_instance, float p_transparency) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	_gpu_static_touch(instance); // Mariner E25a: batch key or eligibility may change.
 
 	instance->transparency = p_transparency;
 
@@ -1075,6 +1078,7 @@ void RendererSceneCull::instance_set_blend_shape_weight(RID p_instance, int p_sh
 void RendererSceneCull::instance_set_surface_override_material(RID p_instance, int p_surface, RID p_material) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	_gpu_static_touch(instance); // Mariner E25a: batch key or eligibility may change.
 
 	if (instance->base_type == RSE::INSTANCE_MESH) {
 		//may not have been updated yet, may also have not been set yet. When updated will be correcte, worst case
@@ -1102,7 +1106,7 @@ void RendererSceneCull::instance_set_visible(RID p_instance, bool p_visible) {
 		if (instance->scenario != nullptr) {
 			_instance_queue_update(instance, true, false);
 		}
-	} else if (instance->indexer_id.is_valid()) {
+	} else if (instance->indexer_id.is_valid() || instance->gpu_batch) { // Mariner E25a: batched too.
 		_unpair_instance(instance);
 	}
 
@@ -1201,6 +1205,7 @@ void RendererSceneCull::instance_set_extra_visibility_margin(RID p_instance, rea
 void RendererSceneCull::instance_set_ignore_culling(RID p_instance, bool p_enabled) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	_gpu_static_touch(instance); // Mariner E25a: batch key or eligibility may change.
 	instance->ignore_all_culling = p_enabled;
 
 	if (instance->scenario && instance->array_index >= 0) {
@@ -1234,6 +1239,7 @@ Vector<ObjectID> RendererSceneCull::instances_cull_aabb(const AABB &p_aabb, RID 
 	CullAABB cull_aabb;
 	scenario->indexers[Scenario::INDEXER_GEOMETRY].aabb_query(p_aabb, cull_aabb);
 	scenario->indexers[Scenario::INDEXER_VOLUMES].aabb_query(p_aabb, cull_aabb);
+	scenario->gpu_static_indexer.aabb_query(p_aabb, cull_aabb); // Mariner E25a.
 	return cull_aabb.instances;
 }
 
@@ -1257,6 +1263,7 @@ Vector<ObjectID> RendererSceneCull::instances_cull_ray(const Vector3 &p_from, co
 	CullRay cull_ray;
 	scenario->indexers[Scenario::INDEXER_GEOMETRY].ray_query(p_from, p_to, cull_ray);
 	scenario->indexers[Scenario::INDEXER_VOLUMES].ray_query(p_from, p_to, cull_ray);
+	scenario->gpu_static_indexer.ray_query(p_from, p_to, cull_ray); // Mariner E25a.
 	return cull_ray.instances;
 }
 
@@ -1282,12 +1289,14 @@ Vector<ObjectID> RendererSceneCull::instances_cull_convex(const Vector<Plane> &p
 	CullConvex cull_convex;
 	scenario->indexers[Scenario::INDEXER_GEOMETRY].convex_query(p_convex.ptr(), p_convex.size(), points.ptr(), points.size(), cull_convex);
 	scenario->indexers[Scenario::INDEXER_VOLUMES].convex_query(p_convex.ptr(), p_convex.size(), points.ptr(), points.size(), cull_convex);
+	scenario->gpu_static_indexer.convex_query(p_convex.ptr(), p_convex.size(), points.ptr(), points.size(), cull_convex); // Mariner E25a.
 	return cull_convex.instances;
 }
 
 void RendererSceneCull::instance_geometry_set_flag(RID p_instance, RSE::InstanceFlags p_flags, bool p_enabled) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	_gpu_static_touch(instance); // Mariner E25a: batch key or eligibility may change.
 
 	//ERR_FAIL_COND(((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK));
 
@@ -1385,6 +1394,7 @@ real_t RendererSceneCull::shadow_cache_quantize_radius(real_t p_radius, real_t p
 void RendererSceneCull::instance_geometry_set_shadow_cache_mode(RID p_instance, RSE::ShadowCacheMode p_mode) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	_gpu_static_touch(instance); // Mariner E25a: batch key or eligibility may change.
 	ERR_FAIL_INDEX(int(p_mode), int(RSE::SHADOW_CACHE_MODE_DYNAMIC) + 1);
 	if (instance->shadow_cache_mode == p_mode) {
 		return;
@@ -1398,6 +1408,7 @@ void RendererSceneCull::instance_geometry_set_shadow_cache_mode(RID p_instance, 
 void RendererSceneCull::instance_geometry_set_raytracing(RID p_instance, RSE::RaytracingMode p_mode, float p_opacity) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	_gpu_static_touch(instance); // Mariner E25a: batch key or eligibility may change.
 	ERR_FAIL_INDEX(int(p_mode), int(RSE::RAYTRACING_MODE_DISABLED) + 1);
 	const bool only_changed = (instance->raytracing_mode == RSE::RAYTRACING_MODE_ONLY) != (p_mode == RSE::RAYTRACING_MODE_ONLY);
 	instance->raytracing_mode = p_mode;
@@ -1419,6 +1430,7 @@ void RendererSceneCull::instance_geometry_set_raytracing(RID p_instance, RSE::Ra
 void RendererSceneCull::instance_geometry_set_shadow_translucent(RID p_instance, bool p_enabled) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	_gpu_static_touch(instance); // Mariner E25a: batch key or eligibility may change.
 	instance->shadow_translucent = p_enabled;
 	if (instance->scenario && instance->array_index >= 0) {
 		_update_instance_data_raytracing_flags(instance, instance->scenario->instance_data[instance->array_index]);
@@ -1473,6 +1485,7 @@ Dictionary RendererSceneCull::directional_shadow_cache_get_stats() const {
 void RendererSceneCull::instance_geometry_set_cast_shadows_setting(RID p_instance, RSE::ShadowCastingSetting p_shadow_casting_setting) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	_gpu_static_touch(instance); // Mariner E25a: batch key or eligibility may change.
 
 	instance->cast_shadows = p_shadow_casting_setting;
 
@@ -1506,6 +1519,7 @@ void RendererSceneCull::instance_geometry_set_cast_shadows_setting(RID p_instanc
 void RendererSceneCull::instance_geometry_set_material_override(RID p_instance, RID p_material) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	_gpu_static_touch(instance); // Mariner E25a: batch key or eligibility may change.
 
 	instance->material_override = p_material;
 	_instance_queue_update(instance, false, true);
@@ -1520,6 +1534,7 @@ void RendererSceneCull::instance_geometry_set_material_override(RID p_instance, 
 void RendererSceneCull::instance_geometry_set_material_overlay(RID p_instance, RID p_material) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	_gpu_static_touch(instance); // Mariner E25a: batch key or eligibility may change.
 
 	instance->material_overlay = p_material;
 	_instance_queue_update(instance, false, true);
@@ -1534,6 +1549,7 @@ void RendererSceneCull::instance_geometry_set_material_overlay(RID p_instance, R
 void RendererSceneCull::instance_geometry_set_visibility_range(RID p_instance, float p_min, float p_max, float p_min_margin, float p_max_margin, RSE::VisibilityRangeFadeMode p_fade_mode) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	_gpu_static_touch(instance); // Mariner E25a: batch key or eligibility may change.
 
 	instance->visibility_range_begin = p_min;
 	instance->visibility_range_end = p_max;
@@ -1676,6 +1692,7 @@ void RendererSceneCull::_update_instance_visibility_dependencies(Instance *p_ins
 void RendererSceneCull::instance_geometry_set_lightmap(RID p_instance, RID p_lightmap, const Rect2 &p_lightmap_uv_scale, int p_slice_index) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	_gpu_static_touch(instance); // Mariner E25a: batch key or eligibility may change.
 
 	if (instance->lightmap) {
 		InstanceLightmapData *lightmap_data = static_cast<InstanceLightmapData *>(((Instance *)instance->lightmap)->base_data);
@@ -1707,6 +1724,7 @@ void RendererSceneCull::instance_geometry_set_lightmap(RID p_instance, RID p_lig
 void RendererSceneCull::instance_geometry_set_lod_bias(RID p_instance, float p_lod_bias) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	_gpu_static_touch(instance); // Mariner E25a: batch key or eligibility may change.
 
 	instance->lod_bias = p_lod_bias;
 
@@ -1720,6 +1738,7 @@ void RendererSceneCull::instance_geometry_set_lod_bias(RID p_instance, float p_l
 void RendererSceneCull::instance_geometry_set_shader_parameter(RID p_instance, const StringName &p_parameter, const Variant &p_value) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	_gpu_static_touch(instance); // Mariner E25a: batch key or eligibility may change.
 
 	instance->instance_uniforms.set(instance->self, p_parameter, p_value);
 }
@@ -1892,8 +1911,24 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 
 	// note: we had to remove is equal approx check here, it meant that det == 0.000004 won't work, which is the case for some of our scenes.
 	if (p_instance->scenario == nullptr || !p_instance->visible || instance_xform->basis.determinant() == 0) {
+		if (p_instance->gpu_batch) {
+			_gpu_static_remove(p_instance); // Mariner E25a.
+		}
 		p_instance->prev_transformed_aabb = p_instance->transformed_aabb;
 		return;
+	}
+
+	// Mariner E25a: drawn by a GPU static batch instead of on its own (out of the culled instances and the pairing).
+	if (_gpu_static_eligible(p_instance)) {
+		if (p_instance->indexer_id.is_valid()) {
+			const_cast<RendererSceneCull *>(this)->_unpair_instance(p_instance);
+		}
+		_gpu_static_add(p_instance);
+		p_instance->prev_transformed_aabb = p_instance->transformed_aabb;
+		return;
+	}
+	if (p_instance->gpu_batch) {
+		_gpu_static_remove(p_instance); // Drawn on its own again (below).
 	}
 
 	//quantize to improve moving object performance
@@ -2070,6 +2105,9 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 }
 
 void RendererSceneCull::_unpair_instance(Instance *p_instance) {
+	if (p_instance->gpu_batch) {
+		_gpu_static_remove(p_instance); // Mariner E25a.
+	}
 	if (!p_instance->indexer_id.is_valid()) {
 		return; //nothing to do
 	}
@@ -4764,9 +4802,243 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 	p_instance->update_dependencies = false;
 }
 
+/* Mariner E25a: GPU static batches */
+
+bool RendererSceneCull::GPUStaticKey::operator==(const GPUStaticKey &p_other) const {
+	return mesh == p_other.mesh && material_override == p_other.material_override && material_overlay == p_other.material_overlay && materials == p_other.materials && layer_mask == p_other.layer_mask && cast_shadows == p_other.cast_shadows && shadow_cache_mode == p_other.shadow_cache_mode && raytracing_mode == p_other.raytracing_mode && raytracing_opacity == p_other.raytracing_opacity && lod_bias == p_other.lod_bias && sorting_offset == p_other.sorting_offset && use_aabb_center == p_other.use_aabb_center && baked_light == p_other.baked_light && dynamic_gi == p_other.dynamic_gi && ignore_occlusion_culling == p_other.ignore_occlusion_culling && shadow_translucent == p_other.shadow_translucent;
+}
+
+uint32_t RendererSceneCull::GPUStaticKey::hash() const {
+	uint32_t h = hash_murmur3_one_64(mesh.get_id());
+	h = hash_murmur3_one_64(material_override.get_id(), h);
+	h = hash_murmur3_one_64(material_overlay.get_id(), h);
+	for (const RID &m : materials) {
+		h = hash_murmur3_one_64(m.get_id(), h);
+	}
+	h = hash_murmur3_one_32(layer_mask, h);
+	h = hash_murmur3_one_32(uint32_t(cast_shadows) | (uint32_t(shadow_cache_mode) << 4) | (uint32_t(raytracing_mode) << 8) | (uint32_t(use_aabb_center) << 12) | (uint32_t(baked_light) << 13) | (uint32_t(dynamic_gi) << 14) | (uint32_t(ignore_occlusion_culling) << 15) | (uint32_t(shadow_translucent) << 16), h);
+	h = hash_murmur3_one_float(raytracing_opacity, h);
+	h = hash_murmur3_one_float(lod_bias, h);
+	h = hash_murmur3_one_float(sorting_offset, h);
+	return hash_fmix32(h);
+}
+
+bool RendererSceneCull::_gpu_static_eligible(const Instance *p_instance) const {
+	return p_instance->gpu_static && p_instance->scenario && p_instance->visible && p_instance->base_type == RSE::INSTANCE_MESH && p_instance->base.is_valid() && p_instance->base_data && p_instance->skeleton.is_null() && p_instance->mesh_instance.is_null() && !p_instance->instance_uniforms.is_allocated() && p_instance->visibility_range_begin == 0.0f && p_instance->visibility_range_end == 0.0f && p_instance->visibility_parent == nullptr && p_instance->visibility_dependencies.is_empty() && p_instance->transparency == 0.0f && p_instance->lightmap == nullptr && !p_instance->ignore_all_culling && p_instance->transform.basis.determinant() > 0.0f;
+}
+
+void RendererSceneCull::_gpu_static_make_key(const Instance *p_instance, GPUStaticKey &r_key) const {
+	r_key.mesh = p_instance->base;
+	r_key.material_override = p_instance->material_override;
+	r_key.material_overlay = p_instance->material_overlay;
+	r_key.materials = p_instance->materials;
+	r_key.layer_mask = p_instance->layer_mask;
+	r_key.cast_shadows = p_instance->cast_shadows;
+	r_key.shadow_cache_mode = p_instance->shadow_cache_mode;
+	r_key.raytracing_mode = p_instance->raytracing_mode;
+	r_key.raytracing_opacity = p_instance->raytracing_opacity;
+	r_key.lod_bias = p_instance->lod_bias;
+	r_key.sorting_offset = p_instance->sorting_offset;
+	r_key.use_aabb_center = p_instance->use_aabb_center;
+	r_key.baked_light = p_instance->baked_light;
+	r_key.dynamic_gi = p_instance->dynamic_gi;
+	r_key.ignore_occlusion_culling = p_instance->ignore_occlusion_culling;
+	r_key.shadow_translucent = p_instance->shadow_translucent;
+}
+
+void RendererSceneCull::_gpu_static_mark_dirty(GPUStaticBatch *p_batch) const {
+	p_batch->dirty = true;
+	if (!p_batch->queued) {
+		p_batch->queued = true;
+		gpu_static_dirty.push_back(p_batch);
+	}
+}
+
+void RendererSceneCull::_gpu_static_add(Instance *p_instance) const {
+	Scenario *scenario = p_instance->scenario;
+	GPUStaticKey key;
+	_gpu_static_make_key(p_instance, key);
+	if (p_instance->gpu_batch && (p_instance->gpu_batch->scenario != scenario || !(p_instance->gpu_batch->key == key))) {
+		_gpu_static_remove(p_instance);
+	}
+	if (!p_instance->gpu_batch) {
+		GPUStaticBatch **found = scenario->gpu_static_batches.getptr(key);
+		GPUStaticBatch *batch = found ? *found : nullptr;
+		if (!batch) {
+			batch = memnew(GPUStaticBatch);
+			batch->key = key;
+			batch->scenario = scenario;
+			scenario->gpu_static_batches.insert(key, batch);
+		}
+		p_instance->gpu_batch = batch;
+		p_instance->gpu_slot = batch->members.size();
+		batch->members.push_back(p_instance);
+	}
+	if (p_instance->gpu_query_id.is_valid()) {
+		scenario->gpu_static_indexer.update(p_instance->gpu_query_id, p_instance->transformed_aabb);
+	} else {
+		p_instance->gpu_query_id = scenario->gpu_static_indexer.insert(p_instance->transformed_aabb, p_instance);
+	}
+	_gpu_static_mark_dirty(p_instance->gpu_batch);
+}
+
+void RendererSceneCull::_gpu_static_remove(Instance *p_instance) const {
+	GPUStaticBatch *batch = p_instance->gpu_batch;
+	if (!batch) {
+		return;
+	}
+	const uint32_t slot = p_instance->gpu_slot;
+	const uint32_t last = batch->members.size() - 1;
+	if (slot != last) {
+		batch->members[slot] = batch->members[last];
+		batch->members[slot]->gpu_slot = slot;
+	}
+	batch->members.resize(last);
+	if (p_instance->gpu_query_id.is_valid()) {
+		batch->scenario->gpu_static_indexer.remove(p_instance->gpu_query_id);
+		p_instance->gpu_query_id = DynamicBVH::ID();
+	}
+	p_instance->gpu_batch = nullptr;
+	_gpu_static_mark_dirty(batch);
+}
+
+void RendererSceneCull::_gpu_static_touch(Instance *p_instance) const {
+	if (p_instance->gpu_static || p_instance->gpu_batch) {
+		_instance_queue_update(p_instance, false, false);
+	}
+}
+
+void RendererSceneCull::_gpu_static_flush() const {
+	RendererSceneCull *self = const_cast<RendererSceneCull *>(this);
+	LocalVector<GPUStaticBatch *> batches;
+	batches.reserve(gpu_static_dirty.size());
+	for (GPUStaticBatch *b : gpu_static_dirty) {
+		batches.push_back(b);
+	}
+	gpu_static_dirty.clear();
+	for (GPUStaticBatch *batch : batches) {
+		batch->queued = false;
+		batch->dirty = false;
+		Scenario *scenario = batch->scenario;
+		if (batch->members.is_empty()) {
+			if (batch->instance.is_valid()) {
+				self->free(batch->instance);
+			}
+			if (batch->multimesh.is_valid()) {
+				RSG::utilities->free(batch->multimesh);
+			}
+			scenario->gpu_static_batches.erase(batch->key);
+			memdelete(batch);
+			continue;
+		}
+		const uint32_t count = batch->members.size();
+		if (batch->multimesh.is_null()) {
+			batch->multimesh = RSG::mesh_storage->multimesh_allocate();
+			RSG::mesh_storage->multimesh_initialize(batch->multimesh);
+		}
+		if (count > batch->capacity) {
+			batch->capacity = MAX(count + count / 2, 64u);
+			RSG::mesh_storage->multimesh_allocate_data(batch->multimesh, batch->capacity, RSE::MULTIMESH_TRANSFORM_3D, false, false, true);
+			RSG::mesh_storage->multimesh_set_mesh(batch->multimesh, batch->key.mesh);
+			RSG::mesh_storage->multimesh_set_indirect_view_culling(batch->multimesh, true);
+			RSG::mesh_storage->multimesh_set_indirect_shadow_culling(batch->multimesh, true);
+		}
+		Vector<float> data;
+		data.resize(batch->capacity * 12);
+		float *w = data.ptrw();
+		memset(w, 0, sizeof(float) * data.size());
+		AABB aabb;
+		for (uint32_t i = 0; i < count; i++) {
+			const Instance *member = batch->members[i];
+			const Transform3D &t = member->transform;
+			float *d = w + i * 12;
+			d[0] = t.basis.rows[0][0];
+			d[1] = t.basis.rows[0][1];
+			d[2] = t.basis.rows[0][2];
+			d[3] = t.origin.x;
+			d[4] = t.basis.rows[1][0];
+			d[5] = t.basis.rows[1][1];
+			d[6] = t.basis.rows[1][2];
+			d[7] = t.origin.y;
+			d[8] = t.basis.rows[2][0];
+			d[9] = t.basis.rows[2][1];
+			d[10] = t.basis.rows[2][2];
+			d[11] = t.origin.z;
+			aabb = i == 0 ? member->transformed_aabb : aabb.merge(member->transformed_aabb);
+		}
+		RSG::mesh_storage->multimesh_set_buffer(batch->multimesh, data);
+		RSG::mesh_storage->multimesh_set_visible_instances(batch->multimesh, count);
+		RSG::mesh_storage->multimesh_set_custom_aabb(batch->multimesh, aabb);
+		if (batch->instance.is_null()) {
+			const GPUStaticKey &k = batch->key;
+			RID instance = self->instance_allocate();
+			self->instance_initialize(instance);
+			self->instance_set_base(instance, batch->multimesh);
+			self->instance_set_layer_mask(instance, k.layer_mask);
+			self->instance_geometry_set_cast_shadows_setting(instance, k.cast_shadows);
+			self->instance_geometry_set_material_override(instance, k.material_override);
+			self->instance_geometry_set_material_overlay(instance, k.material_overlay);
+			for (int i = 0; i < k.materials.size(); i++) {
+				if (k.materials[i].is_valid()) {
+					self->instance_set_surface_override_material(instance, i, k.materials[i]);
+				}
+			}
+			self->instance_geometry_set_flag(instance, RSE::INSTANCE_FLAG_USE_BAKED_LIGHT, k.baked_light);
+			self->instance_geometry_set_flag(instance, RSE::INSTANCE_FLAG_USE_DYNAMIC_GI, k.dynamic_gi);
+			self->instance_geometry_set_flag(instance, RSE::INSTANCE_FLAG_IGNORE_OCCLUSION_CULLING, k.ignore_occlusion_culling);
+			self->instance_geometry_set_lod_bias(instance, k.lod_bias);
+			self->instance_geometry_set_shadow_cache_mode(instance, k.shadow_cache_mode);
+			self->instance_geometry_set_raytracing(instance, k.raytracing_mode, k.raytracing_opacity);
+			self->instance_geometry_set_shadow_translucent(instance, k.shadow_translucent);
+			self->instance_set_pivot_data(instance, k.sorting_offset, k.use_aabb_center);
+			self->instance_set_scenario(instance, scenario->self);
+			batch->instance = instance;
+		}
+	}
+}
+
+void RendererSceneCull::instance_geometry_set_gpu_static(RID p_instance, bool p_enabled) {
+	Instance *instance = instance_owner.get_or_null(p_instance);
+	ERR_FAIL_NULL(instance);
+	if (instance->gpu_static == p_enabled) {
+		return;
+	}
+	instance->gpu_static = p_enabled;
+	_instance_queue_update(instance, true, false);
+}
+
+bool RendererSceneCull::instance_geometry_is_gpu_static_active(RID p_instance) const {
+	const Instance *instance = instance_owner.get_or_null(p_instance);
+	ERR_FAIL_NULL_V(instance, false);
+	return instance->gpu_batch != nullptr;
+}
+
+Dictionary RendererSceneCull::scenario_get_gpu_static_info(RID p_scenario) const {
+	const Scenario *scenario = scenario_owner.get_or_null(p_scenario);
+	ERR_FAIL_NULL_V(scenario, Dictionary());
+	int instances = 0;
+	Array multimeshes;
+	for (const KeyValue<GPUStaticKey, GPUStaticBatch *> &E : scenario->gpu_static_batches) {
+		instances += E.value->members.size();
+		multimeshes.push_back(E.value->multimesh);
+	}
+	Dictionary d;
+	d["batches"] = scenario->gpu_static_batches.size();
+	d["instances"] = instances;
+	d["multimeshes"] = multimeshes; // Per batch: the indirect multimesh (multimesh_get_view_command_buffer_rd_rid etc.).
+	return d;
+}
+
 void RendererSceneCull::update_dirty_instances() const {
 	while (_instance_update_list.first()) {
 		_update_dirty_instance(_instance_update_list.first()->self());
+	}
+	// Mariner E25a: rebuild the changed GPU static batches (their own instances update below).
+	if (!gpu_static_dirty.is_empty()) {
+		_gpu_static_flush();
+		while (_instance_update_list.first()) {
+			_update_dirty_instance(_instance_update_list.first()->self());
+		}
 	}
 
 	// Update dirty resources after dirty instances as instance updates may affect resources.
@@ -4807,6 +5079,22 @@ bool RendererSceneCull::free(RID p_rid) {
 		while (scenario->instances.first()) {
 			instance_set_scenario(scenario->instances.first()->self()->self, RID());
 		}
+		// Mariner E25a: the scenario's GPU static batches (their members and own instances have left it).
+		for (KeyValue<GPUStaticKey, GPUStaticBatch *> &E : scenario->gpu_static_batches) {
+			GPUStaticBatch *batch = E.value;
+			gpu_static_dirty.erase(batch);
+			for (Instance *member : batch->members) {
+				member->gpu_batch = nullptr;
+			}
+			if (batch->instance.is_valid()) {
+				free(batch->instance);
+			}
+			if (batch->multimesh.is_valid()) {
+				RSG::utilities->free(batch->multimesh);
+			}
+			memdelete(batch);
+		}
+		scenario->gpu_static_batches.clear();
 		scenario->instance_aabbs.reset();
 		scenario->instance_data.reset();
 		scenario->instance_visibility.reset();

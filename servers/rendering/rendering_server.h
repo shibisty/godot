@@ -285,6 +285,8 @@ public:
 	virtual RID multimesh_get_command_buffer_rd_rid(RID p_multimesh) const = 0;
 	virtual void multimesh_set_indirect_shadow_culling(RID p_multimesh, bool p_enable) = 0;
 	virtual RID multimesh_get_shadow_command_buffer_rd_rid(RID p_multimesh) const = 0;
+	virtual void multimesh_set_indirect_view_culling(RID p_multimesh, bool p_enable) = 0; // Mariner E25a.
+	virtual RID multimesh_get_view_command_buffer_rd_rid(RID p_multimesh) const = 0;
 	virtual RID multimesh_get_buffer_rd_rid(RID p_multimesh) const = 0;
 	virtual Vector<float> multimesh_get_buffer(RID p_multimesh) const = 0;
 
@@ -811,6 +813,10 @@ public:
 	virtual void instance_geometry_set_raytracing(RID p_instance, RSE::RaytracingMode p_mode, float p_opacity) = 0; // Mariner E12 DG-F.
 	// Mariner E21: the instance lets the directional light through, tinted (translucent shadow) instead of casting an opaque shadow.
 	virtual void instance_geometry_set_shadow_translucent(RID p_instance, bool p_enabled) = 0;
+	// Mariner E25a: GPU static batches.
+	virtual void instance_geometry_set_gpu_static(RID p_instance, bool p_enabled) = 0;
+	virtual bool instance_geometry_is_gpu_static_active(RID p_instance) const = 0;
+	virtual Dictionary scenario_get_gpu_static_info(RID p_scenario) const = 0;
 	virtual void instance_geometry_set_material_override(RID p_instance, RID p_material) = 0;
 	virtual void instance_geometry_set_material_overlay(RID p_instance, RID p_material) = 0;
 	virtual void instance_geometry_set_visibility_range(RID p_instance, float p_min, float p_max, float p_min_margin, float p_max_margin, RSE::VisibilityRangeFadeMode p_fade_mode) = 0;

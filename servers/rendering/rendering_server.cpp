@@ -2514,6 +2514,8 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("multimesh_get_command_buffer_rd_rid", "multimesh"), &RenderingServer::multimesh_get_command_buffer_rd_rid);
 	ClassDB::bind_method(D_METHOD("multimesh_set_indirect_shadow_culling", "multimesh", "enable"), &RenderingServer::multimesh_set_indirect_shadow_culling);
 	ClassDB::bind_method(D_METHOD("multimesh_get_shadow_command_buffer_rd_rid", "multimesh"), &RenderingServer::multimesh_get_shadow_command_buffer_rd_rid);
+	ClassDB::bind_method(D_METHOD("multimesh_set_indirect_view_culling", "multimesh", "enable"), &RenderingServer::multimesh_set_indirect_view_culling);
+	ClassDB::bind_method(D_METHOD("multimesh_get_view_command_buffer_rd_rid", "multimesh"), &RenderingServer::multimesh_get_view_command_buffer_rd_rid);
 	ClassDB::bind_method(D_METHOD("multimesh_get_buffer_rd_rid", "multimesh"), &RenderingServer::multimesh_get_buffer_rd_rid);
 	ClassDB::bind_method(D_METHOD("multimesh_get_buffer", "multimesh"), &RenderingServer::multimesh_get_buffer);
 
@@ -3302,6 +3304,9 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("instance_geometry_set_shadow_cache_mode", "instance", "mode"), &RenderingServer::instance_geometry_set_shadow_cache_mode);
 	ClassDB::bind_method(D_METHOD("instance_geometry_set_raytracing", "instance", "mode", "opacity"), &RenderingServer::instance_geometry_set_raytracing);
 	ClassDB::bind_method(D_METHOD("instance_geometry_set_shadow_translucent", "instance", "enabled"), &RenderingServer::instance_geometry_set_shadow_translucent);
+	ClassDB::bind_method(D_METHOD("instance_geometry_set_gpu_static", "instance", "enabled"), &RenderingServer::instance_geometry_set_gpu_static);
+	ClassDB::bind_method(D_METHOD("instance_geometry_is_gpu_static_active", "instance"), &RenderingServer::instance_geometry_is_gpu_static_active);
+	ClassDB::bind_method(D_METHOD("scenario_get_gpu_static_info", "scenario"), &RenderingServer::scenario_get_gpu_static_info);
 	ClassDB::bind_method(D_METHOD("instance_geometry_set_material_override", "instance", "material"), &RenderingServer::instance_geometry_set_material_override);
 	ClassDB::bind_method(D_METHOD("instance_geometry_set_material_overlay", "instance", "material"), &RenderingServer::instance_geometry_set_material_overlay);
 	ClassDB::bind_method(D_METHOD("instance_geometry_set_visibility_range", "instance", "min", "max", "min_margin", "max_margin", "fade_mode"), &RenderingServer::instance_geometry_set_visibility_range);

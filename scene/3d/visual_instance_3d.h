@@ -140,6 +140,7 @@ private:
 	RaytracingMode raytracing_mode = RAYTRACING_MODE_DEFAULT;
 	float raytracing_opacity = 1.0;
 	bool shadow_translucent = false; // Mariner E21.
+	bool gpu_static = false; // Mariner E25a.
 	Ref<Material> material_override;
 	Ref<Material> material_overlay;
 
@@ -187,6 +188,10 @@ public:
 
 	void set_shadow_translucent(bool p_enabled);
 	bool is_shadow_translucent() const;
+
+	void set_gpu_static(bool p_enabled);
+	bool is_gpu_static() const;
+	bool is_gpu_static_active() const;
 
 	void set_transparency(float p_transparency);
 	float get_transparency() const;
