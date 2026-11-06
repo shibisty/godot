@@ -357,6 +357,11 @@ public:
 		bool dynamic_gi = false;
 		bool ignore_occlusion_culling = false;
 		bool shadow_translucent = false;
+		// Mariner E25c: visibility range (fade disabled), culled per instance on the GPU.
+		float visibility_range_begin = 0.0;
+		float visibility_range_end = 0.0;
+		float visibility_range_begin_margin = 0.0;
+		float visibility_range_end_margin = 0.0;
 
 		bool operator==(const GPUStaticKey &p_other) const;
 		uint32_t hash() const;

@@ -166,6 +166,45 @@ TEST_CASE("[Mariner][E25b] ignore_occlusion_culling reaches the renderer's geome
 	RenderGeometryInstance *base = &inst;
 	base->set_ignore_occlusion_culling(true);
 	CHECK(inst.ignore_occlusion_culling);
+
+	// Mariner E25c: the visibility range of a GPU static batch's members.
+	CHECK_FALSE(inst.has_gpu_visibility_range());
+	base->set_gpu_visibility_range(0.0, 30.0, 0.0, 2.0);
+	CHECK(inst.has_gpu_visibility_range());
+	CHECK(inst.gpu_visibility_range[1] == 30.0f);
+	CHECK(inst.gpu_visibility_range[3] == 2.0f);
+	base->set_gpu_visibility_range(0.0, 0.0, 0.0, 0.0);
+	CHECK_FALSE(inst.has_gpu_visibility_range());
+}
+
+// Mariner E25c: mesh LOD and visibility range per instance in the GPU culling (camera and shadow sections), and the
+// fix of LOD for indirect multimeshes (their commands hold the full mesh's index count: no LOD index buffer for them).
+// Here: the section data the shader reads (layout, transforms as rows, the box). The culling itself (the same frame as
+// the stock way with LOD and with a visibility range, shadows too; two LOD buckets drawn; an indirect multimesh far
+// away drawn whole) on lavapipe by engine/tests/e25/gpu_lod.gd.
+TEST_CASE("[Mariner][E25c] Section data for LOD and visibility range") {
+	using Cull = RendererRD::MultiMeshShadowCull;
+	CHECK(sizeof(Cull::SectionData) == 528); // std430 struct of 33 vec4.
+	CHECK(Cull::MAX_LOD_BUCKETS == 8);
+	CHECK(Cull::MAX_LOD_SURFACES == 8);
+	Cull::SectionData data = {};
+	Transform3D t(Basis(Vector3(0, 1, 0), Math::PI / 2.0) * Basis::from_scale(Vector3(2, 2, 2)), Vector3(10, 20, 30));
+	data.set_world(t);
+	// Rows: the shader's dot(row, (p, 1)) is t.xform(p).
+	const Vector3 p(1, 2, 3);
+	const Vector3 expected = t.xform(p);
+	for (int r = 0; r < 3; r++) {
+		const float v = data.world_rows[r][0] * p.x + data.world_rows[r][1] * p.y + data.world_rows[r][2] * p.z + data.world_rows[r][3];
+		CHECK(v == doctest::Approx(expected[r]));
+	}
+	data.set_aabb(AABB(Vector3(-1, -2, -3), Vector3(2, 4, 6)));
+	CHECK(data.aabb_min[1] == -2.0f);
+	CHECK(data.aabb_max[2] == 3.0f);
+	Projection proj;
+	proj.set_perspective(60.0, 1.0, 0.1, 100.0);
+	data.set_view(Transform3D(), proj);
+	CHECK(data.projection[0] == doctest::Approx(proj.columns[0][0])); // Column major, as mat4.
+	CHECK(data.projection[11] == doctest::Approx(proj.columns[2][3]));
 }
 
 } // namespace TestMarinerE25

@@ -35,6 +35,7 @@
 #include "core/math/geometry_3d.h"
 #include "core/object/callable_mp.h"
 #include "core/object/worker_thread_pool.h"
+#include "core/os/os.h"
 #include "servers/rendering/rendering_light_culler.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
@@ -4825,7 +4826,7 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 /* Mariner E25a: GPU static batches */
 
 bool RendererSceneCull::GPUStaticKey::operator==(const GPUStaticKey &p_other) const {
-	return mesh == p_other.mesh && material_override == p_other.material_override && material_overlay == p_other.material_overlay && materials == p_other.materials && layer_mask == p_other.layer_mask && cast_shadows == p_other.cast_shadows && shadow_cache_mode == p_other.shadow_cache_mode && raytracing_mode == p_other.raytracing_mode && raytracing_opacity == p_other.raytracing_opacity && lod_bias == p_other.lod_bias && sorting_offset == p_other.sorting_offset && use_aabb_center == p_other.use_aabb_center && baked_light == p_other.baked_light && dynamic_gi == p_other.dynamic_gi && ignore_occlusion_culling == p_other.ignore_occlusion_culling && shadow_translucent == p_other.shadow_translucent;
+	return mesh == p_other.mesh && material_override == p_other.material_override && material_overlay == p_other.material_overlay && materials == p_other.materials && layer_mask == p_other.layer_mask && cast_shadows == p_other.cast_shadows && shadow_cache_mode == p_other.shadow_cache_mode && raytracing_mode == p_other.raytracing_mode && raytracing_opacity == p_other.raytracing_opacity && lod_bias == p_other.lod_bias && sorting_offset == p_other.sorting_offset && use_aabb_center == p_other.use_aabb_center && baked_light == p_other.baked_light && dynamic_gi == p_other.dynamic_gi && ignore_occlusion_culling == p_other.ignore_occlusion_culling && shadow_translucent == p_other.shadow_translucent && visibility_range_begin == p_other.visibility_range_begin && visibility_range_end == p_other.visibility_range_end && visibility_range_begin_margin == p_other.visibility_range_begin_margin && visibility_range_end_margin == p_other.visibility_range_end_margin;
 }
 
 uint32_t RendererSceneCull::GPUStaticKey::hash() const {
@@ -4840,11 +4841,20 @@ uint32_t RendererSceneCull::GPUStaticKey::hash() const {
 	h = hash_murmur3_one_float(raytracing_opacity, h);
 	h = hash_murmur3_one_float(lod_bias, h);
 	h = hash_murmur3_one_float(sorting_offset, h);
+	h = hash_murmur3_one_float(visibility_range_begin, h);
+	h = hash_murmur3_one_float(visibility_range_end, h);
+	h = hash_murmur3_one_float(visibility_range_begin_margin, h);
+	h = hash_murmur3_one_float(visibility_range_end_margin, h);
 	return hash_fmix32(h);
 }
 
 bool RendererSceneCull::_gpu_static_eligible(const Instance *p_instance) const {
-	return p_instance->gpu_static && p_instance->scenario && p_instance->visible && p_instance->base_type == RSE::INSTANCE_MESH && p_instance->base.is_valid() && p_instance->base_data && p_instance->skeleton.is_null() && p_instance->mesh_instance.is_null() && !p_instance->instance_uniforms.is_allocated() && p_instance->visibility_range_begin == 0.0f && p_instance->visibility_range_end == 0.0f && p_instance->visibility_parent == nullptr && p_instance->visibility_dependencies.is_empty() && p_instance->transparency == 0.0f && p_instance->lightmap == nullptr && !p_instance->ignore_all_culling && p_instance->transform.basis.determinant() > 0.0f;
+	// Mariner E25c: a visibility range without fade is culled per instance by the renderer's GPU culling (Forward+ only;
+	// elsewhere batches are drawn whole). Fades and dependencies (HLOD) stay on the CPU.
+	static const bool gpu_visibility_range = ::OS::get_singleton()->get_current_rendering_method() == "forward_plus";
+	const bool has_range = p_instance->visibility_range_begin > 0.0f || p_instance->visibility_range_end > 0.0f;
+	const bool range_ok = !has_range || (gpu_visibility_range && p_instance->visibility_range_fade_mode == RSE::VISIBILITY_RANGE_FADE_DISABLED);
+	return p_instance->gpu_static && p_instance->scenario && p_instance->visible && p_instance->base_type == RSE::INSTANCE_MESH && p_instance->base.is_valid() && p_instance->base_data && p_instance->skeleton.is_null() && p_instance->mesh_instance.is_null() && !p_instance->instance_uniforms.is_allocated() && range_ok && p_instance->visibility_parent == nullptr && p_instance->visibility_dependencies.is_empty() && p_instance->transparency == 0.0f && p_instance->lightmap == nullptr && !p_instance->ignore_all_culling && p_instance->transform.basis.determinant() > 0.0f;
 }
 
 void RendererSceneCull::_gpu_static_make_key(const Instance *p_instance, GPUStaticKey &r_key) const {
@@ -4864,6 +4874,12 @@ void RendererSceneCull::_gpu_static_make_key(const Instance *p_instance, GPUStat
 	r_key.dynamic_gi = p_instance->dynamic_gi;
 	r_key.ignore_occlusion_culling = p_instance->ignore_occlusion_culling;
 	r_key.shadow_translucent = p_instance->shadow_translucent;
+	if (p_instance->visibility_range_begin > 0.0f || p_instance->visibility_range_end > 0.0f) {
+		r_key.visibility_range_begin = p_instance->visibility_range_begin;
+		r_key.visibility_range_end = p_instance->visibility_range_end;
+		r_key.visibility_range_begin_margin = p_instance->visibility_range_begin_margin;
+		r_key.visibility_range_end_margin = p_instance->visibility_range_end_margin;
+	}
 }
 
 void RendererSceneCull::_gpu_static_mark_dirty(GPUStaticBatch *p_batch) const {
@@ -5012,6 +5028,12 @@ void RendererSceneCull::_gpu_static_flush() const {
 			self->instance_geometry_set_shadow_translucent(instance, k.shadow_translucent);
 			self->instance_set_pivot_data(instance, k.sorting_offset, k.use_aabb_center);
 			self->instance_set_scenario(instance, scenario->self);
+			Instance *internal = instance_owner.get_or_null(instance);
+			if (internal && internal->base_data) {
+				// Mariner E25c: the members' visibility range, per instance on the GPU (the batch itself has none).
+				InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(internal->base_data);
+				geom->geometry_instance->set_gpu_visibility_range(k.visibility_range_begin, k.visibility_range_end, k.visibility_range_begin_margin, k.visibility_range_end_margin);
+			}
 			batch->instance = instance;
 		}
 	}

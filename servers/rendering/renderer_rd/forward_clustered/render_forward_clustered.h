@@ -491,6 +491,7 @@ private:
 		// Mariner E14b: the passes of each culled indirect multimesh in this batch of shadow passes.
 		HashMap<RID, LocalVector<RendererRD::MultiMeshShadowCull::Pass>> shadow_cull_passes;
 		HashMap<RID, RendererRD::MeshStorage::MultiMeshShadowCull> shadow_cull_data;
+		float shadow_cull_lod_threshold = 0.0; // Mariner E25c: of the shadow passes appended last.
 
 		// Mariner E25a: indirect multimeshes culled for the camera of the scene render being drawn (geometry instance ->
 		// section of its multimesh), and their buffers.
@@ -499,8 +500,7 @@ private:
 		// Mariner E25b: the occlusion pyramid of RendererSceneRender::gpu_occlusion and the occlusion passes.
 		RID occlusion_depth_buffer;
 		uint32_t occlusion_depth_size = 0; // Bytes.
-		RID occlusion_pass_buffer;
-		uint32_t occlusion_pass_size = 0;
+		RID occlusion_header_buffer;
 
 		LocalVector<ShadowPass> shadow_passes;
 
@@ -832,6 +832,7 @@ private:
 	RendererRD::HiZOcclusionDepth *hiz_occlusion_depth = nullptr; // Mariner E13.
 	RendererRD::ParticlesScreenCollision *particles_screen_collision = nullptr; // Mariner E22.
 	RendererRD::MultiMeshShadowCull *multimesh_shadow_cull = nullptr; // Mariner E14b.
+	uint32_t _indirect_lod_buckets(RID p_multimesh, float p_threshold, LocalVector<float> &r_limits, RendererRD::MeshStorage::MultiMeshShadowCull &r_lods, uint32_t *r_lod_counts) const; // Mariner E25c.
 	RID contact_shadow_mask; // Mariner E11: the mask of the frame being drawn (for the opaque pass), else null.
 	// Mariner E21: the translucent shadow map of this frame, drawn after the shadow passes.
 	struct TranslucentShadowJob {

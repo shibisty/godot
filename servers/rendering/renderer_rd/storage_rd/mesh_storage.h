@@ -280,7 +280,7 @@ private:
 		RID view_command_buffer;
 		RID view_counter_buffer;
 		RID view_uniform_set;
-		RID view_timeout_buffer; // Mariner E25b: occlusion timers, one per instance.
+		RID cull_state_buffer; // Mariner E25b / E25c: per instance occlusion timer and visibility range state (2 uints).
 
 		bool dirty = false;
 		MultiMesh *dirty_list = nullptr;
@@ -573,6 +573,19 @@ public:
 		}
 	}
 
+	// Mariner E25c: the LODs of a surface for the GPU LOD selection of indirect multimeshes.
+	_FORCE_INLINE_ uint32_t mesh_surface_get_lod_count(void *p_surface) const {
+		return reinterpret_cast<Mesh::Surface *>(p_surface)->lod_count;
+	}
+	_FORCE_INLINE_ float mesh_surface_get_lod_edge_length(void *p_surface, uint32_t p_lod) const {
+		return reinterpret_cast<Mesh::Surface *>(p_surface)->lods[p_lod].edge_length;
+	}
+	// p_lod 0: the full mesh, otherwise LOD p_lod - 1 (as mesh_surface_get_index_array()).
+	_FORCE_INLINE_ uint32_t mesh_surface_get_lod_index_count(void *p_surface, uint32_t p_lod) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+		return p_lod == 0 ? (s->index_count ? s->index_count : s->vertex_count) : s->lods[p_lod - 1].index_count;
+	}
+
 	_FORCE_INLINE_ RID mesh_surface_get_index_array(void *p_surface, uint32_t p_lod) const {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 
@@ -781,12 +794,19 @@ public:
 		RID command_buffer;
 		RID counter_buffer;
 		RID uniform_set;
-		RID timeout_buffer; // Mariner E25b: view culling only.
+		RID state_buffer; // Mariner E25b / E25c: MultiMesh::cull_state_buffer.
 		uint32_t capacity = 0; // Instances per section.
 		uint32_t stride = 0; // Floats per instance.
 		uint32_t source_offset = 0; // Instances (motion vectors: the current half).
 		uint32_t surface_count = 0;
 		AABB mesh_aabb;
+		// Mariner E25c: mesh LOD per instance (camera sections). Each section is split into `buckets` sections by the
+		// instances' LOD distance; bucket b draws surface s with LOD bucket_lods[b][s] (0: the full mesh). Set by the
+		// renderer after preparing for passes x buckets sections.
+		static constexpr uint32_t MAX_LOD_BUCKETS = 8;
+		static constexpr uint32_t MAX_LOD_SURFACES = 8;
+		uint32_t buckets = 1;
+		uint8_t bucket_lods[MAX_LOD_BUCKETS][MAX_LOD_SURFACES] = {};
 	};
 	// Buffers for p_sections sections (grown as needed); false if the multimesh can't be culled (no data, no mesh).
 	bool multimesh_shadow_cull_prepare(RID p_multimesh, uint32_t p_sections, RID p_shader, uint32_t p_set, MultiMeshShadowCull &r_cull);

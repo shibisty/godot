@@ -1641,7 +1641,7 @@ RID MeshStorage::multimesh_get_shadow_command_buffer_rd_rid(RID p_multimesh) con
 
 void MeshStorage::_multimesh_free_shadow_cull(MultiMesh *multimesh) {
 	RD *rd = RD::get_singleton();
-	for (RID *rid : { &multimesh->shadow_data_buffer, &multimesh->shadow_command_buffer, &multimesh->shadow_counter_buffer }) {
+	for (RID *rid : { &multimesh->shadow_data_buffer, &multimesh->shadow_command_buffer, &multimesh->shadow_counter_buffer, &multimesh->cull_state_buffer }) {
 		if (rid->is_valid()) {
 			rd->free_rid(*rid);
 			*rid = RID();
@@ -1681,7 +1681,7 @@ RID MeshStorage::multimesh_get_view_command_buffer_rd_rid(RID p_multimesh) const
 
 void MeshStorage::_multimesh_free_view_cull(MultiMesh *multimesh) {
 	RD *rd = RD::get_singleton();
-	for (RID *rid : { &multimesh->view_data_buffer, &multimesh->view_command_buffer, &multimesh->view_counter_buffer, &multimesh->view_timeout_buffer }) {
+	for (RID *rid : { &multimesh->view_data_buffer, &multimesh->view_command_buffer, &multimesh->view_counter_buffer, &multimesh->cull_state_buffer }) {
 		if (rid->is_valid()) {
 			rd->free_rid(*rid);
 			*rid = RID();
@@ -1697,12 +1697,6 @@ bool MeshStorage::multimesh_view_cull_prepare(RID p_multimesh, uint32_t p_sectio
 	if (!_multimesh_cull_prepare(multimesh, p_sections, 1, multimesh->view_sections, multimesh->view_data_buffer, multimesh->view_command_buffer, multimesh->view_counter_buffer, multimesh->view_uniform_set, p_shader, p_set, r_cull)) {
 		return false;
 	}
-	if (multimesh->view_timeout_buffer.is_null()) {
-		// Zeroed: no timer runs (instances found occluded are culled at once, as on the CPU).
-		multimesh->view_timeout_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * multimesh->instances);
-		RD::get_singleton()->buffer_clear(multimesh->view_timeout_buffer, 0, sizeof(uint32_t) * multimesh->instances);
-	}
-	r_cull.timeout_buffer = multimesh->view_timeout_buffer;
 	return true;
 }
 
@@ -1744,6 +1738,15 @@ bool MeshStorage::_multimesh_cull_prepare(MultiMesh *multimesh, uint32_t p_secti
 	r_cull.source_offset = multimesh->motion_vectors_current_offset;
 	r_cull.surface_count = mesh->surface_count;
 	r_cull.mesh_aabb = mesh->custom_aabb != AABB() ? mesh->custom_aabb : mesh->aabb; // Custom: room for wind sway etc.
+	if (multimesh->cull_state_buffer.is_null()) {
+		// Mariner E25b / E25c, shared by camera and shadow culling. Zeroed: no occlusion timer runs (instances found
+		// occluded are culled at once, as on the CPU), outside the visibility range (the CPU's state of a new instance).
+		const uint32_t size = sizeof(uint32_t) * 2 * multimesh->instances;
+		multimesh->cull_state_buffer = rd->storage_buffer_create(size);
+		rd->buffer_clear(multimesh->cull_state_buffer, 0, size);
+	}
+	r_cull.state_buffer = multimesh->cull_state_buffer;
+	r_cull.buckets = 1;
 	return true;
 }
 
