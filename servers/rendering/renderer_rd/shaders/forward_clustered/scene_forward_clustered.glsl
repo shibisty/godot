@@ -1049,6 +1049,16 @@ layout(location = 2) out vec2 motion_vector;
 
 #include "../scene_forward_aa_inc.glsl"
 
+// Mariner M6, F5: written by the material in every pass, read by the lights (scene_forward_lights_inc.glsl).
+#ifdef LIGHT_SHEEN_USED
+vec3 sheen_color = vec3(0.0);
+float sheen_roughness = 0.5;
+#endif
+#ifdef LIGHT_IRIDESCENCE_USED
+float iridescence = 0.0;
+#endif
+#define MARINER_MATERIAL_GLOBALS
+
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 
 // Default to SPECULAR_SCHLICK_GGX.
@@ -1212,6 +1222,10 @@ void fragment_shader(in SceneData scene_data) {
 	float rim_tint = 0.0;
 	float clearcoat = 0.0;
 	float clearcoat_roughness = 0.0;
+#ifdef LIGHT_IRIDESCENCE_USED
+	float iridescence_ior = 1.3; // Mariner F5.
+	float iridescence_thickness = 400.0;
+#endif
 	float anisotropy = 0.0;
 	vec2 anisotropy_flow = vec2(1.0, 0.0);
 	vec3 energy_compensation = vec3(1.0);
@@ -2335,6 +2349,9 @@ void fragment_shader(in SceneData scene_data) {
 			indirect_specular_light *= specular_occlusion;
 		}
 #endif // SPECULAR_OCCLUSION_DISABLED
+#ifdef LIGHT_SHEEN_USED
+		sheen_ambient = ambient_light; // Mariner M6.
+#endif
 		ambient_light *= albedo.rgb;
 
 		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSIL)) {
@@ -2388,6 +2405,10 @@ void fragment_shader(in SceneData scene_data) {
 	//this saves some VGPRs
 	vec3 f0 = F0(metallic, specular, albedo);
 
+#ifdef LIGHT_IRIDESCENCE_USED
+	iridescence_fresnel = iridescence_fresnel_eval(iridescence_ior, clamp(dot(normal, view), 0.0001, 1.0), iridescence_thickness, f0); // Mariner F5.
+#endif
+
 #ifdef LIGHT_CLEARCOAT_USED
 	// The base layer's f0 is computed assuming an interface from air to an IOR
 	// of 1.5, but the clear coat layer forms an interface from IOR 1.5 to IOR
@@ -2410,7 +2431,12 @@ void fragment_shader(in SceneData scene_data) {
 
 		// cheap luminance approximation
 		float f90 = clamp(50.0 * f0.g, metallic, 1.0);
+#ifdef LIGHT_IRIDESCENCE_USED
+		// Mariner F5: the thin film's Fresnel already holds the angle; the split-sum scale stays.
+		indirect_specular_light *= energy_compensation * mix((f90 - f0) * envBRDF.x + f0 * envBRDF.y, iridescence_fresnel * envBRDF.y, iridescence);
+#else
 		indirect_specular_light *= energy_compensation * ((f90 - f0) * envBRDF.x + f0 * envBRDF.y);
+#endif
 
 #ifdef LIGHT_CLEARCOAT_USED
 		float geo_NdotV = max(dot(geo_normal, view), 0.0001); // We want to use geometric normal, not normal_map
@@ -3317,6 +3343,21 @@ void fragment_shader(in SceneData scene_data) {
 	// apply metallic
 	diffuse_light *= 1.0 - metallic;
 	ambient_light *= 1.0 - metallic;
+
+#if defined(LIGHT_SHEEN_USED) && !defined(MODE_UNSHADED)
+	{
+		// Mariner M6: the sheen layer takes its directional albedo from the base layer (energy conservation, the cloth
+		// term of the DFG table), then adds its direct light and its ambient light (irradiance; the lobe is wide).
+		float sheen_e = min(prefiltered_dfg(sheen_roughness, clamp(dot(normal, view), 0.0001, 1.0)).z, 1.0);
+		float sheen_scaling = clamp(1.0 - max(sheen_color.r, max(sheen_color.g, sheen_color.b)) * sheen_e, 0.0, 1.0);
+		diffuse_light *= sheen_scaling;
+		ambient_light *= sheen_scaling;
+		direct_specular_light *= sheen_scaling;
+		indirect_specular_light *= sheen_scaling;
+		direct_specular_light += sheen_light * ao;
+		indirect_specular_light += sheen_ambient * sheen_color * sheen_e;
+	}
+#endif
 
 #ifndef FOG_DISABLED
 	//restore fog

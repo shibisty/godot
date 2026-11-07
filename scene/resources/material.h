@@ -164,6 +164,8 @@ public:
 		TEXTURE_DETAIL_NORMAL,
 		TEXTURE_ORM,
 		TEXTURE_BENT_NORMAL,
+		TEXTURE_SHEEN, // Mariner M6.
+		TEXTURE_IRIDESCENCE, // Mariner F5.
 		TEXTURE_MAX
 	};
 
@@ -206,6 +208,24 @@ public:
 		SHADING_MODE_MAX
 	};
 
+	// Mariner M8: measured reflectance at normal incidence (F0) of pure metals, see get_metal_albedo().
+	enum Metal {
+		METAL_ALUMINUM,
+		METAL_BRASS,
+		METAL_CHROMIUM,
+		METAL_COPPER,
+		METAL_GOLD,
+		METAL_IRON,
+		METAL_MERCURY,
+		METAL_NICKEL,
+		METAL_PALLADIUM,
+		METAL_PLATINUM,
+		METAL_SILVER,
+		METAL_TITANIUM,
+		METAL_ZINC,
+		METAL_MAX
+	};
+
 	enum Feature {
 		FEATURE_EMISSION,
 		FEATURE_NORMAL_MAPPING,
@@ -220,7 +240,8 @@ public:
 		FEATURE_REFRACTION,
 		FEATURE_DETAIL,
 		FEATURE_BENT_NORMAL_MAPPING,
-		FEATURE_PARTICLES_ANIMATION,
+		FEATURE_SHEEN, // Mariner M6.
+		FEATURE_IRIDESCENCE, // Mariner F5.
 		FEATURE_MAX
 	};
 
@@ -389,6 +410,8 @@ private:
 		uint64_t orm : 1;
 		uint64_t heightmap_self_shadow : 1; // Mariner E16.
 		uint64_t heightmap_depth_offset : 1;
+		uint64_t refraction_physical : 1; // Mariner F6.
+		uint64_t detail_normal_rnm : 1; // Mariner M4.
 
 		// flag bitfield
 		uint32_t feature_mask;
@@ -445,6 +468,8 @@ private:
 		mk.orm = orm;
 		mk.heightmap_self_shadow = heightmap_self_shadow;
 		mk.heightmap_depth_offset = heightmap_depth_offset;
+		mk.refraction_physical = refraction_physical;
+		mk.detail_normal_rnm = detail_normal_rnm;
 
 		mk.stencil_mode = stencil_mode;
 		mk.stencil_flags = stencil_flags;
@@ -498,6 +523,17 @@ private:
 		StringName heightmap_max_layers;
 		StringName heightmap_flip;
 		StringName heightmap_self_shadow_strength; // Mariner E16.
+		// Mariner M6, F5, F6.
+		StringName sheen_color;
+		StringName sheen_roughness;
+		StringName iridescence;
+		StringName iridescence_ior;
+		StringName iridescence_thickness_min;
+		StringName iridescence_thickness_max;
+		StringName refraction_ior;
+		StringName refraction_thickness;
+		StringName refraction_absorption_color;
+		StringName refraction_absorption_distance;
 		StringName uv1_blend_sharpness;
 		StringName uv2_blend_sharpness;
 		StringName grow;
@@ -596,6 +632,19 @@ private:
 	bool heightmap_self_shadow = false;
 	float heightmap_self_shadow_strength = 1.0;
 	bool heightmap_depth_offset = false;
+	// Mariner M6, F5, F6, M4.
+	Color sheen_color = Color(1, 1, 1);
+	float sheen_roughness = 0.5;
+	float iridescence = 1.0;
+	float iridescence_ior = 1.3;
+	float iridescence_thickness_min = 100.0;
+	float iridescence_thickness_max = 400.0;
+	float refraction_ior = 1.5;
+	float refraction_thickness = 0.05;
+	Color refraction_absorption_color = Color(1, 1, 1);
+	float refraction_absorption_distance = 1.0;
+	bool refraction_physical = false;
+	bool detail_normal_rnm = false;
 
 	bool proximity_fade_enabled = false;
 	float proximity_fade_distance = 0.0f;
@@ -714,7 +763,33 @@ public:
 
 	void set_heightmap_self_shadow(bool p_enable);
 	bool is_heightmap_self_shadow_enabled() const;
+	static Color get_metal_albedo(Metal p_metal); // Mariner M8.
 	void set_heightmap_self_shadow_strength(float p_strength);
+	// Mariner M6, F5, F6, M4.
+	void set_sheen_color(const Color &p_value);
+	Color get_sheen_color() const;
+	void set_sheen_roughness(float p_value);
+	float get_sheen_roughness() const;
+	void set_iridescence(float p_value);
+	float get_iridescence() const;
+	void set_iridescence_ior(float p_value);
+	float get_iridescence_ior() const;
+	void set_iridescence_thickness_min(float p_value);
+	float get_iridescence_thickness_min() const;
+	void set_iridescence_thickness_max(float p_value);
+	float get_iridescence_thickness_max() const;
+	void set_refraction_ior(float p_value);
+	float get_refraction_ior() const;
+	void set_refraction_thickness(float p_value);
+	float get_refraction_thickness() const;
+	void set_refraction_absorption_color(const Color &p_value);
+	Color get_refraction_absorption_color() const;
+	void set_refraction_absorption_distance(float p_value);
+	float get_refraction_absorption_distance() const;
+	void set_refraction_physical(bool p_enable);
+	bool is_refraction_physical() const;
+	void set_detail_normal_rnm(bool p_enable);
+	bool is_detail_normal_rnm() const;
 	float get_heightmap_self_shadow_strength() const;
 	void set_heightmap_depth_offset(bool p_enable);
 	bool is_heightmap_depth_offset_enabled() const;
@@ -911,6 +986,7 @@ VARIANT_ENUM_CAST(BaseMaterial3D::Transparency)
 VARIANT_ENUM_CAST(BaseMaterial3D::AlphaAntiAliasing)
 VARIANT_ENUM_CAST(BaseMaterial3D::DetailUV)
 VARIANT_ENUM_CAST(BaseMaterial3D::Feature)
+VARIANT_ENUM_CAST(BaseMaterial3D::Metal)
 VARIANT_ENUM_CAST(BaseMaterial3D::BlendMode)
 VARIANT_ENUM_CAST(BaseMaterial3D::DepthDrawMode)
 VARIANT_ENUM_CAST(BaseMaterial3D::DepthTest)

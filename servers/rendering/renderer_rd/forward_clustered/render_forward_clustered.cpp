@@ -792,6 +792,14 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 
 	float luminance_multiplier = rd.is_valid() ? rd->get_luminance_multiplier() : 1.0;
 
+	{
+		// Mariner F4.
+		float limiter_scale = 1.0f;
+		if (rd.is_valid() && RSE::scaling_3d_mode_type(rd->get_scaling_3d_mode()) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL && rd->get_target_size().x > 0) {
+			limiter_scale = MIN(1.0f, float(rd->get_internal_size().x) / float(rd->get_target_size().x));
+		}
+		p_render_data->scene_data->roughness_limiter_resolution_scale = limiter_scale;
+	}
 	p_render_data->scene_data->update_ubo(scene_state.uniform_buffers[uniform_buffer_index], get_debug_draw_mode(), env, reflection_probe_instance, p_render_data->camera_attributes, p_pancake_shadows, p_screen_size, p_viewport_size, p_default_bg_color, luminance_multiplier, p_opaque_render_buffers, p_apply_alpha_multiplier);
 
 	// now do implementation UBO
@@ -3623,7 +3631,7 @@ static void _set_section_lods(RendererRD::MultiMeshShadowCull::SectionData &r_da
 	}
 	memcpy(r_data.lod_counts, p_lod_counts, sizeof(uint32_t) * Cull::MAX_LOD_BUCKETS * Cull::MAX_LOD_SURFACES);
 	r_data.info[0] = p_limits.size() + 1;
-	r_data.info[1] |= Cull::SECTION_LOD | (p_orthogonal ? Cull::SECTION_LOD_ORTHOGONAL : 0);
+	r_data.info[1] |= uint32_t(Cull::SECTION_LOD) | (p_orthogonal ? uint32_t(Cull::SECTION_LOD_ORTHOGONAL) : 0u);
 }
 
 // Mariner E25a: indirect multimeshes with view culling (MultiMesh / RenderingServer.multimesh_set_indirect_view_culling,

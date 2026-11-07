@@ -1004,6 +1004,16 @@ layout(location = 0) out vec4 frag_color;
 
 #include "../scene_forward_aa_inc.glsl"
 
+// Mariner M6, F5: written by the material in every pass, read by the lights (scene_forward_lights_inc.glsl).
+#ifdef LIGHT_SHEEN_USED
+vec3 sheen_color = vec3(0.0);
+float sheen_roughness = 0.5;
+#endif
+#ifdef LIGHT_IRIDESCENCE_USED
+float iridescence = 0.0;
+#endif
+#define MARINER_MATERIAL_GLOBALS
+
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED) // && !defined(USE_VERTEX_LIGHTING)
 
 // Default to SPECULAR_SCHLICK_GGX.
@@ -1129,6 +1139,10 @@ void main() {
 	float rim_tint_highp = 0.0;
 	float clearcoat_highp = 0.0;
 	float clearcoat_roughness_highp = 0.0;
+#ifdef LIGHT_IRIDESCENCE_USED
+	float iridescence_ior = 1.3; // Mariner F5.
+	float iridescence_thickness = 400.0;
+#endif
 	float anisotropy_highp = 0.0;
 	vec2 anisotropy_flow_highp = vec2(1.0, 0.0);
 #ifdef PREMUL_ALPHA_USED
@@ -1267,8 +1281,8 @@ void main() {
 	hvec2 anisotropy_flow = hvec2(anisotropy_flow_highp);
 	half ao = half(ao_highp);
 	half ao_light_affect = half(ao_light_affect_highp);
-#ifdef MICRO_SHADOWING
-	micro_shadow_ao = ao; // Mariner M2.
+#if defined(MICRO_SHADOWING) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
+	micro_shadow_ao = ao; // Mariner M2 (the lights exist only in shaded colour passes).
 #endif
 	half alpha = half(alpha_highp);
 	half normal_map_depth = half(normal_map_depth_highp);
@@ -1946,6 +1960,9 @@ void main() {
 	indirect_specular_light *= specular_occlusion;
 #endif // BENT_NORMAL_MAP_USED
 #endif // USE_SPECULAR_OCCLUSION
+#ifdef LIGHT_SHEEN_USED
+	sheen_ambient = vec3(ambient_light); // Mariner M6.
+#endif
 	ambient_light *= albedo.rgb;
 
 #endif // !AMBIENT_LIGHT_DISABLED
@@ -1955,6 +1972,10 @@ void main() {
 
 	//this saves some VGPRs
 	hvec3 f0 = F0(metallic, specular, albedo);
+
+#ifdef LIGHT_IRIDESCENCE_USED
+	iridescence_fresnel = iridescence_fresnel_eval(iridescence_ior, clamp(dot(vec3(normal), vec3(view)), 0.0001, 1.0), iridescence_thickness, vec3(f0)); // Mariner F5.
+#endif
 
 #ifdef LIGHT_CLEARCOAT_USED
 	// The base layer's f0 is computed assuming an interface from air to an IOR
@@ -1982,7 +2003,11 @@ void main() {
 		half a004 = min(r.x * r.x, exp2(half(-9.28) * ndotv)) * r.x + r.y;
 		hvec2 env = hvec2(-1.04, 1.04) * a004 + r.zw;
 
+#ifdef LIGHT_IRIDESCENCE_USED
+		indirect_specular_light *= mix(env.x * f0 + env.y * clamp(half(50.0) * f0.g, metallic, half(1.0)), hvec3(iridescence_fresnel) * (env.x + env.y), half(iridescence)); // Mariner F5.
+#else
 		indirect_specular_light *= env.x * f0 + env.y * clamp(half(50.0) * f0.g, metallic, half(1.0));
+#endif
 
 #ifdef LIGHT_CLEARCOAT_USED
 		half geo_NdotV = max(dot(geo_normal, view), half(0.0001)); // We want to use geometric normal, not normal_map
@@ -2408,6 +2433,21 @@ void main() {
 	// apply metallic
 	diffuse_light *= half(1.0) - metallic;
 	ambient_light *= half(1.0) - metallic;
+
+#if defined(LIGHT_SHEEN_USED) && !defined(MODE_UNSHADED)
+	{
+		// Mariner M6: as Forward+, with a fit of the cloth directional albedo instead of the DFG table (error < 0.16).
+		float sheen_nov = clamp(dot(vec3(normal), vec3(view)), 0.0001, 1.0);
+		float sheen_e = min(1.0, (1.5034 - 1.0391 * sheen_roughness) * exp(-(12.483 / (sheen_roughness + 0.9523) - 5.2267) * sheen_nov));
+		half sheen_scaling = half(clamp(1.0 - max(sheen_color.r, max(sheen_color.g, sheen_color.b)) * sheen_e, 0.0, 1.0));
+		diffuse_light *= sheen_scaling;
+		ambient_light *= sheen_scaling;
+		direct_specular_light *= sheen_scaling;
+		indirect_specular_light *= sheen_scaling;
+		direct_specular_light += hvec3(sheen_light) * ao;
+		indirect_specular_light += hvec3(sheen_ambient * sheen_color * sheen_e);
+	}
+#endif
 
 #ifdef MODE_MULTIPLE_RENDER_TARGETS
 

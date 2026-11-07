@@ -24,6 +24,13 @@
 				Returns [code]true[/code] if the specified [param flag] is enabled.
 			</description>
 		</method>
+		<method name="get_metal_albedo" qualifiers="static">
+			<return type="Color" />
+			<param index="0" name="metal" type="int" enum="BaseMaterial3D.Metal" />
+			<description>
+				Mariner M8. Returns the measured reflectance at normal incidence (F0) of a pure metal, in sRGB, to use as [member albedo_color] with [member metallic] 1. The values come from spectral optical constants (as tabulated in [i]Real-Time Rendering[/i], 4th ed.). Oxidized, rusty or painted metal is not a metal for shading.
+			</description>
+		</method>
 		<method name="get_texture" qualifiers="const">
 			<return type="Texture2D" />
 			<param index="0" name="param" type="int" enum="BaseMaterial3D.TextureParam" />
@@ -180,6 +187,9 @@
 			Texture that specifies the per-pixel normal of the detail overlay. The [member detail_normal] texture only uses the red and green channels; the blue and alpha channels are ignored. The normal read from [member detail_normal] is oriented around the surface normal provided by the [Mesh].
 			[b]Note:[/b] Godot expects the normal map to use X+, Y+, and Z+ coordinates. See [url=http://wiki.polycount.com/wiki/Normal_Map_Technical_Details#Common_Swizzle_Coordinates]this page[/url] for a comparison of normal map coordinates expected by popular engines.
 		</member>
+		<member name="detail_normal_rnm" type="bool" setter="set_detail_normal_rnm" getter="is_detail_normal_rnm" default="false">
+			Mariner M4. If [code]true[/code], the [member detail_normal] is combined with the base normal map by reoriented normal mapping (Barre-Brisebois and Hill 2012): the detail is rotated onto the base normal instead of being averaged with it, so the base relief keeps its depth under the detail.
+		</member>
 		<member name="detail_uv_layer" type="int" setter="set_detail_uv" getter="get_detail_uv" enum="BaseMaterial3D.DetailUV" default="0">
 			Specifies whether to use [code]UV[/code] or [code]UV2[/code] for the detail layer.
 		</member>
@@ -287,6 +297,24 @@
 			For best results, the texture should be normalized (with [member heightmap_scale] reduced to compensate). In [url=https://gimp.org]GIMP[/url], this can be done using [b]Colors &gt; Auto &gt; Equalize[/b]. If the texture only uses a small part of its available range, the parallax effect may look strange, especially when the camera moves.
 			[b]Note:[/b] To reduce memory usage and improve loading times, you may be able to use a lower-resolution heightmap texture as most heightmaps are only comprised of low-frequency data.
 		</member>
+		<member name="iridescence" type="float" setter="set_iridescence" getter="get_iridescence" default="1.0">
+			Strength of the thin-film effect: how much its Fresnel replaces the plain one. The texture's red channel multiplies it.
+		</member>
+		<member name="iridescence_enabled" type="bool" setter="set_feature" getter="get_feature" default="false">
+			Mariner F5. If [code]true[/code], a thin film over the surface colors its specular reflection by interference (Belcour and Barla 2017): oil on water, soap bubbles, heat tint on steel. Sets the [code]IRIDESCENCE[/code], [code]IRIDESCENCE_IOR[/code] and [code]IRIDESCENCE_THICKNESS[/code] fragment built-ins. Forward+ and Mobile.
+		</member>
+		<member name="iridescence_ior" type="float" setter="set_iridescence_ior" getter="get_iridescence_ior" default="1.3">
+			Index of refraction of the film. A film with the same index as the air does nothing.
+		</member>
+		<member name="iridescence_texture" type="Texture2D" setter="set_texture" getter="get_texture">
+			Texture for the thin film: red multiplies [member iridescence], green picks the thickness between [member iridescence_thickness_min] and [member iridescence_thickness_max].
+		</member>
+		<member name="iridescence_thickness_max" type="float" setter="set_iridescence_thickness_max" getter="get_iridescence_thickness_max" default="400.0">
+			Film thickness in nanometers where the texture's green channel is 1 (and everywhere without a texture).
+		</member>
+		<member name="iridescence_thickness_min" type="float" setter="set_iridescence_thickness_min" getter="get_iridescence_thickness_min" default="100.0">
+			Film thickness in nanometers where the texture's green channel is 0. Visible colors come from about 100 to 1200 nm; 0 removes the film.
+		</member>
 		<member name="metallic" type="float" setter="set_metallic" getter="get_metallic" default="0.0">
 			A high value makes the material appear more like a metal. Non-metals use their albedo as the diffuse color and add diffuse to the specular reflection. With non-metals, the reflection appears on top of the albedo color. Metals use their albedo as a multiplier to the specular reflection and set the diffuse color to black resulting in a tinted reflection. Materials work better when fully metal or fully non-metal, values between [code]0[/code] and [code]1[/code] should only be used for blending between metal and non-metal sections. To alter the amount of reflection use [member roughness].
 		</member>
@@ -349,9 +377,21 @@
 		<member name="proximity_fade_enabled" type="bool" setter="set_proximity_fade_enabled" getter="is_proximity_fade_enabled" default="false">
 			If [code]true[/code], the proximity fade effect is enabled. The proximity fade effect fades out each pixel based on its distance to another object.
 		</member>
+		<member name="refraction_absorption_color" type="Color" setter="set_refraction_absorption_color" getter="get_refraction_absorption_color" default="Color(1, 1, 1, 1)">
+			Color that light keeps after traveling [member refraction_absorption_distance] inside the material, when [member refraction_physical] is on. White: no absorption.
+		</member>
+		<member name="refraction_absorption_distance" type="float" setter="set_refraction_absorption_distance" getter="get_refraction_absorption_distance" default="1.0">
+			Distance in meters at which the light inside has the [member refraction_absorption_color].
+		</member>
 		<member name="refraction_enabled" type="bool" setter="set_feature" getter="get_feature" default="false">
 			If [code]true[/code], the refraction effect is enabled. Distorts transparency based on light from behind the object.
 			[b]Note:[/b] Refraction is implemented using the screen texture. Only opaque materials will appear in the refraction, since transparent materials do not appear in the screen texture.
+		</member>
+		<member name="refraction_ior" type="float" setter="set_refraction_ior" getter="get_refraction_ior" default="1.5">
+			Index of refraction of the material when [member refraction_physical] is on (glass 1.5, water 1.33).
+		</member>
+		<member name="refraction_physical" type="bool" setter="set_refraction_physical" getter="is_refraction_physical" default="false">
+			Mariner F6. If [code]true[/code], [member refraction_enabled] refracts physically instead of offsetting the screen by the normal: the view ray bends by [member refraction_ior] through a slab of [member refraction_thickness], the light inside is absorbed by distance ([member refraction_absorption_color] at [member refraction_absorption_distance], as KHR_materials_volume), the transmitted share is reduced by the Fresnel of the interface and tinted by the albedo, and the specular follows the index of refraction. The albedo's alpha still sets how much passes through. For bridge windows, portholes, bottles.
 		</member>
 		<member name="refraction_scale" type="float" setter="set_refraction" getter="get_refraction" default="0.05">
 			The strength of the refraction effect.
@@ -361,6 +401,9 @@
 		</member>
 		<member name="refraction_texture_channel" type="int" setter="set_refraction_texture_channel" getter="get_refraction_texture_channel" enum="BaseMaterial3D.TextureChannel" default="0">
 			Specifies the channel of the [member refraction_texture] in which the refraction information is stored. This is useful when you store the information for multiple effects in a single texture. For example if you stored refraction in the red channel, roughness in the blue, and ambient occlusion in the green you could reduce the number of textures you use.
+		</member>
+		<member name="refraction_thickness" type="float" setter="set_refraction_thickness" getter="get_refraction_thickness" default="0.05">
+			Thickness in meters the refracted ray travels inside, when [member refraction_physical] is on. [code]0[/code] is a thin pane: no offset and no absorption.
 		</member>
 		<member name="rim" type="float" setter="set_rim" getter="get_rim" default="1.0">
 			Sets the strength of the rim lighting effect.
@@ -389,6 +432,18 @@
 		</member>
 		<member name="shadow_to_opacity" type="bool" setter="set_flag" getter="get_flag" default="false">
 			If [code]true[/code], enables the "shadow to opacity" render mode where lighting modifies the alpha so shadowed areas are opaque and non-shadowed areas are transparent. Useful for overlaying shadows onto a camera feed in AR.
+		</member>
+		<member name="sheen_color" type="Color" setter="set_sheen_color" getter="get_sheen_color" default="Color(1, 1, 1, 1)">
+			Color of the sheen lobe (its reflectance at grazing angles). The texture's RGB multiplies it.
+		</member>
+		<member name="sheen_enabled" type="bool" setter="set_feature" getter="get_feature" default="false">
+			Mariner M6. If [code]true[/code], a sheen (cloth) lobe is added: the Charlie distribution of Estevez and Kulla 2017 with the Neubelt visibility, strongest at grazing angles, as on velvet, sail canvas, tarpaulin or flags. Energy is taken from the base layer by the sheen's directional albedo. Sets the [code]SHEEN[/code] and [code]SHEEN_ROUGHNESS[/code] fragment built-ins. Forward+ and Mobile.
+		</member>
+		<member name="sheen_roughness" type="float" setter="set_sheen_roughness" getter="get_sheen_roughness" default="0.5">
+			Roughness of the sheen lobe: low values give a thin bright rim, high values a soft haze over the surface. The texture's alpha multiplies it.
+		</member>
+		<member name="sheen_texture" type="Texture2D" setter="set_texture" getter="get_texture">
+			Texture for the sheen: RGB multiplies [member sheen_color], alpha multiplies [member sheen_roughness].
 		</member>
 		<member name="specular_mode" type="int" setter="set_specular_mode" getter="get_specular_mode" enum="BaseMaterial3D.SpecularMode" default="0">
 			The method for rendering the specular blob.
@@ -525,6 +580,12 @@
 		<constant name="TEXTURE_BENT_NORMAL" value="18" enum="TextureParam">
 			Texture specifying per-pixel bent normal vector.
 		</constant>
+		<constant name="TEXTURE_SHEEN" value="19" enum="TextureParam">
+			Texture specifying the sheen color (RGB) and roughness (alpha).
+		</constant>
+		<constant name="TEXTURE_IRIDESCENCE" value="20" enum="TextureParam">
+			Texture specifying the thin-film strength (red) and thickness (green).
+		</constant>
 		<constant name="TEXTURE_RIM" value="5" enum="TextureParam">
 			Texture specifying per-pixel rim value.
 		</constant>
@@ -564,7 +625,7 @@
 		<constant name="TEXTURE_ORM" value="17" enum="TextureParam">
 			Texture holding ambient occlusion, roughness, and metallic.
 		</constant>
-		<constant name="TEXTURE_MAX" value="19" enum="TextureParam">
+		<constant name="TEXTURE_MAX" value="21" enum="TextureParam">
 			Represents the size of the [enum TextureParam] enum.
 		</constant>
 		<constant name="TEXTURE_FILTER_NEAREST" value="0" enum="TextureFilter">
@@ -663,11 +724,56 @@
 		<constant name="FEATURE_BENT_NORMAL_MAPPING" value="12" enum="Feature">
 			Constant for setting [member bent_normal_enabled].
 		</constant>
-		<constant name="FEATURE_PARTICLES_ANIMATION" value="13" enum="Feature">
-			Constant for setting [member particles_anim_enabled].
+		<constant name="FEATURE_SHEEN" value="13" enum="Feature">
+			Constant for setting [member sheen_enabled].
 		</constant>
-		<constant name="FEATURE_MAX" value="14" enum="Feature">
+		<constant name="FEATURE_IRIDESCENCE" value="14" enum="Feature">
+			Constant for setting [member iridescence_enabled].
+		</constant>
+		<constant name="FEATURE_MAX" value="15" enum="Feature">
 			Represents the size of the [enum Feature] enum.
+		</constant>
+		<constant name="METAL_ALUMINUM" value="0" enum="Metal">
+			Aluminum.
+		</constant>
+		<constant name="METAL_BRASS" value="1" enum="Metal">
+			Brass.
+		</constant>
+		<constant name="METAL_CHROMIUM" value="2" enum="Metal">
+			Chromium.
+		</constant>
+		<constant name="METAL_COPPER" value="3" enum="Metal">
+			Copper.
+		</constant>
+		<constant name="METAL_GOLD" value="4" enum="Metal">
+			Gold.
+		</constant>
+		<constant name="METAL_IRON" value="5" enum="Metal">
+			Iron. Steel is close to iron.
+		</constant>
+		<constant name="METAL_MERCURY" value="6" enum="Metal">
+			Mercury.
+		</constant>
+		<constant name="METAL_NICKEL" value="7" enum="Metal">
+			Nickel.
+		</constant>
+		<constant name="METAL_PALLADIUM" value="8" enum="Metal">
+			Palladium.
+		</constant>
+		<constant name="METAL_PLATINUM" value="9" enum="Metal">
+			Platinum.
+		</constant>
+		<constant name="METAL_SILVER" value="10" enum="Metal">
+			Silver.
+		</constant>
+		<constant name="METAL_TITANIUM" value="11" enum="Metal">
+			Titanium.
+		</constant>
+		<constant name="METAL_ZINC" value="12" enum="Metal">
+			Zinc.
+		</constant>
+		<constant name="METAL_MAX" value="13" enum="Metal">
+			Represents the size of the [enum Metal] enum.
 		</constant>
 		<constant name="BLEND_MODE_MIX" value="0" enum="BlendMode">
 			Default blend mode. The color of the object is blended over the background based on the object's alpha value.

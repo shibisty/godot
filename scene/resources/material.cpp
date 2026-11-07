@@ -594,6 +594,16 @@ void BaseMaterial3D::init_shaders() {
 	shader_names->heightmap_max_layers = "heightmap_max_layers";
 	shader_names->heightmap_flip = "heightmap_flip";
 	shader_names->heightmap_self_shadow_strength = "heightmap_self_shadow_strength";
+	shader_names->sheen_color = "sheen_color";
+	shader_names->sheen_roughness = "sheen_roughness";
+	shader_names->iridescence = "iridescence";
+	shader_names->iridescence_ior = "iridescence_ior";
+	shader_names->iridescence_thickness_min = "iridescence_thickness_min";
+	shader_names->iridescence_thickness_max = "iridescence_thickness_max";
+	shader_names->refraction_ior = "refraction_ior";
+	shader_names->refraction_thickness = "refraction_thickness";
+	shader_names->refraction_absorption_color = "refraction_absorption_color";
+	shader_names->refraction_absorption_distance = "refraction_absorption_distance";
 
 	shader_names->grow = "grow";
 
@@ -623,6 +633,8 @@ void BaseMaterial3D::init_shaders() {
 	shader_names->texture_names[TEXTURE_EMISSION] = "texture_emission";
 	shader_names->texture_names[TEXTURE_NORMAL] = "texture_normal";
 	shader_names->texture_names[TEXTURE_BENT_NORMAL] = "texture_bent_normal";
+	shader_names->texture_names[TEXTURE_SHEEN] = "texture_sheen";
+	shader_names->texture_names[TEXTURE_IRIDESCENCE] = "texture_iridescence";
 	shader_names->texture_names[TEXTURE_RIM] = "texture_rim";
 	shader_names->texture_names[TEXTURE_CLEARCOAT] = "texture_clearcoat";
 	shader_names->texture_names[TEXTURE_FLOWMAP] = "texture_flowmap";
@@ -1057,6 +1069,13 @@ uniform float refraction : hint_range(-1.0, 1.0, 0.001);
 uniform vec4 refraction_texture_channel;
 )",
 				texfilter_str);
+		if (refraction_physical) {
+			code += R"(uniform float refraction_ior : hint_range(1.0, 3.0, 0.01);
+uniform float refraction_thickness : hint_range(0.0, 1.0, 0.001);
+uniform vec4 refraction_absorption_color : source_color;
+uniform float refraction_absorption_distance : hint_range(0.001, 100.0, 0.001);
+)";
+		}
 	}
 
 	if (features[FEATURE_REFRACTION]) {
@@ -1093,6 +1112,24 @@ uniform sampler2D texture_rim : hint_default_white, %s;
 uniform float clearcoat : hint_range(0.0, 1.0, 0.01);
 uniform float clearcoat_roughness : hint_range(0.0, 1.0, 0.01);
 uniform sampler2D texture_clearcoat : hint_default_white, %s;
+)",
+				texfilter_str);
+	}
+	if (features[FEATURE_SHEEN]) {
+		code += vformat(R"(
+uniform vec4 sheen_color : source_color;
+uniform float sheen_roughness : hint_range(0.0, 1.0, 0.01);
+uniform sampler2D texture_sheen : source_color, hint_default_white, %s;
+)",
+				texfilter_str);
+	}
+	if (features[FEATURE_IRIDESCENCE]) {
+		code += vformat(R"(
+uniform float iridescence : hint_range(0.0, 1.0, 0.01);
+uniform float iridescence_ior : hint_range(1.0, 2.333, 0.01);
+uniform float iridescence_thickness_min : hint_range(0.0, 1200.0, 1.0);
+uniform float iridescence_thickness_max : hint_range(0.0, 1200.0, 1.0);
+uniform sampler2D texture_iridescence : hint_default_white, %s;
 )",
 				texfilter_str);
 	}
@@ -1847,12 +1884,46 @@ void fragment() {)";
 	vec3 ref_normal = NORMAL;
 )";
 		}
-		if (flags[FLAG_UV1_USE_TRIPLANAR]) {
-			code += "	vec2 ref_ofs = SCREEN_UV - ref_normal.xy * dot(triplanar_texture(texture_refraction, uv1_power_normal, uv1_triplanar_pos), refraction_texture_channel) * refraction;\n";
+		if (refraction_physical) {
+			// Mariner F6: refraction by the index of refraction through a slab of the given thickness (0: a thin pane),
+			// absorption by distance inside (Beer-Lambert, as KHR_materials_volume), Fresnel of the interface, tint by the
+			// albedo, blur by the roughness. Ideas after Filament's screen-space refraction; own code.
+			code += R"(
+	float ref_amount = 1.0 - albedo.a * albedo_tex.a;
+	vec3 ref_view = normalize(-VERTEX);
+	vec3 ref_dir = refract(-ref_view, ref_normal, 1.0 / refraction_ior);
+	float ref_cos = max(dot(-ref_normal, ref_dir), 0.05);
+	float ref_path = refraction_thickness / ref_cos;
+	vec3 ref_exit = VERTEX + ref_dir * ref_path;
+	vec4 ref_clip = PROJECTION_MATRIX * vec4(ref_exit, 1.0);
+	vec2 ref_ofs = clamp(ref_clip.xy / ref_clip.w * 0.5 + 0.5, vec2(0.0), vec2(1.0));
+
+	float refraction_depth_tex = textureLod(depth_texture, ref_ofs, 0.0).r;
+	vec4 ndc = OUTPUT_IS_SRGB ? vec4(vec3(ref_ofs, refraction_depth_tex) * 2.0 - 1.0, 1.0) : vec4(ref_ofs * 2.0 - 1.0, refraction_depth_tex, 1.0);
+	vec4 refraction_view_pos = INV_PROJECTION_MATRIX * ndc;
+	refraction_view_pos.xyz /= refraction_view_pos.w;
+	// Something in front of the surface at the refracted point: use the point behind the pixel instead.
+	ref_ofs = mix(SCREEN_UV, ref_ofs, smoothstep(0.0, 0.05, VERTEX.z - refraction_view_pos.z));
+
+	vec3 ref_sigma = -log(max(refraction_absorption_color.rgb, vec3(1e-4))) / max(refraction_absorption_distance, 1e-4);
+	vec3 ref_transmittance = exp(-ref_sigma * ref_path);
+	float ref_f0 = (refraction_ior - 1.0) / (refraction_ior + 1.0);
+	ref_f0 *= ref_f0;
+	float ref_fresnel = ref_f0 + (1.0 - ref_f0) * pow(1.0 - clamp(dot(ref_normal, ref_view), 0.0, 1.0), 5.0);
+	EMISSION += textureLod(screen_texture, ref_ofs, ROUGHNESS * 8.0).rgb * ref_transmittance * ALBEDO * (1.0 - ref_fresnel) * ref_amount * EXPOSURE;
+	ALBEDO *= 1.0 - ref_amount;
+	// The specular reflection of the interface follows the index of refraction (F0 = 0.16 * specular^2).
+	SPECULAR = mix(SPECULAR, clamp(sqrt(ref_f0 / 0.16), 0.0, 1.0), ref_amount);
+	// Force transparency on the material (required for refraction).
+	ALPHA = 1.0;
+)";
 		} else {
-			code += "	vec2 ref_ofs = SCREEN_UV - ref_normal.xy * dot(texture(texture_refraction, base_uv), refraction_texture_channel) * refraction;\n";
-		}
-		code += R"(
+			if (flags[FLAG_UV1_USE_TRIPLANAR]) {
+				code += "	vec2 ref_ofs = SCREEN_UV - ref_normal.xy * dot(triplanar_texture(texture_refraction, uv1_power_normal, uv1_triplanar_pos), refraction_texture_channel) * refraction;\n";
+			} else {
+				code += "	vec2 ref_ofs = SCREEN_UV - ref_normal.xy * dot(texture(texture_refraction, base_uv), refraction_texture_channel) * refraction;\n";
+			}
+			code += R"(
 	float ref_amount = 1.0 - albedo.a * albedo_tex.a;
 
 	float refraction_depth_tex = textureLod(depth_texture, ref_ofs, 0.0).r;
@@ -1867,6 +1938,7 @@ void fragment() {)";
 	// Force transparency on the material (required for refraction).
 	ALPHA = 1.0;
 )";
+		}
 
 	} else if (transparency != TRANSPARENCY_DISABLED || flags[FLAG_USE_SHADOW_TO_OPACITY] || (distance_fade == DISTANCE_FADE_PIXEL_ALPHA) || proximity_fade_enabled) {
 		code += "	ALPHA *= albedo.a * albedo_tex.a;\n";
@@ -1954,6 +2026,31 @@ void fragment() {)";
 		}
 		code += R"(	CLEARCOAT = clearcoat * clearcoat_tex.x;
 	CLEARCOAT_ROUGHNESS = clearcoat_roughness * clearcoat_tex.y;
+)";
+	}
+
+	if (features[FEATURE_SHEEN]) {
+		code += "\n	// Sheen: Enabled (Mariner M6)\n";
+		if (flags[FLAG_UV1_USE_TRIPLANAR]) {
+			code += "	vec4 sheen_tex = triplanar_texture(texture_sheen, uv1_power_normal, uv1_triplanar_pos);\n";
+		} else {
+			code += "	vec4 sheen_tex = texture(texture_sheen, base_uv);\n";
+		}
+		code += R"(	SHEEN = sheen_color.rgb * sheen_tex.rgb;
+	SHEEN_ROUGHNESS = sheen_roughness * sheen_tex.a;
+)";
+	}
+
+	if (features[FEATURE_IRIDESCENCE]) {
+		code += "\n	// Iridescence: Enabled (Mariner F5)\n";
+		if (flags[FLAG_UV1_USE_TRIPLANAR]) {
+			code += "	vec2 iridescence_tex = triplanar_texture(texture_iridescence, uv1_power_normal, uv1_triplanar_pos).rg;\n";
+		} else {
+			code += "	vec2 iridescence_tex = texture(texture_iridescence, base_uv).rg;\n";
+		}
+		code += R"(	IRIDESCENCE = iridescence * iridescence_tex.r;
+	IRIDESCENCE_IOR = iridescence_ior;
+	IRIDESCENCE_THICKNESS = mix(iridescence_thickness_min, iridescence_thickness_max, iridescence_tex.g);
 )";
 	}
 
@@ -2095,8 +2192,21 @@ void fragment() {)";
 				break; // Internal value, skip.
 		}
 
-		code += R"(	vec3 detail_norm = mix(NORMAL_MAP, detail_norm_tex.rgb, detail_tex.a);
-	NORMAL_MAP = mix(NORMAL_MAP, detail_norm, detail_mask_tex.r);
+		if (detail_normal_rnm) {
+			// Mariner M4: reoriented normal mapping (Barre-Brisebois and Hill 2012): the detail normal is rotated onto the
+			// base normal instead of being averaged with it, so the base relief keeps its depth under the detail.
+			code += R"(	vec3 rnm_t = vec3(NORMAL_MAP.xy * 2.0 - 1.0, 0.0);
+	rnm_t.z = sqrt(max(0.0, 1.0 - dot(rnm_t.xy, rnm_t.xy))) + 1.0;
+	vec3 rnm_u = vec3(detail_norm_tex.xy * 2.0 - 1.0, 0.0);
+	rnm_u.z = sqrt(max(0.0, 1.0 - dot(rnm_u.xy, rnm_u.xy)));
+	rnm_u.xy = -rnm_u.xy;
+	vec3 rnm = normalize(rnm_t * dot(rnm_t, rnm_u) / rnm_t.z - rnm_u);
+	vec3 detail_norm = mix(NORMAL_MAP, rnm * 0.5 + 0.5, detail_tex.a);
+)";
+		} else {
+			code += "	vec3 detail_norm = mix(NORMAL_MAP, detail_norm_tex.rgb, detail_tex.a);\n";
+		}
+		code += R"(	NORMAL_MAP = mix(NORMAL_MAP, detail_norm, detail_mask_tex.r);
 	ALBEDO.rgb = mix(ALBEDO.rgb, detail, detail_mask_tex.r);
 )";
 	}
@@ -2741,6 +2851,13 @@ void BaseMaterial3D::_validate_property(PropertyInfo &p_property) const {
 		p_property.usage = PROPERTY_USAGE_NO_EDITOR;
 	}
 
+	if ((p_property.name == "refraction_ior" || p_property.name == "refraction_thickness" || p_property.name.begins_with("refraction_absorption")) && !refraction_physical) {
+		p_property.usage = PROPERTY_USAGE_NO_EDITOR; // Mariner F6.
+	}
+	if ((p_property.name == "refraction_scale" || p_property.name == "refraction_texture" || p_property.name == "refraction_texture_channel") && refraction_physical) {
+		p_property.usage = PROPERTY_USAGE_NO_EDITOR;
+	}
+
 	if (Engine::get_singleton()->is_editor_hint()) {
 		if (p_property.name == "depth_test" && flags[FLAG_DISABLE_DEPTH_TEST]) {
 			p_property.usage = PROPERTY_USAGE_NO_EDITOR;
@@ -2815,6 +2932,10 @@ void BaseMaterial3D::_validate_property(PropertyInfo &p_property) const {
 
 		if (p_property.name.begins_with("clearcoat")) {
 			p_property.usage = PROPERTY_USAGE_NONE;
+		}
+
+		if (p_property.name.begins_with("sheen") || p_property.name.begins_with("iridescence")) {
+			p_property.usage = PROPERTY_USAGE_NONE; // Mariner M6, F5.
 		}
 
 		if (p_property.name.begins_with("normal")) {
@@ -2954,6 +3075,141 @@ void BaseMaterial3D::set_heightmap_self_shadow_strength(float p_strength) {
 
 float BaseMaterial3D::get_heightmap_self_shadow_strength() const {
 	return heightmap_self_shadow_strength;
+}
+
+// Mariner M6, F5, F6, M4.
+
+void BaseMaterial3D::set_sheen_color(const Color &p_value) {
+	sheen_color = p_value;
+	_material_set_param(shader_names->sheen_color, sheen_color);
+}
+
+Color BaseMaterial3D::get_sheen_color() const {
+	return sheen_color;
+}
+
+void BaseMaterial3D::set_sheen_roughness(float p_value) {
+	sheen_roughness = CLAMP(p_value, float(0), float(1));
+	_material_set_param(shader_names->sheen_roughness, sheen_roughness);
+}
+
+float BaseMaterial3D::get_sheen_roughness() const {
+	return sheen_roughness;
+}
+
+void BaseMaterial3D::set_iridescence(float p_value) {
+	iridescence = CLAMP(p_value, float(0), float(1));
+	_material_set_param(shader_names->iridescence, iridescence);
+}
+
+float BaseMaterial3D::get_iridescence() const {
+	return iridescence;
+}
+
+void BaseMaterial3D::set_iridescence_ior(float p_value) {
+	iridescence_ior = CLAMP(p_value, float(1.0), float(2.333));
+	_material_set_param(shader_names->iridescence_ior, iridescence_ior);
+}
+
+float BaseMaterial3D::get_iridescence_ior() const {
+	return iridescence_ior;
+}
+
+void BaseMaterial3D::set_iridescence_thickness_min(float p_value) {
+	iridescence_thickness_min = CLAMP(p_value, float(0), float(1200));
+	_material_set_param(shader_names->iridescence_thickness_min, iridescence_thickness_min);
+}
+
+float BaseMaterial3D::get_iridescence_thickness_min() const {
+	return iridescence_thickness_min;
+}
+
+void BaseMaterial3D::set_iridescence_thickness_max(float p_value) {
+	iridescence_thickness_max = CLAMP(p_value, float(0), float(1200));
+	_material_set_param(shader_names->iridescence_thickness_max, iridescence_thickness_max);
+}
+
+float BaseMaterial3D::get_iridescence_thickness_max() const {
+	return iridescence_thickness_max;
+}
+
+void BaseMaterial3D::set_refraction_ior(float p_value) {
+	refraction_ior = CLAMP(p_value, float(1.0), float(3.0));
+	_material_set_param(shader_names->refraction_ior, refraction_ior);
+}
+
+float BaseMaterial3D::get_refraction_ior() const {
+	return refraction_ior;
+}
+
+void BaseMaterial3D::set_refraction_thickness(float p_value) {
+	refraction_thickness = CLAMP(p_value, float(0), float(1000));
+	_material_set_param(shader_names->refraction_thickness, refraction_thickness);
+}
+
+float BaseMaterial3D::get_refraction_thickness() const {
+	return refraction_thickness;
+}
+
+void BaseMaterial3D::set_refraction_absorption_color(const Color &p_value) {
+	refraction_absorption_color = p_value;
+	_material_set_param(shader_names->refraction_absorption_color, refraction_absorption_color);
+}
+
+Color BaseMaterial3D::get_refraction_absorption_color() const {
+	return refraction_absorption_color;
+}
+
+void BaseMaterial3D::set_refraction_absorption_distance(float p_value) {
+	refraction_absorption_distance = CLAMP(p_value, float(0.001), float(100000));
+	_material_set_param(shader_names->refraction_absorption_distance, refraction_absorption_distance);
+}
+
+float BaseMaterial3D::get_refraction_absorption_distance() const {
+	return refraction_absorption_distance;
+}
+
+void BaseMaterial3D::set_refraction_physical(bool p_enable) {
+	refraction_physical = p_enable;
+	_queue_shader_change();
+	notify_property_list_changed();
+}
+
+bool BaseMaterial3D::is_refraction_physical() const {
+	return refraction_physical;
+}
+
+void BaseMaterial3D::set_detail_normal_rnm(bool p_enable) {
+	detail_normal_rnm = p_enable;
+	_queue_shader_change();
+	notify_property_list_changed();
+}
+
+bool BaseMaterial3D::is_detail_normal_rnm() const {
+	return detail_normal_rnm;
+}
+
+// Mariner M8: F0 of pure metals in linear Rec. 709, from measured spectral optical constants (as tabulated in
+// "Real-Time Rendering", 4th ed., table 9.2). Returned in sRGB, as albedo_color takes it (metallic = 1). Steel is
+// close to iron; oxidized or painted metal is not a metal for shading.
+Color BaseMaterial3D::get_metal_albedo(Metal p_metal) {
+	static const Color f0[METAL_MAX] = {
+		Color(0.913, 0.922, 0.924), // Aluminum
+		Color(0.910, 0.778, 0.423), // Brass
+		Color(0.549, 0.556, 0.554), // Chromium
+		Color(0.955, 0.638, 0.538), // Copper
+		Color(1.000, 0.782, 0.344), // Gold
+		Color(0.562, 0.565, 0.578), // Iron
+		Color(0.781, 0.780, 0.778), // Mercury
+		Color(0.660, 0.609, 0.526), // Nickel
+		Color(0.733, 0.697, 0.652), // Palladium
+		Color(0.673, 0.637, 0.585), // Platinum
+		Color(0.972, 0.960, 0.915), // Silver
+		Color(0.542, 0.497, 0.449), // Titanium
+		Color(0.664, 0.824, 0.850), // Zinc
+	};
+	ERR_FAIL_INDEX_V(p_metal, METAL_MAX, Color(1, 1, 1));
+	return f0[p_metal].linear_to_srgb();
 }
 
 void BaseMaterial3D::set_heightmap_depth_offset(bool p_enable) {
@@ -3607,6 +3863,32 @@ void BaseMaterial3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("is_heightmap_self_shadow_enabled"), &BaseMaterial3D::is_heightmap_self_shadow_enabled);
 	ClassDB::bind_method(D_METHOD("set_heightmap_self_shadow_strength", "strength"), &BaseMaterial3D::set_heightmap_self_shadow_strength);
 	ClassDB::bind_method(D_METHOD("get_heightmap_self_shadow_strength"), &BaseMaterial3D::get_heightmap_self_shadow_strength);
+	ClassDB::bind_static_method("BaseMaterial3D", D_METHOD("get_metal_albedo", "metal"), &BaseMaterial3D::get_metal_albedo); // Mariner M8.
+	// Mariner M6, F5, F6, M4.
+	ClassDB::bind_method(D_METHOD("set_sheen_color", "value"), &BaseMaterial3D::set_sheen_color);
+	ClassDB::bind_method(D_METHOD("get_sheen_color"), &BaseMaterial3D::get_sheen_color);
+	ClassDB::bind_method(D_METHOD("set_sheen_roughness", "value"), &BaseMaterial3D::set_sheen_roughness);
+	ClassDB::bind_method(D_METHOD("get_sheen_roughness"), &BaseMaterial3D::get_sheen_roughness);
+	ClassDB::bind_method(D_METHOD("set_iridescence", "value"), &BaseMaterial3D::set_iridescence);
+	ClassDB::bind_method(D_METHOD("get_iridescence"), &BaseMaterial3D::get_iridescence);
+	ClassDB::bind_method(D_METHOD("set_iridescence_ior", "value"), &BaseMaterial3D::set_iridescence_ior);
+	ClassDB::bind_method(D_METHOD("get_iridescence_ior"), &BaseMaterial3D::get_iridescence_ior);
+	ClassDB::bind_method(D_METHOD("set_iridescence_thickness_min", "value"), &BaseMaterial3D::set_iridescence_thickness_min);
+	ClassDB::bind_method(D_METHOD("get_iridescence_thickness_min"), &BaseMaterial3D::get_iridescence_thickness_min);
+	ClassDB::bind_method(D_METHOD("set_iridescence_thickness_max", "value"), &BaseMaterial3D::set_iridescence_thickness_max);
+	ClassDB::bind_method(D_METHOD("get_iridescence_thickness_max"), &BaseMaterial3D::get_iridescence_thickness_max);
+	ClassDB::bind_method(D_METHOD("set_refraction_ior", "value"), &BaseMaterial3D::set_refraction_ior);
+	ClassDB::bind_method(D_METHOD("get_refraction_ior"), &BaseMaterial3D::get_refraction_ior);
+	ClassDB::bind_method(D_METHOD("set_refraction_thickness", "value"), &BaseMaterial3D::set_refraction_thickness);
+	ClassDB::bind_method(D_METHOD("get_refraction_thickness"), &BaseMaterial3D::get_refraction_thickness);
+	ClassDB::bind_method(D_METHOD("set_refraction_absorption_color", "value"), &BaseMaterial3D::set_refraction_absorption_color);
+	ClassDB::bind_method(D_METHOD("get_refraction_absorption_color"), &BaseMaterial3D::get_refraction_absorption_color);
+	ClassDB::bind_method(D_METHOD("set_refraction_absorption_distance", "value"), &BaseMaterial3D::set_refraction_absorption_distance);
+	ClassDB::bind_method(D_METHOD("get_refraction_absorption_distance"), &BaseMaterial3D::get_refraction_absorption_distance);
+	ClassDB::bind_method(D_METHOD("set_refraction_physical", "enable"), &BaseMaterial3D::set_refraction_physical);
+	ClassDB::bind_method(D_METHOD("is_refraction_physical"), &BaseMaterial3D::is_refraction_physical);
+	ClassDB::bind_method(D_METHOD("set_detail_normal_rnm", "enable"), &BaseMaterial3D::set_detail_normal_rnm);
+	ClassDB::bind_method(D_METHOD("is_detail_normal_rnm"), &BaseMaterial3D::is_detail_normal_rnm);
 	ClassDB::bind_method(D_METHOD("set_heightmap_depth_offset", "enable"), &BaseMaterial3D::set_heightmap_depth_offset);
 	ClassDB::bind_method(D_METHOD("is_heightmap_depth_offset_enabled"), &BaseMaterial3D::is_heightmap_depth_offset_enabled);
 	ClassDB::bind_method(D_METHOD("set_heightmap_deep_parallax", "enable"), &BaseMaterial3D::set_heightmap_deep_parallax);
@@ -3774,6 +4056,22 @@ void BaseMaterial3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "clearcoat_roughness", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_clearcoat_roughness", "get_clearcoat_roughness");
 	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "clearcoat_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_CLEARCOAT);
 
+	// Mariner M6.
+	ADD_GROUP("Sheen", "sheen_");
+	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "sheen_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_SHEEN);
+	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "sheen_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_sheen_color", "get_sheen_color");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "sheen_roughness", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_sheen_roughness", "get_sheen_roughness");
+	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "sheen_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_SHEEN);
+
+	// Mariner F5.
+	ADD_GROUP("Iridescence", "iridescence_");
+	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "iridescence_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_IRIDESCENCE);
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "iridescence", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_iridescence", "get_iridescence");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "iridescence_ior", PROPERTY_HINT_RANGE, "1,2.333,0.01"), "set_iridescence_ior", "get_iridescence_ior");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "iridescence_thickness_min", PROPERTY_HINT_RANGE, "0,1200,1,suffix:nm"), "set_iridescence_thickness_min", "get_iridescence_thickness_min");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "iridescence_thickness_max", PROPERTY_HINT_RANGE, "0,1200,1,suffix:nm"), "set_iridescence_thickness_max", "get_iridescence_thickness_max");
+	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "iridescence_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_IRIDESCENCE);
+
 	ADD_GROUP("Anisotropy", "anisotropy_");
 	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "anisotropy_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_ANISOTROPY);
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "anisotropy", PROPERTY_HINT_RANGE, "-1,1,0.01"), "set_anisotropy", "get_anisotropy");
@@ -3823,6 +4121,12 @@ void BaseMaterial3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "refraction_scale", PROPERTY_HINT_RANGE, "-1,1,0.01"), "set_refraction", "get_refraction");
 	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "refraction_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_REFRACTION);
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "refraction_texture_channel", PROPERTY_HINT_ENUM, "Red,Green,Blue,Alpha,Gray"), "set_refraction_texture_channel", "get_refraction_texture_channel");
+	// Mariner F6.
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "refraction_physical"), "set_refraction_physical", "is_refraction_physical");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "refraction_ior", PROPERTY_HINT_RANGE, "1,3,0.01"), "set_refraction_ior", "get_refraction_ior");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "refraction_thickness", PROPERTY_HINT_RANGE, "0,1,0.001,or_greater,suffix:m"), "set_refraction_thickness", "get_refraction_thickness");
+	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "refraction_absorption_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_refraction_absorption_color", "get_refraction_absorption_color");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "refraction_absorption_distance", PROPERTY_HINT_RANGE, "0.001,10,0.001,or_greater,suffix:m"), "set_refraction_absorption_distance", "get_refraction_absorption_distance");
 
 	ADD_GROUP("Detail", "detail_");
 	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "detail_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_DETAIL);
@@ -3831,6 +4135,7 @@ void BaseMaterial3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "detail_uv_layer", PROPERTY_HINT_ENUM, "UV1,UV2"), "set_detail_uv", "get_detail_uv");
 	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "detail_albedo", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_DETAIL_ALBEDO);
 	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "detail_normal", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_DETAIL_NORMAL);
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "detail_normal_rnm"), "set_detail_normal_rnm", "is_detail_normal_rnm"); // Mariner M4.
 
 	ADD_GROUP("UV1", "uv1_");
 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "uv1_scale", PROPERTY_HINT_LINK), "set_uv1_scale", "get_uv1_scale");
@@ -3906,6 +4211,8 @@ void BaseMaterial3D::_bind_methods() {
 	BIND_ENUM_CONSTANT(TEXTURE_EMISSION);
 	BIND_ENUM_CONSTANT(TEXTURE_NORMAL);
 	BIND_ENUM_CONSTANT(TEXTURE_BENT_NORMAL);
+	BIND_ENUM_CONSTANT(TEXTURE_SHEEN);
+	BIND_ENUM_CONSTANT(TEXTURE_IRIDESCENCE);
 	BIND_ENUM_CONSTANT(TEXTURE_RIM);
 	BIND_ENUM_CONSTANT(TEXTURE_CLEARCOAT);
 	BIND_ENUM_CONSTANT(TEXTURE_FLOWMAP);
@@ -3957,8 +4264,24 @@ void BaseMaterial3D::_bind_methods() {
 	BIND_ENUM_CONSTANT(FEATURE_REFRACTION);
 	BIND_ENUM_CONSTANT(FEATURE_DETAIL);
 	BIND_ENUM_CONSTANT(FEATURE_BENT_NORMAL_MAPPING);
-	BIND_ENUM_CONSTANT(FEATURE_PARTICLES_ANIMATION);
+	BIND_ENUM_CONSTANT(FEATURE_SHEEN);
+	BIND_ENUM_CONSTANT(FEATURE_IRIDESCENCE);
 	BIND_ENUM_CONSTANT(FEATURE_MAX);
+
+	BIND_ENUM_CONSTANT(METAL_ALUMINUM);
+	BIND_ENUM_CONSTANT(METAL_BRASS);
+	BIND_ENUM_CONSTANT(METAL_CHROMIUM);
+	BIND_ENUM_CONSTANT(METAL_COPPER);
+	BIND_ENUM_CONSTANT(METAL_GOLD);
+	BIND_ENUM_CONSTANT(METAL_IRON);
+	BIND_ENUM_CONSTANT(METAL_MERCURY);
+	BIND_ENUM_CONSTANT(METAL_NICKEL);
+	BIND_ENUM_CONSTANT(METAL_PALLADIUM);
+	BIND_ENUM_CONSTANT(METAL_PLATINUM);
+	BIND_ENUM_CONSTANT(METAL_SILVER);
+	BIND_ENUM_CONSTANT(METAL_TITANIUM);
+	BIND_ENUM_CONSTANT(METAL_ZINC);
+	BIND_ENUM_CONSTANT(METAL_MAX);
 
 	BIND_ENUM_CONSTANT(BLEND_MODE_MIX);
 	BIND_ENUM_CONSTANT(BLEND_MODE_ADD);
@@ -4077,6 +4400,17 @@ BaseMaterial3D::BaseMaterial3D(bool p_orm) :
 	set_transmittance_depth(0.1);
 	set_transmittance_boost(0.0);
 	set_refraction(0.05);
+	// Mariner M6, F5, F6.
+	set_sheen_color(Color(1, 1, 1));
+	set_sheen_roughness(0.5);
+	set_iridescence(1.0);
+	set_iridescence_ior(1.3);
+	set_iridescence_thickness_min(100.0);
+	set_iridescence_thickness_max(400.0);
+	set_refraction_ior(1.5);
+	set_refraction_thickness(0.05);
+	set_refraction_absorption_color(Color(1, 1, 1));
+	set_refraction_absorption_distance(1.0);
 	set_point_size(1);
 	set_uv1_offset(Vector3(0, 0, 0));
 	set_uv1_scale(Vector3(1, 1, 1));

@@ -46,6 +46,8 @@ public:
 	Projection cam_projection;
 	Vector2 taa_jitter;
 	float taa_frame_count = 0.0f;
+	// Mariner F4: internal / output resolution under a temporal upscaler, for the specular anti-aliasing kernel.
+	float roughness_limiter_resolution_scale = 1.0f;
 	uint32_t camera_visible_layers;
 	bool cam_orthogonal = false;
 	bool flip_y = false;

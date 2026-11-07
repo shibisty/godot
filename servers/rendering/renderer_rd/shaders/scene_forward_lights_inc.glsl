@@ -98,6 +98,108 @@ hvec3 f0_Clear_Coat_To_Surface(hvec3 f0) {
 	return clamp(f0 * (f0 * (half(0.941892) - half(0.263008) * f0) + half(0.346479)) - half(0.0285998), half(0.0), half(1.0));
 }
 
+#ifdef LIGHT_SHEEN_USED
+// Mariner M6: sheen (cloth) lobe of the material, set by the scene shader before the lights; the lights add their
+// sheen into sheen_light, which the scene shader adds after scaling the base layer down.
+#ifndef MARINER_MATERIAL_GLOBALS
+vec3 sheen_color = vec3(0.0);
+float sheen_roughness = 0.5;
+#endif
+vec3 sheen_light = vec3(0.0);
+vec3 sheen_ambient = vec3(0.0); // Irradiance for the indirect sheen.
+
+// Estevez and Kulla 2017, "Production Friendly Microfacet Sheen BRDF".
+float D_charlie(float p_roughness, float p_NoH) {
+	float a = max(p_roughness * p_roughness, 1e-3);
+	float inv_a = 1.0 / a;
+	float sin2h = max(1.0 - p_NoH * p_NoH, 0.0078125); // Avoids pow(0, x) in fp16.
+	return (2.0 + inv_a) * pow(sin2h, inv_a * 0.5) / (2.0 * M_PI);
+}
+
+// Neubelt and Pettineo 2013, "Crafting a Next-gen Material Pipeline for The Order: 1886".
+float V_neubelt(float p_NoV, float p_NoL) {
+	return 1.0 / (4.0 * (p_NoL + p_NoV - p_NoL * p_NoV));
+}
+#endif
+
+#ifdef LIGHT_IRIDESCENCE_USED
+// Mariner F5: thin-film iridescence (Belcour and Barla 2017, "A Practical Extension to Microfacet Theory for the
+// Modeling of Varying Iridescence"). The Fresnel of the film over the base is evaluated once per pixel for the view
+// angle and replaces the Schlick Fresnel of the specular lobe by the amount `iridescence`.
+#ifndef MARINER_MATERIAL_GLOBALS
+float iridescence = 0.0;
+#endif
+vec3 iridescence_fresnel = vec3(0.0);
+
+// Spectral sensitivity of the CIE XYZ matching functions in Fourier space for an optical path difference (Gaussian fits
+// of the paper, section 4), with a phase shift; result in linear Rec. 709.
+vec3 iridescence_sensitivity(float p_opd, vec3 p_shift) {
+	float phase = 2.0 * M_PI * p_opd * 1.0e-9;
+	const vec3 val = vec3(5.4856e-13, 4.4201e-13, 5.2481e-13);
+	const vec3 pos = vec3(1.6810e+06, 1.7953e+06, 2.2084e+06);
+	const vec3 var = vec3(4.3278e+09, 9.3046e+09, 6.6121e+09);
+	vec3 xyz = val * sqrt(2.0 * M_PI * var) * cos(pos * phase + p_shift) * exp(-phase * phase * var);
+	xyz.x += 9.7470e-14 * sqrt(2.0 * M_PI * 4.5282e+09) * cos(2.2399e+06 * phase + p_shift.x) * exp(-4.5282e+09 * phase * phase);
+	xyz /= 1.0685e-7;
+	// XYZ to linear Rec. 709 (D65).
+	const mat3 xyz_to_rec709 = mat3(
+			vec3(3.2404542, -0.9692660, 0.0556434),
+			vec3(-1.5371385, 1.8760108, -0.2040259),
+			vec3(-0.4985314, 0.0415560, 1.0572252));
+	return xyz_to_rec709 * xyz;
+}
+
+float iridescence_schlick(float p_r0, float p_cos) {
+	float m = clamp(1.0 - p_cos, 0.0, 1.0);
+	float m2 = m * m;
+	return p_r0 + (1.0 - p_r0) * m2 * m2 * m;
+}
+
+// Reflectance of air / film (p_film_ior, p_thickness nm) / base (from p_f0) at p_cos_theta, linear Rec. 709.
+vec3 iridescence_fresnel_eval(float p_film_ior, float p_cos_theta, float p_thickness, vec3 p_f0) {
+	// Film thickness 0: the film disappears.
+	float film_ior = mix(1.0, p_film_ior, smoothstep(0.0, 0.03, p_thickness * 1e-3));
+	float sin2_t2 = (1.0 / (film_ior * film_ior)) * (1.0 - p_cos_theta * p_cos_theta);
+	if (sin2_t2 >= 1.0) {
+		return vec3(1.0); // Total internal reflection.
+	}
+	float cos_t2 = sqrt(1.0 - sin2_t2);
+
+	// First interface (air to film).
+	float r0_12 = (film_ior - 1.0) / (film_ior + 1.0);
+	float r12 = iridescence_schlick(r0_12 * r0_12, p_cos_theta);
+	float t121 = 1.0 - r12;
+	float phi12 = film_ior < 1.0 ? M_PI : 0.0;
+	float phi21 = M_PI - phi12;
+
+	// Second interface (film to base); the base IOR from its F0 (no extinction).
+	vec3 sqrt_f0 = sqrt(clamp(p_f0, vec3(0.0), vec3(0.9999)));
+	vec3 base_ior = (1.0 + sqrt_f0) / (1.0 - sqrt_f0);
+	vec3 r0_23 = (base_ior - film_ior) / (base_ior + film_ior);
+	r0_23 *= r0_23;
+	vec3 r23 = vec3(iridescence_schlick(r0_23.x, cos_t2), iridescence_schlick(r0_23.y, cos_t2), iridescence_schlick(r0_23.z, cos_t2));
+	vec3 phi23 = mix(vec3(0.0), vec3(M_PI), lessThan(base_ior, vec3(film_ior)));
+
+	float opd = 2.0 * film_ior * p_thickness * cos_t2;
+	vec3 phi = vec3(phi21) + phi23;
+
+	// Airy summation of the multiple reflections, two orders in Fourier space.
+	vec3 r123 = clamp(r12 * r23, vec3(1e-5), vec3(0.9999));
+	vec3 r123_sqrt = sqrt(r123);
+	vec3 rs = t121 * t121 * r23 / (vec3(1.0) - r123);
+	vec3 c0 = r12 + rs;
+	vec3 result = c0;
+	vec3 cm = rs - t121;
+	for (int m = 1; m <= 2; m++) {
+		cm *= r123_sqrt;
+		vec3 sm = 2.0 * iridescence_sensitivity(float(m) * opd, float(m) * phi);
+		result += cm * sm;
+	}
+	// The constant term is already a reflectance per channel; the interference terms come in Rec. 709.
+	return clamp(result, vec3(0.0), vec3(1.0));
+}
+#endif
+
 #ifdef MICRO_SHADOWING
 // Mariner M2: material ambient occlusion of the pixel, for the micro-shadowing of direct light (set by the scene shader
 // before the lights are processed).
@@ -234,6 +336,17 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 		specular_light += clearcoat_specular_brdf_NL * light_color * attenuation * specular_amount;
 #endif // LIGHT_CLEARCOAT_USED
 
+#ifdef LIGHT_SHEEN_USED
+		{
+			// Mariner M6: sheen lobe.
+			vec3 sheen_h = normalize(vec3(V) + vec3(L));
+			float sheen_NoH = clamp(dot(vec3(N), sheen_h), 0.0, 1.0);
+			float sheen_NoL = float(cNdotL);
+			float sheen_brdf_NL = D_charlie(sheen_roughness, sheen_NoH) * V_neubelt(float(cNdotV), sheen_NoL) * sheen_NoL;
+			sheen_light += sheen_color * sheen_brdf_NL * vec3(light_color) * float(attenuation * specular_amount);
+		}
+#endif
+
 		if (metallic < half(1.0)) {
 			half diffuse_brdf_NL; // BRDF times N.L for calculating diffuse radiance
 
@@ -323,6 +436,9 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 			// https://google.github.io/filament/Filament.html#lighting/occlusion/specularocclusion
 			half f90 = clamp(dot(f0, hvec3(50.0 * 0.33)), metallic, half(1.0));
 			hvec3 F = f0 + (f90 - f0) * cLdotH5;
+#ifdef LIGHT_IRIDESCENCE_USED
+			F = mix(F, hvec3(iridescence_fresnel), half(iridescence)); // Mariner F5.
+#endif
 			hvec3 specular_brdf_NL = energy_compensation * cNdotL * D * F * G;
 			specular_light += specular_brdf_NL * light_color * attenuation * cc_attenuation * specular_amount;
 #endif
