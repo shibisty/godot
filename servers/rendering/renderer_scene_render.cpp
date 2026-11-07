@@ -636,8 +636,8 @@ void RendererSceneRender::environment_set_ddgi_channels(RID p_env, float p_sky_e
 	environment_storage.environment_set_ddgi_channels(p_env, p_sky_energy, p_lights_energy);
 }
 
-void RendererSceneRender::environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals) {
-	environment_storage.environment_set_ssao_gtao(p_env, p_enable, p_bent_normals);
+void RendererSceneRender::environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness) {
+	environment_storage.environment_set_ssao_gtao(p_env, p_enable, p_bent_normals, p_thickness);
 }
 
 void RendererSceneRender::environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise) {
@@ -650,6 +650,18 @@ bool RendererSceneRender::environment_get_ssao_gtao(RID p_env) const {
 
 bool RendererSceneRender::environment_get_ssao_bent_normals(RID p_env) const {
 	return environment_storage.environment_get_ssao_bent_normals(p_env);
+}
+
+void RendererSceneRender::environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping) {
+	environment_storage.environment_set_color_grading(p_env, p_enable, p_temperature, p_tint, p_shadows, p_midtones, p_highlights, p_tonal_ranges, p_slope, p_offset, p_power, p_saturation, p_gamut_mapping);
+}
+
+RendererEnvironmentStorage::ColorGrading RendererSceneRender::environment_get_color_grading(RID p_env) const {
+	return environment_storage.environment_get_color_grading(p_env);
+}
+
+float RendererSceneRender::environment_get_ssao_gtao_thickness(RID p_env) const {
+	return environment_storage.environment_get_ssao_gtao_thickness(p_env);
 }
 
 void RendererSceneRender::environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) {

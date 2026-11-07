@@ -1611,6 +1611,7 @@ void RenderForwardClustered::_process_gtao(Ref<RenderSceneBuffersRD> p_render_bu
 	// The stock intensity (2 by default) maps to the exponent of the visibility (1: as computed).
 	settings.intensity = environment_get_ssao_intensity(p_render_data->environment) * 0.5f;
 	settings.sharpness = environment_get_ssao_sharpness(p_render_data->environment);
+	settings.thickness = environment_get_ssao_gtao_thickness(p_render_data->environment);
 	settings.quality = GLOBAL_GET_CACHED(int, "rendering/environment/ssao/quality");
 	settings.frame = RSG::rasterizer->get_frame_number();
 	// The history is thrown away when the camera moved: there are no motion vectors before the opaque pass.
@@ -6376,11 +6377,16 @@ RenderForwardClustered::RenderForwardClustered() {
 			defines += "\n#define USE_VERTEX_LIGHTING\n";
 		}
 
-		bool multi_bounce_occlusion = GLOBAL_GET("rendering/lights_and_shadows/multi_bounce_occlusion/enabled");
-		if (multi_bounce_occlusion) {
-			defines += "\n#define MULTI_BOUNCE_OCCLUSION_ENABLED\n";
+		// Mariner M1-M3.
+		if (GLOBAL_GET("rendering/shading/overrides/multiscatter_diffuse")) {
+			defines += "\n#define DIFFUSE_MULTISCATTER\n";
 		}
-
+		if (GLOBAL_GET("rendering/shading/overrides/micro_shadowing")) {
+			defines += "\n#define MICRO_SHADOWING\n";
+		}
+		if (GLOBAL_GET("rendering/shading/overrides/multi_bounce_ao")) {
+			defines += "\n#define MULTI_BOUNCE_AO\n";
+		}
 		bool specular_occlusion = GLOBAL_GET("rendering/reflections/specular_occlusion/enabled");
 		if (!specular_occlusion) {
 			defines += "\n#define SPECULAR_OCCLUSION_DISABLED\n";

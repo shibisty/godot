@@ -64,6 +64,7 @@ layout(set = 3, binding = 0) uniform sampler3D source_color_correction;
 #define FLAG_CONVERT_TO_SRGB (1 << 6)
 #define FLAG_USE_LENS_DISTORTION (1 << 7) // Mariner E23: lens distortion and/or chromatic aberration.
 #define FLAG_USE_FILM_GRAIN (1 << 8) // Mariner E23.
+#define FLAG_USE_COLOR_GRADING (1 << 9) // Mariner F3.
 
 layout(push_constant, std430) uniform Params {
 	vec3 bcs;
@@ -94,6 +95,75 @@ layout(push_constant, std430) uniform Params {
 params;
 
 #include "tonemap_gt7_inc.glsl"
+
+// Mariner F3: color grading (see RendererEnvironmentStorage::ColorGrading). Own code after the published methods:
+// von Kries white balance in CAT02 (matrix built on the CPU), shadows / midtones / highlights weights as the log
+// color wheels of grading tools, the ASC CDL in ACEScct (Academy S-2016-001), and a hue-keeping gamut mapping.
+layout(set = 3, binding = 1, std140) uniform ColorGradingBlock {
+	mat3 white_balance;
+	vec4 shadows;
+	vec4 midtones;
+	vec4 highlights;
+	vec4 tonal_ranges; // Shadows fade out over x..y, highlights fade in over z..w.
+	vec4 slope; // w: saturation.
+	vec4 offset; // w: 1 = gamut mapping.
+	vec4 power;
+}
+grading;
+
+const vec3 GRADING_LUMINANCE = vec3(0.2126, 0.7152, 0.0722); // Rec. 709.
+
+vec3 linear_to_acescct(vec3 x) {
+	vec3 lo = 10.5402377416545 * x + 0.0729055341958355;
+	vec3 hi = (log2(max(x, vec3(1e-10))) + 9.72) / 17.52;
+	return mix(hi, lo, lessThanEqual(x, vec3(0.0078125)));
+}
+
+vec3 acescct_to_linear(vec3 y) {
+	vec3 lo = (y - 0.0729055341958355) / 10.5402377416545;
+	vec3 hi = exp2(min(y, vec3(1.468)) * 17.52 - 9.72); // 1.468: about 65000.
+	return mix(hi, lo, lessThanEqual(y, vec3(0.155251141552511)));
+}
+
+// p_color: scene-linear, exposed, before the tone mapper.
+vec3 apply_color_grading(vec3 p_color) {
+	vec3 c = max(grading.white_balance * p_color, vec3(0.0));
+
+	float y = dot(c, GRADING_LUMINANCE);
+	float s = 1.0 - smoothstep(grading.tonal_ranges.x, grading.tonal_ranges.y, y);
+	float h = smoothstep(grading.tonal_ranges.z, grading.tonal_ranges.w, y);
+	float m = max(1.0 - s - h, 0.0);
+	c *= grading.shadows.rgb * s + grading.midtones.rgb * m + grading.highlights.rgb * h;
+
+	vec3 v = linear_to_acescct(c);
+	v = v * grading.slope.rgb + grading.offset.rgb;
+	vec3 pv = pow(max(v, vec3(0.0)), grading.power.rgb);
+	v = mix(v, pv, greaterThan(v, vec3(0.0)));
+	c = acescct_to_linear(v);
+
+	y = dot(c, GRADING_LUMINANCE);
+	return max(vec3(y) + grading.slope.w * (c - vec3(y)), vec3(0.0));
+}
+
+// Brings a color into 0..p_limit without changing its hue: negative channels (from the white balance or saturation) are
+// moved towards the grey of the same luminance, and a channel above the limit scales the whole color down. Clipping
+// each channel instead shifts hues (an over-bright orange turns yellow).
+vec3 gamut_map(vec3 p_color, float p_limit) {
+	vec3 c = p_color;
+	float y = dot(c, GRADING_LUMINANCE);
+	if (y <= 0.0) {
+		return vec3(0.0);
+	}
+	float lowest = min(c.r, min(c.g, c.b));
+	if (lowest < 0.0) {
+		c = vec3(y) + (c - vec3(y)) * (y / (y - lowest));
+	}
+	float highest = max(c.r, max(c.g, c.b));
+	if (highest > p_limit) {
+		c *= p_limit / highest;
+	}
+	return c;
+}
 
 layout(location = 0) out vec4 frag_color;
 
@@ -957,6 +1027,10 @@ void main() {
 		}
 	}
 
+	if (bool(params.flags & FLAG_USE_COLOR_GRADING)) {
+		color.rgb = apply_color_grading(color.rgb); // Mariner F3.
+	}
+
 	// Tonemap to lower dynamic range.
 
 	color.rgb = apply_tonemapping(color.rgb);
@@ -973,6 +1047,10 @@ void main() {
 		}
 		glow = apply_tonemapping(glow);
 		color.rgb = apply_glow(color.rgb, glow, params.white);
+	}
+
+	if (bool(params.flags & FLAG_USE_COLOR_GRADING) && grading.offset.w > 0.5) {
+		color.rgb = gamut_map(color.rgb, params.output_max_value); // Mariner F3.
 	}
 
 	// Additional effects.

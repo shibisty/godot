@@ -30,11 +30,29 @@
 
 #pragma once
 
+#include "core/math/vector4.h"
 #include "core/templates/rid_owner.h"
 #include "servers/rendering/rendering_server_enums.h"
 
 class RendererEnvironmentStorage {
 public:
+	// Mariner F3: color grading in scene-linear light before the tone mapper (white balance, shadows / midtones /
+	// highlights, ASC CDL in ACEScct, saturation) and gamut mapping after it.
+	struct ColorGrading {
+		bool enabled = false;
+		float temperature = 6500.0; // Kelvin; the white point that becomes neutral (camera white balance).
+		float tint = 0.0; // -1..1, positive towards magenta.
+		Color shadows = Color(1, 1, 1);
+		Color midtones = Color(1, 1, 1);
+		Color highlights = Color(1, 1, 1);
+		Vector4 tonal_ranges = Vector4(0.0, 0.333, 0.55, 1.0); // Shadows fade out over x..y, highlights fade in over z..w (linear luminance).
+		Vector3 slope = Vector3(1, 1, 1);
+		Vector3 offset = Vector3(0, 0, 0);
+		Vector3 power = Vector3(1, 1, 1);
+		float saturation = 1.0;
+		bool gamut_mapping = true;
+	};
+
 	union TonemapParameters {
 		// Shader vec4:
 		float tonemapper_params[4];
@@ -164,6 +182,8 @@ private:
 		float ssao_ao_channel_affect = 0.0;
 		bool ssao_gtao = false; // Mariner E18.
 		bool ssao_bent_normals = true;
+		ColorGrading color_grading; // Mariner F3.
+		float ssao_gtao_thickness = 0.5; // Mariner F1: 0 = horizon-based GTAO.
 
 		// Mariner E20: ReSTIR DI.
 		bool restir_enabled = false;
@@ -348,7 +368,7 @@ public:
 	float environment_get_ssao_sharpness(RID p_env) const;
 	float environment_get_ssao_direct_light_affect(RID p_env) const;
 	float environment_get_ssao_ao_channel_affect(RID p_env) const;
-	void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals);
+	void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness = 0.5);
 	bool environment_get_ssao_gtao(RID p_env) const;
 
 	// Mariner E20.
@@ -359,6 +379,11 @@ public:
 	bool environment_get_restir_temporal(RID p_env) const;
 	bool environment_get_restir_denoise(RID p_env) const;
 	bool environment_get_ssao_bent_normals(RID p_env) const;
+	float environment_get_ssao_gtao_thickness(RID p_env) const;
+
+	// Mariner F3.
+	void environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping);
+	ColorGrading environment_get_color_grading(RID p_env) const;
 
 	// SSIL
 	void environment_set_ssil(RID p_env, bool p_enable, float p_radius, float p_intensity, float p_sharpness, float p_normal_rejection);

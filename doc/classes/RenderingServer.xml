@@ -1434,6 +1434,25 @@
 				Sets the maximum layer to use if using Canvas background mode.
 			</description>
 		</method>
+		<method name="environment_set_color_grading">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<param index="2" name="temperature" type="float" />
+			<param index="3" name="tint" type="float" />
+			<param index="4" name="shadows" type="Color" />
+			<param index="5" name="midtones" type="Color" />
+			<param index="6" name="highlights" type="Color" />
+			<param index="7" name="tonal_ranges" type="Vector4" />
+			<param index="8" name="slope" type="Vector3" />
+			<param index="9" name="offset" type="Vector3" />
+			<param index="10" name="power" type="Vector3" />
+			<param index="11" name="saturation" type="float" />
+			<param index="12" name="gamut_mapping" type="bool" />
+			<description>
+				Sets the color grading of the environment (Mariner F3). See [member Environment.color_grading_enabled] and the other [code]color_grading_*[/code] properties of [Environment].
+			</description>
+		</method>
 		<method name="environment_set_ddgi">
 			<return type="void" />
 			<param index="0" name="env" type="RID" />
@@ -1640,8 +1659,9 @@
 			<param index="0" name="env" type="RID" />
 			<param index="1" name="enable" type="bool" />
 			<param index="2" name="bent_normals" type="bool" />
+			<param index="3" name="thickness" type="float" default="0.5" />
 			<description>
-				Uses GTAO with optional bent normals instead of the default SSAO. See [member Environment.ssao_gtao] and [member Environment.ssao_bent_normals].
+				Uses GTAO with optional bent normals instead of the default SSAO; [param thickness] is [member Environment.ssao_gtao_thickness]. See [member Environment.ssao_gtao] and [member Environment.ssao_bent_normals].
 			</description>
 		</method>
 		<method name="environment_set_ssao_quality">

@@ -1267,6 +1267,9 @@ void main() {
 	hvec2 anisotropy_flow = hvec2(anisotropy_flow_highp);
 	half ao = half(ao_highp);
 	half ao_light_affect = half(ao_light_affect_highp);
+#ifdef MICRO_SHADOWING
+	micro_shadow_ao = ao; // Mariner M2.
+#endif
 	half alpha = half(alpha_highp);
 	half normal_map_depth = half(normal_map_depth_highp);
 	half sss_strength = half(sss_strength_highp);
@@ -1914,7 +1917,17 @@ void main() {
 	} //Reflection probes
 
 	// finalize ambient light here
+#ifdef MULTI_BOUNCE_AO
+	{
+		// Mariner M3: multiple bounces brighten the occlusion of light surfaces (Jimenez et al. 2016).
+		hvec3 a = half(2.0404) * albedo - half(0.3324);
+		hvec3 b = half(-4.7951) * albedo + half(0.6417);
+		hvec3 c = half(2.7552) * albedo + half(0.6903);
+		ambient_light *= max(hvec3(ao), ((ao * a + b) * ao + c) * ao);
+	}
+#else
 	ambient_light *= ao;
+#endif
 #ifndef SPECULAR_OCCLUSION_DISABLED
 #ifdef BENT_NORMAL_MAP_USED
 	// Simplified bent normal occlusion.

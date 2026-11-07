@@ -108,6 +108,7 @@ void GTAO::process(RenderSceneBuffersRD *p_buffers, RID p_depth, RID p_normal_ro
 	params.history_valid = (fresh || p_settings.camera_cut) ? 0 : 1;
 	params.use_velocity = p_velocity.is_valid() ? 1 : 0;
 	params.sharpness = CLAMP(p_settings.sharpness, 0.0f, 1.0f);
+	params.thickness = MAX(p_settings.thickness, 0.0f);
 
 	const RID shader_rd = shader.version_get_shader(shader_version, 0);
 	ERR_FAIL_COND(shader_rd.is_null());

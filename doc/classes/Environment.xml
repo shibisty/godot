@@ -82,6 +82,42 @@
 		<member name="background_mode" type="int" setter="set_background" getter="get_background" enum="Environment.BGMode" default="0">
 			The background mode.
 		</member>
+		<member name="color_grading_enabled" type="bool" setter="set_color_grading_enabled" getter="is_color_grading_enabled" default="false">
+			Mariner F3. If [code]true[/code], the color grading below is applied to the scene in linear light, after the exposure and before the tone mapper (white balance, shadows / midtones / highlights, ASC CDL, saturation), with optional gamut mapping after the tone mapper. Forward+ only (Mobile and Compatibility ignore it). The [code]adjustment_*[/code] properties still apply after it.
+		</member>
+		<member name="color_grading_gamut_mapping" type="bool" setter="set_color_grading_gamut_mapping" getter="is_color_grading_gamut_mapping" default="true">
+			If [code]true[/code], colors out of the output range after the tone mapper keep their hue: negative channels move towards the grey of the same luminance, and a color whose brightest channel exceeds the output's maximum is scaled down as a whole. Without it each channel is clipped, which shifts hues (an over-bright orange turns yellow).
+		</member>
+		<member name="color_grading_highlights" type="Color" setter="set_color_grading_highlights" getter="get_color_grading_highlights" default="Color(1, 1, 1, 1)">
+			Multiplier of the bright tones, see [member color_grading_shadows].
+		</member>
+		<member name="color_grading_midtones" type="Color" setter="set_color_grading_midtones" getter="get_color_grading_midtones" default="Color(1, 1, 1, 1)">
+			Multiplier of the middle tones, see [member color_grading_shadows].
+		</member>
+		<member name="color_grading_offset" type="Vector3" setter="set_color_grading_offset" getter="get_color_grading_offset" default="Vector3(0, 0, 0)">
+			ASC CDL offset per channel (ACEScct). In this encoding [code]0.057[/code] is about one stop.
+		</member>
+		<member name="color_grading_power" type="Vector3" setter="set_color_grading_power" getter="get_color_grading_power" default="Vector3(1, 1, 1)">
+			ASC CDL power per channel (ACEScct); above 1 darkens the mid tones.
+		</member>
+		<member name="color_grading_saturation" type="float" setter="set_color_grading_saturation" getter="get_color_grading_saturation" default="1.0">
+			Saturation around the Rec. 709 luminance after the CDL ([code]0[/code]: grey, [code]1[/code]: unchanged).
+		</member>
+		<member name="color_grading_shadows" type="Color" setter="set_color_grading_shadows" getter="get_color_grading_shadows" default="Color(1, 1, 1, 1)">
+			Multiplier of the dark tones (by luminance, see [member color_grading_tonal_ranges]). Picked in sRGB, applied in linear light; values above 1 brighten.
+		</member>
+		<member name="color_grading_slope" type="Vector3" setter="set_color_grading_slope" getter="get_color_grading_slope" default="Vector3(1, 1, 1)">
+			ASC CDL slope per channel, applied in the ACEScct log encoding: [code]out = (in * slope + offset) ^ power[/code]. Above 1 raises the channel's contrast and brightness.
+		</member>
+		<member name="color_grading_temperature" type="float" setter="set_color_grading_temperature" getter="get_color_grading_temperature" default="6500.0">
+			White balance as on a camera: the color temperature in Kelvin of the light that becomes neutral. [code]6500[/code] changes nothing; lower values (tungsten, 3200 K) turn daylight blue, higher values turn it warm. Chromatic adaptation in CAT02 from the Planckian locus; the luminance of white is kept.
+		</member>
+		<member name="color_grading_tint" type="float" setter="set_color_grading_tint" getter="get_color_grading_tint" default="0.0">
+			White balance tint, [code]-1[/code] to [code]1[/code]: positive values turn the image magenta, negative ones green (the white point moves across the Planckian locus).
+		</member>
+		<member name="color_grading_tonal_ranges" type="Vector4" setter="set_color_grading_tonal_ranges" getter="get_color_grading_tonal_ranges" default="Vector4(0, 0.333, 0.55, 1)">
+			Linear luminance ranges of the tones: the shadows weight falls from 1 to 0 over [code]x..y[/code], the highlights weight rises from 0 to 1 over [code]z..w[/code], the midtones take the rest.
+		</member>
 		<member name="ddgi_bias" type="float" setter="set_ddgi_bias" getter="get_ddgi_bias" default="0.3">
 			Distance in meters by which a surface point is moved off the surface (mostly towards the camera) before the probes are sampled. Larger values reduce shadow acne-like dark blotches and light leaking at contact, smaller values keep thin features. Mariner engine patch E12.
 		</member>
@@ -358,6 +394,9 @@
 		</member>
 		<member name="ssao_gtao" type="bool" setter="set_ssao_gtao" getter="is_ssao_gtao" default="false">
 			If [code]true[/code], screen-space ambient occlusion uses ground truth ambient occlusion (GTAO, ported from Spartan Engine) instead of the default SSAO: the horizons around each pixel give a cosine-weighted visibility and a bent normal (see [member ssao_bent_normals]), accumulated over still frames and filtered by depth and normal; light surfaces keep some brightness in their occlusion (multiple bounces). [member ssao_radius] is the search radius in meters, [member ssao_intensity] divided by 2 is the exponent of the visibility, [member ssao_sharpness] sets how strictly the filter keeps to edges; [member ssao_power], [member ssao_detail] and [member ssao_horizon] are not used. The sample count follows [member ProjectSettings.rendering/environment/ssao/quality]. Forward+ only, single views only (XR uses the default SSAO).
+		</member>
+		<member name="ssao_gtao_thickness" type="float" setter="set_ssao_gtao_thickness" getter="get_ssao_gtao_thickness" default="0.5">
+			Mariner F1. With [member ssao_gtao], the thickness in meters assumed for whatever the depth buffer shows. GTAO then uses a visibility bitmask (Therrien et al. 2023): a sample occludes only the part of the hemisphere between its front face and the front face pushed this far away from the camera, so the background behind a trunk, a pole or a branch is no longer darkened by it (no dark halos around thin objects), while contacts and corners stay occluded. [code]0[/code] uses the horizon-based GTAO, where everything on screen is infinitely thick.
 		</member>
 		<member name="ssao_horizon" type="float" setter="set_ssao_horizon" getter="get_ssao_horizon" default="0.06">
 			The threshold for considering whether a given point on a surface is occluded or not represented as an angle from the horizon mapped into the [code]0.0-1.0[/code] range. A value of [code]1.0[/code] results in no occlusion.

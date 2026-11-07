@@ -411,7 +411,7 @@ void Environment::_update_ssao() {
 			ssao_sharpness,
 			ssao_direct_light_affect,
 			ssao_ao_channel_affect);
-	RS::get_singleton()->environment_set_ssao_gtao(environment, ssao_gtao, ssao_bent_normals);
+	RS::get_singleton()->environment_set_ssao_gtao(environment, ssao_gtao, ssao_bent_normals, ssao_gtao_thickness);
 }
 
 void Environment::_update_restir() {
@@ -480,6 +480,16 @@ void Environment::set_ssao_bent_normals(bool p_enabled) {
 
 bool Environment::is_ssao_bent_normals() const {
 	return ssao_bent_normals;
+}
+
+// Mariner F1.
+void Environment::set_ssao_gtao_thickness(float p_thickness) {
+	ssao_gtao_thickness = MAX(p_thickness, 0.0f);
+	_update_ssao();
+}
+
+float Environment::get_ssao_gtao_thickness() const {
+	return ssao_gtao_thickness;
 }
 
 // SSIL
@@ -1159,6 +1169,120 @@ Ref<Texture> Environment::get_adjustment_color_correction() const {
 	return adjustment_color_correction;
 }
 
+// Mariner F3: color grading.
+
+void Environment::_update_color_grading() {
+	RS::get_singleton()->environment_set_color_grading(environment, color_grading_enabled, color_grading_temperature, color_grading_tint, color_grading_shadows, color_grading_midtones, color_grading_highlights, color_grading_tonal_ranges, color_grading_slope, color_grading_offset, color_grading_power, color_grading_saturation, color_grading_gamut_mapping);
+}
+
+void Environment::set_color_grading_enabled(bool p_value) {
+	color_grading_enabled = p_value;
+	_update_color_grading();
+}
+
+bool Environment::is_color_grading_enabled() const {
+	return color_grading_enabled;
+}
+
+void Environment::set_color_grading_temperature(float p_value) {
+	color_grading_temperature = CLAMP(p_value, 1667.0f, 25000.0f);
+	_update_color_grading();
+}
+
+float Environment::get_color_grading_temperature() const {
+	return color_grading_temperature;
+}
+
+void Environment::set_color_grading_tint(float p_value) {
+	color_grading_tint = CLAMP(p_value, -1.0f, 1.0f);
+	_update_color_grading();
+}
+
+float Environment::get_color_grading_tint() const {
+	return color_grading_tint;
+}
+
+void Environment::set_color_grading_shadows(const Color &p_value) {
+	color_grading_shadows = p_value;
+	_update_color_grading();
+}
+
+Color Environment::get_color_grading_shadows() const {
+	return color_grading_shadows;
+}
+
+void Environment::set_color_grading_midtones(const Color &p_value) {
+	color_grading_midtones = p_value;
+	_update_color_grading();
+}
+
+Color Environment::get_color_grading_midtones() const {
+	return color_grading_midtones;
+}
+
+void Environment::set_color_grading_highlights(const Color &p_value) {
+	color_grading_highlights = p_value;
+	_update_color_grading();
+}
+
+Color Environment::get_color_grading_highlights() const {
+	return color_grading_highlights;
+}
+
+void Environment::set_color_grading_tonal_ranges(const Vector4 &p_value) {
+	color_grading_tonal_ranges = p_value;
+	_update_color_grading();
+}
+
+Vector4 Environment::get_color_grading_tonal_ranges() const {
+	return color_grading_tonal_ranges;
+}
+
+void Environment::set_color_grading_slope(const Vector3 &p_value) {
+	color_grading_slope = p_value;
+	_update_color_grading();
+}
+
+Vector3 Environment::get_color_grading_slope() const {
+	return color_grading_slope;
+}
+
+void Environment::set_color_grading_offset(const Vector3 &p_value) {
+	color_grading_offset = p_value;
+	_update_color_grading();
+}
+
+Vector3 Environment::get_color_grading_offset() const {
+	return color_grading_offset;
+}
+
+void Environment::set_color_grading_power(const Vector3 &p_value) {
+	color_grading_power = p_value;
+	_update_color_grading();
+}
+
+Vector3 Environment::get_color_grading_power() const {
+	return color_grading_power;
+}
+
+void Environment::set_color_grading_saturation(float p_value) {
+	color_grading_saturation = MAX(p_value, 0.0f);
+	_update_color_grading();
+}
+
+float Environment::get_color_grading_saturation() const {
+	return color_grading_saturation;
+}
+
+void Environment::set_color_grading_gamut_mapping(bool p_value) {
+	color_grading_gamut_mapping = p_value;
+	_update_color_grading();
+}
+
+bool Environment::is_color_grading_gamut_mapping() const {
+	return color_grading_gamut_mapping;
+}
+
 void Environment::_update_adjustment() {
 	RID color_correction = adjustment_color_correction.is_valid() ? adjustment_color_correction->get_rid() : RID();
 
@@ -1654,6 +1778,8 @@ void Environment::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("is_ssao_gtao"), &Environment::is_ssao_gtao);
 	ClassDB::bind_method(D_METHOD("set_ssao_bent_normals", "enabled"), &Environment::set_ssao_bent_normals);
 	ClassDB::bind_method(D_METHOD("is_ssao_bent_normals"), &Environment::is_ssao_bent_normals);
+	ClassDB::bind_method(D_METHOD("set_ssao_gtao_thickness", "thickness"), &Environment::set_ssao_gtao_thickness);
+	ClassDB::bind_method(D_METHOD("get_ssao_gtao_thickness"), &Environment::get_ssao_gtao_thickness);
 
 	ADD_GROUP("SSAO", "ssao_");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ssao_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_ssao_enabled", "is_ssao_enabled");
@@ -1667,6 +1793,7 @@ void Environment::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ssao_ao_channel_affect", PROPERTY_HINT_RANGE, "0.00,1,0.01"), "set_ssao_ao_channel_affect", "get_ssao_ao_channel_affect");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ssao_gtao"), "set_ssao_gtao", "is_ssao_gtao");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ssao_bent_normals"), "set_ssao_bent_normals", "is_ssao_bent_normals");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ssao_gtao_thickness", PROPERTY_HINT_RANGE, "0,4,0.01,or_greater,suffix:m"), "set_ssao_gtao_thickness", "get_ssao_gtao_thickness");
 
 	// Mariner E20: ReSTIR DI.
 	ClassDB::bind_method(D_METHOD("set_restir_enabled", "enabled"), &Environment::set_restir_enabled);
@@ -1914,6 +2041,47 @@ void Environment::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "adjustment_saturation", PROPERTY_HINT_RANGE, "0.0,2.0,0.01,or_less,or_greater"), "set_adjustment_saturation", "get_adjustment_saturation");
 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "adjustment_color_correction", PROPERTY_HINT_RESOURCE_TYPE, "Texture2D,Texture3D"), "set_adjustment_color_correction", "get_adjustment_color_correction");
 
+	// Mariner F3: color grading.
+
+	ClassDB::bind_method(D_METHOD("set_color_grading_enabled", "value"), &Environment::set_color_grading_enabled);
+	ClassDB::bind_method(D_METHOD("is_color_grading_enabled"), &Environment::is_color_grading_enabled);
+	ClassDB::bind_method(D_METHOD("set_color_grading_temperature", "value"), &Environment::set_color_grading_temperature);
+	ClassDB::bind_method(D_METHOD("get_color_grading_temperature"), &Environment::get_color_grading_temperature);
+	ClassDB::bind_method(D_METHOD("set_color_grading_tint", "value"), &Environment::set_color_grading_tint);
+	ClassDB::bind_method(D_METHOD("get_color_grading_tint"), &Environment::get_color_grading_tint);
+	ClassDB::bind_method(D_METHOD("set_color_grading_shadows", "value"), &Environment::set_color_grading_shadows);
+	ClassDB::bind_method(D_METHOD("get_color_grading_shadows"), &Environment::get_color_grading_shadows);
+	ClassDB::bind_method(D_METHOD("set_color_grading_midtones", "value"), &Environment::set_color_grading_midtones);
+	ClassDB::bind_method(D_METHOD("get_color_grading_midtones"), &Environment::get_color_grading_midtones);
+	ClassDB::bind_method(D_METHOD("set_color_grading_highlights", "value"), &Environment::set_color_grading_highlights);
+	ClassDB::bind_method(D_METHOD("get_color_grading_highlights"), &Environment::get_color_grading_highlights);
+	ClassDB::bind_method(D_METHOD("set_color_grading_tonal_ranges", "value"), &Environment::set_color_grading_tonal_ranges);
+	ClassDB::bind_method(D_METHOD("get_color_grading_tonal_ranges"), &Environment::get_color_grading_tonal_ranges);
+	ClassDB::bind_method(D_METHOD("set_color_grading_slope", "value"), &Environment::set_color_grading_slope);
+	ClassDB::bind_method(D_METHOD("get_color_grading_slope"), &Environment::get_color_grading_slope);
+	ClassDB::bind_method(D_METHOD("set_color_grading_offset", "value"), &Environment::set_color_grading_offset);
+	ClassDB::bind_method(D_METHOD("get_color_grading_offset"), &Environment::get_color_grading_offset);
+	ClassDB::bind_method(D_METHOD("set_color_grading_power", "value"), &Environment::set_color_grading_power);
+	ClassDB::bind_method(D_METHOD("get_color_grading_power"), &Environment::get_color_grading_power);
+	ClassDB::bind_method(D_METHOD("set_color_grading_saturation", "value"), &Environment::set_color_grading_saturation);
+	ClassDB::bind_method(D_METHOD("get_color_grading_saturation"), &Environment::get_color_grading_saturation);
+	ClassDB::bind_method(D_METHOD("set_color_grading_gamut_mapping", "value"), &Environment::set_color_grading_gamut_mapping);
+	ClassDB::bind_method(D_METHOD("is_color_grading_gamut_mapping"), &Environment::is_color_grading_gamut_mapping);
+
+	ADD_GROUP("Color Grading", "color_grading_");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "color_grading_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_color_grading_enabled", "is_color_grading_enabled");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_temperature", PROPERTY_HINT_RANGE, "1667,25000,1,suffix:K"), "set_color_grading_temperature", "get_color_grading_temperature");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_tint", PROPERTY_HINT_RANGE, "-1,1,0.01"), "set_color_grading_tint", "get_color_grading_tint");
+	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "color_grading_shadows", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_shadows", "get_color_grading_shadows");
+	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "color_grading_midtones", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_midtones", "get_color_grading_midtones");
+	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "color_grading_highlights", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_highlights", "get_color_grading_highlights");
+	ADD_PROPERTY(PropertyInfo(Variant::VECTOR4, "color_grading_tonal_ranges"), "set_color_grading_tonal_ranges", "get_color_grading_tonal_ranges");
+	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "color_grading_slope"), "set_color_grading_slope", "get_color_grading_slope");
+	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "color_grading_offset"), "set_color_grading_offset", "get_color_grading_offset");
+	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "color_grading_power"), "set_color_grading_power", "get_color_grading_power");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_saturation", PROPERTY_HINT_RANGE, "0,2,0.01,or_greater"), "set_color_grading_saturation", "get_color_grading_saturation");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "color_grading_gamut_mapping"), "set_color_grading_gamut_mapping", "is_color_grading_gamut_mapping");
+
 	// Path tracing (Mariner E5c)
 
 	ClassDB::bind_method(D_METHOD("set_pathtracing_enabled", "enabled"), &Environment::set_pathtracing_enabled);
@@ -2080,6 +2248,7 @@ Environment::Environment() {
 	_update_glow();
 	_update_fog();
 	_update_adjustment();
+	_update_color_grading();
 	_update_pathtracing();
 	_update_ddgi();
 	_update_volumetric_fog();

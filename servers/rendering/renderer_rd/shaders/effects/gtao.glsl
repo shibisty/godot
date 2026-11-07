@@ -60,7 +60,7 @@ layout(set = 0, binding = 8, std140) uniform Params {
 	uint history_valid; // 0: the camera cut or the history is new.
 	uint use_velocity;
 	float sharpness; // Depth weight of the filter.
-	float pad;
+	float thickness; // Mariner F1: assumed thickness of the depth buffer [m]; 0: horizon-based GTAO.
 }
 params;
 
@@ -161,6 +161,33 @@ vec2 compute_slice_bent_t(float h0, float h1, float n) {
 	float t0 = (6.0 * sin(h0 - n) - sin(3.0 * h0 - n) + 6.0 * sin(h1 - n) - sin(3.0 * h1 - n) + 16.0 * sin(n) - 3.0 * (sin(h0 + n) + sin(h1 + n))) / 12.0;
 	float t1 = (-cos(3.0 * h0 - n) - cos(3.0 * h1 - n) + 8.0 * cos(n) - 3.0 * (cos(h0 + n) + cos(h1 + n))) / 12.0;
 	return vec2(t0, t1);
+}
+
+// Mariner F1: GTAO with a visibility bitmask (Therrien, Levesque, Gilet, "Screen Space Indirect Lighting with
+// Visibility Bitmask", 2023). The slice's hemisphere is split into 32 sectors; a sample occludes the sectors between
+// its front face and its back face (the front pushed away from the viewer by the assumed thickness), so the background
+// behind a trunk or a branch is no longer shadowed by it. The sectors are weighted by the projected solid angle, the
+// same integrand as the horizon-based slice visibility, so a fully open slice still integrates to 1.
+#define SECTOR_COUNT 32u
+
+// Cosine-weighted visibility integrated from the view vector to the angle h (signed, in the slice).
+float slice_integral(float h, float n) {
+	float a = -0.25 * cos(2.0 * h - n) + 0.5 * h * sin(n) + 0.25 * cos(n);
+	return h >= 0.0 ? a : -a;
+}
+
+uint occlusion_bits(float h_front, float h_back, float n) {
+	vec2 t = clamp((vec2(h_front, h_back) - n + PI_HALF) / PI, 0.0, 1.0);
+	uint a = uint(floor(min(t.x, t.y) * float(SECTOR_COUNT)));
+	uint b = uint(ceil(max(t.x, t.y) * float(SECTOR_COUNT)));
+	a = min(a, SECTOR_COUNT);
+	b = min(b, SECTOR_COUNT);
+	if (b <= a) {
+		return 0u;
+	}
+	uint count = b - a;
+	uint mask = count >= 32u ? 0xFFFFFFFFu : ((1u << count) - 1u);
+	return mask << a;
 }
 
 float raw_depth(vec2 uv) {
@@ -283,6 +310,60 @@ void main() {
 		float cos_norm = clamp(dot(projected_normal_vec, view_vec) / max(projected_normal_vec_length, 1e-6), 0.0, 1.0);
 		float sign_norm = sign(dot(ortho_direction_vec, projected_normal_vec));
 		float n = sign_norm * fast_acos(cos_norm);
+
+		if (params.thickness > 0.0) {
+			// Mariner F1: visibility bitmask.
+			uint occluded = 0u;
+			for (uint step = 0; step < steps; step++) {
+				float step_base_noise = float(slice + step * steps) * 0.6180339887498948482;
+				float step_noise = fract(noise_sample + step_base_noise);
+				float s = (float(step) + step_noise) / float(steps);
+				s += min_s;
+				vec2 sample_offset = round(s * omega) * texel_size;
+				for (uint side = 0; side < 2; side++) {
+					vec2 sample_uv = side == 0 ? origin_uv + sample_offset : origin_uv - sample_offset;
+					float sample_raw = raw_depth(sample_uv);
+					if (sample_raw <= 0.0) {
+						continue; // The sky does not occlude.
+					}
+					vec3 front = view_position(sample_uv, sample_raw);
+					vec3 delta_front = front - origin_position;
+					float dist = length(delta_front);
+					float weight = clamp(dist * falloff_mul + falloff_add, 0.0, 1.0);
+					if (weight <= 0.0 || dist < 1e-6) {
+						continue;
+					}
+					// The falloff thins the sample: towards the radius it occludes less and less of the slice.
+					vec3 back = front + normalize(front) * (params.thickness * weight);
+					vec3 delta_back = back - origin_position;
+					float side_sign = side == 0 ? 1.0 : -1.0;
+					float h_front = side_sign * fast_acos(clamp(dot(delta_front / dist, view_vec), -1.0, 1.0));
+					float h_back = side_sign * fast_acos(clamp(dot(normalize(delta_back), view_vec), -1.0, 1.0));
+					occluded |= occlusion_bits(h_front, h_back, n);
+				}
+			}
+			float slice_vis = 0.0;
+			vec2 t = vec2(0.0);
+			const float sector = PI / float(SECTOR_COUNT);
+			float h_a = n - PI_HALF;
+			float p_a = slice_integral(h_a, n);
+			for (uint i = 0; i < SECTOR_COUNT; i++) {
+				float h_b = h_a + sector;
+				float p_b = slice_integral(h_b, n);
+				if ((occluded & (1u << i)) == 0u) {
+					float w = p_b - p_a;
+					float h_c = h_a + 0.5 * sector;
+					slice_vis += w;
+					t += vec2(sin(h_c), cos(h_c)) * w;
+				}
+				h_a = h_b;
+				p_a = p_b;
+			}
+			visibility += slice_vis * projected_normal_vec_length;
+			vec3 local_bent = vec3(direction_vec.x * t.x, direction_vec.y * t.x, t.y);
+			bent_normal += local_to_view * local_bent * projected_normal_vec_length;
+			continue;
+		}
 
 		float low_horizon_cos0 = cos(n + PI_HALF);
 		float low_horizon_cos1 = cos(n - PI_HALF);

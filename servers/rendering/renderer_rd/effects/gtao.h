@@ -55,7 +55,7 @@ class GTAO {
 		uint32_t history_valid;
 		uint32_t use_velocity;
 		float sharpness;
-		float pad;
+		float thickness; // Mariner F1: 0 = horizon-based.
 	};
 	static_assert(sizeof(Params) == 176);
 
@@ -71,6 +71,7 @@ public:
 		float radius = 1.0;
 		float intensity = 1.0; // Exponent of the visibility.
 		float sharpness = 0.98;
+		float thickness = 0.5; // Mariner F1: assumed thickness of what is on screen [m]; 0 = horizon-based GTAO.
 		int quality = 2; // RSE::EnvironmentSSAOQuality.
 		uint64_t frame = 0;
 		bool camera_cut = false; // Throw the history away.

@@ -178,6 +178,7 @@ private:
 	bool restir_denoise = true;
 	void _update_restir();
 	bool ssao_bent_normals = true;
+	float ssao_gtao_thickness = 0.5; // Mariner F1.
 	void _update_ssao();
 
 	// SSIL
@@ -263,6 +264,21 @@ private:
 	bool use_1d_color_correction = true;
 	Ref<Texture> adjustment_color_correction;
 	void _update_adjustment();
+
+	// Mariner F3: color grading.
+	bool color_grading_enabled = false;
+	float color_grading_temperature = 6500.0;
+	float color_grading_tint = 0.0;
+	Color color_grading_shadows = Color(1, 1, 1);
+	Color color_grading_midtones = Color(1, 1, 1);
+	Color color_grading_highlights = Color(1, 1, 1);
+	Vector4 color_grading_tonal_ranges = Vector4(0.0, 0.333, 0.55, 1.0);
+	Vector3 color_grading_slope = Vector3(1, 1, 1);
+	Vector3 color_grading_offset = Vector3(0, 0, 0);
+	Vector3 color_grading_power = Vector3(1, 1, 1);
+	float color_grading_saturation = 1.0;
+	bool color_grading_gamut_mapping = true;
+	void _update_color_grading();
 
 	// Path tracing (Mariner E5c)
 	bool pathtracing_enabled = false;
@@ -395,6 +411,8 @@ public:
 	bool is_restir_denoise() const;
 	void set_ssao_bent_normals(bool p_enabled);
 	bool is_ssao_bent_normals() const;
+	void set_ssao_gtao_thickness(float p_thickness);
+	float get_ssao_gtao_thickness() const;
 
 	// SSIL
 	void set_ssil_enabled(bool p_enabled);
@@ -533,6 +551,32 @@ public:
 	float get_adjustment_saturation() const;
 	void set_adjustment_color_correction(Ref<Texture> p_color_correction);
 	Ref<Texture> get_adjustment_color_correction() const;
+
+	// Mariner F3: color grading.
+	void set_color_grading_enabled(bool p_value);
+	bool is_color_grading_enabled() const;
+	void set_color_grading_temperature(float p_value);
+	float get_color_grading_temperature() const;
+	void set_color_grading_tint(float p_value);
+	float get_color_grading_tint() const;
+	void set_color_grading_shadows(const Color &p_value);
+	Color get_color_grading_shadows() const;
+	void set_color_grading_midtones(const Color &p_value);
+	Color get_color_grading_midtones() const;
+	void set_color_grading_highlights(const Color &p_value);
+	Color get_color_grading_highlights() const;
+	void set_color_grading_tonal_ranges(const Vector4 &p_value);
+	Vector4 get_color_grading_tonal_ranges() const;
+	void set_color_grading_slope(const Vector3 &p_value);
+	Vector3 get_color_grading_slope() const;
+	void set_color_grading_offset(const Vector3 &p_value);
+	Vector3 get_color_grading_offset() const;
+	void set_color_grading_power(const Vector3 &p_value);
+	Vector3 get_color_grading_power() const;
+	void set_color_grading_saturation(float p_value);
+	float get_color_grading_saturation() const;
+	void set_color_grading_gamut_mapping(bool p_value);
+	bool is_color_grading_gamut_mapping() const;
 
 	// Path tracing (Mariner E5c)
 	void set_pathtracing_enabled(bool p_enabled);

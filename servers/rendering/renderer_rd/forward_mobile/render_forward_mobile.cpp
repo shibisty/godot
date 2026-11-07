@@ -3629,6 +3629,16 @@ RenderForwardMobile::RenderForwardMobile() {
 	}
 	// defines += "\n#define SDFGI_OCT_SIZE " + itos(gi.sdfgi_get_lightprobe_octahedron_size()) + "\n";
 	defines += "\n#define MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS " + itos(MAX_DIRECTIONAL_LIGHTS) + "\n";
+	// Mariner M1-M3.
+	if (GLOBAL_GET("rendering/shading/overrides/multiscatter_diffuse")) {
+		defines += "\n#define DIFFUSE_MULTISCATTER\n";
+	}
+	if (GLOBAL_GET("rendering/shading/overrides/micro_shadowing")) {
+		defines += "\n#define MICRO_SHADOWING\n";
+	}
+	if (GLOBAL_GET("rendering/shading/overrides/multi_bounce_ao")) {
+		defines += "\n#define MULTI_BOUNCE_AO\n";
+	}
 
 	bool force_vertex_shading = GLOBAL_GET("rendering/shading/overrides/force_vertex_shading");
 	if (force_vertex_shading) {

@@ -2155,6 +2155,10 @@ void fragment_shader(in SceneData scene_data) {
 	}
 #endif // !USE_LIGHTMAP
 
+#ifdef MICRO_SHADOWING
+	micro_shadow_ao = half(ao); // Mariner M2: the material's own occlusion only.
+#endif
+
 	if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO)) {
 #ifdef USE_MULTIVIEW
 		float ssao = texture(sampler2DArray(ao_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, ViewIndex)).r;
@@ -2268,7 +2272,12 @@ void fragment_shader(in SceneData scene_data) {
 
 	//finalize ambient light here
 	{
-		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_GTAO)) {
+#ifdef MULTI_BOUNCE_AO
+		bool multi_bounce_ao = true; // Mariner M3: for every kind of occlusion.
+#else
+		bool multi_bounce_ao = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_GTAO);
+#endif
+		if (multi_bounce_ao) {
 			// Mariner E18: multiple bounces brighten the occlusion of light surfaces (Jimenez et al. 2016).
 			vec3 a = 2.0404 * albedo - 0.3324;
 			vec3 b = -4.7951 * albedo + 0.6417;

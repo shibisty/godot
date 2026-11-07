@@ -816,6 +816,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		tonemap.convert_to_srgb = !using_hdr;
 
 		if (can_use_effects && p_render_data->environment.is_valid()) {
+			tonemap.color_grading = environment_get_color_grading(p_render_data->environment); // Mariner F3.
 			tonemap.use_bcs = environment_get_adjustments_enabled(p_render_data->environment);
 			tonemap.brightness = environment_get_adjustments_brightness(p_render_data->environment);
 			tonemap.contrast = environment_get_adjustments_contrast(p_render_data->environment);

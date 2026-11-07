@@ -1179,11 +1179,12 @@ Color RendererEnvironmentStorage::environment_get_ddgi_sea_color(RID p_env) cons
 }
 
 // Mariner E18.
-void RendererEnvironmentStorage::environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals) {
+void RendererEnvironmentStorage::environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
 	env->ssao_gtao = p_enable;
 	env->ssao_bent_normals = p_bent_normals;
+	env->ssao_gtao_thickness = MAX(p_thickness, 0.0f);
 }
 
 void RendererEnvironmentStorage::environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise) {
@@ -1236,4 +1237,36 @@ bool RendererEnvironmentStorage::environment_get_ssao_bent_normals(RID p_env) co
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL_V(env, true);
 	return env->ssao_bent_normals;
+}
+
+// Mariner F3.
+void RendererEnvironmentStorage::environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	ColorGrading &cg = env->color_grading;
+	cg.enabled = p_enable;
+	cg.temperature = CLAMP(p_temperature, 1667.0f, 25000.0f);
+	cg.tint = CLAMP(p_tint, -1.0f, 1.0f);
+	cg.shadows = p_shadows;
+	cg.midtones = p_midtones;
+	cg.highlights = p_highlights;
+	cg.tonal_ranges = p_tonal_ranges;
+	cg.slope = p_slope.maxf(0.0);
+	cg.offset = p_offset;
+	cg.power = p_power.maxf(0.01);
+	cg.saturation = MAX(p_saturation, 0.0f);
+	cg.gamut_mapping = p_gamut_mapping;
+}
+
+RendererEnvironmentStorage::ColorGrading RendererEnvironmentStorage::environment_get_color_grading(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, ColorGrading());
+	return env->color_grading;
+}
+
+// Mariner F1.
+float RendererEnvironmentStorage::environment_get_ssao_gtao_thickness(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, 0.5);
+	return env->ssao_gtao_thickness;
 }

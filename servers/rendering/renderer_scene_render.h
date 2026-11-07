@@ -270,10 +270,13 @@ public:
 	bool environment_get_ddgi_enabled(RID p_env) const;
 	void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy);
 	void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color);
-	void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals);
+	void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness);
 	void environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise); // Mariner E20.
 	bool environment_get_ssao_gtao(RID p_env) const;
 	bool environment_get_ssao_bent_normals(RID p_env) const;
+	float environment_get_ssao_gtao_thickness(RID p_env) const;
+	void environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping); // Mariner F3.
+	RendererEnvironmentStorage::ColorGrading environment_get_color_grading(RID p_env) const;
 	void environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation);
 	bool environment_get_pathtracing_enabled(RID p_env) const;
 	int environment_get_pathtracing_debug_mode(RID p_env) const;

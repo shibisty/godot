@@ -33,6 +33,7 @@
 #include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
 #include "servers/rendering/renderer_rd/shaders/effects/tonemap.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/tonemap_mobile.glsl.gen.h"
+#include "servers/rendering/storage/environment_storage.h"
 
 namespace RendererRD {
 
@@ -77,6 +78,7 @@ private:
 		TONEMAP_FLAG_CONVERT_TO_SRGB = (1 << 6),
 		TONEMAP_FLAG_USE_LENS_DISTORTION = (1 << 7), // Mariner E23.
 		TONEMAP_FLAG_USE_FILM_GRAIN = (1 << 8),
+		TONEMAP_FLAG_USE_COLOR_GRADING = (1 << 9), // Mariner F3.
 	};
 
 	enum FlagsMobile {
@@ -150,6 +152,20 @@ private:
 	 * better to do using the raster pipeline rather than
 	 * compute, as that framebuffer might be in different formats
 	 */
+	// Mariner F3: color grading parameters (std140), set 3 binding 1 of the Forward+ tonemap shader.
+	struct ColorGradingUBO {
+		float white_balance[12]; // mat3 as three vec4 columns.
+		float shadows[4];
+		float midtones[4];
+		float highlights[4];
+		float tonal_ranges[4];
+		float slope[4]; // w: saturation.
+		float offset[4]; // w: 1 = gamut mapping.
+		float power[4];
+	};
+	static_assert(sizeof(ColorGradingUBO) == 160);
+	RID color_grading_buffer;
+
 	struct Tonemap {
 		TonemapPushConstant push_constant;
 		TonemapShaderRD shader;
@@ -219,7 +235,14 @@ public:
 		float film_grain = 0.0;
 		float film_grain_size = 1.5;
 		uint32_t frame = 0;
+
+		// Mariner F3 (Forward+): color grading of the environment.
+		RendererEnvironmentStorage::ColorGrading color_grading;
 	};
+
+	// Mariner F3: chromatic adaptation (CAT02 von Kries) from a white point on the Planckian locus at p_temperature
+	// Kelvin (moved along its normal by p_tint) to the one at 6500 K, in linear Rec. 709. 6500 K and tint 0 give identity.
+	static Basis white_balance_matrix(float p_temperature, float p_tint);
 
 	void tonemapper(RID p_source_color, RID p_dst_framebuffer, const TonemapSettings &p_settings);
 	void tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, const TonemapSettings &p_settings);
