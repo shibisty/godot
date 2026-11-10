@@ -529,6 +529,18 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		using_dof = false;
 	}
 
+	// Mariner F2: gathered depth of field with two layers (Forward+, one view); the classic bokeh otherwise.
+	if (can_use_effects && using_dof && can_use_storage && gather_dof && rb->get_view_count() == 1 && GLOBAL_GET_CACHED(int, "rendering/camera/depth_of_field/depth_of_field_mode") == 1) {
+		RENDER_TIMESTAMP("Depth of Field (Gather)");
+		RD::get_singleton()->draw_command_begin_label("DOF (Gather)");
+		const RID color = use_upscaled_texture ? rb->get_upscaled_texture(0) : rb->get_internal_texture(0);
+		const float z_near = p_render_data->scene_data->view_projection[0].get_z_near();
+		const float z_far = p_render_data->scene_data->view_projection[0].get_z_far();
+		gather_dof->process(rb.ptr(), color, color_size, rb->get_depth_texture(0), p_render_data->camera_attributes, z_near, z_far, p_render_data->scene_data->cam_orthogonal, RSG::rasterizer->get_frame_number());
+		RD::get_singleton()->draw_command_end_label();
+		using_dof = false;
+	}
+
 	if (can_use_effects && using_dof) {
 		RENDER_TIMESTAMP("Depth of Field");
 		RD::get_singleton()->draw_command_begin_label("DOF");
@@ -1967,6 +1979,7 @@ void RendererSceneRenderRD::init() {
 	bokeh_dof = memnew(RendererRD::BokehDOF(!can_use_storage));
 	if (can_use_storage) {
 		motion_blur = memnew(RendererRD::MotionBlur); // Mariner E15a.
+		gather_dof = memnew(RendererRD::GatherDOF); // Mariner F2.
 		lens_flare = memnew(RendererRD::LensFlare); // Mariner E15b.
 		cas = memnew(RendererRD::CAS); // Mariner E23.
 	}
@@ -2003,6 +2016,10 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
 	if (motion_blur) {
 		memdelete(motion_blur); // Mariner E15a.
 		motion_blur = nullptr;
+	}
+	if (gather_dof) {
+		memdelete(gather_dof); // Mariner F2.
+		gather_dof = nullptr;
 	}
 	if (bokeh_dof) {
 		memdelete(bokeh_dof);
