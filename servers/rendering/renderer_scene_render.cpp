@@ -660,6 +660,14 @@ void RendererSceneRender::environment_set_color_grading_night_vision(RID p_env, 
 	environment_storage.environment_set_color_grading_night_vision(p_env, p_amount, p_tint, p_start, p_end);
 }
 
+void RendererSceneRender::environment_set_color_grading_channel_mixer(RID p_env, const Vector3 &p_red, const Vector3 &p_green, const Vector3 &p_blue) {
+	environment_storage.environment_set_color_grading_channel_mixer(p_env, p_red, p_green, p_blue);
+}
+
+void RendererSceneRender::environment_set_color_grading_curves(RID p_env, float p_contrast, float p_vibrance, const Vector3 &p_shadow_gamma, const Vector3 &p_mid_point, const Vector3 &p_highlight_scale) {
+	environment_storage.environment_set_color_grading_curves(p_env, p_contrast, p_vibrance, p_shadow_gamma, p_mid_point, p_highlight_scale);
+}
+
 RendererEnvironmentStorage::ColorGrading RendererSceneRender::environment_get_color_grading(RID p_env) const {
 	return environment_storage.environment_get_color_grading(p_env);
 }

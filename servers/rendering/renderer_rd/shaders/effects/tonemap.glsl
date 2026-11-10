@@ -109,6 +109,12 @@ layout(set = 3, binding = 1, std140) uniform ColorGradingBlock {
 	vec4 offset; // w: 1 = gamut mapping.
 	vec4 power;
 	vec4 night_vision; // Mariner F3b: rgb tint, a amount; midtones.w / power.w: log2 of start / end luminance.
+	vec4 mixer_red; // Mariner F3c: rows of the channel mixer; w: contrast.
+	vec4 mixer_green; // w: vibrance.
+	vec4 mixer_blue; // w: 1 = curves.
+	vec4 curves_gamma;
+	vec4 curves_mid;
+	vec4 curves_scale;
 }
 grading;
 
@@ -129,6 +135,8 @@ vec3 acescct_to_linear(vec3 y) {
 // p_color: scene-linear, exposed, before the tone mapper; p_exposure: the exposure applied to it.
 vec3 apply_color_grading(vec3 p_color, float p_exposure) {
 	vec3 c = max(grading.white_balance * p_color, vec3(0.0));
+	// Mariner F3c: channel mixer.
+	c = max(vec3(dot(grading.mixer_red.rgb, c), dot(grading.mixer_green.rgb, c), dot(grading.mixer_blue.rgb, c)), vec3(0.0));
 
 	if (grading.night_vision.a > 0.0) {
 		// Mariner F3b: night vision. Below the start luminance of the scene (before the exposure) the rods take over
@@ -154,10 +162,30 @@ vec3 apply_color_grading(vec3 p_color, float p_exposure) {
 	v = v * grading.slope.rgb + grading.offset.rgb;
 	vec3 pv = pow(max(v, vec3(0.0)), grading.power.rgb);
 	v = mix(v, pv, greaterThan(v, vec3(0.0)));
+	// Mariner F3c: contrast in ACEScct around the middle grey (0.18 linear): the same in every stop, keeps hue.
+	const float ACESCCT_MID_GREY = 0.4135884; // (log2(0.18) + 9.72) / 17.52
+	v = (v - ACESCCT_MID_GREY) * grading.mixer_red.w + ACESCCT_MID_GREY;
 	c = acescct_to_linear(v);
 
+	// Mariner F3c: vibrance — a saturation that changes the less saturated colors most (skin, sky, foliage), the
+	// already vivid ones little.
 	y = dot(c, GRADING_LUMINANCE);
-	return max(vec3(y) + grading.slope.w * (c - vec3(y)), vec3(0.0));
+	float hi = max(c.r, max(c.g, c.b));
+	float sat = hi > 0.0 ? (hi - min(c.r, min(c.g, c.b))) / hi : 0.0;
+	c = max(vec3(y) + (1.0 + (grading.mixer_green.w - 1.0) * (1.0 - sat)) * (c - vec3(y)), vec3(0.0));
+
+	y = dot(c, GRADING_LUMINANCE);
+	c = max(vec3(y) + grading.slope.w * (c - vec3(y)), vec3(0.0));
+
+	if (grading.mixer_blue.w > 0.5) {
+		// Mariner F3c: per channel curves in scene-linear light, pivoting at the mid point m: below it m (x / m)^gamma
+		// (shadows), above it m + (x - m) * scale (highlights); continuous at m.
+		vec3 m = grading.curves_mid.rgb;
+		vec3 dark = m * pow(c / m, grading.curves_gamma.rgb);
+		vec3 light = m + (c - m) * grading.curves_scale.rgb;
+		c = max(mix(light, dark, lessThanEqual(c, m)), vec3(0.0));
+	}
+	return c;
 }
 
 // Brings a color into 0..p_limit without changing its hue: negative channels (from the white balance or saturation) are

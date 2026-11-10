@@ -1174,6 +1174,8 @@ Ref<Texture> Environment::get_adjustment_color_correction() const {
 void Environment::_update_color_grading() {
 	RS::get_singleton()->environment_set_color_grading(environment, color_grading_enabled, color_grading_temperature, color_grading_tint, color_grading_shadows, color_grading_midtones, color_grading_highlights, color_grading_tonal_ranges, color_grading_slope, color_grading_offset, color_grading_power, color_grading_saturation, color_grading_gamut_mapping);
 	RS::get_singleton()->environment_set_color_grading_night_vision(environment, color_grading_night_vision, color_grading_night_vision_tint, color_grading_night_vision_start, color_grading_night_vision_end); // Mariner F3b.
+	RS::get_singleton()->environment_set_color_grading_channel_mixer(environment, color_grading_mixer_red, color_grading_mixer_green, color_grading_mixer_blue); // Mariner F3c.
+	RS::get_singleton()->environment_set_color_grading_curves(environment, color_grading_contrast, color_grading_vibrance, color_grading_curves_shadow_gamma, color_grading_curves_mid_point, color_grading_curves_highlight_scale);
 }
 
 void Environment::set_color_grading_enabled(bool p_value) {
@@ -1319,6 +1321,80 @@ void Environment::set_color_grading_night_vision_end(float p_value) {
 
 float Environment::get_color_grading_night_vision_end() const {
 	return color_grading_night_vision_end;
+}
+
+// Mariner F3c.
+
+void Environment::set_color_grading_mixer_red(const Vector3 &p_value) {
+	color_grading_mixer_red = p_value;
+	_update_color_grading();
+}
+
+Vector3 Environment::get_color_grading_mixer_red() const {
+	return color_grading_mixer_red;
+}
+
+void Environment::set_color_grading_mixer_green(const Vector3 &p_value) {
+	color_grading_mixer_green = p_value;
+	_update_color_grading();
+}
+
+Vector3 Environment::get_color_grading_mixer_green() const {
+	return color_grading_mixer_green;
+}
+
+void Environment::set_color_grading_mixer_blue(const Vector3 &p_value) {
+	color_grading_mixer_blue = p_value;
+	_update_color_grading();
+}
+
+Vector3 Environment::get_color_grading_mixer_blue() const {
+	return color_grading_mixer_blue;
+}
+
+void Environment::set_color_grading_contrast(float p_value) {
+	color_grading_contrast = MAX(p_value, 0.0f);
+	_update_color_grading();
+}
+
+float Environment::get_color_grading_contrast() const {
+	return color_grading_contrast;
+}
+
+void Environment::set_color_grading_vibrance(float p_value) {
+	color_grading_vibrance = MAX(p_value, 0.0f);
+	_update_color_grading();
+}
+
+float Environment::get_color_grading_vibrance() const {
+	return color_grading_vibrance;
+}
+
+void Environment::set_color_grading_curves_shadow_gamma(const Vector3 &p_value) {
+	color_grading_curves_shadow_gamma = p_value.maxf(0.01);
+	_update_color_grading();
+}
+
+Vector3 Environment::get_color_grading_curves_shadow_gamma() const {
+	return color_grading_curves_shadow_gamma;
+}
+
+void Environment::set_color_grading_curves_mid_point(const Vector3 &p_value) {
+	color_grading_curves_mid_point = p_value.maxf(1e-4);
+	_update_color_grading();
+}
+
+Vector3 Environment::get_color_grading_curves_mid_point() const {
+	return color_grading_curves_mid_point;
+}
+
+void Environment::set_color_grading_curves_highlight_scale(const Vector3 &p_value) {
+	color_grading_curves_highlight_scale = p_value.maxf(0.0);
+	_update_color_grading();
+}
+
+Vector3 Environment::get_color_grading_curves_highlight_scale() const {
+	return color_grading_curves_highlight_scale;
 }
 
 void Environment::_update_adjustment() {
@@ -2113,6 +2189,22 @@ void Environment::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_color_grading_night_vision_start"), &Environment::get_color_grading_night_vision_start);
 	ClassDB::bind_method(D_METHOD("set_color_grading_night_vision_end", "value"), &Environment::set_color_grading_night_vision_end);
 	ClassDB::bind_method(D_METHOD("get_color_grading_night_vision_end"), &Environment::get_color_grading_night_vision_end);
+	ClassDB::bind_method(D_METHOD("set_color_grading_mixer_red", "value"), &Environment::set_color_grading_mixer_red);
+	ClassDB::bind_method(D_METHOD("get_color_grading_mixer_red"), &Environment::get_color_grading_mixer_red);
+	ClassDB::bind_method(D_METHOD("set_color_grading_mixer_green", "value"), &Environment::set_color_grading_mixer_green);
+	ClassDB::bind_method(D_METHOD("get_color_grading_mixer_green"), &Environment::get_color_grading_mixer_green);
+	ClassDB::bind_method(D_METHOD("set_color_grading_mixer_blue", "value"), &Environment::set_color_grading_mixer_blue);
+	ClassDB::bind_method(D_METHOD("get_color_grading_mixer_blue"), &Environment::get_color_grading_mixer_blue);
+	ClassDB::bind_method(D_METHOD("set_color_grading_contrast", "value"), &Environment::set_color_grading_contrast);
+	ClassDB::bind_method(D_METHOD("get_color_grading_contrast"), &Environment::get_color_grading_contrast);
+	ClassDB::bind_method(D_METHOD("set_color_grading_vibrance", "value"), &Environment::set_color_grading_vibrance);
+	ClassDB::bind_method(D_METHOD("get_color_grading_vibrance"), &Environment::get_color_grading_vibrance);
+	ClassDB::bind_method(D_METHOD("set_color_grading_curves_shadow_gamma", "value"), &Environment::set_color_grading_curves_shadow_gamma);
+	ClassDB::bind_method(D_METHOD("get_color_grading_curves_shadow_gamma"), &Environment::get_color_grading_curves_shadow_gamma);
+	ClassDB::bind_method(D_METHOD("set_color_grading_curves_mid_point", "value"), &Environment::set_color_grading_curves_mid_point);
+	ClassDB::bind_method(D_METHOD("get_color_grading_curves_mid_point"), &Environment::get_color_grading_curves_mid_point);
+	ClassDB::bind_method(D_METHOD("set_color_grading_curves_highlight_scale", "value"), &Environment::set_color_grading_curves_highlight_scale);
+	ClassDB::bind_method(D_METHOD("get_color_grading_curves_highlight_scale"), &Environment::get_color_grading_curves_highlight_scale);
 
 	ADD_GROUP("Color Grading", "color_grading_");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "color_grading_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_color_grading_enabled", "is_color_grading_enabled");
@@ -2131,6 +2223,14 @@ void Environment::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "color_grading_night_vision_tint", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_night_vision_tint", "get_color_grading_night_vision_tint");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_night_vision_start", PROPERTY_HINT_RANGE, "0.00001,10,0.00001,or_greater,exp"), "set_color_grading_night_vision_start", "get_color_grading_night_vision_start");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_night_vision_end", PROPERTY_HINT_RANGE, "0.000001,1,0.000001,or_greater,exp"), "set_color_grading_night_vision_end", "get_color_grading_night_vision_end");
+	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "color_grading_mixer_red"), "set_color_grading_mixer_red", "get_color_grading_mixer_red");
+	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "color_grading_mixer_green"), "set_color_grading_mixer_green", "get_color_grading_mixer_green");
+	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "color_grading_mixer_blue"), "set_color_grading_mixer_blue", "get_color_grading_mixer_blue");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_contrast", PROPERTY_HINT_RANGE, "0,2,0.01,or_greater"), "set_color_grading_contrast", "get_color_grading_contrast");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_vibrance", PROPERTY_HINT_RANGE, "0,2,0.01,or_greater"), "set_color_grading_vibrance", "get_color_grading_vibrance");
+	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "color_grading_curves_shadow_gamma"), "set_color_grading_curves_shadow_gamma", "get_color_grading_curves_shadow_gamma");
+	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "color_grading_curves_mid_point"), "set_color_grading_curves_mid_point", "get_color_grading_curves_mid_point");
+	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "color_grading_curves_highlight_scale"), "set_color_grading_curves_highlight_scale", "get_color_grading_curves_highlight_scale");
 
 	// Path tracing (Mariner E5c)
 

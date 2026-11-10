@@ -1269,6 +1269,27 @@ void RendererEnvironmentStorage::environment_set_color_grading_night_vision(RID 
 	cg.night_vision_end = MAX(p_end, 1e-9f);
 }
 
+// Mariner F3c.
+void RendererEnvironmentStorage::environment_set_color_grading_channel_mixer(RID p_env, const Vector3 &p_red, const Vector3 &p_green, const Vector3 &p_blue) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	ColorGrading &cg = env->color_grading;
+	cg.mixer_red = p_red;
+	cg.mixer_green = p_green;
+	cg.mixer_blue = p_blue;
+}
+
+void RendererEnvironmentStorage::environment_set_color_grading_curves(RID p_env, float p_contrast, float p_vibrance, const Vector3 &p_shadow_gamma, const Vector3 &p_mid_point, const Vector3 &p_highlight_scale) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	ColorGrading &cg = env->color_grading;
+	cg.contrast = MAX(p_contrast, 0.0f);
+	cg.vibrance = MAX(p_vibrance, 0.0f);
+	cg.curves_shadow_gamma = p_shadow_gamma.maxf(0.01);
+	cg.curves_mid_point = p_mid_point.maxf(1e-4);
+	cg.curves_highlight_scale = p_highlight_scale.maxf(0.0);
+}
+
 RendererEnvironmentStorage::ColorGrading RendererEnvironmentStorage::environment_get_color_grading(RID p_env) const {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL_V(env, ColorGrading());

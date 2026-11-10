@@ -57,6 +57,17 @@ public:
 		Color night_vision_tint = Color(0.70, 0.85, 1.35);
 		float night_vision_start = 0.05;
 		float night_vision_end = 0.0005;
+		// Mariner F3c: channel mixer (rows: the input weights of the output red, green, blue), contrast around the
+		// middle grey in ACEScct, vibrance (saturation weighted towards the less saturated colors), per channel curves
+		// (power below the mid point, linear slope above it, continuous there).
+		Vector3 mixer_red = Vector3(1, 0, 0);
+		Vector3 mixer_green = Vector3(0, 1, 0);
+		Vector3 mixer_blue = Vector3(0, 0, 1);
+		float contrast = 1.0;
+		float vibrance = 1.0;
+		Vector3 curves_shadow_gamma = Vector3(1, 1, 1);
+		Vector3 curves_mid_point = Vector3(0.18, 0.18, 0.18);
+		Vector3 curves_highlight_scale = Vector3(1, 1, 1);
 	};
 
 	union TonemapParameters {
@@ -391,6 +402,8 @@ public:
 	void environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping);
 	ColorGrading environment_get_color_grading(RID p_env) const;
 	void environment_set_color_grading_night_vision(RID p_env, float p_amount, const Color &p_tint, float p_start, float p_end); // Mariner F3b.
+	void environment_set_color_grading_channel_mixer(RID p_env, const Vector3 &p_red, const Vector3 &p_green, const Vector3 &p_blue); // Mariner F3c.
+	void environment_set_color_grading_curves(RID p_env, float p_contrast, float p_vibrance, const Vector3 &p_shadow_gamma, const Vector3 &p_mid_point, const Vector3 &p_highlight_scale); // Mariner F3c.
 
 	// SSIL
 	void environment_set_ssil(RID p_env, bool p_enable, float p_radius, float p_intensity, float p_sharpness, float p_normal_rejection);

@@ -282,6 +282,15 @@ private:
 	Color color_grading_night_vision_tint = Color(0.70, 0.85, 1.35);
 	float color_grading_night_vision_start = 0.05;
 	float color_grading_night_vision_end = 0.0005;
+	// Mariner F3c.
+	Vector3 color_grading_mixer_red = Vector3(1, 0, 0);
+	Vector3 color_grading_mixer_green = Vector3(0, 1, 0);
+	Vector3 color_grading_mixer_blue = Vector3(0, 0, 1);
+	float color_grading_contrast = 1.0;
+	float color_grading_vibrance = 1.0;
+	Vector3 color_grading_curves_shadow_gamma = Vector3(1, 1, 1);
+	Vector3 color_grading_curves_mid_point = Vector3(0.18, 0.18, 0.18);
+	Vector3 color_grading_curves_highlight_scale = Vector3(1, 1, 1);
 	void _update_color_grading();
 
 	// Path tracing (Mariner E5c)
@@ -589,6 +598,23 @@ public:
 	float get_color_grading_night_vision_start() const;
 	void set_color_grading_night_vision_end(float p_value);
 	float get_color_grading_night_vision_end() const;
+	// Mariner F3c.
+	void set_color_grading_mixer_red(const Vector3 &p_value);
+	Vector3 get_color_grading_mixer_red() const;
+	void set_color_grading_mixer_green(const Vector3 &p_value);
+	Vector3 get_color_grading_mixer_green() const;
+	void set_color_grading_mixer_blue(const Vector3 &p_value);
+	Vector3 get_color_grading_mixer_blue() const;
+	void set_color_grading_contrast(float p_value);
+	float get_color_grading_contrast() const;
+	void set_color_grading_vibrance(float p_value);
+	float get_color_grading_vibrance() const;
+	void set_color_grading_curves_shadow_gamma(const Vector3 &p_value);
+	Vector3 get_color_grading_curves_shadow_gamma() const;
+	void set_color_grading_curves_mid_point(const Vector3 &p_value);
+	Vector3 get_color_grading_curves_mid_point() const;
+	void set_color_grading_curves_highlight_scale(const Vector3 &p_value);
+	Vector3 get_color_grading_curves_highlight_scale() const;
 
 	// Path tracing (Mariner E5c)
 	void set_pathtracing_enabled(bool p_enabled);
