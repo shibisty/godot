@@ -490,6 +490,10 @@ private:
 public:
 	static LightStorage *get_singleton();
 
+	// Mariner G0a: the soft shadow radius of a directional light per unit of distance to the occluder: tan of half the
+	// angular diameter (degrees).
+	static float directional_penumbra_tan(float p_angular_diameter);
+
 	LightStorage();
 	virtual ~LightStorage();
 

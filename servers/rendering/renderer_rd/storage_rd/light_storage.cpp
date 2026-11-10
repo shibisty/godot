@@ -45,6 +45,10 @@ LightStorage *LightStorage::get_singleton() {
 	return singleton;
 }
 
+float LightStorage::directional_penumbra_tan(float p_angular_diameter) {
+	return Math::tan(Math::deg_to_rad(p_angular_diameter) * 0.5f);
+}
+
 LightStorage::LightStorage() {
 	singleton = this;
 
@@ -989,7 +993,9 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					// I know tan(0) is 0, but let's not risk it with numerical precision.
 					// technically this will keep expanding until reaching the sun, but all we care
 					// is expand until we reach the radius of the near plane (there can't be more occluders than that)
-					angular_diameter = Math::tan(Math::deg_to_rad(angular_diameter));
+					// Mariner G0a: the penumbra radius per unit of distance is tan of half the angular diameter
+					// (the stock tan of the whole diameter made sun shadows twice as soft as the light's size).
+					angular_diameter = directional_penumbra_tan(angular_diameter);
 					if (light->shadow && light->param[RSE::LIGHT_PARAM_SHADOW_BLUR] > 0.0) {
 						// Only enable PCSS-like soft shadows if blurring is enabled.
 						// Otherwise, performance would decrease with no visual difference.

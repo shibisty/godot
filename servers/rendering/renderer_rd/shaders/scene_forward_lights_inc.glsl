@@ -558,7 +558,31 @@ half sample_omni_pcf_shadow(texture2D shadow, float blur_scale, vec2 coord, vec4
 	return half(avg * (1.0 / float(sc_soft_shadow_samples())));
 }
 
-half sample_directional_soft_shadow(texture2D shadow, vec3 pssm_coord, vec2 tex_scale, float taa_frame_count) {
+// Mariner G0a: the depth gradient of the receiver plane in the shadow map (depth per uv), from the geometry normal (view
+// space) and the cascade matrix (orthographic: linear). The soft shadow kernel spans centimeters to tens of centimeters;
+// compared against one depth, a receiver tilted to the light shadowed itself in the half of the kernel closer to the
+// light (a pole's shadow on a floor at 45 degrees got ~35 % more darkness than its width). Clamped to a slope of 8
+// (83 degrees): at grazing angles the normal bias already decides.
+vec2 directional_shadow_depth_gradient(mat4 p_matrix, vec3 p_normal, vec2 p_uv_scale, float p_z_range) {
+	vec3 t1 = normalize(abs(p_normal.z) < 0.9 ? cross(p_normal, vec3(0.0, 0.0, 1.0)) : cross(p_normal, vec3(1.0, 0.0, 0.0)));
+	vec3 t2 = cross(p_normal, t1);
+	vec3 a = (p_matrix * vec4(t1, 0.0)).xyz;
+	vec3 b = (p_matrix * vec4(t2, 0.0)).xyz;
+	float det = a.x * b.y - a.y * b.x;
+	if (abs(det) < 1e-20) {
+		return vec2(0.0);
+	}
+	// uv = M st with M = (a.xy, b.xy), depth = (a.z, b.z) . st, so d depth / d uv = (a.z, b.z) M^-1.
+	vec2 g = vec2(a.z * b.y - b.z * a.y, b.z * a.x - a.z * b.x) / det;
+	float g_max = 8.0 / max(p_z_range * p_uv_scale.x, 1e-9);
+	float l = length(g);
+	if (l > g_max) {
+		g *= g_max / l;
+	}
+	return g;
+}
+
+half sample_directional_soft_shadow(texture2D shadow, vec3 pssm_coord, vec2 tex_scale, vec2 depth_grad, float taa_frame_count) {
 	//find blocker
 	float blocker_count = 0.0;
 	float blocker_average = 0.0;
@@ -571,11 +595,35 @@ half sample_directional_soft_shadow(texture2D shadow, vec3 pssm_coord, vec2 tex_
 		disk_rotation = mat2(vec2(cr, -sr), vec2(sr, cr));
 	}
 
-	SPEC_CONSTANT_LOOP_ANNOTATION
-	for (uint i = 0; i < sc_directional_penumbra_shadow_samples(); i++) {
-		vec2 suv = pssm_coord.xy + (disk_rotation * scene_data_block.data.directional_penumbra_shadow_kernel[i].xy) * tex_scale;
-		float d = textureLod(sampler2D(shadow, SAMPLER_LINEAR_CLAMP), suv, 0.0).r;
+	// Mariner G0a: a texel is a blocker of this point only if its own penumbra cone reaches it: its depth gap to the
+	// receiver, as a fraction of the search radius ((d - z) / (1 - z), see below), must cover the sample's distance from
+	// the center (also as a fraction of the search radius). Otherwise every texel of the search disk counted — e.g. the
+	// whole height of a pole for a point at its foot — the average blocker was far, the penumbra too wide: a halo
+	// around the shadows of thin objects. Stock: every texel closer to the light than the receiver.
+	// The search radius reaches the near plane of the cascade (tens of meters) while penumbrae are often centimeters,
+	// so the search samples spread over all scales, from one texel to the whole radius (log-spaced radii, golden
+	// angle), plus the point itself (the umbra).
+	float receiver_span = max(1.0 - pssm_coord.z, 1e-6);
+	// (tex_scale is negative: the light direction points to the light, so range_pos - range_begin < 0.)
+	float radius_min = clamp((1.0 / float(textureSize(sampler2D(shadow, SAMPLER_LINEAR_CLAMP), 0).x)) / max(abs(tex_scale.x), 1e-9), 1e-5, 1.0);
+	{
+		float d = textureLod(sampler2D(shadow, SAMPLER_LINEAR_CLAMP), pssm_coord.xy, 0.0).r;
 		if (d > pssm_coord.z) {
+			blocker_average += d;
+			blocker_count += 1.0;
+		}
+	}
+	uint search_samples = sc_directional_penumbra_shadow_samples();
+	SPEC_CONSTANT_LOOP_ANNOTATION
+	for (uint i = 0; i < search_samples; i++) {
+		float t = (float(i) + 0.5) / float(search_samples);
+		float r = pow(radius_min, 1.0 - t);
+		float a = float(i) * 2.39996323;
+		vec2 k = vec2(cos(a), sin(a)) * r;
+		vec2 off = (disk_rotation * k) * tex_scale;
+		float z = pssm_coord.z + dot(depth_grad, off); // The receiver plane under the sample.
+		float d = textureLod(sampler2D(shadow, SAMPLER_LINEAR_CLAMP), pssm_coord.xy + off, 0.0).r;
+		if (d > z && (d - z) / receiver_span >= r) {
 			blocker_average += d;
 			blocker_count += 1.0;
 		}
@@ -584,15 +632,21 @@ half sample_directional_soft_shadow(texture2D shadow, vec3 pssm_coord, vec2 tex_
 	if (blocker_count > 0.0) {
 		//blockers found, do soft shadow
 		blocker_average /= blocker_count;
-		float penumbra = (-pssm_coord.z + blocker_average) / (1.0 - blocker_average);
+		// Mariner G0a: the light is orthographic, the penumbra is (receiver - blocker distance) x the light's angular
+		// radius, and tex_scale is the search radius: (receiver - near plane distance) x the angular radius. So the
+		// fraction is (blocker - receiver depth) / (1 - receiver depth) (reverse-Z: 1 at the near plane), at most 1.
+		// The stock divisor (1 - blocker_average) is the perspective formula: blockers near the near plane — the
+		// cascade is fitted to the casters, so the tallest one — blew the penumbra up to the whole search radius, a
+		// noisy half-shadow halo around thin objects (a pole's shadow got ~0.35 m of darkness instead of 0.2).
+		float penumbra = clamp((blocker_average - pssm_coord.z) / receiver_span, 0.0, 1.0);
 		tex_scale *= penumbra;
 
 		float s = 0.0;
 
 		SPEC_CONSTANT_LOOP_ANNOTATION
 		for (uint i = 0; i < sc_directional_penumbra_shadow_samples(); i++) {
-			vec2 suv = pssm_coord.xy + (disk_rotation * scene_data_block.data.directional_penumbra_shadow_kernel[i].xy) * tex_scale;
-			s += textureProj(sampler2DShadow(shadow, shadow_sampler), vec4(suv, pssm_coord.z, 1.0));
+			vec2 off = (disk_rotation * scene_data_block.data.directional_penumbra_shadow_kernel[i].xy) * tex_scale;
+			s += textureProj(sampler2DShadow(shadow, shadow_sampler), vec4(pssm_coord.xy + off, pssm_coord.z + dot(depth_grad, off), 1.0));
 		}
 
 		return half(s / float(sc_directional_penumbra_shadow_samples()));
