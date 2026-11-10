@@ -51,6 +51,12 @@ public:
 		Vector3 power = Vector3(1, 1, 1);
 		float saturation = 1.0;
 		bool gamut_mapping = true;
+		// Mariner F3b: night vision (Purkinje shift): towards the rod response below `night_vision_start` scene
+		// luminance (before the exposure), fully at `night_vision_end`.
+		float night_vision = 0.0;
+		Color night_vision_tint = Color(0.70, 0.85, 1.35);
+		float night_vision_start = 0.05;
+		float night_vision_end = 0.0005;
 	};
 
 	union TonemapParameters {
@@ -384,6 +390,7 @@ public:
 	// Mariner F3.
 	void environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping);
 	ColorGrading environment_get_color_grading(RID p_env) const;
+	void environment_set_color_grading_night_vision(RID p_env, float p_amount, const Color &p_tint, float p_start, float p_end); // Mariner F3b.
 
 	// SSIL
 	void environment_set_ssil(RID p_env, bool p_enable, float p_radius, float p_intensity, float p_sharpness, float p_normal_rejection);

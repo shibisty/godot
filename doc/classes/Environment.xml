@@ -94,6 +94,18 @@
 		<member name="color_grading_midtones" type="Color" setter="set_color_grading_midtones" getter="get_color_grading_midtones" default="Color(1, 1, 1, 1)">
 			Multiplier of the middle tones, see [member color_grading_shadows].
 		</member>
+		<member name="color_grading_night_vision" type="float" setter="set_color_grading_night_vision" getter="get_color_grading_night_vision" default="0.0">
+			Strength of the night vision (Purkinje shift) in the color grading, [code]0.0[/code] off. Below [member color_grading_night_vision_start] of scene luminance (before exposure) colors fade toward the scotopic luminance (rods, Larson et al. 1997) tinted with [member color_grading_night_vision_tint]: at night the eye loses color and sees blue-green better than red. Works with [member color_grading_enabled]. Mariner engine patch F3b.
+		</member>
+		<member name="color_grading_night_vision_end" type="float" setter="set_color_grading_night_vision_end" getter="get_color_grading_night_vision_end" default="0.0005">
+			Scene luminance (before exposure) at which the night vision is complete; between [member color_grading_night_vision_start] and this value the blend runs in log space. Mariner engine patch F3b.
+		</member>
+		<member name="color_grading_night_vision_start" type="float" setter="set_color_grading_night_vision_start" getter="get_color_grading_night_vision_start" default="0.05">
+			Scene luminance (before exposure) below which the night vision starts (mesopic vision, [code]0.05[/code] is about a deep twilight). Mariner engine patch F3b.
+		</member>
+		<member name="color_grading_night_vision_tint" type="Color" setter="set_color_grading_night_vision_tint" getter="get_color_grading_night_vision_tint" default="Color(0.7, 0.85, 1.35, 1)">
+			Tint of the scotopic luminance in the night vision, normalized to a luminance of [code]1.0[/code] (only the hue counts). The default is the blue shift of night scenes. Mariner engine patch F3b.
+		</member>
 		<member name="color_grading_offset" type="Vector3" setter="set_color_grading_offset" getter="get_color_grading_offset" default="Vector3(0, 0, 0)">
 			ASC CDL offset per channel (ACEScct). In this encoding [code]0.057[/code] is about one stop.
 		</member>

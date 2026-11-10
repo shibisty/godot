@@ -3129,6 +3129,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("environment_set_ddgi_sea", "env", "enable", "level", "color"), &RenderingServer::environment_set_ddgi_sea);
 	ClassDB::bind_method(D_METHOD("environment_set_ssao_gtao", "env", "enable", "bent_normals", "thickness"), &RenderingServer::environment_set_ssao_gtao, DEFVAL(0.5));
 	ClassDB::bind_method(D_METHOD("environment_set_color_grading", "env", "enable", "temperature", "tint", "shadows", "midtones", "highlights", "tonal_ranges", "slope", "offset", "power", "saturation", "gamut_mapping"), &RenderingServer::environment_set_color_grading);
+	ClassDB::bind_method(D_METHOD("environment_set_color_grading_night_vision", "env", "amount", "tint", "start", "end"), &RenderingServer::environment_set_color_grading_night_vision);
 	ClassDB::bind_method(D_METHOD("environment_set_restir", "env", "enable", "candidates", "spatial_samples", "temporal", "denoise"), &RenderingServer::environment_set_restir);
 	ClassDB::bind_method(D_METHOD("pathtracing_is_supported"), &RenderingServer::pathtracing_is_supported);
 	ClassDB::bind_method(D_METHOD("directional_shadow_cache_set_enabled", "enabled"), &RenderingServer::directional_shadow_cache_set_enabled);

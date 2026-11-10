@@ -277,6 +277,7 @@ public:
 	float environment_get_ssao_gtao_thickness(RID p_env) const;
 	void environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping); // Mariner F3.
 	RendererEnvironmentStorage::ColorGrading environment_get_color_grading(RID p_env) const;
+	void environment_set_color_grading_night_vision(RID p_env, float p_amount, const Color &p_tint, float p_start, float p_end); // Mariner F3b.
 	void environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation);
 	bool environment_get_pathtracing_enabled(RID p_env) const;
 	int environment_get_pathtracing_debug_mode(RID p_env) const;

@@ -263,6 +263,14 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
 		}
 		ubo.slope[3] = cg.saturation;
 		ubo.offset[3] = cg.gamut_mapping ? 1.0 : 0.0;
+		// Mariner F3b.
+		const float tint_luminance = MAX(cg.night_vision_tint.r * 0.2126f + cg.night_vision_tint.g * 0.7152f + cg.night_vision_tint.b * 0.0722f, 1e-4f);
+		ubo.night_vision[0] = cg.night_vision_tint.r / tint_luminance;
+		ubo.night_vision[1] = cg.night_vision_tint.g / tint_luminance;
+		ubo.night_vision[2] = cg.night_vision_tint.b / tint_luminance;
+		ubo.night_vision[3] = cg.night_vision;
+		ubo.midtones[3] = Math::log2(MAX(cg.night_vision_start, 1e-8f));
+		ubo.power[3] = Math::log2(MAX(MIN(cg.night_vision_end, cg.night_vision_start * 0.999f), 1e-9f));
 		RD::get_singleton()->buffer_update(color_grading_buffer, 0, sizeof(ColorGradingUBO), &ubo);
 	}
 

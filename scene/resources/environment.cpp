@@ -1173,6 +1173,7 @@ Ref<Texture> Environment::get_adjustment_color_correction() const {
 
 void Environment::_update_color_grading() {
 	RS::get_singleton()->environment_set_color_grading(environment, color_grading_enabled, color_grading_temperature, color_grading_tint, color_grading_shadows, color_grading_midtones, color_grading_highlights, color_grading_tonal_ranges, color_grading_slope, color_grading_offset, color_grading_power, color_grading_saturation, color_grading_gamut_mapping);
+	RS::get_singleton()->environment_set_color_grading_night_vision(environment, color_grading_night_vision, color_grading_night_vision_tint, color_grading_night_vision_start, color_grading_night_vision_end); // Mariner F3b.
 }
 
 void Environment::set_color_grading_enabled(bool p_value) {
@@ -1281,6 +1282,43 @@ void Environment::set_color_grading_gamut_mapping(bool p_value) {
 
 bool Environment::is_color_grading_gamut_mapping() const {
 	return color_grading_gamut_mapping;
+}
+
+// Mariner F3b.
+void Environment::set_color_grading_night_vision(float p_value) {
+	color_grading_night_vision = CLAMP(p_value, 0.0f, 1.0f);
+	_update_color_grading();
+}
+
+float Environment::get_color_grading_night_vision() const {
+	return color_grading_night_vision;
+}
+
+void Environment::set_color_grading_night_vision_tint(const Color &p_value) {
+	color_grading_night_vision_tint = p_value;
+	_update_color_grading();
+}
+
+Color Environment::get_color_grading_night_vision_tint() const {
+	return color_grading_night_vision_tint;
+}
+
+void Environment::set_color_grading_night_vision_start(float p_value) {
+	color_grading_night_vision_start = MAX(p_value, 1e-8f);
+	_update_color_grading();
+}
+
+float Environment::get_color_grading_night_vision_start() const {
+	return color_grading_night_vision_start;
+}
+
+void Environment::set_color_grading_night_vision_end(float p_value) {
+	color_grading_night_vision_end = MAX(p_value, 1e-9f);
+	_update_color_grading();
+}
+
+float Environment::get_color_grading_night_vision_end() const {
+	return color_grading_night_vision_end;
 }
 
 void Environment::_update_adjustment() {
@@ -2067,6 +2105,14 @@ void Environment::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_color_grading_saturation"), &Environment::get_color_grading_saturation);
 	ClassDB::bind_method(D_METHOD("set_color_grading_gamut_mapping", "value"), &Environment::set_color_grading_gamut_mapping);
 	ClassDB::bind_method(D_METHOD("is_color_grading_gamut_mapping"), &Environment::is_color_grading_gamut_mapping);
+	ClassDB::bind_method(D_METHOD("set_color_grading_night_vision", "value"), &Environment::set_color_grading_night_vision);
+	ClassDB::bind_method(D_METHOD("get_color_grading_night_vision"), &Environment::get_color_grading_night_vision);
+	ClassDB::bind_method(D_METHOD("set_color_grading_night_vision_tint", "value"), &Environment::set_color_grading_night_vision_tint);
+	ClassDB::bind_method(D_METHOD("get_color_grading_night_vision_tint"), &Environment::get_color_grading_night_vision_tint);
+	ClassDB::bind_method(D_METHOD("set_color_grading_night_vision_start", "value"), &Environment::set_color_grading_night_vision_start);
+	ClassDB::bind_method(D_METHOD("get_color_grading_night_vision_start"), &Environment::get_color_grading_night_vision_start);
+	ClassDB::bind_method(D_METHOD("set_color_grading_night_vision_end", "value"), &Environment::set_color_grading_night_vision_end);
+	ClassDB::bind_method(D_METHOD("get_color_grading_night_vision_end"), &Environment::get_color_grading_night_vision_end);
 
 	ADD_GROUP("Color Grading", "color_grading_");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "color_grading_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_color_grading_enabled", "is_color_grading_enabled");
@@ -2081,6 +2127,10 @@ void Environment::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "color_grading_power"), "set_color_grading_power", "get_color_grading_power");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_saturation", PROPERTY_HINT_RANGE, "0,2,0.01,or_greater"), "set_color_grading_saturation", "get_color_grading_saturation");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "color_grading_gamut_mapping"), "set_color_grading_gamut_mapping", "is_color_grading_gamut_mapping");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_night_vision", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_color_grading_night_vision", "get_color_grading_night_vision");
+	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "color_grading_night_vision_tint", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_night_vision_tint", "get_color_grading_night_vision_tint");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_night_vision_start", PROPERTY_HINT_RANGE, "0.00001,10,0.00001,or_greater,exp"), "set_color_grading_night_vision_start", "get_color_grading_night_vision_start");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_night_vision_end", PROPERTY_HINT_RANGE, "0.000001,1,0.000001,or_greater,exp"), "set_color_grading_night_vision_end", "get_color_grading_night_vision_end");
 
 	// Path tracing (Mariner E5c)
 

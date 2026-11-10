@@ -1453,6 +1453,17 @@
 				Sets the color grading of the environment (Mariner F3). See [member Environment.color_grading_enabled] and the other [code]color_grading_*[/code] properties of [Environment].
 			</description>
 		</method>
+		<method name="environment_set_color_grading_night_vision">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="amount" type="float" />
+			<param index="2" name="tint" type="Color" />
+			<param index="3" name="start" type="float" />
+			<param index="4" name="end" type="float" />
+			<description>
+				Sets the night vision of the color grading of the environment, see [member Environment.color_grading_night_vision], [member Environment.color_grading_night_vision_tint], [member Environment.color_grading_night_vision_start] and [member Environment.color_grading_night_vision_end]. Mariner engine patch F3b.
+			</description>
+		</method>
 		<method name="environment_set_ddgi">
 			<return type="void" />
 			<param index="0" name="env" type="RID" />

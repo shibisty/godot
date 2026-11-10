@@ -1571,6 +1571,7 @@ public:
 	PASS4(environment_set_ddgi_sea, RID, bool, float, const Color &)
 	PASS4(environment_set_ssao_gtao, RID, bool, bool, float)
 	PASS13(environment_set_color_grading, RID, bool, float, float, const Color &, const Color &, const Color &, const Vector4 &, const Vector3 &, const Vector3 &, const Vector3 &, float, bool)
+	PASS5(environment_set_color_grading_night_vision, RID, float, const Color &, float, float)
 	PASS6(environment_set_restir, RID, bool, int, int, bool, bool)
 	PASS1RC(bool, environment_get_pathtracing_enabled, RID)
 	PASS0RC(bool, pathtracing_is_supported)

@@ -278,6 +278,10 @@ private:
 	Vector3 color_grading_power = Vector3(1, 1, 1);
 	float color_grading_saturation = 1.0;
 	bool color_grading_gamut_mapping = true;
+	float color_grading_night_vision = 0.0;
+	Color color_grading_night_vision_tint = Color(0.70, 0.85, 1.35);
+	float color_grading_night_vision_start = 0.05;
+	float color_grading_night_vision_end = 0.0005;
 	void _update_color_grading();
 
 	// Path tracing (Mariner E5c)
@@ -577,6 +581,14 @@ public:
 	float get_color_grading_saturation() const;
 	void set_color_grading_gamut_mapping(bool p_value);
 	bool is_color_grading_gamut_mapping() const;
+	void set_color_grading_night_vision(float p_value);
+	float get_color_grading_night_vision() const;
+	void set_color_grading_night_vision_tint(const Color &p_value);
+	Color get_color_grading_night_vision_tint() const;
+	void set_color_grading_night_vision_start(float p_value);
+	float get_color_grading_night_vision_start() const;
+	void set_color_grading_night_vision_end(float p_value);
+	float get_color_grading_night_vision_end() const;
 
 	// Path tracing (Mariner E5c)
 	void set_pathtracing_enabled(bool p_enabled);

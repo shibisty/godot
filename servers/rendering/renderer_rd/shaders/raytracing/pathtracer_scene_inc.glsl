@@ -88,7 +88,9 @@ struct MaterialData {
 	uint cull_mode;
 };
 
+#ifndef PT_SCENE_NO_TLAS // Mariner E20e: ReSTIR binds its own TLAS.
 layout(set = PT_SCENE_SET, binding = 0) uniform accelerationStructureEXT tlas;
+#endif
 
 layout(set = PT_SCENE_SET, binding = 1, std430) restrict readonly buffer GeometryBuffer {
 	GeometryData geometries[];

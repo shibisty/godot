@@ -1258,6 +1258,17 @@ void RendererEnvironmentStorage::environment_set_color_grading(RID p_env, bool p
 	cg.gamut_mapping = p_gamut_mapping;
 }
 
+// Mariner F3b.
+void RendererEnvironmentStorage::environment_set_color_grading_night_vision(RID p_env, float p_amount, const Color &p_tint, float p_start, float p_end) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	ColorGrading &cg = env->color_grading;
+	cg.night_vision = CLAMP(p_amount, 0.0f, 1.0f);
+	cg.night_vision_tint = p_tint;
+	cg.night_vision_start = MAX(p_start, 1e-8f);
+	cg.night_vision_end = MAX(p_end, 1e-9f);
+}
+
 RendererEnvironmentStorage::ColorGrading RendererEnvironmentStorage::environment_get_color_grading(RID p_env) const {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL_V(env, ColorGrading());

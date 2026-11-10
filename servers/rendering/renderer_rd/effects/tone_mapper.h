@@ -162,8 +162,9 @@ private:
 		float slope[4]; // w: saturation.
 		float offset[4]; // w: 1 = gamut mapping.
 		float power[4];
+		float night_vision[4]; // Mariner F3b: rgb tint (luminance 1), a amount; midtones.w = log2 start, power.w = log2 end.
 	};
-	static_assert(sizeof(ColorGradingUBO) == 160);
+	static_assert(sizeof(ColorGradingUBO) == 176);
 	RID color_grading_buffer;
 
 	struct Tonemap {

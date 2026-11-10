@@ -656,6 +656,10 @@ void RendererSceneRender::environment_set_color_grading(RID p_env, bool p_enable
 	environment_storage.environment_set_color_grading(p_env, p_enable, p_temperature, p_tint, p_shadows, p_midtones, p_highlights, p_tonal_ranges, p_slope, p_offset, p_power, p_saturation, p_gamut_mapping);
 }
 
+void RendererSceneRender::environment_set_color_grading_night_vision(RID p_env, float p_amount, const Color &p_tint, float p_start, float p_end) {
+	environment_storage.environment_set_color_grading_night_vision(p_env, p_amount, p_tint, p_start, p_end);
+}
+
 RendererEnvironmentStorage::ColorGrading RendererSceneRender::environment_get_color_grading(RID p_env) const {
 	return environment_storage.environment_get_color_grading(p_env);
 }
