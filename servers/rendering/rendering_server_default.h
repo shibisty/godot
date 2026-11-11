@@ -966,6 +966,7 @@ public:
 	FUNC6(camera_attributes_set_image_effects, RID, float, float, float, float, float)
 	FUNC3(camera_attributes_set_exposure, RID, float, float)
 	FUNC6(camera_attributes_set_auto_exposure, RID, bool, float, float, float, float)
+	FUNC6(camera_attributes_set_auto_exposure_histogram, RID, bool, float, float, float, float) // Mariner G2.
 
 	/* SCENARIO API */
 

@@ -63,6 +63,18 @@
 				Sets the parameters to use with the auto-exposure effect. These parameters take on the same meaning as their counterparts in [CameraAttributes] and [CameraAttributesPractical].
 			</description>
 		</method>
+		<method name="camera_attributes_set_auto_exposure_histogram">
+			<return type="void" />
+			<param index="0" name="camera_attributes" type="RID" />
+			<param index="1" name="histogram" type="bool" />
+			<param index="2" name="low_percentile" type="float" />
+			<param index="3" name="high_percentile" type="float" />
+			<param index="4" name="center_weight" type="float" />
+			<param index="5" name="speed_dark" type="float" />
+			<description>
+				Sets the histogram auto exposure of the camera attributes (Mariner G2): [param histogram] [code]true[/code] measures the scene by a histogram of the log luminance between [param low_percentile] and [param high_percentile] of its weight, center weighted by [param center_weight], adapting toward darker scenes at [param speed_dark]. See [member CameraAttributes.auto_exposure_mode].
+			</description>
+		</method>
 		<method name="camera_attributes_set_dof_blur">
 			<return type="void" />
 			<param index="0" name="camera_attributes" type="RID" />

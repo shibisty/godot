@@ -643,7 +643,16 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		double step = RSG::camera_attributes->camera_attributes_get_auto_exposure_adjust_speed(p_render_data->camera_attributes) * time_step;
 		float auto_exposure_min_sensitivity = RSG::camera_attributes->camera_attributes_get_auto_exposure_min_sensitivity(p_render_data->camera_attributes);
 		float auto_exposure_max_sensitivity = RSG::camera_attributes->camera_attributes_get_auto_exposure_max_sensitivity(p_render_data->camera_attributes);
-		luminance->luminance_reduction(rb->get_internal_texture(0), rb->get_internal_size(), luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, step, set_immediate);
+		// Mariner G2: from a histogram of the log luminance (compute; the raster effects keep the average).
+		const RendererCameraAttributes::AutoExposureHistogram histogram = RSG::camera_attributes->camera_attributes_get_auto_exposure_histogram(p_render_data->camera_attributes);
+		if (histogram.enabled && luminance->is_histogram_supported()) {
+			const double speed_bright = RSG::camera_attributes->camera_attributes_get_auto_exposure_adjust_speed(p_render_data->camera_attributes);
+			const float adapt_bright = float(1.0 - Math::exp(-speed_bright * time_step));
+			const float adapt_dark = float(1.0 - Math::exp(-double(histogram.speed_dark) * time_step));
+			luminance->luminance_histogram_exposure(rb->get_internal_texture(), rb->get_internal_size(), luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, histogram.low_percentile, histogram.high_percentile, histogram.center_weight, adapt_bright, adapt_dark, set_immediate);
+		} else {
+			luminance->luminance_reduction(rb->get_internal_texture(), rb->get_internal_size(), luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, step, set_immediate);
+		}
 
 		// Swap final reduce with prev luminance.
 
