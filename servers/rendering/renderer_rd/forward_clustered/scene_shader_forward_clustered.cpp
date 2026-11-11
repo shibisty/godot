@@ -795,6 +795,8 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 		actions.renames["BACKLIGHT"] = "backlight";
 		actions.renames["MAIN_LIGHT_DIRECTION"] = "main_light_direction"; // Mariner E16.
 		actions.renames["MAIN_LIGHT_SHADOW"] = "main_light_shadow";
+		actions.renames["SKY_OCCLUSION"] = "sky_occlusion_builtin"; // Mariner G1b.
+		actions.renames["OVERHEAD_COVER"] = "overhead_cover_builtin";
 		actions.renames["AO"] = "ao";
 		actions.renames["AO_LIGHT_AFFECT"] = "ao_light_affect";
 		actions.renames["EMISSION"] = "emission";
@@ -884,6 +886,8 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 		actions.usage_defines["SSS_TRANSMITTANCE_DEPTH"] = "#define ENABLE_TRANSMITTANCE\n";
 		actions.usage_defines["BACKLIGHT"] = "#define LIGHT_BACKLIGHT_USED\n";
 		actions.usage_defines["MAIN_LIGHT_SHADOW"] = "#define MAIN_LIGHT_SHADOW_USED\n"; // Mariner E16.
+		actions.usage_defines["SKY_OCCLUSION"] = "#define SKY_OCCLUSION_USED\n#define NORMAL_USED\n"; // Mariner G1b.
+		actions.usage_defines["OVERHEAD_COVER"] = "#define OVERHEAD_COVER_USED\n#define NORMAL_USED\n";
 		actions.usage_defines["SCREEN_UV"] = "#define SCREEN_UV_USED\n";
 
 		actions.usage_defines["FOG"] = "#define CUSTOM_FOG_USED\n";

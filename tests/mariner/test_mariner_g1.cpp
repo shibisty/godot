@@ -36,11 +36,20 @@ TEST_FORCE_LINK(test_mariner_g1)
 #include "scene/resources/environment.h"
 #include "servers/rendering/renderer_rd/effects/overhead_map.h"
 #include "servers/rendering/rendering_server.h"
+#include "servers/rendering/shader_language.h"
+#include "servers/rendering/shader_types.h"
 #include "servers/rendering/storage/environment_storage.h"
+
+#include "modules/modules_enabled.gen.h" // For visual_shader.
+
+#ifdef MODULE_VISUAL_SHADER_ENABLED
+#include "modules/visual_shader/visual_shader.h"
+#endif
 
 // Mariner engine patch G1a: the overhead map (Environment.overhead_map_*) - the depth of the scene from above around
 // the camera - and the sky occlusion of the ambient light and the sky reflection from it (Forward+; images on
-// lavapipe: engine/tests/g/overhead_map.gd).
+// lavapipe: engine/tests/g/overhead_map.gd). G1b: the fragment built-ins SKY_OCCLUSION and OVERHEAD_COVER from the map
+// (and their VisualShader inputs).
 
 namespace TestMarinerG1 {
 
@@ -117,5 +126,47 @@ TEST_CASE("[Mariner][G1a] Overhead map camera and uniform block") {
 	// The block of the shader (overhead_map_data_inc.glsl: four vec4).
 	CHECK(sizeof(RendererRD::OverheadMap::UBO) == 64);
 }
+
+static Error compile_spatial(const String &p_code, String *r_error) {
+	ShaderLanguage sl;
+	ShaderLanguage::ShaderCompileInfo info;
+	info.functions = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL);
+	info.render_modes = ShaderTypes::get_singleton()->get_modes(RSE::SHADER_SPATIAL);
+	info.stencil_modes = ShaderTypes::get_singleton()->get_stencil_modes(RSE::SHADER_SPATIAL);
+	info.shader_types = ShaderTypes::get_singleton()->get_types();
+	ERR_PRINT_OFF;
+	const Error err = sl.compile(p_code, info);
+	ERR_PRINT_ON;
+	*r_error = sl.get_error_text();
+	return err;
+}
+
+TEST_CASE("[Mariner][G1b] Fragment built-ins SKY_OCCLUSION and OVERHEAD_COVER") {
+	const ShaderLanguage::FunctionInfo &fragment = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL)["fragment"];
+	for (const char *name : { "SKY_OCCLUSION", "OVERHEAD_COVER" }) {
+		REQUIRE_MESSAGE(fragment.built_ins.has(name), name);
+		CHECK(fragment.built_ins[name].type == ShaderLanguage::TYPE_FLOAT);
+		CHECK(fragment.built_ins[name].constant);
+	}
+	String error;
+	CHECK_MESSAGE(compile_spatial("shader_type spatial;\nvoid fragment() { ALBEDO = vec3(OVERHEAD_COVER, SKY_OCCLUSION, 0.0); AO = SKY_OCCLUSION; }\n", &error) == OK, error);
+	CHECK(compile_spatial("shader_type spatial;\nvoid fragment() { SKY_OCCLUSION = 0.5; }\n", &error) != OK); // Read only.
+	CHECK(compile_spatial("shader_type spatial;\nvoid vertex() { float c = OVERHEAD_COVER; }\n", &error) != OK); // Fragment only.
+}
+
+#ifdef MODULE_VISUAL_SHADER_ENABLED
+TEST_CASE("[Mariner][G1b] VisualShader inputs sky_occlusion and overhead_cover") {
+	Ref<VisualShaderNodeInput> input;
+	input.instantiate();
+	input->set_shader_mode(Shader::MODE_SPATIAL);
+	input->set_shader_type(VisualShader::TYPE_FRAGMENT);
+	input->set_input_name("sky_occlusion");
+	CHECK(input->get_input_real_name() == "SKY_OCCLUSION");
+	CHECK(input->get_input_type_by_name("sky_occlusion") == VisualShaderNode::PORT_TYPE_SCALAR);
+	input->set_input_name("overhead_cover");
+	CHECK(input->get_input_real_name() == "OVERHEAD_COVER");
+	CHECK(input->get_input_type_by_name("overhead_cover") == VisualShaderNode::PORT_TYPE_SCALAR);
+}
+#endif
 
 } // namespace TestMarinerG1

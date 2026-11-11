@@ -89,3 +89,20 @@ float overhead_map_sky_visibility(vec3 p_world, vec3 p_normal) {
 	visible /= float(DIRECTIONS);
 	return mix(1.0, visible, OVERHEAD_MAP.params.x);
 }
+
+// Cover from above (0 open, 1 under a roof, a deck, a bridge: no rain, no snow), soft over the edge of the cover (a
+// footprint of 2 texels). The point is moved off its surface as for the sky visibility; a cover is higher than the bias
+// over it.
+float overhead_map_cover(vec3 p_world, vec3 p_normal) {
+	float texel = OVERHEAD_MAP.box_min.w;
+	vec3 p = p_world + p_normal * (OVERHEAD_MAP.params.z + texel * 1.5);
+	if (!overhead_map_inside(p)) {
+		return 0.0;
+	}
+	float cover = overhead_map_heights(p.xz, 0.0).y - p.y;
+	if (cover <= max(OVERHEAD_MAP.params.z, 0.05)) {
+		return 0.0;
+	}
+	float covered_part = clamp((overhead_map_heights(p.xz, min(1.0, OVERHEAD_MAP.params2.x - 1.0)).x - p.y) / cover, 0.0, 1.0);
+	return smoothstep(0.3, 0.7, covered_part);
+}

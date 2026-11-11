@@ -177,6 +177,10 @@ ShaderTypes::ShaderTypes() {
 	// Mariner E16: the first directional light (view space, towards the light) and a shadow factor for it alone.
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["MAIN_LIGHT_DIRECTION"] = constt(ShaderLanguage::TYPE_VEC3);
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["MAIN_LIGHT_SHADOW"] = ShaderLanguage::TYPE_FLOAT;
+	// Mariner G1b: from the overhead map (Environment.overhead_map_*): the sky visibility (1 open) and the cover from
+	// above (1 under a roof: no rain, no snow).
+	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["SKY_OCCLUSION"] = constt(ShaderLanguage::TYPE_FLOAT);
+	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["OVERHEAD_COVER"] = constt(ShaderLanguage::TYPE_FLOAT);
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["AO"] = ShaderLanguage::TYPE_FLOAT;
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["AO_LIGHT_AFFECT"] = ShaderLanguage::TYPE_FLOAT;
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["EMISSION"] = ShaderLanguage::TYPE_VEC3;

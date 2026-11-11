@@ -1125,6 +1125,9 @@ void main() {
 #endif
 	vec3 albedo_highp = vec3(1.0);
 	vec3 backlight_highp = vec3(0.0);
+	// Mariner G1b: SKY_OCCLUSION / OVERHEAD_COVER exist for compatibility (no overhead map in this renderer).
+	float sky_occlusion_builtin = 1.0;
+	float overhead_cover_builtin = 0.0;
 	// Mariner E16: MAIN_LIGHT_DIRECTION / MAIN_LIGHT_SHADOW of the fragment function: the first directional light.
 	vec3 main_light_direction = scene_data.directional_light_count > 0 ? directional_lights.data[0].direction : vec3(0.0, 0.0, 1.0);
 	float main_light_shadow = 1.0;

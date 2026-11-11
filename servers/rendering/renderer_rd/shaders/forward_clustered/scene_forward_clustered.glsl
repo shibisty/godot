@@ -1339,6 +1339,19 @@ void fragment_shader(in SceneData scene_data) {
 #endif
 #endif
 
+	// Mariner G1b: SKY_OCCLUSION / OVERHEAD_COVER from the overhead map (1 / 0 without one), at the point and its
+	// geometry normal before the fragment function.
+#if defined(SKY_OCCLUSION_USED) || defined(OVERHEAD_COVER_USED)
+	vec3 overhead_builtin_position = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
+	vec3 overhead_builtin_normal = normalize(mat3(inv_view_matrix) * normal_highp);
+#endif
+#ifdef SKY_OCCLUSION_USED
+	float sky_occlusion_builtin = overhead_map_sky_visibility(overhead_builtin_position, overhead_builtin_normal);
+#endif
+#ifdef OVERHEAD_COVER_USED
+	float overhead_cover_builtin = overhead_map_cover(overhead_builtin_position, overhead_builtin_normal);
+#endif
+
 	{
 #CODE : FRAGMENT
 	}
