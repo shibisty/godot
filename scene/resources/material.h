@@ -169,6 +169,7 @@ public:
 		TEXTURE_INTERIOR, // Mariner G5a.
 		TEXTURE_INTERIOR_MASK,
 		TEXTURE_PLANAR_REFLECTION, // Mariner G6.
+		TEXTURE_DISPLACEMENT, // Mariner G7.
 		TEXTURE_MAX
 	};
 
@@ -248,6 +249,7 @@ public:
 		FEATURE_WETNESS, // Mariner G4.
 		FEATURE_INTERIOR, // Mariner G5a.
 		FEATURE_PLANAR_REFLECTION, // Mariner G6.
+		FEATURE_DISPLACEMENT, // Mariner G7.
 		FEATURE_MAX
 	};
 
@@ -419,6 +421,7 @@ private:
 		uint64_t heightmap_impostor : 1; // Mariner G5b.
 		uint64_t heightmap_impostor_hull : 1; // Mariner G5c.
 		uint64_t refraction_physical : 1; // Mariner F6.
+		uint64_t displacement_normal : 1; // Mariner G7.
 		uint64_t detail_normal_rnm : 1; // Mariner M4.
 
 		// flag bitfield
@@ -479,6 +482,7 @@ private:
 		mk.heightmap_impostor = heightmap_impostor;
 		mk.heightmap_impostor_hull = heightmap_impostor_faces.size() >= IMPOSTOR_FACE_DATA_SIZE;
 		mk.refraction_physical = refraction_physical;
+		mk.displacement_normal = displacement_normal;
 		mk.detail_normal_rnm = detail_normal_rnm;
 
 		mk.stencil_mode = stencil_mode;
@@ -542,6 +546,9 @@ private:
 		StringName impostor_faces; // Mariner G5c.
 		StringName planar_reflection_amount; // Mariner G6.
 		StringName planar_reflection_distortion;
+		StringName displacement_scale; // Mariner G7.
+		StringName displacement_midlevel;
+		StringName displacement_texture_lod;
 		StringName interior_rooms; // Mariner G5a.
 		StringName interior_room_size;
 		StringName interior_atlas_size;
@@ -660,6 +667,10 @@ private:
 	PackedVector4Array heightmap_impostor_faces; // Mariner G5c.
 	float planar_reflection_amount = 1.0; // Mariner G6.
 	float planar_reflection_distortion = 0.03;
+	float displacement_scale = 0.1; // Mariner G7.
+	float displacement_midlevel = 0.0;
+	float displacement_texture_lod = 0.0;
+	bool displacement_normal = true;
 	// Mariner M6, F5, F6, M4.
 	Color sheen_color = Color(1, 1, 1);
 	float sheen_roughness = 0.5;
@@ -873,6 +884,15 @@ public:
 	float get_planar_reflection_amount() const;
 	void set_planar_reflection_distortion(float p_value);
 	float get_planar_reflection_distortion() const;
+
+	void set_displacement_scale(float p_value); // Mariner G7.
+	float get_displacement_scale() const;
+	void set_displacement_midlevel(float p_value);
+	float get_displacement_midlevel() const;
+	void set_displacement_texture_lod(float p_value);
+	float get_displacement_texture_lod() const;
+	void set_displacement_normal(bool p_enable);
+	bool is_displacement_normal_enabled() const;
 
 	void set_subsurface_scattering_strength(float p_subsurface_scattering_strength);
 	float get_subsurface_scattering_strength() const;

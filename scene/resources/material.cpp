@@ -602,6 +602,9 @@ void BaseMaterial3D::init_shaders() {
 	shader_names->impostor_faces = "impostor_faces"; // Mariner G5c.
 	shader_names->planar_reflection_amount = "planar_reflection_amount"; // Mariner G6.
 	shader_names->planar_reflection_distortion = "planar_reflection_distortion";
+	shader_names->displacement_scale = "displacement_scale"; // Mariner G7.
+	shader_names->displacement_midlevel = "displacement_midlevel";
+	shader_names->displacement_texture_lod = "displacement_texture_lod";
 	shader_names->interior_rooms = "interior_rooms"; // Mariner G5a.
 	shader_names->interior_room_size = "interior_room_size";
 	shader_names->interior_atlas_size = "interior_atlas_size";
@@ -652,6 +655,7 @@ void BaseMaterial3D::init_shaders() {
 	shader_names->texture_names[TEXTURE_INTERIOR] = "texture_interior"; // Mariner G5a.
 	shader_names->texture_names[TEXTURE_INTERIOR_MASK] = "texture_interior_mask";
 	shader_names->texture_names[TEXTURE_PLANAR_REFLECTION] = "texture_planar_reflection"; // Mariner G6.
+	shader_names->texture_names[TEXTURE_DISPLACEMENT] = "texture_displacement"; // Mariner G7.
 	shader_names->texture_names[TEXTURE_RIM] = "texture_rim";
 	shader_names->texture_names[TEXTURE_CLEARCOAT] = "texture_clearcoat";
 	shader_names->texture_names[TEXTURE_FLOWMAP] = "texture_flowmap";
@@ -763,6 +767,10 @@ void BaseMaterial3D::_update_shader() {
 
 	// Mariner G5c: the box impostor's visual hull (the faces' data set by BoxImpostorBaker).
 	const bool impostor_hull = features[FEATURE_HEIGHT_MAPPING] && !flags[FLAG_UV1_USE_TRIPLANAR] && deep_parallax && heightmap_impostor && heightmap_impostor_faces.size() >= IMPOSTOR_FACE_DATA_SIZE;
+
+	// Mariner G7: the vertices move along their normals by the displacement map (not with the billboards, which replace
+	// the model-view matrix, nor with the triplanar mapping, which has no UV for the vertex).
+	const bool displacement = features[FEATURE_DISPLACEMENT] && billboard_mode == BILLBOARD_DISABLED && !flags[FLAG_UV1_USE_TRIPLANAR];
 
 	// Mariner G5a: the interior atlas is sampled by room, never repeated.
 	const String texfilter_interior_str = texfilter_str + ", repeat_disable";
@@ -1152,6 +1160,18 @@ uniform sampler2D texture_planar_reflection : hint_default_black, filter_linear,
 uniform float planar_reflection_amount : hint_range(0.0, 1.0, 0.01);
 uniform float planar_reflection_distortion : hint_range(0.0, 0.2, 0.001);
 )";
+	}
+	if (displacement) {
+		// Mariner G7: read in the vertex shader at a fixed mipmap (no screen derivatives there).
+		code += vformat(R"(
+uniform sampler2D texture_displacement : hint_default_black, filter_linear_mipmap, %s;
+uniform float displacement_scale;
+uniform float displacement_midlevel : hint_range(0.0, 1.0, 0.01);
+uniform float displacement_texture_lod : hint_range(0.0, 12.0, 0.1);
+varying vec3 displacement_obj;
+varying vec3 displacement_obj_normal;
+)",
+				flags[FLAG_USE_TEXTURE_REPEAT] ? "repeat_enable" : "repeat_disable");
 	}
 	if (features[FEATURE_INTERIOR]) {
 		code += vformat(R"(
@@ -1556,6 +1576,16 @@ void vertex() {)";
 )";
 	}
 
+	if (displacement) {
+		// Mariner G7: the undisplaced point and normal go to the fragment shader, which builds the relief's normal.
+		code += R"(
+	// Displacement: Enabled
+	displacement_obj = VERTEX;
+	displacement_obj_normal = NORMAL;
+	VERTEX += normalize(NORMAL) * ((textureLod(texture_displacement, UV, displacement_texture_lod).r - displacement_midlevel) * displacement_scale);
+)";
+	}
+
 	if (grow_enabled) {
 		code += R"(
 	// Grow: Enabled
@@ -1665,6 +1695,37 @@ void fragment() {)";
 			code += "\n";
 		}
 		code += R"(	vec2 base_uv2 = UV2;
+)";
+	}
+
+	if (displacement && displacement_normal) {
+		// Mariner G7: the normal of the displaced surface, per pixel - the surface gradient of the height (Mikkelsen,
+		// "Bump Mapping Unparametrized Surfaces on the GPU") on the undisplaced surface, in object space. The height's
+		// slope is read over a texel or the pixel's footprint, whichever is larger; a coarse mesh still shades its relief.
+		code += R"(
+	// Displacement Normal: Enabled
+	{
+		vec3 disp_n = normalize(displacement_obj_normal);
+		vec3 disp_dp1 = dFdx(displacement_obj);
+		vec3 disp_dp2 = dFdy(displacement_obj);
+		vec2 disp_duv1 = dFdx(base_uv);
+		vec2 disp_duv2 = dFdy(base_uv);
+		vec3 disp_r1 = cross(disp_dp2, disp_n);
+		vec3 disp_r2 = cross(disp_n, disp_dp1);
+		float disp_det = dot(disp_dp1, disp_r1);
+		vec2 disp_step = max(1.0 / vec2(textureSize(texture_displacement, 0)), max(abs(disp_duv1), abs(disp_duv2)));
+		vec2 disp_slope = vec2(
+				texture(texture_displacement, base_uv + vec2(disp_step.x, 0.0)).r - texture(texture_displacement, base_uv - vec2(disp_step.x, 0.0)).r,
+				texture(texture_displacement, base_uv + vec2(0.0, disp_step.y)).r - texture(texture_displacement, base_uv - vec2(0.0, disp_step.y)).r) *
+				(displacement_scale * 0.5) / disp_step;
+		if (abs(disp_det) > 1e-24) {
+			// The gradients of U and V on the surface, times the height's slope along them.
+			vec3 disp_grad = (disp_slope.x * (disp_duv1.x * disp_r1 + disp_duv2.x * disp_r2) + disp_slope.y * (disp_duv1.y * disp_r1 + disp_duv2.y * disp_r2)) / disp_det;
+			vec3 disp_view_n = normalize(mat3(VIEW_MATRIX) * (MODEL_NORMAL_MATRIX * normalize(disp_n - disp_grad)));
+			// The side the renderer shades (the back faces of a double-sided material see the normal turned).
+			NORMAL = dot(disp_view_n, NORMAL) < 0.0 ? -disp_view_n : disp_view_n;
+		}
+	}
 )";
 	}
 
@@ -3621,6 +3682,42 @@ bool BaseMaterial3D::is_refraction_physical() const {
 	return refraction_physical;
 }
 
+void BaseMaterial3D::set_displacement_scale(float p_value) {
+	displacement_scale = p_value;
+	_material_set_param(shader_names->displacement_scale, displacement_scale);
+}
+
+float BaseMaterial3D::get_displacement_scale() const {
+	return displacement_scale;
+}
+
+void BaseMaterial3D::set_displacement_midlevel(float p_value) {
+	displacement_midlevel = CLAMP(p_value, 0.0f, 1.0f);
+	_material_set_param(shader_names->displacement_midlevel, displacement_midlevel);
+}
+
+float BaseMaterial3D::get_displacement_midlevel() const {
+	return displacement_midlevel;
+}
+
+void BaseMaterial3D::set_displacement_texture_lod(float p_value) {
+	displacement_texture_lod = MAX(p_value, 0.0f);
+	_material_set_param(shader_names->displacement_texture_lod, displacement_texture_lod);
+}
+
+float BaseMaterial3D::get_displacement_texture_lod() const {
+	return displacement_texture_lod;
+}
+
+void BaseMaterial3D::set_displacement_normal(bool p_enable) {
+	displacement_normal = p_enable;
+	_queue_shader_change();
+}
+
+bool BaseMaterial3D::is_displacement_normal_enabled() const {
+	return displacement_normal;
+}
+
 void BaseMaterial3D::set_detail_normal_rnm(bool p_enable) {
 	detail_normal_rnm = p_enable;
 	_queue_shader_change();
@@ -4408,6 +4505,14 @@ void BaseMaterial3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_planar_reflection_amount"), &BaseMaterial3D::get_planar_reflection_amount);
 	ClassDB::bind_method(D_METHOD("set_planar_reflection_distortion", "value"), &BaseMaterial3D::set_planar_reflection_distortion);
 	ClassDB::bind_method(D_METHOD("get_planar_reflection_distortion"), &BaseMaterial3D::get_planar_reflection_distortion);
+	ClassDB::bind_method(D_METHOD("set_displacement_scale", "value"), &BaseMaterial3D::set_displacement_scale); // Mariner G7.
+	ClassDB::bind_method(D_METHOD("get_displacement_scale"), &BaseMaterial3D::get_displacement_scale);
+	ClassDB::bind_method(D_METHOD("set_displacement_midlevel", "value"), &BaseMaterial3D::set_displacement_midlevel);
+	ClassDB::bind_method(D_METHOD("get_displacement_midlevel"), &BaseMaterial3D::get_displacement_midlevel);
+	ClassDB::bind_method(D_METHOD("set_displacement_texture_lod", "value"), &BaseMaterial3D::set_displacement_texture_lod);
+	ClassDB::bind_method(D_METHOD("get_displacement_texture_lod"), &BaseMaterial3D::get_displacement_texture_lod);
+	ClassDB::bind_method(D_METHOD("set_displacement_normal", "enable"), &BaseMaterial3D::set_displacement_normal);
+	ClassDB::bind_method(D_METHOD("is_displacement_normal_enabled"), &BaseMaterial3D::is_displacement_normal_enabled);
 	ClassDB::bind_method(D_METHOD("set_heightmap_deep_parallax", "enable"), &BaseMaterial3D::set_heightmap_deep_parallax);
 	ClassDB::bind_method(D_METHOD("is_heightmap_deep_parallax_enabled"), &BaseMaterial3D::is_heightmap_deep_parallax_enabled);
 
@@ -4602,6 +4707,14 @@ void BaseMaterial3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "planar_reflection_amount", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_planar_reflection_amount", "get_planar_reflection_amount");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "planar_reflection_distortion", PROPERTY_HINT_RANGE, "0,0.2,0.001"), "set_planar_reflection_distortion", "get_planar_reflection_distortion");
 
+	ADD_GROUP("Displacement", "displacement_"); // Mariner G7.
+	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "displacement_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_DISPLACEMENT);
+	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "displacement_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_DISPLACEMENT);
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "displacement_scale", PROPERTY_HINT_RANGE, "-1,1,0.001,or_less,or_greater,suffix:m"), "set_displacement_scale", "get_displacement_scale");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "displacement_midlevel", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_displacement_midlevel", "get_displacement_midlevel");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "displacement_texture_lod", PROPERTY_HINT_RANGE, "0,12,0.1"), "set_displacement_texture_lod", "get_displacement_texture_lod");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "displacement_normal"), "set_displacement_normal", "is_displacement_normal_enabled");
+
 	ADD_GROUP("Sheen", "sheen_");
 	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "sheen_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_SHEEN);
 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "sheen_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_sheen_color", "get_sheen_color");
@@ -4763,6 +4876,7 @@ void BaseMaterial3D::_bind_methods() {
 	BIND_ENUM_CONSTANT(TEXTURE_INTERIOR); // Mariner G5a.
 	BIND_ENUM_CONSTANT(TEXTURE_INTERIOR_MASK);
 	BIND_ENUM_CONSTANT(TEXTURE_PLANAR_REFLECTION); // Mariner G6.
+	BIND_ENUM_CONSTANT(TEXTURE_DISPLACEMENT); // Mariner G7.
 	BIND_ENUM_CONSTANT(TEXTURE_RIM);
 	BIND_ENUM_CONSTANT(TEXTURE_CLEARCOAT);
 	BIND_ENUM_CONSTANT(TEXTURE_FLOWMAP);
@@ -4819,6 +4933,7 @@ void BaseMaterial3D::_bind_methods() {
 	BIND_ENUM_CONSTANT(FEATURE_WETNESS); // Mariner G4.
 	BIND_ENUM_CONSTANT(FEATURE_INTERIOR); // Mariner G5a.
 	BIND_ENUM_CONSTANT(FEATURE_PLANAR_REFLECTION); // Mariner G6.
+	BIND_ENUM_CONSTANT(FEATURE_DISPLACEMENT); // Mariner G7.
 	BIND_ENUM_CONSTANT(FEATURE_MAX);
 
 	BIND_ENUM_CONSTANT(METAL_ALUMINUM);
@@ -4967,6 +5082,9 @@ BaseMaterial3D::BaseMaterial3D(bool p_orm) :
 	set_interior_light_color(Color(1.0, 0.8, 0.55));
 	set_planar_reflection_amount(1.0); // Mariner G6.
 	set_planar_reflection_distortion(0.03);
+	set_displacement_scale(0.1); // Mariner G7.
+	set_displacement_midlevel(0.0);
+	set_displacement_texture_lod(0.0);
 	set_sheen_color(Color(1, 1, 1));
 	set_sheen_roughness(0.5);
 	set_iridescence(1.0);

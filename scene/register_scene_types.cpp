@@ -288,6 +288,7 @@
 #include "scene/resources/3d/joint_limitation_3d.h"
 #include "scene/resources/3d/joint_limitation_cone_3d.h"
 #include "scene/resources/3d/mesh_library.h"
+#include "scene/resources/3d/mesh_tessellator.h" // Mariner G7.
 #include "scene/resources/3d/navigation_mesh_source_geometry_data_3d.h"
 #include "scene/resources/3d/primitive_meshes.h"
 #include "scene/resources/3d/sky_material.h"
@@ -675,6 +676,7 @@ void register_scene_types() {
 	GDREGISTER_CLASS(ReflectionProbe);
 	GDREGISTER_CLASS(Decal);
 	GDREGISTER_CLASS(BoxImpostorBaker); // Mariner G5b.
+	GDREGISTER_CLASS(MeshTessellator); // Mariner G7.
 	GDREGISTER_CLASS(PlanarReflection3D); // Mariner G6.
 	GDREGISTER_CLASS(VoxelGI);
 	GDREGISTER_CLASS(VoxelGIData);

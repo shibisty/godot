@@ -208,6 +208,25 @@
 		<member name="disable_specular_occlusion" type="bool" setter="set_flag" getter="get_flag" default="false">
 			If [code]true[/code], disables specular occlusion even if [member ProjectSettings.rendering/reflections/specular_occlusion/enabled] is [code]false[/code].
 		</member>
+		<member name="displacement_enabled" type="bool" setter="set_feature" getter="get_feature" default="false">
+			If [code]true[/code], the vertices move along their normals by the height in [member displacement_texture] (true displacement, in the vertex shader). The mesh needs vertices dense enough for the relief: tessellate it with [MeshTessellator], which also makes its LODs on the displaced shape. Not with the billboard modes or [member uv1_triplanar].
+			[b]Note:[/b] The vertices leave the mesh's bounding box: set [member ArrayMesh.custom_aabb] ([MeshTessellator] does) or [member GeometryInstance3D.extra_cull_margin] to keep the surface from being culled.
+		</member>
+		<member name="displacement_midlevel" type="float" setter="set_displacement_midlevel" getter="get_displacement_midlevel" default="0.0">
+			The height (0 to 1) that stays in place: below it the surface sinks, above it rises.
+		</member>
+		<member name="displacement_normal" type="bool" setter="set_displacement_normal" getter="is_displacement_normal_enabled" default="true">
+			If [code]true[/code], the normal of the displaced surface is built per pixel from the height map's slope (the surface gradient), so the relief is shaded at the texture's resolution, finer than the vertices - on a coarse mesh too. If [code]false[/code], the mesh's normals are kept.
+		</member>
+		<member name="displacement_scale" type="float" setter="set_displacement_scale" getter="get_displacement_scale" default="0.1">
+			The displacement of height 1 above [member displacement_midlevel], in the mesh's units (meters). Negative values push the surface in.
+		</member>
+		<member name="displacement_texture" type="Texture2D" setter="set_texture" getter="get_texture">
+			The height map of the displacement (red channel, linear; white is high). Read with the UV after [member uv1_scale] and [member uv1_offset].
+		</member>
+		<member name="displacement_texture_lod" type="float" setter="set_displacement_texture_lod" getter="get_displacement_texture_lod" default="0.0">
+			The mipmap level the vertex shader reads [member displacement_texture] at (the vertex shader has no screen derivatives): raise it when the vertices are sparser than the texels, to keep the displacement from aliasing.
+		</member>
 		<member name="distance_fade_max_distance" type="float" setter="set_distance_fade_max_distance" getter="get_distance_fade_max_distance" default="10.0">
 			Distance at which the object appears fully opaque.
 			[b]Note:[/b] If [member distance_fade_max_distance] is less than [member distance_fade_min_distance], the behavior will be reversed. The object will start to fade away at [member distance_fade_max_distance] and will fully disappear once it reaches [member distance_fade_min_distance].
@@ -658,6 +677,9 @@
 		<constant name="TEXTURE_PLANAR_REFLECTION" value="23" enum="TextureParam">
 			Texture of the planar reflection. Used by [member planar_reflection_texture].
 		</constant>
+		<constant name="TEXTURE_DISPLACEMENT" value="24" enum="TextureParam">
+			Texture specifying the height of the displacement. Used by [member displacement_texture].
+		</constant>
 		<constant name="TEXTURE_RIM" value="5" enum="TextureParam">
 			Texture specifying per-pixel rim value.
 		</constant>
@@ -697,7 +719,7 @@
 		<constant name="TEXTURE_ORM" value="17" enum="TextureParam">
 			Texture holding ambient occlusion, roughness, and metallic.
 		</constant>
-		<constant name="TEXTURE_MAX" value="24" enum="TextureParam">
+		<constant name="TEXTURE_MAX" value="25" enum="TextureParam">
 			Represents the size of the [enum TextureParam] enum.
 		</constant>
 		<constant name="TEXTURE_FILTER_NEAREST" value="0" enum="TextureFilter">
@@ -811,7 +833,10 @@
 		<constant name="FEATURE_PLANAR_REFLECTION" value="17" enum="Feature">
 			Constant for setting [member planar_reflection_enabled].
 		</constant>
-		<constant name="FEATURE_MAX" value="18" enum="Feature">
+		<constant name="FEATURE_DISPLACEMENT" value="18" enum="Feature">
+			Constant for setting [member displacement_enabled].
+		</constant>
+		<constant name="FEATURE_MAX" value="19" enum="Feature">
 			Represents the size of the [enum Feature] enum.
 		</constant>
 		<constant name="METAL_ALUMINUM" value="0" enum="Metal">
