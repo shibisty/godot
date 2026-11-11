@@ -557,6 +557,18 @@
 		<member name="vertex_color_use_as_albedo" type="bool" setter="set_flag" getter="get_flag" default="false">
 			If [code]true[/code], the vertex color is used as albedo color.
 		</member>
+		<member name="wetness_amount" type="float" setter="set_wetness_amount" getter="get_wetness_amount" default="1.0">
+			How wet the material gets with the world's wetness ([code]0.0[/code]: never, e.g. under a tarpaulin; [code]1.0[/code]: fully).
+		</member>
+		<member name="wetness_enabled" type="bool" setter="set_feature" getter="get_feature" default="false">
+			If [code]true[/code], the material gets wet with [member Environment.wetness] (Mariner G4): porous surfaces darken ([member wetness_porosity]), a film of water makes them smoother (less on steep faces, where it runs off), and with a height map ([member heightmap_enabled]) puddles stand on flat ground where it is low ([member wetness_puddles]). Under cover ([code]OVERHEAD_COVER[/code], the overhead map of [Environment]) the material stays dry.
+		</member>
+		<member name="wetness_porosity" type="float" setter="set_wetness_porosity" getter="get_wetness_porosity" default="0.5">
+			How much water the surface soaks up: [code]0.0[/code] for metal, glass and paint (only the film, no darkening), [code]1.0[/code] for concrete, wood, fabric (darker, less film). Wet porous albedo is down to [code]0.45[/code] of the dry one.
+		</member>
+		<member name="wetness_puddles" type="float" setter="set_wetness_puddles" getter="get_wetness_puddles" default="0.0">
+			The water level for puddles on the height map ([code]0.0[/code]: none; [code]0.5[/code]: the lower half of the height map is under water when fully wet; rises with the wetness). Puddles are smooth (roughness [code]0.02[/code]), flatten the normal map, and are not metallic. Needs [member heightmap_enabled] (not triplanar).
+		</member>
 		<member name="z_clip_scale" type="float" setter="set_z_clip_scale" getter="get_z_clip_scale" default="1.0">
 			Scales the object being rendered towards the camera to avoid clipping into things like walls. This is intended to be used for objects that are fixed with respect to the camera like player arms, tools, etc. Lighting and shadows will continue to work correctly when this setting is adjusted, but screen-space effects like SSAO and SSR may break with lower scales. Therefore, try to keep this setting as close to [code]1.0[/code] as possible.
 		</member>
@@ -730,7 +742,10 @@
 		<constant name="FEATURE_IRIDESCENCE" value="14" enum="Feature">
 			Constant for setting [member iridescence_enabled].
 		</constant>
-		<constant name="FEATURE_MAX" value="15" enum="Feature">
+		<constant name="FEATURE_WETNESS" value="15" enum="Feature">
+			Constant for setting [member wetness_enabled] (Mariner G4).
+		</constant>
+		<constant name="FEATURE_MAX" value="16" enum="Feature">
 			Represents the size of the [enum Feature] enum.
 		</constant>
 		<constant name="METAL_ALUMINUM" value="0" enum="Metal">

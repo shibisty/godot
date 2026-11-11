@@ -242,6 +242,7 @@ public:
 		FEATURE_BENT_NORMAL_MAPPING,
 		FEATURE_SHEEN, // Mariner M6.
 		FEATURE_IRIDESCENCE, // Mariner F5.
+		FEATURE_WETNESS, // Mariner G4.
 		FEATURE_MAX
 	};
 
@@ -526,6 +527,9 @@ private:
 		// Mariner M6, F5, F6.
 		StringName sheen_color;
 		StringName sheen_roughness;
+		StringName wetness_amount; // Mariner G4.
+		StringName wetness_porosity;
+		StringName wetness_puddles;
 		StringName iridescence;
 		StringName iridescence_ior;
 		StringName iridescence_thickness_min;
@@ -635,6 +639,9 @@ private:
 	// Mariner M6, F5, F6, M4.
 	Color sheen_color = Color(1, 1, 1);
 	float sheen_roughness = 0.5;
+	float wetness_amount = 1.0; // Mariner G4.
+	float wetness_porosity = 0.5;
+	float wetness_puddles = 0.0;
 	float iridescence = 1.0;
 	float iridescence_ior = 1.3;
 	float iridescence_thickness_min = 100.0;
@@ -770,6 +777,14 @@ public:
 	Color get_sheen_color() const;
 	void set_sheen_roughness(float p_value);
 	float get_sheen_roughness() const;
+
+	// Mariner G4: how the material gets wet with Environment.wetness (WETNESS) outside cover (OVERHEAD_COVER).
+	void set_wetness_amount(float p_value);
+	float get_wetness_amount() const;
+	void set_wetness_porosity(float p_value);
+	float get_wetness_porosity() const;
+	void set_wetness_puddles(float p_value);
+	float get_wetness_puddles() const;
 	void set_iridescence(float p_value);
 	float get_iridescence() const;
 	void set_iridescence_ior(float p_value);

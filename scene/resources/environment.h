@@ -333,6 +333,8 @@ private:
 	float overhead_map_bias = 0.3;
 	void _update_overhead_map();
 
+	float wetness = 0.0; // Mariner G4.
+
 protected:
 	static void _bind_methods();
 	void _validate_property(PropertyInfo &p_property) const;
@@ -676,6 +678,10 @@ public:
 	float get_ddgi_sea_level() const;
 	void set_ddgi_sea_color(const Color &p_color);
 	Color get_ddgi_sea_color() const;
+
+	// Wetness of the world (Mariner G4).
+	void set_wetness(float p_wetness);
+	float get_wetness() const;
 
 	// Overhead map (Mariner G1a).
 	void set_overhead_map_enabled(bool p_enabled);

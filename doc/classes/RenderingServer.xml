@@ -1826,6 +1826,14 @@
 				Sets the resolution of the volumetric fog's froxel buffer. [param size] is modified by the screen's aspect ratio and then used to set the width and height of the buffer. While [param depth] is directly used to set the depth of the buffer.
 			</description>
 		</method>
+		<method name="environment_set_wetness">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="wetness" type="float" />
+			<description>
+				Sets the wetness of the world (Mariner G4), [code]0.0[/code] to [code]1.0[/code]. See [member Environment.wetness].
+			</description>
+		</method>
 		<method name="fog_volume_create">
 			<return type="RID" />
 			<description>

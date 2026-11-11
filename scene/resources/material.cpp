@@ -596,6 +596,9 @@ void BaseMaterial3D::init_shaders() {
 	shader_names->heightmap_self_shadow_strength = "heightmap_self_shadow_strength";
 	shader_names->sheen_color = "sheen_color";
 	shader_names->sheen_roughness = "sheen_roughness";
+	shader_names->wetness_amount = "wetness_amount"; // Mariner G4.
+	shader_names->wetness_porosity = "wetness_porosity";
+	shader_names->wetness_puddles = "wetness_puddles";
 	shader_names->iridescence = "iridescence";
 	shader_names->iridescence_ior = "iridescence_ior";
 	shader_names->iridescence_thickness_min = "iridescence_thickness_min";
@@ -1114,6 +1117,13 @@ uniform float clearcoat_roughness : hint_range(0.0, 1.0, 0.01);
 uniform sampler2D texture_clearcoat : hint_default_white, %s;
 )",
 				texfilter_str);
+	}
+	if (features[FEATURE_WETNESS]) {
+		code += R"(
+uniform float wetness_amount : hint_range(0.0, 1.0, 0.01);
+uniform float wetness_porosity : hint_range(0.0, 1.0, 0.01);
+uniform float wetness_puddles : hint_range(0.0, 1.0, 0.01);
+)";
 	}
 	if (features[FEATURE_SHEEN]) {
 		code += vformat(R"(
@@ -2211,37 +2221,35 @@ void fragment() {)";
 )";
 	}
 
-	bool streaming_enabled = false;
-#ifdef MODULE_TEXTURE_STREAMING_ENABLED
-	streaming_enabled = GLOBAL_GET_CACHED(bool, "rendering/textures/streaming/enabled");
-#endif
-	if (streaming_enabled && flags[FLAG_UV1_USE_TRIPLANAR]) {
+	if (features[FEATURE_WETNESS] && shading_mode != SHADING_MODE_UNSHADED) {
+		// Mariner G4: wet surfaces (after the published model of porosity and puddles, e.g. Lagarde's "Water drop"
+		// articles; own implementation).
 		code += R"(
-	// Texture streaming feedback for triplanar.
-	// Keep in sync with visual shader.
+	// Wetness: Enabled (Mariner G4)
 	{
-		vec3 pos_ddx = dFdx(uv1_triplanar_pos);
-		vec3 pos_ddy = dFdy(uv1_triplanar_pos);
-		vec2 uv_ddx;
-		vec2 uv_ddy;
-		if (uv1_power_normal.x >= uv1_power_normal.y && uv1_power_normal.x >= uv1_power_normal.z) {
-			uv_ddx = pos_ddx.zy;
-			uv_ddy = pos_ddy.zy;
-		} else if (uv1_power_normal.y >= uv1_power_normal.z) {
-			uv_ddx = pos_ddx.xz;
-			uv_ddy = pos_ddy.xz;
-		} else {
-			uv_ddx = pos_ddx.xy;
-			uv_ddy = pos_ddy.xy;
-		}
-
-		float uv_ddx_sq = dot(uv_ddx, uv_ddx);
-		float uv_ddy_sq = dot(uv_ddy, uv_ddy);
-		const float MAX_ANISOTROPY = 16.0;
-		float footprint_sq = max(min(uv_ddx_sq, uv_ddy_sq), max(uv_ddx_sq, uv_ddy_sq) / (MAX_ANISOTROPY * MAX_ANISOTROPY));
-		STREAMING_LOD = 0.5 * log2(max(footprint_sq, 1e-30)) + 12.0;
-	}
+		// The world's wetness, not under cover (no rain there).
+		float wet = clamp(WETNESS * wetness_amount * (1.0 - OVERHEAD_COVER), 0.0, 1.0);
+		float facing_up = clamp((INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).y, 0.0, 1.0);
+		// Porous surfaces soak water up and darken; a film of water on top makes them smoother, less on steep faces (it
+		// runs off) and on porous ones (they drink it).
+		ALBEDO *= mix(1.0, 0.45, wet * wetness_porosity);
+		float wet_film = wet * mix(0.5, 1.0, facing_up) * (1.0 - 0.5 * wetness_porosity);
+		ROUGHNESS = mix(ROUGHNESS, 0.06, wet_film);
 )";
+		if (features[FEATURE_HEIGHT_MAPPING] && !flags[FLAG_UV1_USE_TRIPLANAR]) {
+			code += flags[FLAG_INVERT_HEIGHTMAP] ? "		float wet_height = 1.0 - texture(texture_heightmap, base_uv).r;\n" : "		float wet_height = texture(texture_heightmap, base_uv).r;\n";
+			code += R"(		// Puddles on flat ground where the height map is below the water level (rising with the wetness).
+		float wet_level = wetness_puddles * wet;
+		float puddle = (1.0 - smoothstep(wet_level - 0.05, wet_level, wet_height)) * smoothstep(0.85, 0.97, facing_up) * step(0.001, wet_level);
+		ALBEDO *= mix(1.0, 0.85, puddle);
+		ROUGHNESS = mix(ROUGHNESS, 0.02, puddle);
+		METALLIC = mix(METALLIC, 0.0, puddle);
+)";
+			if (features[FEATURE_NORMAL_MAPPING]) {
+				code += "		NORMAL_MAP = mix(NORMAL_MAP, vec3(0.5, 0.5, 1.0), puddle);\n";
+			}
+		}
+		code += "	}\n";
 	}
 
 	code += "}\n";
@@ -2934,8 +2942,8 @@ void BaseMaterial3D::_validate_property(PropertyInfo &p_property) const {
 			p_property.usage = PROPERTY_USAGE_NONE;
 		}
 
-		if (p_property.name.begins_with("sheen") || p_property.name.begins_with("iridescence")) {
-			p_property.usage = PROPERTY_USAGE_NONE; // Mariner M6, F5.
+		if (p_property.name.begins_with("sheen") || p_property.name.begins_with("iridescence") || p_property.name.begins_with("wetness")) {
+			p_property.usage = PROPERTY_USAGE_NONE; // Mariner M6, F5, G4.
 		}
 
 		if (p_property.name.begins_with("normal")) {
@@ -3082,6 +3090,34 @@ float BaseMaterial3D::get_heightmap_self_shadow_strength() const {
 void BaseMaterial3D::set_sheen_color(const Color &p_value) {
 	sheen_color = p_value;
 	_material_set_param(shader_names->sheen_color, sheen_color);
+}
+
+// Mariner G4.
+void BaseMaterial3D::set_wetness_amount(float p_value) {
+	wetness_amount = CLAMP(p_value, 0.0f, 1.0f);
+	_material_set_param(shader_names->wetness_amount, wetness_amount);
+}
+
+float BaseMaterial3D::get_wetness_amount() const {
+	return wetness_amount;
+}
+
+void BaseMaterial3D::set_wetness_porosity(float p_value) {
+	wetness_porosity = CLAMP(p_value, 0.0f, 1.0f);
+	_material_set_param(shader_names->wetness_porosity, wetness_porosity);
+}
+
+float BaseMaterial3D::get_wetness_porosity() const {
+	return wetness_porosity;
+}
+
+void BaseMaterial3D::set_wetness_puddles(float p_value) {
+	wetness_puddles = CLAMP(p_value, 0.0f, 1.0f);
+	_material_set_param(shader_names->wetness_puddles, wetness_puddles);
+}
+
+float BaseMaterial3D::get_wetness_puddles() const {
+	return wetness_puddles;
 }
 
 Color BaseMaterial3D::get_sheen_color() const {
@@ -3865,6 +3901,12 @@ void BaseMaterial3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_heightmap_self_shadow_strength"), &BaseMaterial3D::get_heightmap_self_shadow_strength);
 	ClassDB::bind_static_method("BaseMaterial3D", D_METHOD("get_metal_albedo", "metal"), &BaseMaterial3D::get_metal_albedo); // Mariner M8.
 	// Mariner M6, F5, F6, M4.
+	ClassDB::bind_method(D_METHOD("set_wetness_amount", "value"), &BaseMaterial3D::set_wetness_amount); // Mariner G4.
+	ClassDB::bind_method(D_METHOD("get_wetness_amount"), &BaseMaterial3D::get_wetness_amount);
+	ClassDB::bind_method(D_METHOD("set_wetness_porosity", "value"), &BaseMaterial3D::set_wetness_porosity);
+	ClassDB::bind_method(D_METHOD("get_wetness_porosity"), &BaseMaterial3D::get_wetness_porosity);
+	ClassDB::bind_method(D_METHOD("set_wetness_puddles", "value"), &BaseMaterial3D::set_wetness_puddles);
+	ClassDB::bind_method(D_METHOD("get_wetness_puddles"), &BaseMaterial3D::get_wetness_puddles);
 	ClassDB::bind_method(D_METHOD("set_sheen_color", "value"), &BaseMaterial3D::set_sheen_color);
 	ClassDB::bind_method(D_METHOD("get_sheen_color"), &BaseMaterial3D::get_sheen_color);
 	ClassDB::bind_method(D_METHOD("set_sheen_roughness", "value"), &BaseMaterial3D::set_sheen_roughness);
@@ -4057,6 +4099,13 @@ void BaseMaterial3D::_bind_methods() {
 	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "clearcoat_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_CLEARCOAT);
 
 	// Mariner M6.
+	// Mariner G4.
+	ADD_GROUP("Wetness", "wetness_");
+	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "wetness_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_WETNESS);
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wetness_amount", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_wetness_amount", "get_wetness_amount");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wetness_porosity", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_wetness_porosity", "get_wetness_porosity");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wetness_puddles", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_wetness_puddles", "get_wetness_puddles");
+
 	ADD_GROUP("Sheen", "sheen_");
 	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "sheen_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_SHEEN);
 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "sheen_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_sheen_color", "get_sheen_color");
@@ -4266,6 +4315,7 @@ void BaseMaterial3D::_bind_methods() {
 	BIND_ENUM_CONSTANT(FEATURE_BENT_NORMAL_MAPPING);
 	BIND_ENUM_CONSTANT(FEATURE_SHEEN);
 	BIND_ENUM_CONSTANT(FEATURE_IRIDESCENCE);
+	BIND_ENUM_CONSTANT(FEATURE_WETNESS); // Mariner G4.
 	BIND_ENUM_CONSTANT(FEATURE_MAX);
 
 	BIND_ENUM_CONSTANT(METAL_ALUMINUM);
@@ -4401,6 +4451,9 @@ BaseMaterial3D::BaseMaterial3D(bool p_orm) :
 	set_transmittance_boost(0.0);
 	set_refraction(0.05);
 	// Mariner M6, F5, F6.
+	set_wetness_amount(1.0); // Mariner G4.
+	set_wetness_porosity(0.5);
+	set_wetness_puddles(0.0);
 	set_sheen_color(Color(1, 1, 1));
 	set_sheen_roughness(0.5);
 	set_iridescence(1.0);

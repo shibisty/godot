@@ -577,6 +577,9 @@
 		<member name="volumetric_fog_temporal_reprojection_enabled" type="bool" setter="set_volumetric_fog_temporal_reprojection_enabled" getter="is_volumetric_fog_temporal_reprojection_enabled" default="true">
 			Enables temporal reprojection in the volumetric fog. Temporal reprojection blends the current frame's volumetric fog with the last frame's volumetric fog to smooth out jagged edges. The performance cost is minimal; however, it leads to moving [FogVolume]s and [Light3D]s "ghosting" and leaving a trail behind them. When temporal reprojection is enabled, try to avoid moving [FogVolume]s or [Light3D]s too fast. Short-lived dynamic lighting effects should have [member Light3D.light_volumetric_fog_energy] set to [code]0.0[/code] to avoid ghosting.
 		</member>
+		<member name="wetness" type="float" setter="set_wetness" getter="get_wetness" default="0.0">
+			The wetness of the world, from [code]0.0[/code] (dry) to [code]1.0[/code] (soaked) - set by the game's weather (rain raises it, drying lowers it over time). Read by materials with [member BaseMaterial3D.wetness_enabled] and by spatial shaders through the fragment built-in [code]WETNESS[/code] (Mariner G4). Under cover from above (the overhead map, [member overhead_map_enabled]) materials stay dry. Forward+ and Mobile; [code]WETNESS[/code] is [code]0.0[/code] in the Compatibility renderer.
+		</member>
 	</members>
 	<constants>
 		<constant name="BG_CLEAR_COLOR" value="0" enum="BGMode">

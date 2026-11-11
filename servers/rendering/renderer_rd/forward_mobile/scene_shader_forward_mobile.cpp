@@ -719,6 +719,7 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 		actions.renames["MAIN_LIGHT_SHADOW"] = "main_light_shadow";
 		actions.renames["SKY_OCCLUSION"] = "sky_occlusion_builtin"; // Mariner G1b.
 		actions.renames["OVERHEAD_COVER"] = "overhead_cover_builtin";
+		actions.renames["WETNESS"] = "scene_data_block.data.weather.x"; // Mariner G4.
 		actions.renames["AO"] = "ao_highp";
 		actions.renames["AO_LIGHT_AFFECT"] = "ao_light_affect_highp";
 		actions.renames["EMISSION"] = "emission_highp";

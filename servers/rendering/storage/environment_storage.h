@@ -285,6 +285,8 @@ private:
 
 		// Overhead map (Mariner G1a).
 		OverheadMapSettings overhead_map;
+
+		float wetness = 0.0; // Mariner G4.
 	};
 
 	mutable RID_Owner<Environment, true> environment_owner;
@@ -497,4 +499,8 @@ public:
 	// Overhead map (Mariner G1a).
 	void environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias);
 	OverheadMapSettings environment_get_overhead_map(RID p_env) const;
+
+	// Wetness of the world (Mariner G4).
+	void environment_set_wetness(RID p_env, float p_wetness);
+	float environment_get_wetness(RID p_env) const;
 };

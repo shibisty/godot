@@ -269,6 +269,12 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		ubo.IBL_exposure_normalization = 1.0;
 	}
 
+	// Mariner G4: the wetness of the world (WETNESS in shaders).
+	ubo.weather[0] = render_scene_render->is_environment(p_env) ? render_scene_render->environment_get_wetness(p_env) : 0.0f;
+	ubo.weather[1] = 0.0f;
+	ubo.weather[2] = 0.0f;
+	ubo.weather[3] = 0.0f;
+
 	bool roughness_limiter_enabled = p_opaque_render_buffers && render_scene_render->screen_space_roughness_limiter_is_active();
 	ubo.flags |= roughness_limiter_enabled ? SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER : 0;
 	// Mariner F4: under a temporal upscaler the image is resolved at the output resolution, so the normal variance

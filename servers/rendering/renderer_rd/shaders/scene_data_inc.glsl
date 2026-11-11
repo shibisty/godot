@@ -85,4 +85,6 @@ struct SceneData {
 	float IBL_exposure_normalization;
 	uint camera_visible_layers;
 	float pass_alpha_multiplier;
+
+	vec4 weather; // Mariner G4: x the wetness of the world (Environment.wetness), yzw reserved.
 };

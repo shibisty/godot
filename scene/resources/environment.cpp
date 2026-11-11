@@ -1634,6 +1634,17 @@ void Environment::_update_ddgi() {
 	RS::get_singleton()->environment_set_ddgi_sea(environment, ddgi_sea_enabled, ddgi_sea_level, ddgi_sea_color);
 }
 
+// Wetness of the world (Mariner G4).
+
+void Environment::set_wetness(float p_wetness) {
+	wetness = CLAMP(p_wetness, 0.0f, 1.0f);
+	RS::get_singleton()->environment_set_wetness(environment, wetness);
+}
+
+float Environment::get_wetness() const {
+	return wetness;
+}
+
 // Overhead map (Mariner G1a).
 
 void Environment::set_overhead_map_enabled(bool p_enabled) {
@@ -2406,6 +2417,12 @@ void Environment::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_overhead_map_sky_occlusion_radius"), &Environment::get_overhead_map_sky_occlusion_radius);
 	ClassDB::bind_method(D_METHOD("set_overhead_map_bias", "bias"), &Environment::set_overhead_map_bias);
 	ClassDB::bind_method(D_METHOD("get_overhead_map_bias"), &Environment::get_overhead_map_bias);
+
+	// Mariner G4.
+	ClassDB::bind_method(D_METHOD("set_wetness", "wetness"), &Environment::set_wetness);
+	ClassDB::bind_method(D_METHOD("get_wetness"), &Environment::get_wetness);
+	ADD_GROUP("Weather", "");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wetness", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_wetness", "get_wetness");
 
 	ADD_GROUP("Overhead Map", "overhead_map_");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "overhead_map_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_overhead_map_enabled", "is_overhead_map_enabled");

@@ -689,6 +689,15 @@ RendererEnvironmentStorage::OverheadMapSettings RendererSceneRender::environment
 	return environment_storage.environment_get_overhead_map(p_env);
 }
 
+// Mariner G4.
+void RendererSceneRender::environment_set_wetness(RID p_env, float p_wetness) {
+	environment_storage.environment_set_wetness(p_env, p_wetness);
+}
+
+float RendererSceneRender::environment_get_wetness(RID p_env) const {
+	return environment_storage.environment_get_wetness(p_env);
+}
+
 bool RendererSceneRender::environment_get_ddgi_enabled(RID p_env) const {
 	return environment_storage.environment_get_ddgi_enabled(p_env);
 }

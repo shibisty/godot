@@ -1571,6 +1571,7 @@ public:
 	PASS3(environment_set_ddgi_channels, RID, float, float)
 	PASS4(environment_set_ddgi_sea, RID, bool, float, const Color &)
 	PASS9(environment_set_overhead_map, RID, bool, float, float, int, uint32_t, float, float, float) // Mariner G1a.
+	PASS2(environment_set_wetness, RID, float) // Mariner G4.
 	PASS4(environment_set_ssao_gtao, RID, bool, bool, float)
 	PASS13(environment_set_color_grading, RID, bool, float, float, const Color &, const Color &, const Color &, const Vector4 &, const Vector3 &, const Vector3 &, const Vector3 &, float, bool)
 	PASS5(environment_set_color_grading_night_vision, RID, float, const Color &, float, float)
