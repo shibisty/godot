@@ -680,6 +680,15 @@ void RendererSceneRender::environment_set_ddgi_sea(RID p_env, bool p_enable, flo
 	environment_storage.environment_set_ddgi_sea(p_env, p_enable, p_level, p_color);
 }
 
+// Mariner G1a.
+void RendererSceneRender::environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias) {
+	environment_storage.environment_set_overhead_map(p_env, p_enable, p_size, p_height, p_resolution, p_cull_mask, p_sky_occlusion, p_sky_occlusion_radius, p_bias);
+}
+
+RendererEnvironmentStorage::OverheadMapSettings RendererSceneRender::environment_get_overhead_map(RID p_env) const {
+	return environment_storage.environment_get_overhead_map(p_env);
+}
+
 bool RendererSceneRender::environment_get_ddgi_enabled(RID p_env) const {
 	return environment_storage.environment_get_ddgi_enabled(p_env);
 }

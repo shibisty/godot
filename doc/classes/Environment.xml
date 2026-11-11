@@ -318,6 +318,32 @@
 			The strength that is used when blurring across the screen to generate the glow effect. This affects the distance and intensity of the blur. When using the Mobile rendering method, this should be increased to compensate for the lower dynamic range.
 			[b]Note:[/b] [member glow_strength] has no effect when using the Compatibility rendering method, due to this rendering method using a simpler glow implementation optimized for low-end devices.
 		</member>
+		<member name="overhead_map_bias" type="float" setter="set_overhead_map_bias" getter="get_overhead_map_bias" default="0.3">
+			How far a point is moved off its surface (along the normal, plus 1.5 texels of the map) before its sky occlusion is computed, in meters: a surface does not occlude itself. Also the least height of something above a point for it to count as a cover.
+		</member>
+		<member name="overhead_map_cull_mask" type="int" setter="set_overhead_map_cull_mask" getter="get_overhead_map_cull_mask" default="1048575">
+			The render layers drawn into the overhead map. Exclude what should not shade the ground below it, e.g. foliage that has its own canopy light, or the sea surface.
+		</member>
+		<member name="overhead_map_enabled" type="bool" setter="set_overhead_map_enabled" getter="is_overhead_map_enabled" default="false">
+			If [code]true[/code], the depth of the scene seen from above is drawn each frame into a map around the camera of each viewport (Mariner G1a), and the sky / color ambient light and the sky reflection are darkened by the sky occlusion computed from it: under roofs, decks and bridges, between walls, in streets and valleys (as CryEngine's height map ambient occlusion). Not where SDFGI, VoxelGI, lightmaps or DDGI apply: they see the occluders themselves; reflection probes replace the sky reflection where they apply.
+			The map is a height field: under a cover, the sky is seen from below the elevation of the cover's edge; next to a wall, above the wall's top. Glass and other transparent surfaces are not drawn into it.
+			[b]Note:[/b] Only supported in the Forward+ rendering method.
+		</member>
+		<member name="overhead_map_height" type="float" setter="set_overhead_map_height" getter="get_overhead_map_height" default="256.0">
+			The vertical extent of the map, in meters: half above the camera, half below (the top snapped to whole meters). Points above or below get no occlusion.
+		</member>
+		<member name="overhead_map_resolution" type="int" setter="set_overhead_map_resolution" getter="get_overhead_map_resolution" default="1024">
+			The size of the map in texels per side (a power of two from 128 to 4096). The texel size is [member overhead_map_size] divided by the resolution: the map moves with the camera in whole texels.
+		</member>
+		<member name="overhead_map_size" type="float" setter="set_overhead_map_size" getter="get_overhead_map_size" default="512.0">
+			The side of the square map around the camera, in meters. Points outside it get no occlusion.
+		</member>
+		<member name="overhead_map_sky_occlusion" type="float" setter="set_overhead_map_sky_occlusion" getter="get_overhead_map_sky_occlusion" default="1.0">
+			The amount of the sky occlusion: [code]0.0[/code] leaves the ambient light unchanged, [code]1.0[/code] applies the full occlusion.
+		</member>
+		<member name="overhead_map_sky_occlusion_radius" type="float" setter="set_overhead_map_sky_occlusion_radius" getter="get_overhead_map_sky_occlusion_radius" default="16.0">
+			How far from a point the occluders are looked for, in meters (at most half of [member overhead_map_size]). Larger radii see larger shapes (valleys, streets) and lower horizons; the samples are spaced geometrically from two texels to the radius.
+		</member>
 		<member name="pathtracing_accumulate" type="bool" setter="set_pathtracing_accumulate" getter="is_pathtracing_accumulate" default="true">
 			If [code]true[/code], samples are accumulated over frames into a converging image; the accumulation restarts when the camera, the internal size, the scene (instances, transforms, meshes, materials), the lights or the path tracing settings change, or when [method Viewport.reset_pathtracing] is called. If [code]false[/code], every frame is traced from scratch.
 		</member>

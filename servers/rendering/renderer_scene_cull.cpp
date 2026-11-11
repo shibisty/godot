@@ -4164,11 +4164,41 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	scene_render->gpu_occlusion = gpu_occlusion.buffer ? &gpu_occlusion : nullptr; // Mariner E25b.
 	scene_render->raytracing_lights = cull.rt_enabled ? &scene_cull_result.rt_light_instances : nullptr;
 	scene_render->ddgi_volume = p_reflection_probe.is_null() ? &scenario->ddgi_volume : nullptr;
+	// Mariner G1a: the overhead map of the camera (not for reflection probes).
+	scene_render->overhead_map = nullptr;
+	if (p_reflection_probe.is_null() && p_render_buffers.is_valid() && scene_render->is_environment(p_environment)) {
+		overhead_map_data.settings = scene_render->environment_get_overhead_map(p_environment);
+		if (overhead_map_data.settings.enabled) {
+			RendererEnvironmentStorage::overhead_map_region(p_camera_data->main_transform.origin, overhead_map_data.settings.size, overhead_map_data.settings.height, overhead_map_data.settings.resolution, overhead_map_data.box_min, overhead_map_data.box_max);
+			overhead_map_data.instances.clear();
+			struct CullOverhead {
+				PagedArray<RenderGeometryInstance *> *result;
+				uint32_t mask;
+				_FORCE_INLINE_ bool operator()(void *p_data) {
+					Instance *instance = (Instance *)p_data;
+					if (instance->visible && (instance->layer_mask & mask) && ((1 << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK & ~(1 << RSE::INSTANCE_PARTICLES))) && instance->base_data) {
+						InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(instance->base_data);
+						if (geom->geometry_instance) {
+							result->push_back(geom->geometry_instance);
+						}
+					}
+					return false;
+				}
+			};
+			CullOverhead cull_overhead;
+			cull_overhead.result = &overhead_map_data.instances;
+			cull_overhead.mask = overhead_map_data.settings.cull_mask & p_visible_layers;
+			scenario->indexers[Scenario::INDEXER_GEOMETRY].aabb_query(AABB(overhead_map_data.box_min, overhead_map_data.box_max - overhead_map_data.box_min), cull_overhead);
+			scene_render->overhead_map = &overhead_map_data;
+		}
+	}
 	scene_render->render_scene(p_render_buffers, p_camera_data, prev_camera_data, scene_cull_result.geometry_instances, scene_cull_result.light_instances, scene_cull_result.reflections, scene_cull_result.voxel_gi_instances, scene_cull_result.decals, scene_cull_result.lightmaps, scene_cull_result.fog_volumes, p_environment, camera_attributes, p_compositor, p_shadow_atlas, occluders_tex, p_reflection_probe.is_valid() ? RID() : scenario->reflection_atlas, p_reflection_probe, p_reflection_probe_pass, p_screen_mesh_lod_threshold, render_shadow_data, max_shadows_used, render_sdfgi_data, cull.sdfgi.region_count, p_window_output_max_value, &sdfgi_update_data, r_render_info);
 	scene_render->raytracing_instances = nullptr;
 	scene_render->gpu_occlusion = nullptr;
 	scene_render->raytracing_lights = nullptr;
 	scene_render->ddgi_volume = nullptr;
+	scene_render->overhead_map = nullptr;
+	overhead_map_data.instances.clear();
 
 	if (p_viewport.is_valid()) {
 		RSG::viewport->viewport_set_prev_camera_data(p_viewport, p_camera_data);
@@ -5249,6 +5279,7 @@ RendererSceneCull::RendererSceneCull() {
 	}
 
 	scene_cull_result.init(&rid_cull_page_pool, &geometry_instance_cull_page_pool, &instance_cull_page_pool);
+	overhead_map_data.instances.set_page_pool(&geometry_instance_cull_page_pool); // Mariner G1a.
 	scene_cull_result_threads.resize(WorkerThreadPool::get_singleton()->get_thread_count());
 	for (InstanceCullResult &thread : scene_cull_result_threads) {
 		thread.init(&rid_cull_page_pool, &geometry_instance_cull_page_pool, &instance_cull_page_pool);

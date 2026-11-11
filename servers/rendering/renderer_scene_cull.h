@@ -948,6 +948,7 @@ public:
 
 	PagedArrayPool<Instance *> instance_cull_page_pool;
 	PagedArrayPool<RenderGeometryInstance *> geometry_instance_cull_page_pool;
+	RendererSceneRender::OverheadMapData overhead_map_data; // Mariner G1a.
 	PagedArrayPool<RID> rid_cull_page_pool;
 
 	PagedArray<Instance *> instance_cull_result;
@@ -1569,6 +1570,7 @@ public:
 	PASS3(environment_set_ddgi_update, RID, int, bool)
 	PASS3(environment_set_ddgi_channels, RID, float, float)
 	PASS4(environment_set_ddgi_sea, RID, bool, float, const Color &)
+	PASS9(environment_set_overhead_map, RID, bool, float, float, int, uint32_t, float, float, float) // Mariner G1a.
 	PASS4(environment_set_ssao_gtao, RID, bool, bool, float)
 	PASS13(environment_set_color_grading, RID, bool, float, float, const Color &, const Color &, const Color &, const Vector4 &, const Vector3 &, const Vector3 &, const Vector3 &, float, bool)
 	PASS5(environment_set_color_grading_night_vision, RID, float, const Color &, float, float)

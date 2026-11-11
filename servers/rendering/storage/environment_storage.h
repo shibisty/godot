@@ -107,6 +107,26 @@ private:
 	static RendererEnvironmentStorage *singleton;
 
 	// Environment
+public:
+	// Mariner G1a: the depth of the scene from above around the camera (Environment.overhead_map_*), for the sky
+	// occlusion of the ambient light and reflections (CryEngine HeightMapAO), rain and snow cover.
+	struct OverheadMapSettings {
+		bool enabled = false;
+		float size = 512.0; // Meters, square.
+		float height = 256.0; // Meters, from the bottom to the top of the box.
+		int resolution = 1024; // Texels per side.
+		uint32_t cull_mask = 0xFFFFF;
+		float sky_occlusion = 1.0;
+		float sky_occlusion_radius = 16.0; // Meters.
+		float bias = 0.3; // Meters.
+	};
+
+	// The box of the map for a camera: the center snapped to whole texels (no shimmering when the camera moves), half
+	// the height above and half below the camera, the top snapped to whole meters. Points above or below the box get
+	// no occlusion.
+	static void overhead_map_region(const Vector3 &p_camera, float p_size, float p_height, int p_resolution, Vector3 &r_min, Vector3 &r_max);
+
+private:
 	struct Environment {
 		// Note, we capture and store all environment parameters received from Godot here.
 		// Not all renderers support all effects and should just ignore the bits they don't support.
@@ -262,6 +282,9 @@ private:
 		bool ddgi_sea = false;
 		float ddgi_sea_level = 0.0;
 		Color ddgi_sea_color = Color(0.02, 0.08, 0.1);
+
+		// Overhead map (Mariner G1a).
+		OverheadMapSettings overhead_map;
 	};
 
 	mutable RID_Owner<Environment, true> environment_owner;
@@ -470,4 +493,8 @@ public:
 	bool environment_get_ddgi_sea(RID p_env) const;
 	float environment_get_ddgi_sea_level(RID p_env) const;
 	Color environment_get_ddgi_sea_color(RID p_env) const;
+
+	// Overhead map (Mariner G1a).
+	void environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias);
+	OverheadMapSettings environment_get_overhead_map(RID p_env) const;
 };

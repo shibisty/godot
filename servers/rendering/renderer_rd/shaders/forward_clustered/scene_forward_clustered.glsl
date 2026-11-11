@@ -2144,6 +2144,21 @@ void fragment_shader(in SceneData scene_data) {
 #endif // !USE_LIGHTMAP
 
 #ifndef USE_LIGHTMAP
+	// Mariner G1a: sky occlusion from the overhead map (Environment.overhead_map_*): the sky / color ambient light and
+	// the sky reflection, under roofs, decks, bridges and between walls (CryEngine HeightMapAO). Not where GI applies
+	// (SDFGI, VoxelGI, GI buffers, DDGI: they see the occluders themselves); reflection probes come after and replace
+	// the sky reflection where they apply.
+	if (OVERHEAD_MAP.params.w > 0.5 && !bool((ddgi_block.volumes[DDGI_VOLUME_WORLD].grid_min.w | ddgi_block.volumes[DDGI_VOLUME_LOCAL].grid_min.w) & DDGI_FLAG_ACTIVE) && !bool(instances.data[instance_index].flags & (INSTANCE_FLAGS_USE_SDFGI | INSTANCE_FLAGS_USE_VOXEL_GI | INSTANCE_FLAGS_USE_GI_BUFFERS))) {
+		vec3 overhead_world = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
+		vec3 overhead_normal = normalize(mat3(inv_view_matrix) * normal);
+		float sky_visibility = overhead_map_sky_visibility(overhead_world, overhead_normal);
+		ambient_light *= sky_visibility;
+		indirect_specular_light *= sky_visibility;
+#ifdef LIGHT_CLEARCOAT_USED
+		cc_specular_light *= sky_visibility;
+#endif
+	}
+
 	// Mariner E12: DDGI probes replace the sky / color ambient light (not SDFGI or VoxelGI where those apply). The
 	// probes have no specular part: the sky reflection is darkened where the probes' sky channel sees less light than
 	// the sky gives (interiors, under the deck; lamps inside do not bring the sky reflection back). DG3: the sky and

@@ -322,6 +322,17 @@ private:
 	Color ddgi_sea_color = Color(0.02, 0.08, 0.1);
 	void _update_ddgi();
 
+	// Overhead map (Mariner G1a).
+	bool overhead_map_enabled = false;
+	float overhead_map_size = 512.0;
+	float overhead_map_height = 256.0;
+	int overhead_map_resolution = 1024;
+	uint32_t overhead_map_cull_mask = 0xFFFFF;
+	float overhead_map_sky_occlusion = 1.0;
+	float overhead_map_sky_occlusion_radius = 16.0;
+	float overhead_map_bias = 0.3;
+	void _update_overhead_map();
+
 protected:
 	static void _bind_methods();
 	void _validate_property(PropertyInfo &p_property) const;
@@ -665,6 +676,24 @@ public:
 	float get_ddgi_sea_level() const;
 	void set_ddgi_sea_color(const Color &p_color);
 	Color get_ddgi_sea_color() const;
+
+	// Overhead map (Mariner G1a).
+	void set_overhead_map_enabled(bool p_enabled);
+	bool is_overhead_map_enabled() const;
+	void set_overhead_map_size(float p_size);
+	float get_overhead_map_size() const;
+	void set_overhead_map_height(float p_height);
+	float get_overhead_map_height() const;
+	void set_overhead_map_resolution(int p_resolution);
+	int get_overhead_map_resolution() const;
+	void set_overhead_map_cull_mask(uint32_t p_mask);
+	uint32_t get_overhead_map_cull_mask() const;
+	void set_overhead_map_sky_occlusion(float p_amount);
+	float get_overhead_map_sky_occlusion() const;
+	void set_overhead_map_sky_occlusion_radius(float p_radius);
+	float get_overhead_map_sky_occlusion_radius() const;
+	void set_overhead_map_bias(float p_bias);
+	float get_overhead_map_bias() const;
 
 	Environment();
 	~Environment();

@@ -40,6 +40,7 @@
 #include "servers/rendering/renderer_rd/effects/hiz_occlusion_depth.h"
 #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
 #include "servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h"
+#include "servers/rendering/renderer_rd/effects/overhead_map.h"
 #include "servers/rendering/renderer_rd/effects/particles_screen_collision.h"
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
 #include "servers/rendering/renderer_rd/effects/taa.h"
@@ -831,6 +832,7 @@ private:
 	RendererRD::ContactShadows *contact_shadows = nullptr; // Mariner E11.
 	RendererRD::HiZOcclusionDepth *hiz_occlusion_depth = nullptr; // Mariner E13.
 	RendererRD::ParticlesScreenCollision *particles_screen_collision = nullptr; // Mariner E22.
+	RendererRD::OverheadMap *overhead_map = nullptr; // Mariner G1a.
 	RendererRD::MultiMeshShadowCull *multimesh_shadow_cull = nullptr; // Mariner E14b.
 	uint32_t _indirect_lod_buckets(RID p_multimesh, float p_threshold, LocalVector<float> &r_limits, RendererRD::MeshStorage::MultiMeshShadowCull &r_lods, uint32_t *r_lod_counts) const; // Mariner E25c.
 	RID contact_shadow_mask; // Mariner E11: the mask of the frame being drawn (for the opaque pass), else null.

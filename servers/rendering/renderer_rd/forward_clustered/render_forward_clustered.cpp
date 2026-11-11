@@ -2555,6 +2555,23 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		RD::get_singleton()->draw_command_end_label();
 	}
 
+	// Mariner G1a: the overhead map of the camera (Environment.overhead_map_*): depth from above, then the height
+	// mipmaps, before the color passes sample it.
+	if (rb.is_valid() && !is_reflection_probe) {
+		if (p_render_data->overhead_map && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED) {
+			const RendererSceneRender::OverheadMapData &om = *p_render_data->overhead_map;
+			Ref<RendererRD::OverheadMap::Buffers> om_buffers = overhead_map->get_buffers(rb.ptr(), om.settings.resolution);
+			Transform3D om_xform;
+			Projection om_proj;
+			RendererRD::OverheadMap::get_camera(om.box_min, om.box_max, om_xform, om_proj);
+			RENDER_TIMESTAMP("Overhead Map");
+			_render_particle_collider_heightfield(om_buffers->framebuffer, om_xform, om_proj, om.instances);
+			overhead_map->update(om_buffers, om);
+		} else {
+			overhead_map->deactivate(rb.ptr());
+		}
+	}
+
 	// Mariner E12: DDGI probes (Environment.ddgi_enabled) on the raytracing scene, sampled by the color passes.
 	if (rb.is_valid() && !is_reflection_probe) {
 		const bool want_ddgi = !using_pathtracing && is_environment(p_render_data->environment) && environment_get_ddgi_enabled(p_render_data->environment) && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED;
@@ -5020,6 +5037,20 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		m.append_id(use && mask.is_valid() ? mask : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
 		uniforms.push_back(m);
 	}
+	{
+		// Mariner G1a: the overhead map of the viewport when it was drawn for this camera, else inactive.
+		RenderSceneBuffersRD *om_rb = (p_render_data && p_render_data->overhead_map && p_render_data->reflection_probe.is_null()) ? p_render_data->render_buffers.ptr() : nullptr;
+		RD::Uniform u;
+		u.binding = 53;
+		u.uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
+		u.append_id(overhead_map->get_uniform_buffer(om_rb));
+		uniforms.push_back(u);
+		RD::Uniform t;
+		t.binding = 54;
+		t.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		t.append_id(overhead_map->get_height_texture(om_rb));
+		uniforms.push_back(t);
+	}
 
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);
 }
@@ -6531,6 +6562,7 @@ RenderForwardClustered::RenderForwardClustered() {
 	contact_shadows = memnew(RendererRD::ContactShadows); // Mariner E11.
 	hiz_occlusion_depth = memnew(RendererRD::HiZOcclusionDepth); // Mariner E13.
 	particles_screen_collision = memnew(RendererRD::ParticlesScreenCollision); // Mariner E22.
+	overhead_map = memnew(RendererRD::OverheadMap); // Mariner G1a.
 	multimesh_shadow_cull = memnew(RendererRD::MultiMeshShadowCull); // Mariner E14b.
 	ddgi = memnew(RenderDDGI); // Mariner E12 (shaders are created on first use).
 #ifdef METAL_MFXTEMPORAL_ENABLED
@@ -6569,6 +6601,10 @@ RenderForwardClustered::~RenderForwardClustered() {
 	if (particles_screen_collision) {
 		memdelete(particles_screen_collision); // Mariner E22.
 		particles_screen_collision = nullptr;
+	}
+	if (overhead_map) {
+		memdelete(overhead_map); // Mariner G1a.
+		overhead_map = nullptr;
 	}
 	if (pathtracer) {
 		memdelete(pathtracer);

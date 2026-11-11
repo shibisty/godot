@@ -1634,6 +1634,84 @@ void Environment::_update_ddgi() {
 	RS::get_singleton()->environment_set_ddgi_sea(environment, ddgi_sea_enabled, ddgi_sea_level, ddgi_sea_color);
 }
 
+// Overhead map (Mariner G1a).
+
+void Environment::set_overhead_map_enabled(bool p_enabled) {
+	overhead_map_enabled = p_enabled;
+	_update_overhead_map();
+}
+
+bool Environment::is_overhead_map_enabled() const {
+	return overhead_map_enabled;
+}
+
+void Environment::set_overhead_map_size(float p_size) {
+	overhead_map_size = CLAMP(p_size, 16.0f, 8192.0f);
+	_update_overhead_map();
+}
+
+float Environment::get_overhead_map_size() const {
+	return overhead_map_size;
+}
+
+void Environment::set_overhead_map_height(float p_height) {
+	overhead_map_height = CLAMP(p_height, 4.0f, 4096.0f);
+	_update_overhead_map();
+}
+
+float Environment::get_overhead_map_height() const {
+	return overhead_map_height;
+}
+
+void Environment::set_overhead_map_resolution(int p_resolution) {
+	overhead_map_resolution = CLAMP(int(Math::next_power_of_2(uint32_t(MAX(p_resolution, 1)))), 128, 4096);
+	_update_overhead_map();
+}
+
+int Environment::get_overhead_map_resolution() const {
+	return overhead_map_resolution;
+}
+
+void Environment::set_overhead_map_cull_mask(uint32_t p_mask) {
+	overhead_map_cull_mask = p_mask;
+	_update_overhead_map();
+}
+
+uint32_t Environment::get_overhead_map_cull_mask() const {
+	return overhead_map_cull_mask;
+}
+
+void Environment::set_overhead_map_sky_occlusion(float p_amount) {
+	overhead_map_sky_occlusion = CLAMP(p_amount, 0.0f, 1.0f);
+	_update_overhead_map();
+}
+
+float Environment::get_overhead_map_sky_occlusion() const {
+	return overhead_map_sky_occlusion;
+}
+
+void Environment::set_overhead_map_sky_occlusion_radius(float p_radius) {
+	overhead_map_sky_occlusion_radius = MAX(p_radius, 0.5f);
+	_update_overhead_map();
+}
+
+float Environment::get_overhead_map_sky_occlusion_radius() const {
+	return overhead_map_sky_occlusion_radius;
+}
+
+void Environment::set_overhead_map_bias(float p_bias) {
+	overhead_map_bias = CLAMP(p_bias, 0.0f, 16.0f);
+	_update_overhead_map();
+}
+
+float Environment::get_overhead_map_bias() const {
+	return overhead_map_bias;
+}
+
+void Environment::_update_overhead_map() {
+	RS::get_singleton()->environment_set_overhead_map(environment, overhead_map_enabled, overhead_map_size, overhead_map_height, overhead_map_resolution, overhead_map_cull_mask, overhead_map_sky_occlusion, overhead_map_sky_occlusion_radius, overhead_map_bias);
+}
+
 // Private methods, constructor and destructor
 
 void Environment::_validate_property(PropertyInfo &p_property) const {
@@ -2311,6 +2389,34 @@ void Environment::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_sea_level", PROPERTY_HINT_RANGE, "-100,100,0.01,or_less,or_greater,suffix:m"), "set_ddgi_sea_level", "get_ddgi_sea_level");
 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "ddgi_sea_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_ddgi_sea_color", "get_ddgi_sea_color");
 
+	// Overhead map (Mariner G1a).
+	ClassDB::bind_method(D_METHOD("set_overhead_map_enabled", "enabled"), &Environment::set_overhead_map_enabled);
+	ClassDB::bind_method(D_METHOD("is_overhead_map_enabled"), &Environment::is_overhead_map_enabled);
+	ClassDB::bind_method(D_METHOD("set_overhead_map_size", "size"), &Environment::set_overhead_map_size);
+	ClassDB::bind_method(D_METHOD("get_overhead_map_size"), &Environment::get_overhead_map_size);
+	ClassDB::bind_method(D_METHOD("set_overhead_map_height", "height"), &Environment::set_overhead_map_height);
+	ClassDB::bind_method(D_METHOD("get_overhead_map_height"), &Environment::get_overhead_map_height);
+	ClassDB::bind_method(D_METHOD("set_overhead_map_resolution", "resolution"), &Environment::set_overhead_map_resolution);
+	ClassDB::bind_method(D_METHOD("get_overhead_map_resolution"), &Environment::get_overhead_map_resolution);
+	ClassDB::bind_method(D_METHOD("set_overhead_map_cull_mask", "mask"), &Environment::set_overhead_map_cull_mask);
+	ClassDB::bind_method(D_METHOD("get_overhead_map_cull_mask"), &Environment::get_overhead_map_cull_mask);
+	ClassDB::bind_method(D_METHOD("set_overhead_map_sky_occlusion", "amount"), &Environment::set_overhead_map_sky_occlusion);
+	ClassDB::bind_method(D_METHOD("get_overhead_map_sky_occlusion"), &Environment::get_overhead_map_sky_occlusion);
+	ClassDB::bind_method(D_METHOD("set_overhead_map_sky_occlusion_radius", "radius"), &Environment::set_overhead_map_sky_occlusion_radius);
+	ClassDB::bind_method(D_METHOD("get_overhead_map_sky_occlusion_radius"), &Environment::get_overhead_map_sky_occlusion_radius);
+	ClassDB::bind_method(D_METHOD("set_overhead_map_bias", "bias"), &Environment::set_overhead_map_bias);
+	ClassDB::bind_method(D_METHOD("get_overhead_map_bias"), &Environment::get_overhead_map_bias);
+
+	ADD_GROUP("Overhead Map", "overhead_map_");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "overhead_map_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_overhead_map_enabled", "is_overhead_map_enabled");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "overhead_map_size", PROPERTY_HINT_RANGE, "16,8192,1,suffix:m"), "set_overhead_map_size", "get_overhead_map_size");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "overhead_map_height", PROPERTY_HINT_RANGE, "4,4096,1,suffix:m"), "set_overhead_map_height", "get_overhead_map_height");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "overhead_map_resolution", PROPERTY_HINT_ENUM, "128:128,256:256,512:512,1024:1024,2048:2048,4096:4096"), "set_overhead_map_resolution", "get_overhead_map_resolution");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "overhead_map_cull_mask", PROPERTY_HINT_LAYERS_3D_RENDER), "set_overhead_map_cull_mask", "get_overhead_map_cull_mask");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "overhead_map_sky_occlusion", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_overhead_map_sky_occlusion", "get_overhead_map_sky_occlusion");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "overhead_map_sky_occlusion_radius", PROPERTY_HINT_RANGE, "0.5,256,0.1,or_greater,suffix:m"), "set_overhead_map_sky_occlusion_radius", "get_overhead_map_sky_occlusion_radius");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "overhead_map_bias", PROPERTY_HINT_RANGE, "0,4,0.01,or_greater,suffix:m"), "set_overhead_map_bias", "get_overhead_map_bias");
+
 	// Constants
 
 	BIND_ENUM_CONSTANT(BG_CLEAR_COLOR);
@@ -2401,6 +2507,7 @@ Environment::Environment() {
 	_update_color_grading();
 	_update_pathtracing();
 	_update_ddgi();
+	_update_overhead_map();
 	_update_volumetric_fog();
 	_update_bg_energy();
 	notify_property_list_changed();

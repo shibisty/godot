@@ -270,6 +270,8 @@ public:
 	bool environment_get_ddgi_enabled(RID p_env) const;
 	void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy);
 	void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color);
+	void environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias); // Mariner G1a.
+	RendererEnvironmentStorage::OverheadMapSettings environment_get_overhead_map(RID p_env) const;
 	void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness);
 	void environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise); // Mariner E20.
 	bool environment_get_ssao_gtao(RID p_env) const;
@@ -407,6 +409,16 @@ public:
 		int probes_per_frame = 0;
 	};
 	const DDGIVolumeData *ddgi_volume = nullptr;
+
+	// Mariner G1a: the overhead map of this camera (Environment.overhead_map_*): its box and the geometry in it (the
+	// cull mask, all but particles), culled by RendererSceneCull for the next render_scene() call.
+	struct OverheadMapData {
+		RendererEnvironmentStorage::OverheadMapSettings settings;
+		Vector3 box_min;
+		Vector3 box_max;
+		PagedArray<RenderGeometryInstance *> instances;
+	};
+	const OverheadMapData *overhead_map = nullptr;
 	// Whether the renderer can build a raytracing scene (Forward+, ray query support, project setting on).
 	virtual bool raytracing_scene_is_supported() const { return false; }
 	virtual void set_time(double p_time, double p_step) = 0;
