@@ -687,6 +687,10 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		hvec3 binormal, hvec3 tangent, half anisotropy,
 #endif
 		inout hvec3 diffuse_light, inout hvec3 specular_light) {
+	// Mariner G3: not outside the light's clip box (a cabin lamp does not light the deck through the hull).
+	if (!light_clip_inside(omni_lights.data[idx].clip_x, omni_lights.data[idx].clip_y, omni_lights.data[idx].clip_z, omni_lights.data[idx].clip, vertex)) {
+		return;
+	}
 
 	// Omni light attenuation.
 	vec3 light_rel_vec = omni_lights.data[idx].position - vertex;
@@ -989,6 +993,10 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #endif
 		inout hvec3 diffuse_light,
 		inout hvec3 specular_light) {
+	// Mariner G3: not outside the light's clip box (a cabin lamp does not light the deck through the hull).
+	if (!light_clip_inside(spot_lights.data[idx].clip_x, spot_lights.data[idx].clip_y, spot_lights.data[idx].clip_z, spot_lights.data[idx].clip, vertex)) {
+		return;
+	}
 
 	// Spot light attenuation.
 	vec3 light_rel_vec = spot_lights.data[idx].position - vertex;
@@ -1179,6 +1187,10 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		hvec3 binormal, hvec3 tangent, half anisotropy,
 #endif
 		inout hvec3 diffuse_light, inout hvec3 specular_light) {
+	// Mariner G3: not outside the light's clip box (a cabin lamp does not light the deck through the hull).
+	if (!light_clip_inside(area_lights.data[idx].clip_x, area_lights.data[idx].clip_y, area_lights.data[idx].clip_z, area_lights.data[idx].clip, vertex)) {
+		return;
+	}
 	half EPSILON = half(1e-7);
 	hvec3 area_width = hvec3(area_lights.data[idx].area_width);
 	hvec3 area_height = hvec3(area_lights.data[idx].area_height);

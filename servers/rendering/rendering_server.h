@@ -328,6 +328,7 @@ public:
 	virtual void light_set_reverse_cull_face_mode(RID p_light, bool p_enabled) = 0;
 	virtual void light_set_shadow_caster_mask(RID p_light, uint32_t p_caster_mask) = 0;
 	virtual void light_set_restir(RID p_light, bool p_enable) = 0; // Mariner E20.
+	virtual void light_set_clip_volume(RID p_light, bool p_enable, const Vector3 &p_offset, const Vector3 &p_size) = 0; // Mariner G3.
 
 	virtual void light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mode) = 0;
 	virtual void light_set_max_sdfgi_cascade(RID p_light, uint32_t p_cascade) = 0;

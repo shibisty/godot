@@ -35,6 +35,16 @@
 		</method>
 	</methods>
 	<members>
+		<member name="clip_volume_enabled" type="bool" setter="set_clip_volume_enabled" getter="is_clip_volume_enabled" default="false">
+			If [code]true[/code], the light does not shine outside a box in its own space ([member clip_volume_offset], [member clip_volume_size]): a cabin or wheelhouse lamp without shadows does not light the deck, the sea or the next room through the hull and bulkheads (Mariner G3; the idea of CryEngine's clip volumes). The box clips the light's surface lighting and its volumetric fog. Omni, spot and area lights; Forward+ and Mobile.
+			[b]Note:[/b] A light with a clip volume is rasterized even with [member light_restir] (ReSTIR DI traces shadow rays, so walls already stop it there).
+		</member>
+		<member name="clip_volume_offset" type="Vector3" setter="set_clip_volume_offset" getter="get_clip_volume_offset" default="Vector3(0, 0, 0)">
+			The center of the clip box in the light's space (meters): its axes are the light's (a spot light's [code]-Z[/code] is the direction it shines).
+		</member>
+		<member name="clip_volume_size" type="Vector3" setter="set_clip_volume_size" getter="get_clip_volume_size" default="Vector3(4, 3, 4)">
+			The size of the clip box along the light's axes, in meters. Make it the size of the room plus a few centimeters, less than the walls' thickness: the inner faces of the walls are inside, the outer ones outside.
+		</member>
 		<member name="distance_fade_begin" type="float" setter="set_distance_fade_begin" getter="get_distance_fade_begin" default="40.0" keywords="lod_begin">
 			The distance from the camera at which the light begins to fade away (in 3D units).
 			[b]Note:[/b] Only effective for [OmniLight3D] and [SpotLight3D].

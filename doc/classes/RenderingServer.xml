@@ -2516,6 +2516,16 @@
 				Sets the bake mode to use for the specified 3D light. Equivalent to [member Light3D.light_bake_mode].
 			</description>
 		</method>
+		<method name="light_set_clip_volume">
+			<return type="void" />
+			<param index="0" name="light" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<param index="2" name="offset" type="Vector3" />
+			<param index="3" name="size" type="Vector3" />
+			<description>
+				Sets the clip box of a positional light (Mariner G3): with [param enable], the light does not shine outside the box of [param size] centered at [param offset] in the light's space. Equivalent to [member Light3D.clip_volume_enabled].
+			</description>
+		</method>
 		<method name="light_set_color">
 			<return type="void" />
 			<param index="0" name="light" type="RID" />
