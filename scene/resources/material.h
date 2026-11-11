@@ -166,6 +166,8 @@ public:
 		TEXTURE_BENT_NORMAL,
 		TEXTURE_SHEEN, // Mariner M6.
 		TEXTURE_IRIDESCENCE, // Mariner F5.
+		TEXTURE_INTERIOR, // Mariner G5a.
+		TEXTURE_INTERIOR_MASK,
 		TEXTURE_MAX
 	};
 
@@ -243,6 +245,7 @@ public:
 		FEATURE_SHEEN, // Mariner M6.
 		FEATURE_IRIDESCENCE, // Mariner F5.
 		FEATURE_WETNESS, // Mariner G4.
+		FEATURE_INTERIOR, // Mariner G5a.
 		FEATURE_MAX
 	};
 
@@ -530,6 +533,14 @@ private:
 		StringName wetness_amount; // Mariner G4.
 		StringName wetness_porosity;
 		StringName wetness_puddles;
+		StringName interior_rooms; // Mariner G5a.
+		StringName interior_room_size;
+		StringName interior_atlas_size;
+		StringName interior_back_wall;
+		StringName interior_brightness;
+		StringName interior_lights;
+		StringName interior_lit_fraction;
+		StringName interior_light_color;
 		StringName iridescence;
 		StringName iridescence_ior;
 		StringName iridescence_thickness_min;
@@ -642,6 +653,14 @@ private:
 	float wetness_amount = 1.0; // Mariner G4.
 	float wetness_porosity = 0.5;
 	float wetness_puddles = 0.0;
+	Vector2 interior_rooms = Vector2(1, 1); // Mariner G5a.
+	Vector3 interior_room_size = Vector3(4, 3, 4);
+	Vector2i interior_atlas_size = Vector2i(1, 1);
+	float interior_back_wall = 0.5;
+	float interior_brightness = 1.0;
+	float interior_lights = 0.0;
+	float interior_lit_fraction = 0.3;
+	Color interior_light_color = Color(1.0, 0.8, 0.55);
 	float iridescence = 1.0;
 	float iridescence_ior = 1.3;
 	float iridescence_thickness_min = 100.0;
@@ -785,6 +804,24 @@ public:
 	float get_wetness_porosity() const;
 	void set_wetness_puddles(float p_value);
 	float get_wetness_puddles() const;
+
+	// Mariner G5a: fake interiors behind the windows (interior mapping): rooms of an atlas seen through the glass.
+	void set_interior_rooms(const Vector2 &p_value);
+	Vector2 get_interior_rooms() const;
+	void set_interior_room_size(const Vector3 &p_value);
+	Vector3 get_interior_room_size() const;
+	void set_interior_atlas_size(const Vector2i &p_value);
+	Vector2i get_interior_atlas_size() const;
+	void set_interior_back_wall(float p_value);
+	float get_interior_back_wall() const;
+	void set_interior_brightness(float p_value);
+	float get_interior_brightness() const;
+	void set_interior_lights(float p_value);
+	float get_interior_lights() const;
+	void set_interior_lit_fraction(float p_value);
+	float get_interior_lit_fraction() const;
+	void set_interior_light_color(const Color &p_value);
+	Color get_interior_light_color() const;
 	void set_iridescence(float p_value);
 	float get_iridescence() const;
 	void set_iridescence_ior(float p_value);

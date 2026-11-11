@@ -297,6 +297,39 @@
 			For best results, the texture should be normalized (with [member heightmap_scale] reduced to compensate). In [url=https://gimp.org]GIMP[/url], this can be done using [b]Colors &gt; Auto &gt; Equalize[/b]. If the texture only uses a small part of its available range, the parallax effect may look strange, especially when the camera moves.
 			[b]Note:[/b] To reduce memory usage and improve loading times, you may be able to use a lower-resolution heightmap texture as most heightmaps are only comprised of low-frequency data.
 		</member>
+		<member name="interior_atlas_size" type="Vector2i" setter="set_interior_atlas_size" getter="get_interior_atlas_size" default="Vector2i(1, 1)">
+			The number of rooms in [member interior_texture]: columns and rows of equal tiles. Every window shows a random one (mirrored for every other window).
+		</member>
+		<member name="interior_back_wall" type="float" setter="set_interior_back_wall" getter="get_interior_back_wall" default="0.5">
+			The share of a room image taken by the back wall (in both directions): how the images of [member interior_texture] were made - a perspective view from the window, the side walls, ceiling and floor around the back wall. [code]0.5[/code]: the back wall is the middle half of the image.
+		</member>
+		<member name="interior_brightness" type="float" setter="set_interior_brightness" getter="get_interior_brightness" default="1.0">
+			The light of the rooms without their lamps (the daylight in them): the room images are seen as emission times this. Lower it at night.
+		</member>
+		<member name="interior_enabled" type="bool" setter="set_feature" getter="get_feature" default="false">
+			If [code]true[/code], fake interiors are seen through the windows (interior mapping, Mariner G5a): a box room behind every window of the UV grid ([member interior_rooms]), drawn from [member interior_texture] with the right perspective from any angle, without geometry inside. The glass ([member interior_mask_texture]) is dark and smooth and reflects the world; the room shows through it as emission, less at grazing angles. Needs the mesh's tangents (as normal mapping); not with triplanar mapping.
+		</member>
+		<member name="interior_light_color" type="Color" setter="set_interior_light_color" getter="get_interior_light_color" default="Color(1, 0.8, 0.55, 1)">
+			The color of the lamps in lit rooms (see [member interior_lights]).
+		</member>
+		<member name="interior_lights" type="float" setter="set_interior_lights" getter="get_interior_lights" default="0.0">
+			The lamps in the rooms: in lit rooms (see [member interior_lit_fraction]) the room images are brightened by this times [member interior_light_color]. [code]0[/code] by day; raise it at dusk for lit windows.
+		</member>
+		<member name="interior_lit_fraction" type="float" setter="set_interior_lit_fraction" getter="get_interior_lit_fraction" default="0.3">
+			The share of rooms whose lamps are on (see [member interior_lights]), a random choice per window and per instance.
+		</member>
+		<member name="interior_mask_texture" type="Texture2D" setter="set_texture" getter="get_texture">
+			Where the windows' glass is (red channel, [code]1[/code] glass): the rest of the surface keeps the material. Without a texture the whole surface is glass.
+		</member>
+		<member name="interior_room_size" type="Vector3" setter="set_interior_room_size" getter="get_interior_room_size" default="Vector3(4, 3, 4)">
+			The size of a room in meters: width (along U), height (along V) and depth. The width and height should match the window grid on the surface ([member interior_rooms]); the depth sets how far the rooms go in.
+		</member>
+		<member name="interior_rooms" type="Vector2" setter="set_interior_rooms" getter="get_interior_rooms" default="Vector2(1, 1)">
+			The number of windows (rooms) along U and V of the UV range [code]0..1[/code]: the window grid. A random room per window.
+		</member>
+		<member name="interior_texture" type="Texture2D" setter="set_texture" getter="get_texture">
+			The room images (an atlas of [member interior_atlas_size] rooms): every one a view of a room from its window, the back wall in the middle ([member interior_back_wall]), the side walls left and right, the ceiling above and the floor below.
+		</member>
 		<member name="iridescence" type="float" setter="set_iridescence" getter="get_iridescence" default="1.0">
 			Strength of the thin-film effect: how much its Fresnel replaces the plain one. The texture's red channel multiplies it.
 		</member>
@@ -598,6 +631,12 @@
 		<constant name="TEXTURE_IRIDESCENCE" value="20" enum="TextureParam">
 			Texture specifying the thin-film strength (red) and thickness (green).
 		</constant>
+		<constant name="TEXTURE_INTERIOR" value="21" enum="TextureParam">
+			Texture specifying the room images of fake interiors. Used by [member interior_texture].
+		</constant>
+		<constant name="TEXTURE_INTERIOR_MASK" value="22" enum="TextureParam">
+			Texture specifying where the windows' glass is. Used by [member interior_mask_texture].
+		</constant>
 		<constant name="TEXTURE_RIM" value="5" enum="TextureParam">
 			Texture specifying per-pixel rim value.
 		</constant>
@@ -637,7 +676,7 @@
 		<constant name="TEXTURE_ORM" value="17" enum="TextureParam">
 			Texture holding ambient occlusion, roughness, and metallic.
 		</constant>
-		<constant name="TEXTURE_MAX" value="21" enum="TextureParam">
+		<constant name="TEXTURE_MAX" value="23" enum="TextureParam">
 			Represents the size of the [enum TextureParam] enum.
 		</constant>
 		<constant name="TEXTURE_FILTER_NEAREST" value="0" enum="TextureFilter">
@@ -745,7 +784,10 @@
 		<constant name="FEATURE_WETNESS" value="15" enum="Feature">
 			Constant for setting [member wetness_enabled] (Mariner G4).
 		</constant>
-		<constant name="FEATURE_MAX" value="16" enum="Feature">
+		<constant name="FEATURE_INTERIOR" value="16" enum="Feature">
+			Constant for setting [member interior_enabled].
+		</constant>
+		<constant name="FEATURE_MAX" value="17" enum="Feature">
 			Represents the size of the [enum Feature] enum.
 		</constant>
 		<constant name="METAL_ALUMINUM" value="0" enum="Metal">

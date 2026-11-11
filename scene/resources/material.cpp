@@ -599,6 +599,14 @@ void BaseMaterial3D::init_shaders() {
 	shader_names->wetness_amount = "wetness_amount"; // Mariner G4.
 	shader_names->wetness_porosity = "wetness_porosity";
 	shader_names->wetness_puddles = "wetness_puddles";
+	shader_names->interior_rooms = "interior_rooms"; // Mariner G5a.
+	shader_names->interior_room_size = "interior_room_size";
+	shader_names->interior_atlas_size = "interior_atlas_size";
+	shader_names->interior_back_wall = "interior_back_wall";
+	shader_names->interior_brightness = "interior_brightness";
+	shader_names->interior_lights = "interior_lights";
+	shader_names->interior_lit_fraction = "interior_lit_fraction";
+	shader_names->interior_light_color = "interior_light_color";
 	shader_names->iridescence = "iridescence";
 	shader_names->iridescence_ior = "iridescence_ior";
 	shader_names->iridescence_thickness_min = "iridescence_thickness_min";
@@ -638,6 +646,8 @@ void BaseMaterial3D::init_shaders() {
 	shader_names->texture_names[TEXTURE_BENT_NORMAL] = "texture_bent_normal";
 	shader_names->texture_names[TEXTURE_SHEEN] = "texture_sheen";
 	shader_names->texture_names[TEXTURE_IRIDESCENCE] = "texture_iridescence";
+	shader_names->texture_names[TEXTURE_INTERIOR] = "texture_interior"; // Mariner G5a.
+	shader_names->texture_names[TEXTURE_INTERIOR_MASK] = "texture_interior_mask";
 	shader_names->texture_names[TEXTURE_RIM] = "texture_rim";
 	shader_names->texture_names[TEXTURE_CLEARCOAT] = "texture_clearcoat";
 	shader_names->texture_names[TEXTURE_FLOWMAP] = "texture_flowmap";
@@ -746,6 +756,9 @@ void BaseMaterial3D::_update_shader() {
 		case TEXTURE_FILTER_MAX:
 			break; // Internal value, skip.
 	}
+
+	// Mariner G5a: the interior atlas is sampled by room, never repeated.
+	const String texfilter_interior_str = texfilter_str + ", repeat_disable";
 
 	if (flags[FLAG_USE_TEXTURE_REPEAT]) {
 		texfilter_str += ", repeat_enable";
@@ -1124,6 +1137,21 @@ uniform float wetness_amount : hint_range(0.0, 1.0, 0.01);
 uniform float wetness_porosity : hint_range(0.0, 1.0, 0.01);
 uniform float wetness_puddles : hint_range(0.0, 1.0, 0.01);
 )";
+	}
+	if (features[FEATURE_INTERIOR]) {
+		code += vformat(R"(
+uniform sampler2D texture_interior : source_color, hint_default_black, %s;
+uniform sampler2D texture_interior_mask : hint_default_white, %s;
+uniform vec2 interior_rooms;
+uniform vec3 interior_room_size;
+uniform ivec2 interior_atlas_size;
+uniform float interior_back_wall : hint_range(0.05, 0.95, 0.01);
+uniform float interior_brightness : hint_range(0.0, 16.0, 0.01);
+uniform float interior_lights : hint_range(0.0, 16.0, 0.01);
+uniform float interior_lit_fraction : hint_range(0.0, 1.0, 0.01);
+uniform vec4 interior_light_color : source_color;
+)",
+				texfilter_interior_str, texfilter_str);
 	}
 	if (features[FEATURE_SHEEN]) {
 		code += vformat(R"(
@@ -2221,6 +2249,67 @@ void fragment() {)";
 )";
 	}
 
+	if (features[FEATURE_INTERIOR] && !flags[FLAG_UV1_USE_TRIPLANAR]) {
+		// Mariner G5a: fake interiors (after the published technique of interior mapping, van Dongen 2008, with one
+		// image per room as in later games; own implementation). The view ray enters a box room behind every window
+		// cell of the UV grid and is intersected with its walls, floor, ceiling and back wall; the hit point is looked up
+		// in an image of the room as seen from the window (a perspective view whose back wall takes interior_back_wall
+		// of the frame). A random room of the atlas, mirrored for every other window, lit or not, per window.
+		code += R"(
+	// Interior: Enabled (Mariner G5a)
+	{
+		float interior_glass = texture(texture_interior_mask, base_uv).r;
+		// The view direction in the UV frame (x along U, y along V, z out of the surface), as for the height map.
+		vec3 interior_view = normalize(normalize(-VERTEX + EYE_OFFSET) * mat3(TANGENT, -BINORMAL, NORMAL));
+		vec2 interior_cell_uv = base_uv * interior_rooms;
+		vec2 interior_cell = floor(interior_cell_uv);
+		vec3 interior_p = vec3(interior_cell_uv - interior_cell, 0.0);
+		// The ray into the room, in room units (the box is 0 .. 1 on every axis; z is the depth).
+		vec3 interior_dir = vec3(-interior_view.xy, max(interior_view.z, 0.001)) / max(interior_room_size, vec3(0.01));
+		vec3 interior_t3 = (step(0.0, interior_dir) - interior_p) / interior_dir;
+		float interior_t = min(min(interior_t3.x, interior_t3.y), interior_t3.z);
+		vec3 interior_hit = clamp(interior_p + interior_dir * interior_t, 0.0, 1.0);
+		// A random number per window (and per instance, so that buildings sharing the material differ).
+		ivec2 interior_node = ivec2(floor(NODE_POSITION_WORLD.xz));
+		uint interior_h = uint(int(interior_cell.x) + 4096 * int(interior_cell.y)) ^ (uint(interior_node.x) * 2654435761u) ^ (uint(interior_node.y) * 2246822519u);
+		interior_h = interior_h * 747796405u + 2891336453u;
+		interior_h = ((interior_h >> ((interior_h >> 28u) + 4u)) ^ interior_h) * 277803737u;
+		interior_h = (interior_h >> 22u) ^ interior_h;
+		float interior_r1 = float(interior_h & 65535u) / 65536.0;
+		float interior_r2 = float((interior_h >> 16u) & 32767u) / 32768.0;
+		// The hit point as seen from the window in the room's image.
+		float interior_scale = 1.0 / (1.0 + interior_hit.z * (1.0 / interior_back_wall - 1.0));
+		vec2 interior_c = interior_hit.xy - 0.5;
+		interior_c.x = (interior_h & 2147483648u) != 0u ? -interior_c.x : interior_c.x;
+		vec2 interior_room_uv = 0.5 + interior_c * interior_scale;
+		// The room's tile in the atlas, kept half a texel away from its neighbours.
+		ivec2 interior_atlas = max(interior_atlas_size, ivec2(1));
+		int interior_index = min(int(interior_r1 * float(interior_atlas.x * interior_atlas.y)), interior_atlas.x * interior_atlas.y - 1);
+		vec2 interior_tile = vec2(float(interior_index % interior_atlas.x), float(interior_index / interior_atlas.x));
+		vec2 interior_tile_size = 1.0 / vec2(interior_atlas);
+		vec2 interior_margin = 0.5 / (vec2(textureSize(texture_interior, 0)) * interior_tile_size);
+		interior_room_uv = clamp(interior_room_uv, interior_margin, 1.0 - interior_margin);
+		// Gradients of the window grid (not of the room lookup, which jumps between walls and windows).
+		vec2 interior_grad_x = dFdx(interior_cell_uv) * interior_tile_size * interior_scale;
+		vec2 interior_grad_y = dFdy(interior_cell_uv) * interior_tile_size * interior_scale;
+		vec3 interior_room = textureGrad(texture_interior, (interior_tile + interior_room_uv) * interior_tile_size, interior_grad_x, interior_grad_y).rgb;
+		float interior_lit = interior_r2 < interior_lit_fraction ? 1.0 : 0.0;
+		vec3 interior_light = interior_room * (interior_brightness + interior_lit * interior_lights * interior_light_color.rgb);
+)";
+		if (shading_mode == SHADING_MODE_UNSHADED) {
+			code += "		ALBEDO = mix(ALBEDO, interior_light, interior_glass);\n";
+		} else {
+			code += R"(		// The glass: dark and smooth, it reflects the world; the room shows through it, less at grazing angles.
+		float interior_fresnel = 0.04 + 0.96 * pow(1.0 - clamp(interior_view.z, 0.0, 1.0), 5.0);
+		ALBEDO = mix(ALBEDO, vec3(0.0), interior_glass);
+		ROUGHNESS = mix(ROUGHNESS, 0.05, interior_glass);
+		METALLIC = mix(METALLIC, 0.0, interior_glass);
+		EMISSION += interior_light * (interior_glass * (1.0 - interior_fresnel));
+)";
+		}
+		code += "	}\n";
+	}
+
 	if (features[FEATURE_WETNESS] && shading_mode != SHADING_MODE_UNSHADED) {
 		// Mariner G4: wet surfaces (after the published model of porosity and puddles, e.g. Lagarde's "Water drop"
 		// articles; own implementation).
@@ -3120,6 +3209,79 @@ float BaseMaterial3D::get_wetness_puddles() const {
 	return wetness_puddles;
 }
 
+// Mariner G5a.
+void BaseMaterial3D::set_interior_rooms(const Vector2 &p_value) {
+	interior_rooms = p_value.maxf(0.001);
+	_material_set_param(shader_names->interior_rooms, interior_rooms);
+}
+
+Vector2 BaseMaterial3D::get_interior_rooms() const {
+	return interior_rooms;
+}
+
+void BaseMaterial3D::set_interior_room_size(const Vector3 &p_value) {
+	interior_room_size = p_value.maxf(0.01);
+	_material_set_param(shader_names->interior_room_size, interior_room_size);
+}
+
+Vector3 BaseMaterial3D::get_interior_room_size() const {
+	return interior_room_size;
+}
+
+void BaseMaterial3D::set_interior_atlas_size(const Vector2i &p_value) {
+	interior_atlas_size = p_value.maxi(1);
+	_material_set_param(shader_names->interior_atlas_size, interior_atlas_size);
+}
+
+Vector2i BaseMaterial3D::get_interior_atlas_size() const {
+	return interior_atlas_size;
+}
+
+void BaseMaterial3D::set_interior_back_wall(float p_value) {
+	interior_back_wall = CLAMP(p_value, 0.05f, 0.95f);
+	_material_set_param(shader_names->interior_back_wall, interior_back_wall);
+}
+
+float BaseMaterial3D::get_interior_back_wall() const {
+	return interior_back_wall;
+}
+
+void BaseMaterial3D::set_interior_brightness(float p_value) {
+	interior_brightness = MAX(p_value, 0.0f);
+	_material_set_param(shader_names->interior_brightness, interior_brightness);
+}
+
+float BaseMaterial3D::get_interior_brightness() const {
+	return interior_brightness;
+}
+
+void BaseMaterial3D::set_interior_lights(float p_value) {
+	interior_lights = MAX(p_value, 0.0f);
+	_material_set_param(shader_names->interior_lights, interior_lights);
+}
+
+float BaseMaterial3D::get_interior_lights() const {
+	return interior_lights;
+}
+
+void BaseMaterial3D::set_interior_lit_fraction(float p_value) {
+	interior_lit_fraction = CLAMP(p_value, 0.0f, 1.0f);
+	_material_set_param(shader_names->interior_lit_fraction, interior_lit_fraction);
+}
+
+float BaseMaterial3D::get_interior_lit_fraction() const {
+	return interior_lit_fraction;
+}
+
+void BaseMaterial3D::set_interior_light_color(const Color &p_value) {
+	interior_light_color = p_value;
+	_material_set_param(shader_names->interior_light_color, interior_light_color);
+}
+
+Color BaseMaterial3D::get_interior_light_color() const {
+	return interior_light_color;
+}
+
 Color BaseMaterial3D::get_sheen_color() const {
 	return sheen_color;
 }
@@ -3907,6 +4069,22 @@ void BaseMaterial3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_wetness_porosity"), &BaseMaterial3D::get_wetness_porosity);
 	ClassDB::bind_method(D_METHOD("set_wetness_puddles", "value"), &BaseMaterial3D::set_wetness_puddles);
 	ClassDB::bind_method(D_METHOD("get_wetness_puddles"), &BaseMaterial3D::get_wetness_puddles);
+	ClassDB::bind_method(D_METHOD("set_interior_rooms", "value"), &BaseMaterial3D::set_interior_rooms); // Mariner G5a.
+	ClassDB::bind_method(D_METHOD("get_interior_rooms"), &BaseMaterial3D::get_interior_rooms);
+	ClassDB::bind_method(D_METHOD("set_interior_room_size", "value"), &BaseMaterial3D::set_interior_room_size);
+	ClassDB::bind_method(D_METHOD("get_interior_room_size"), &BaseMaterial3D::get_interior_room_size);
+	ClassDB::bind_method(D_METHOD("set_interior_atlas_size", "value"), &BaseMaterial3D::set_interior_atlas_size);
+	ClassDB::bind_method(D_METHOD("get_interior_atlas_size"), &BaseMaterial3D::get_interior_atlas_size);
+	ClassDB::bind_method(D_METHOD("set_interior_back_wall", "value"), &BaseMaterial3D::set_interior_back_wall);
+	ClassDB::bind_method(D_METHOD("get_interior_back_wall"), &BaseMaterial3D::get_interior_back_wall);
+	ClassDB::bind_method(D_METHOD("set_interior_brightness", "value"), &BaseMaterial3D::set_interior_brightness);
+	ClassDB::bind_method(D_METHOD("get_interior_brightness"), &BaseMaterial3D::get_interior_brightness);
+	ClassDB::bind_method(D_METHOD("set_interior_lights", "value"), &BaseMaterial3D::set_interior_lights);
+	ClassDB::bind_method(D_METHOD("get_interior_lights"), &BaseMaterial3D::get_interior_lights);
+	ClassDB::bind_method(D_METHOD("set_interior_lit_fraction", "value"), &BaseMaterial3D::set_interior_lit_fraction);
+	ClassDB::bind_method(D_METHOD("get_interior_lit_fraction"), &BaseMaterial3D::get_interior_lit_fraction);
+	ClassDB::bind_method(D_METHOD("set_interior_light_color", "value"), &BaseMaterial3D::set_interior_light_color);
+	ClassDB::bind_method(D_METHOD("get_interior_light_color"), &BaseMaterial3D::get_interior_light_color);
 	ClassDB::bind_method(D_METHOD("set_sheen_color", "value"), &BaseMaterial3D::set_sheen_color);
 	ClassDB::bind_method(D_METHOD("get_sheen_color"), &BaseMaterial3D::get_sheen_color);
 	ClassDB::bind_method(D_METHOD("set_sheen_roughness", "value"), &BaseMaterial3D::set_sheen_roughness);
@@ -4106,6 +4284,20 @@ void BaseMaterial3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wetness_porosity", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_wetness_porosity", "get_wetness_porosity");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wetness_puddles", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_wetness_puddles", "get_wetness_puddles");
 
+	// Mariner G5a.
+	ADD_GROUP("Interior", "interior_");
+	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "interior_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_INTERIOR);
+	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "interior_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_INTERIOR);
+	ADD_PROPERTY(PropertyInfo(Variant::VECTOR2I, "interior_atlas_size", PROPERTY_HINT_RANGE, "1,64,1"), "set_interior_atlas_size", "get_interior_atlas_size");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "interior_back_wall", PROPERTY_HINT_RANGE, "0.05,0.95,0.01"), "set_interior_back_wall", "get_interior_back_wall");
+	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "interior_mask_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_INTERIOR_MASK);
+	ADD_PROPERTY(PropertyInfo(Variant::VECTOR2, "interior_rooms", PROPERTY_HINT_RANGE, "0.001,1024,0.001,or_greater"), "set_interior_rooms", "get_interior_rooms");
+	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "interior_room_size", PROPERTY_HINT_RANGE, "0.01,100,0.01,or_greater,suffix:m"), "set_interior_room_size", "get_interior_room_size");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "interior_brightness", PROPERTY_HINT_RANGE, "0,16,0.01,or_greater"), "set_interior_brightness", "get_interior_brightness");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "interior_lights", PROPERTY_HINT_RANGE, "0,16,0.01,or_greater"), "set_interior_lights", "get_interior_lights");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "interior_lit_fraction", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_interior_lit_fraction", "get_interior_lit_fraction");
+	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "interior_light_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_interior_light_color", "get_interior_light_color");
+
 	ADD_GROUP("Sheen", "sheen_");
 	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "sheen_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_SHEEN);
 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "sheen_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_sheen_color", "get_sheen_color");
@@ -4262,6 +4454,8 @@ void BaseMaterial3D::_bind_methods() {
 	BIND_ENUM_CONSTANT(TEXTURE_BENT_NORMAL);
 	BIND_ENUM_CONSTANT(TEXTURE_SHEEN);
 	BIND_ENUM_CONSTANT(TEXTURE_IRIDESCENCE);
+	BIND_ENUM_CONSTANT(TEXTURE_INTERIOR); // Mariner G5a.
+	BIND_ENUM_CONSTANT(TEXTURE_INTERIOR_MASK);
 	BIND_ENUM_CONSTANT(TEXTURE_RIM);
 	BIND_ENUM_CONSTANT(TEXTURE_CLEARCOAT);
 	BIND_ENUM_CONSTANT(TEXTURE_FLOWMAP);
@@ -4316,6 +4510,7 @@ void BaseMaterial3D::_bind_methods() {
 	BIND_ENUM_CONSTANT(FEATURE_SHEEN);
 	BIND_ENUM_CONSTANT(FEATURE_IRIDESCENCE);
 	BIND_ENUM_CONSTANT(FEATURE_WETNESS); // Mariner G4.
+	BIND_ENUM_CONSTANT(FEATURE_INTERIOR); // Mariner G5a.
 	BIND_ENUM_CONSTANT(FEATURE_MAX);
 
 	BIND_ENUM_CONSTANT(METAL_ALUMINUM);
@@ -4454,6 +4649,14 @@ BaseMaterial3D::BaseMaterial3D(bool p_orm) :
 	set_wetness_amount(1.0); // Mariner G4.
 	set_wetness_porosity(0.5);
 	set_wetness_puddles(0.0);
+	set_interior_rooms(Vector2(1, 1)); // Mariner G5a.
+	set_interior_room_size(Vector3(4, 3, 4));
+	set_interior_atlas_size(Vector2i(1, 1));
+	set_interior_back_wall(0.5);
+	set_interior_brightness(1.0);
+	set_interior_lights(0.0);
+	set_interior_lit_fraction(0.3);
+	set_interior_light_color(Color(1.0, 0.8, 0.55));
 	set_sheen_color(Color(1, 1, 1));
 	set_sheen_roughness(0.5);
 	set_iridescence(1.0);
