@@ -179,6 +179,20 @@ void RendererSceneCull::camera_set_use_vertical_aspect(RID p_camera, bool p_enab
 	camera->vaspect = p_enable;
 }
 
+// Mariner G6.
+void RendererSceneCull::camera_set_clip_plane(RID p_camera, bool p_enable, const Plane &p_plane) {
+	Camera *camera = camera_owner.get_or_null(p_camera);
+	ERR_FAIL_NULL(camera);
+	camera->use_clip_plane = p_enable;
+	camera->clip_plane = p_plane;
+}
+
+void RendererSceneCull::camera_set_raw_output(RID p_camera, bool p_enable) {
+	Camera *camera = camera_owner.get_or_null(p_camera);
+	ERR_FAIL_NULL(camera);
+	camera->raw_output = p_enable;
+}
+
 bool RendererSceneCull::is_camera(RID p_camera) const {
 	return camera_owner.owns(p_camera);
 }
@@ -2999,10 +3013,11 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 		is_orthogonal |= projection.is_orthogonal();
 	}
 
-	if (camera->projections.size() == 1) {
-		camera_data.set_camera(transform * camera->offsets[0], camera->projections[0], is_orthogonal, vaspect, jitter, taa_frame_count, camera->visible_layers);
-	} else if (camera->projections.size() == 2) {
-		camera_data.set_multiview_camera(transform, camera->offsets, camera->projections, is_orthogonal, vaspect, camera->visible_layers);
+		camera_data.set_camera(transform, projection, is_orthogonal, vaspect, jitter, taa_frame_count, camera->visible_layers);
+		camera_data.use_clip_plane = camera->use_clip_plane; // Mariner G6.
+		camera_data.clip_plane = camera->clip_plane;
+		camera_data.raw_output = camera->raw_output;
+#ifndef XR_DISABLED
 	} else {
 		ERR_FAIL_MSG("Unsupported camera setup.");
 	}

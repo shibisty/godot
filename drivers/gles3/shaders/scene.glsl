@@ -235,6 +235,8 @@ struct SceneData {
 	float luminance_multiplier;
 	uint camera_visible_layers;
 	bool pancake_shadows;
+
+	vec4 clip_plane; // Mariner G6: clip space; (0, 0, 0, 1) - none.
 };
 
 // The containing data block is for historic reasons.
@@ -1011,6 +1013,10 @@ void main() {
 			clip_position);
 
 	gl_Position = clip_position;
+#ifdef USE_GLES_OVER_GL
+	// Mariner G6: the camera's clip plane (planar reflections; GL_CLIP_DISTANCE0 is on only for such cameras).
+	gl_ClipDistance[0] = dot(clip_position, scene_data_block.data.clip_plane);
+#endif
 }
 
 /* clang-format off */
@@ -1245,6 +1251,8 @@ struct SceneData {
 	float luminance_multiplier;
 	uint camera_visible_layers;
 	bool pancake_shadows;
+
+	vec4 clip_plane; // Mariner G6: clip space; (0, 0, 0, 1) - none.
 };
 
 layout(std140) uniform SceneDataBlock { // ubo:2
@@ -2274,6 +2282,9 @@ void main() {
 #if defined(CUSTOM_RADIANCE_USED)
 	vec4 custom_radiance = vec4(0.0);
 #endif
+#if defined(CUSTOM_REFLECTION_USED)
+	vec4 custom_reflection = vec4(0.0); // Mariner G6.
+#endif
 #if defined(CUSTOM_IRRADIANCE_USED)
 	vec4 custom_irradiance = vec4(0.0);
 #endif
@@ -2774,6 +2785,12 @@ void main() {
 	ambient_light *= albedo.rgb;
 
 #endif // !AMBIENT_LIGHT_DISABLED
+
+#if defined(CUSTOM_REFLECTION_USED) && !defined(AMBIENT_LIGHT_DISABLED)
+	// Mariner G6: the material's own reflection (a planar reflection) over the probes' and the sky's. This renderer
+	// writes its 3D output in sRGB (like the radiance it reads), so a planar reflection's image is decoded.
+	specular_light = mix(specular_light, srgb_to_linear(custom_reflection.rgb), clamp(custom_reflection.a, 0.0, 1.0));
+#endif
 
 	// convert ao to direct light ao
 	ao = mix(1.0, ao, ao_light_affect);

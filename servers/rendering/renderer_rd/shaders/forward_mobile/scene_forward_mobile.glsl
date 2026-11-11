@@ -643,6 +643,11 @@ void vertex_shader(in vec3 vertex,
 	gl_Position = projection_matrix * vec4(vertex_interp, 1.0);
 #endif // OVERRIDE_POSITION
 
+#ifdef USE_CLIP_PLANE
+	// Mariner G6: the camera's clip plane (planar reflections: what is behind the mirror).
+	gl_ClipDistance[0] = dot(vec4(vertex_interp, 1.0), scene_data.clip_plane);
+#endif
+
 #if defined(Z_CLIP_SCALE_USED) && !defined(SHADOW_PASS)
 	gl_Position.z = mix(gl_Position.w, gl_Position.z, z_clip_scale);
 #endif
@@ -1154,6 +1159,9 @@ void main() {
 	vec4 fog_highp = vec4(0.0);
 #if defined(CUSTOM_RADIANCE_USED)
 	vec4 custom_radiance_highp = vec4(0.0);
+#endif
+#if defined(CUSTOM_REFLECTION_USED)
+	vec4 custom_reflection_highp = vec4(0.0); // Mariner G6.
 #endif
 #if defined(CUSTOM_IRRADIANCE_USED)
 	vec4 custom_irradiance_highp = vec4(0.0);
@@ -1969,6 +1977,11 @@ void main() {
 	ambient_light *= albedo.rgb;
 
 #endif // !AMBIENT_LIGHT_DISABLED
+
+#if defined(CUSTOM_REFLECTION_USED) && !defined(AMBIENT_LIGHT_DISABLED)
+	// Mariner G6: the material's own reflection (a planar reflection) over the probes' and the sky's.
+	indirect_specular_light = mix(indirect_specular_light, hvec3(custom_reflection_highp.rgb), half(clamp(custom_reflection_highp.a, 0.0, 1.0)));
+#endif
 
 	// convert ao to direct light ao
 	ao = mix(half(1.0), ao, ao_light_affect);

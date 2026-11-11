@@ -1074,6 +1074,8 @@ public:
 		SUPPORTS_MESH_SHADER,
 		// Mariner E7: GPU-side draw count (draw_list_draw_mesh_tasks_indirect_count).
 		SUPPORTS_MESH_SHADER_INDIRECT_COUNT,
+		// Mariner G6: user clip distances in vertex shaders (gl_ClipDistance).
+		SUPPORTS_CLIP_DISTANCE,
 	};
 
 	enum SubgroupOperations {

@@ -168,6 +168,7 @@ public:
 		TEXTURE_IRIDESCENCE, // Mariner F5.
 		TEXTURE_INTERIOR, // Mariner G5a.
 		TEXTURE_INTERIOR_MASK,
+		TEXTURE_PLANAR_REFLECTION, // Mariner G6.
 		TEXTURE_MAX
 	};
 
@@ -246,6 +247,7 @@ public:
 		FEATURE_IRIDESCENCE, // Mariner F5.
 		FEATURE_WETNESS, // Mariner G4.
 		FEATURE_INTERIOR, // Mariner G5a.
+		FEATURE_PLANAR_REFLECTION, // Mariner G6.
 		FEATURE_MAX
 	};
 
@@ -538,6 +540,8 @@ private:
 		StringName wetness_porosity;
 		StringName wetness_puddles;
 		StringName impostor_faces; // Mariner G5c.
+		StringName planar_reflection_amount; // Mariner G6.
+		StringName planar_reflection_distortion;
 		StringName interior_rooms; // Mariner G5a.
 		StringName interior_room_size;
 		StringName interior_atlas_size;
@@ -654,6 +658,8 @@ private:
 	bool heightmap_depth_offset = false;
 	bool heightmap_impostor = false; // Mariner G5b.
 	PackedVector4Array heightmap_impostor_faces; // Mariner G5c.
+	float planar_reflection_amount = 1.0; // Mariner G6.
+	float planar_reflection_distortion = 0.03;
 	// Mariner M6, F5, F6, M4.
 	Color sheen_color = Color(1, 1, 1);
 	float sheen_roughness = 0.5;
@@ -861,6 +867,12 @@ public:
 	static constexpr int IMPOSTOR_FACE_DATA_SIZE = 26;
 	void set_heightmap_impostor_faces(const PackedVector4Array &p_faces);
 	PackedVector4Array get_heightmap_impostor_faces() const;
+
+	// Mariner G6: the planar reflection of a PlanarReflection3D (its texture is set by the node).
+	void set_planar_reflection_amount(float p_value);
+	float get_planar_reflection_amount() const;
+	void set_planar_reflection_distortion(float p_value);
+	float get_planar_reflection_distortion() const;
 
 	void set_subsurface_scattering_strength(float p_subsurface_scattering_strength);
 	float get_subsurface_scattering_strength() const;

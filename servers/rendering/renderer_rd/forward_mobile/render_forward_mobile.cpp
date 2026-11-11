@@ -3638,6 +3638,9 @@ RenderForwardMobile::RenderForwardMobile() {
 	}
 	// defines += "\n#define SDFGI_OCT_SIZE " + itos(gi.sdfgi_get_lightprobe_octahedron_size()) + "\n";
 	defines += "\n#define MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS " + itos(MAX_DIRECTIONAL_LIGHTS) + "\n";
+	if (RD::get_singleton()->has_feature(RD::SUPPORTS_CLIP_DISTANCE)) {
+		defines += "\n#define USE_CLIP_PLANE\n"; // Mariner G6.
+	}
 	// Mariner M1-M3.
 	if (GLOBAL_GET("rendering/shading/overrides/multiscatter_diffuse")) {
 		defines += "\n#define DIFFUSE_MULTISCATTER\n";

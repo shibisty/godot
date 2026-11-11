@@ -50,6 +50,10 @@ public:
 	float roughness_limiter_resolution_scale = 1.0f;
 	uint32_t camera_visible_layers;
 	bool cam_orthogonal = false;
+	// Mariner G6: RS.camera_set_clip_plane() (world space) and RS.camera_set_raw_output().
+	bool use_clip_plane = false;
+	Plane clip_plane;
+	bool raw_output = false;
 	bool flip_y = false;
 
 	// For billboards to cast correct shadows.
@@ -190,6 +194,7 @@ private:
 		float pass_alpha_multiplier;
 
 		float weather[4]; // Mariner G4: x the wetness of the world (Environment.wetness), yzw reserved.
+		float clip_plane[4]; // Mariner G6: view space; (0, 0, 0, 1) - none.
 	};
 
 	struct UBODATA {

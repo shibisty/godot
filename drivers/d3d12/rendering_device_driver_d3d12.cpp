@@ -6262,6 +6262,8 @@ bool RenderingDeviceDriverD3D12::has_feature(Features p_feature) {
 			return false;
 		case SUPPORTS_POINT_SIZE:
 			return false;
+		case SUPPORTS_CLIP_DISTANCE: // Mariner G6: SV_ClipDistance.
+			return true;
 		case SUPPORTS_HDR_OUTPUT:
 			return true;
 		case SUPPORTS_GPU_MAPPABLE_BUFFER:

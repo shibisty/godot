@@ -2821,17 +2821,7 @@ bool RenderingDeviceDriverMetal::has_feature(Features p_feature) {
 			return true;
 		case SUPPORTS_POINT_SIZE:
 			return true;
-		case SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE:
-			return device_properties->features.supports_msaa_depth_resolve;
-		case SUPPORTS_RASTERIZATION_RATE_MAP: {
-			bool is_supported = device->supportsRasterizationRateMap(1);
-#if defined(VISIONOS_ENABLED)
-			// We need to support 2 layers on visionOS. Using more than 2 layers shouldn't be needed.
-			is_supported &= device->supportsRasterizationRateMap(2);
-#endif
-			return is_supported;
-		}
-		case SUPPORTS_GPU_MAPPABLE_BUFFER:
+		case SUPPORTS_CLIP_DISTANCE: // Mariner G6: [[clip_distance]].
 			return true;
 		default:
 			return false;

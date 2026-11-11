@@ -2978,6 +2978,9 @@
 		<constant name="SUPPORTS_MESH_SHADER_INDIRECT_COUNT" value="15" enum="Features">
 			Support for [method draw_list_draw_mesh_tasks_indirect_count] (mesh shaders with a draw count read on the GPU).
 		</constant>
+		<constant name="SUPPORTS_CLIP_DISTANCE" value="16" enum="Features">
+			Support for user clip distances in vertex shaders ([code]gl_ClipDistance[/code]). Mariner G6: the scene shaders use them for [method RenderingServer.camera_set_clip_plane]. Not on some mobile GPUs (Mali).
+		</constant>
 		<constant name="LIMIT_MAX_BOUND_UNIFORM_SETS" value="0" enum="Limit">
 			Maximum number of uniform sets that can be bound at a given time.
 		</constant>

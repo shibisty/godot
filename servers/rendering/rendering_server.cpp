@@ -2884,6 +2884,8 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("camera_set_camera_attributes", "camera", "effects"), &RenderingServer::camera_set_camera_attributes);
 	ClassDB::bind_method(D_METHOD("camera_set_compositor", "camera", "compositor"), &RenderingServer::camera_set_compositor);
 	ClassDB::bind_method(D_METHOD("camera_set_use_vertical_aspect", "camera", "enable"), &RenderingServer::camera_set_use_vertical_aspect);
+	ClassDB::bind_method(D_METHOD("camera_set_clip_plane", "camera", "enable", "plane"), &RenderingServer::camera_set_clip_plane); // Mariner G6.
+	ClassDB::bind_method(D_METHOD("camera_set_raw_output", "camera", "enable"), &RenderingServer::camera_set_raw_output);
 
 	/* VIEWPORT */
 

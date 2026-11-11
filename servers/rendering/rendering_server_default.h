@@ -740,6 +740,8 @@ public:
 	FUNC2(camera_set_camera_attributes, RID, RID)
 	FUNC2(camera_set_compositor, RID, RID)
 	FUNC2(camera_set_use_vertical_aspect, RID, bool)
+	FUNC3(camera_set_clip_plane, RID, bool, const Plane &) // Mariner G6.
+	FUNC2(camera_set_raw_output, RID, bool)
 
 	/* OCCLUDER */
 	FUNCRIDSPLIT(occluder)

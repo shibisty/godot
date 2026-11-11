@@ -467,6 +467,9 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	Size2i target_size = rb->get_target_size();
 	bool can_use_effects = target_size.x >= 8 && target_size.y >= 8; // FIXME I think this should check internal size, we do all our post processing at this size...
 	can_use_effects &= _debug_draw_can_use_effects(debug_draw);
+	// Mariner G6: a raw HDR output (the camera of a planar reflection) - no camera effects, glow or adjustments.
+	const bool raw_output = p_render_data->scene_data && p_render_data->scene_data->raw_output;
+	can_use_effects &= !raw_output;
 	bool can_use_storage = _render_buffers_can_be_storage();
 
 	RSE::ViewportScaling3DMode scale_mode = rb->get_scaling_3d_mode();
@@ -830,6 +833,12 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			tonemap.exposure = environment_get_exposure(p_render_data->environment);
 			tonemap.max_value = max_value;
 		}
+		if (raw_output) {
+			// Mariner G6: the scene's light as it is (linear, exposure 1, unclamped in an HDR target).
+			tonemap.tonemap_mode = RSE::ENV_TONE_MAPPER_LINEAR;
+			tonemap.exposure = 1.0;
+			tonemap.white = 1.0;
+		}
 
 		tonemap.use_color_correction = false;
 		tonemap.use_1d_color_correction = false;
@@ -1021,6 +1030,8 @@ void RendererSceneRenderRD::_post_process_subpass(RID p_source_texture, RID p_fr
 	// Seeing we don't support FSR in our mobile renderer right now target_size = internal_size...
 	Size2i target_size = rb->get_target_size();
 	bool can_use_effects = target_size.x >= 8 && target_size.y >= 8 && debug_draw == RSE::VIEWPORT_DEBUG_DRAW_DISABLED;
+	const bool raw_output = p_render_data->scene_data && p_render_data->scene_data->raw_output; // Mariner G6.
+	can_use_effects &= !raw_output;
 
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
 
@@ -1049,6 +1060,11 @@ void RendererSceneRenderRD::_post_process_subpass(RID p_source_texture, RID p_fr
 		tonemap.exposure = environment_get_exposure(p_render_data->environment);
 		tonemap.white = environment_get_white(p_render_data->environment, limit_agx_white, max_value);
 		tonemap.max_value = max_value;
+	}
+	if (raw_output) {
+		tonemap.tonemap_mode = RSE::ENV_TONE_MAPPER_LINEAR; // Mariner G6.
+		tonemap.exposure = 1.0;
+		tonemap.white = 1.0;
 	}
 
 	// We don't support glow or auto exposure here, if they are needed, don't use subpasses!
@@ -1489,6 +1505,9 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 		scene_data.cam_projection = p_camera_data->main_projection;
 		scene_data.cam_orthogonal = p_camera_data->is_orthogonal;
 		scene_data.camera_visible_layers = p_camera_data->visible_layers;
+		scene_data.use_clip_plane = p_camera_data->use_clip_plane; // Mariner G6.
+		scene_data.clip_plane = p_camera_data->clip_plane;
+		scene_data.raw_output = p_camera_data->raw_output;
 		scene_data.taa_jitter = p_camera_data->taa_jitter;
 		scene_data.taa_frame_count = p_camera_data->taa_frame_count;
 		scene_data.main_cam_transform = p_camera_data->main_transform;

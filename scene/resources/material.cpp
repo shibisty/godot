@@ -600,6 +600,8 @@ void BaseMaterial3D::init_shaders() {
 	shader_names->wetness_porosity = "wetness_porosity";
 	shader_names->wetness_puddles = "wetness_puddles";
 	shader_names->impostor_faces = "impostor_faces"; // Mariner G5c.
+	shader_names->planar_reflection_amount = "planar_reflection_amount"; // Mariner G6.
+	shader_names->planar_reflection_distortion = "planar_reflection_distortion";
 	shader_names->interior_rooms = "interior_rooms"; // Mariner G5a.
 	shader_names->interior_room_size = "interior_room_size";
 	shader_names->interior_atlas_size = "interior_atlas_size";
@@ -649,6 +651,7 @@ void BaseMaterial3D::init_shaders() {
 	shader_names->texture_names[TEXTURE_IRIDESCENCE] = "texture_iridescence";
 	shader_names->texture_names[TEXTURE_INTERIOR] = "texture_interior"; // Mariner G5a.
 	shader_names->texture_names[TEXTURE_INTERIOR_MASK] = "texture_interior_mask";
+	shader_names->texture_names[TEXTURE_PLANAR_REFLECTION] = "texture_planar_reflection"; // Mariner G6.
 	shader_names->texture_names[TEXTURE_RIM] = "texture_rim";
 	shader_names->texture_names[TEXTURE_CLEARCOAT] = "texture_clearcoat";
 	shader_names->texture_names[TEXTURE_FLOWMAP] = "texture_flowmap";
@@ -1140,6 +1143,14 @@ uniform sampler2D texture_clearcoat : hint_default_white, %s;
 uniform float wetness_amount : hint_range(0.0, 1.0, 0.01);
 uniform float wetness_porosity : hint_range(0.0, 1.0, 0.01);
 uniform float wetness_puddles : hint_range(0.0, 1.0, 0.01);
+)";
+	}
+	if (features[FEATURE_PLANAR_REFLECTION] && shading_mode != SHADING_MODE_UNSHADED) {
+		// Mariner G6: the scene's light (linear HDR) seen by the mirrored camera of a PlanarReflection3D.
+		code += R"(
+uniform sampler2D texture_planar_reflection : hint_default_black, filter_linear, repeat_disable;
+uniform float planar_reflection_amount : hint_range(0.0, 1.0, 0.01);
+uniform float planar_reflection_distortion : hint_range(0.0, 0.2, 0.001);
 )";
 	}
 	if (features[FEATURE_INTERIOR]) {
@@ -2543,6 +2554,33 @@ void fragment() {)";
 		code += "	}\n";
 	}
 
+	if (features[FEATURE_PLANAR_REFLECTION] && shading_mode != SHADING_MODE_UNSHADED) {
+		// Mariner G6: the reflection camera's image is mirrored along X (its basis kept right-handed), so the mirror's
+		// point of the screen is at (1 - u, v). Tilted by the normal map, blurred by the roughness (8 taps on a disc).
+		code += R"(
+	// Planar Reflection: Enabled (Mariner G6)
+	{
+		vec2 pr_uv = vec2(1.0 - SCREEN_UV.x, SCREEN_UV.y);
+)";
+		if (features[FEATURE_NORMAL_MAPPING]) {
+			code += "		pr_uv += vec2(1.0, -1.0) * (NORMAL_MAP.xy * 2.0 - 1.0) * NORMAL_MAP_DEPTH * planar_reflection_distortion;\n";
+		}
+		code += R"(		float pr_radius = ROUGHNESS * ROUGHNESS * 0.08;
+		vec3 pr_color = texture(texture_planar_reflection, pr_uv).rgb;
+		if (pr_radius > 0.0005) {
+			vec2 pr_aspect = vec2(1.0, VIEWPORT_SIZE.x / VIEWPORT_SIZE.y);
+			for (int i = 0; i < 8; i++) {
+				float pr_angle = float(i) * 2.39996;
+				float pr_r = sqrt((float(i) + 0.5) / 8.0) * pr_radius;
+				pr_color += texture(texture_planar_reflection, pr_uv + vec2(cos(pr_angle), sin(pr_angle)) * pr_r * pr_aspect).rgb;
+			}
+			pr_color /= 9.0;
+		}
+		REFLECTION = vec4(pr_color, planar_reflection_amount);
+	}
+)";
+	}
+
 	if (impostor_uv) {
 		code += "\n	// Box impostor (Mariner G5b): the ray left the face or reached the bottom of the relief.\n	if (impostor_miss) {\n		discard;\n	}\n";
 	}
@@ -3651,6 +3689,25 @@ PackedVector4Array BaseMaterial3D::get_heightmap_impostor_faces() const {
 	return heightmap_impostor_faces;
 }
 
+// Mariner G6.
+void BaseMaterial3D::set_planar_reflection_amount(float p_value) {
+	planar_reflection_amount = CLAMP(p_value, 0.0f, 1.0f);
+	_material_set_param(shader_names->planar_reflection_amount, planar_reflection_amount);
+}
+
+float BaseMaterial3D::get_planar_reflection_amount() const {
+	return planar_reflection_amount;
+}
+
+void BaseMaterial3D::set_planar_reflection_distortion(float p_value) {
+	planar_reflection_distortion = MAX(p_value, 0.0f);
+	_material_set_param(shader_names->planar_reflection_distortion, planar_reflection_distortion);
+}
+
+float BaseMaterial3D::get_planar_reflection_distortion() const {
+	return planar_reflection_distortion;
+}
+
 void BaseMaterial3D::set_heightmap_deep_parallax(bool p_enable) {
 	deep_parallax = p_enable;
 	_queue_shader_change();
@@ -4347,6 +4404,10 @@ void BaseMaterial3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("is_heightmap_impostor_enabled"), &BaseMaterial3D::is_heightmap_impostor_enabled);
 	ClassDB::bind_method(D_METHOD("set_heightmap_impostor_faces", "faces"), &BaseMaterial3D::set_heightmap_impostor_faces); // Mariner G5c.
 	ClassDB::bind_method(D_METHOD("get_heightmap_impostor_faces"), &BaseMaterial3D::get_heightmap_impostor_faces);
+	ClassDB::bind_method(D_METHOD("set_planar_reflection_amount", "value"), &BaseMaterial3D::set_planar_reflection_amount); // Mariner G6.
+	ClassDB::bind_method(D_METHOD("get_planar_reflection_amount"), &BaseMaterial3D::get_planar_reflection_amount);
+	ClassDB::bind_method(D_METHOD("set_planar_reflection_distortion", "value"), &BaseMaterial3D::set_planar_reflection_distortion);
+	ClassDB::bind_method(D_METHOD("get_planar_reflection_distortion"), &BaseMaterial3D::get_planar_reflection_distortion);
 	ClassDB::bind_method(D_METHOD("set_heightmap_deep_parallax", "enable"), &BaseMaterial3D::set_heightmap_deep_parallax);
 	ClassDB::bind_method(D_METHOD("is_heightmap_deep_parallax_enabled"), &BaseMaterial3D::is_heightmap_deep_parallax_enabled);
 
@@ -4534,6 +4595,13 @@ void BaseMaterial3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "interior_lit_fraction", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_interior_lit_fraction", "get_interior_lit_fraction");
 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "interior_light_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_interior_light_color", "get_interior_light_color");
 
+	// Mariner G6.
+	ADD_GROUP("Planar Reflection", "planar_reflection_");
+	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "planar_reflection_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_PLANAR_REFLECTION);
+	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "planar_reflection_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_PLANAR_REFLECTION);
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "planar_reflection_amount", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_planar_reflection_amount", "get_planar_reflection_amount");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "planar_reflection_distortion", PROPERTY_HINT_RANGE, "0,0.2,0.001"), "set_planar_reflection_distortion", "get_planar_reflection_distortion");
+
 	ADD_GROUP("Sheen", "sheen_");
 	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "sheen_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_SHEEN);
 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "sheen_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_sheen_color", "get_sheen_color");
@@ -4694,6 +4762,7 @@ void BaseMaterial3D::_bind_methods() {
 	BIND_ENUM_CONSTANT(TEXTURE_IRIDESCENCE);
 	BIND_ENUM_CONSTANT(TEXTURE_INTERIOR); // Mariner G5a.
 	BIND_ENUM_CONSTANT(TEXTURE_INTERIOR_MASK);
+	BIND_ENUM_CONSTANT(TEXTURE_PLANAR_REFLECTION); // Mariner G6.
 	BIND_ENUM_CONSTANT(TEXTURE_RIM);
 	BIND_ENUM_CONSTANT(TEXTURE_CLEARCOAT);
 	BIND_ENUM_CONSTANT(TEXTURE_FLOWMAP);
@@ -4749,6 +4818,7 @@ void BaseMaterial3D::_bind_methods() {
 	BIND_ENUM_CONSTANT(FEATURE_IRIDESCENCE);
 	BIND_ENUM_CONSTANT(FEATURE_WETNESS); // Mariner G4.
 	BIND_ENUM_CONSTANT(FEATURE_INTERIOR); // Mariner G5a.
+	BIND_ENUM_CONSTANT(FEATURE_PLANAR_REFLECTION); // Mariner G6.
 	BIND_ENUM_CONSTANT(FEATURE_MAX);
 
 	BIND_ENUM_CONSTANT(METAL_ALUMINUM);
@@ -4895,6 +4965,8 @@ BaseMaterial3D::BaseMaterial3D(bool p_orm) :
 	set_interior_lights(0.0);
 	set_interior_lit_fraction(0.3);
 	set_interior_light_color(Color(1.0, 0.8, 0.55));
+	set_planar_reflection_amount(1.0); // Mariner G6.
+	set_planar_reflection_distortion(0.03);
 	set_sheen_color(Color(1, 1, 1));
 	set_sheen_roughness(0.5);
 	set_iridescence(1.0);

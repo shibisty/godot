@@ -88,6 +88,9 @@ public:
 		RID env;
 		RID attributes;
 		RID compositor;
+		bool use_clip_plane = false; // Mariner G6.
+		Plane clip_plane;
+		bool raw_output = false;
 
 		Transform3D transform; // Our main camera transform
 		LocalVector<Transform3D> offsets; // camera offsets for each view
@@ -120,6 +123,8 @@ public:
 	virtual void camera_set_camera_attributes(RID p_camera, RID p_attributes);
 	virtual void camera_set_compositor(RID p_camera, RID p_compositor);
 	virtual void camera_set_use_vertical_aspect(RID p_camera, bool p_enable);
+	virtual void camera_set_clip_plane(RID p_camera, bool p_enable, const Plane &p_plane); // Mariner G6.
+	virtual void camera_set_raw_output(RID p_camera, bool p_enable);
 	virtual bool is_camera(RID p_camera) const;
 #ifndef XR_DISABLED
 	virtual bool is_xr_camera(RID p_camera) const;

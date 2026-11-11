@@ -87,4 +87,5 @@ struct SceneData {
 	float pass_alpha_multiplier;
 
 	vec4 weather; // Mariner G4: x the wetness of the world (Environment.wetness), yzw reserved.
+	vec4 clip_plane; // Mariner G6: view space; (0, 0, 0, 1) - none.
 };

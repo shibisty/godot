@@ -526,6 +526,11 @@ void vertex_shader(vec3 vertex_input,
 	gl_Position = projection_matrix * vec4(vertex_interp, 1.0);
 #endif
 
+#ifdef USE_CLIP_PLANE
+	// Mariner G6: the camera's clip plane (planar reflections: what is behind the mirror).
+	gl_ClipDistance[0] = dot(vec4(vertex_interp, 1.0), scene_data.clip_plane);
+#endif
+
 #ifdef USE_MULTIVIEW
 	combined_projected = combined_projection * vec4(vertex_interp, 1.0);
 #endif
@@ -1232,6 +1237,9 @@ void fragment_shader(in SceneData scene_data) {
 	vec4 fog = vec4(0.0, 0.0, 0.0, 1.0);
 #if defined(CUSTOM_RADIANCE_USED)
 	vec4 custom_radiance = vec4(0.0);
+#endif
+#if defined(CUSTOM_REFLECTION_USED)
+	vec4 custom_reflection = vec4(0.0); // Mariner G6.
 #endif
 #if defined(CUSTOM_IRRADIANCE_USED)
 	vec4 custom_irradiance = vec4(0.0);
@@ -2426,6 +2434,11 @@ void fragment_shader(in SceneData scene_data) {
 		}
 	}
 #endif // AMBIENT_LIGHT_DISABLED
+
+#if defined(CUSTOM_REFLECTION_USED) && !defined(AMBIENT_LIGHT_DISABLED)
+	// Mariner G6: the material's own reflection (a planar reflection) over the probes', the sky's and SSR's.
+	indirect_specular_light = mix(indirect_specular_light, custom_reflection.rgb, clamp(custom_reflection.a, 0.0, 1.0));
+#endif
 
 	// convert ao to direct light ao
 	ao = mix(1.0, ao, ao_light_affect);

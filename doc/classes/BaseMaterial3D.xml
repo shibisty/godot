@@ -407,6 +407,18 @@
 			The number of vertical frames in the particle sprite sheet.
 			Only enabled when [member particles_anim_enabled] is [code]true[/code] or [member billboard_mode] is set to [constant BILLBOARD_PARTICLES].
 		</member>
+		<member name="planar_reflection_amount" type="float" setter="set_planar_reflection_amount" getter="get_planar_reflection_amount" default="1.0">
+			How much of the planar reflection replaces the indirect specular light (the reflection probes', the sky's and screen-space reflections'). [code]1[/code]: all of it.
+		</member>
+		<member name="planar_reflection_distortion" type="float" setter="set_planar_reflection_distortion" getter="get_planar_reflection_distortion" default="0.03">
+			How far the normal map tilts the reflection (in screen units, at full normal map depth): ripples on water, a dented deck.
+		</member>
+		<member name="planar_reflection_enabled" type="bool" setter="set_feature" getter="get_feature" default="false">
+			If [code]true[/code], the material shows the planar reflection of the [PlanarReflection3D] it is under (Mariner G6): the scene seen by the camera mirrored in the node's plane, read in screen space ([code]REFLECTION[/code] in the shader) - sharp for a smooth surface, blurred by [member roughness], tilted by the normal map ([member planar_reflection_distortion]). The node sets [member planar_reflection_texture]; a material shared with surfaces under another plane would show the wrong reflection. Not for unshaded materials.
+		</member>
+		<member name="planar_reflection_texture" type="Texture2D" setter="set_texture" getter="get_texture">
+			The planar reflection's image, set by the [PlanarReflection3D] above the surface.
+		</member>
 		<member name="point_size" type="float" setter="set_point_size" getter="get_point_size" default="1.0">
 			The point size in pixels. See [member use_point_size].
 		</member>
@@ -643,6 +655,9 @@
 		<constant name="TEXTURE_INTERIOR_MASK" value="22" enum="TextureParam">
 			Texture specifying where the windows' glass is. Used by [member interior_mask_texture].
 		</constant>
+		<constant name="TEXTURE_PLANAR_REFLECTION" value="23" enum="TextureParam">
+			Texture of the planar reflection. Used by [member planar_reflection_texture].
+		</constant>
 		<constant name="TEXTURE_RIM" value="5" enum="TextureParam">
 			Texture specifying per-pixel rim value.
 		</constant>
@@ -682,7 +697,7 @@
 		<constant name="TEXTURE_ORM" value="17" enum="TextureParam">
 			Texture holding ambient occlusion, roughness, and metallic.
 		</constant>
-		<constant name="TEXTURE_MAX" value="23" enum="TextureParam">
+		<constant name="TEXTURE_MAX" value="24" enum="TextureParam">
 			Represents the size of the [enum TextureParam] enum.
 		</constant>
 		<constant name="TEXTURE_FILTER_NEAREST" value="0" enum="TextureFilter">
@@ -793,7 +808,10 @@
 		<constant name="FEATURE_INTERIOR" value="16" enum="Feature">
 			Constant for setting [member interior_enabled].
 		</constant>
-		<constant name="FEATURE_MAX" value="17" enum="Feature">
+		<constant name="FEATURE_PLANAR_REFLECTION" value="17" enum="Feature">
+			Constant for setting [member planar_reflection_enabled].
+		</constant>
+		<constant name="FEATURE_MAX" value="18" enum="Feature">
 			Represents the size of the [enum Feature] enum.
 		</constant>
 		<constant name="METAL_ALUMINUM" value="0" enum="Metal">
