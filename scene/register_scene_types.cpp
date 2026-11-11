@@ -233,6 +233,7 @@
 #include "scene/3d/bone_constraint_3d.h"
 #include "scene/3d/bone_space_adjuster_3d.h"
 #include "scene/3d/bone_twist_disperser_3d.h"
+#include "scene/3d/box_impostor_baker.h" // Mariner G5b.
 #include "scene/3d/camera_3d.h"
 #include "scene/3d/ccd_ik_3d.h"
 #include "scene/3d/chain_ik_3d.h"
@@ -672,6 +673,7 @@ void register_scene_types() {
 	GDREGISTER_CLASS(AreaLight3D);
 	GDREGISTER_CLASS(ReflectionProbe);
 	GDREGISTER_CLASS(Decal);
+	GDREGISTER_CLASS(BoxImpostorBaker); // Mariner G5b.
 	GDREGISTER_CLASS(VoxelGI);
 	GDREGISTER_CLASS(VoxelGIData);
 	GDREGISTER_CLASS(LightmapGI);

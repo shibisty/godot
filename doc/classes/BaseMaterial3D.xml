@@ -274,6 +274,9 @@
 			If [code]true[/code], interprets the height map texture as a depth map, with brighter values appearing to be "lower" in altitude compared to darker values.
 			This can be enabled for compatibility with some materials authored for Godot 3.x. This is not necessary if the Invert import option was used to invert the depth map in Godot 3.x, in which case [member heightmap_flip_texture] should remain [code]false[/code].
 		</member>
+		<member name="heightmap_impostor" type="bool" setter="set_heightmap_impostor" getter="is_heightmap_impostor_enabled">
+			Mariner G5b. If [code]true[/code], the deep parallax works for the faces of a box impostor (see [BoxImpostorBaker]): the true view ray (no offset limiting), orthographic views (the sun's shadow maps) along the camera's axis, the crossing found by a binary search on the relief read texel by texel (nearest filtering), and the silhouette from the relief - a ray that leaves its face's rectangle of the atlas ([code]CUSTOM0[/code] of the mesh: min U, min V, max U, max V) or reaches the bottom of the relief draws nothing. The albedo, normal map, relief and window mask are read with the gradients of the face's UV. Needs [member heightmap_deep_parallax].
+		</member>
 		<member name="heightmap_max_layers" type="int" setter="set_heightmap_deep_parallax_max_layers" getter="get_heightmap_deep_parallax_max_layers">
 			The number of layers to use for parallax occlusion mapping when the camera is up close to the material. Higher values result in a more convincing depth effect, especially in materials that have steep height changes. Higher values have a significant cost on the GPU, so it should only be increased on materials where it makes a significant visual difference.
 			[b]Note:[/b] Only effective if [member heightmap_deep_parallax] is [code]true[/code].

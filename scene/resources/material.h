@@ -414,6 +414,7 @@ private:
 		uint64_t orm : 1;
 		uint64_t heightmap_self_shadow : 1; // Mariner E16.
 		uint64_t heightmap_depth_offset : 1;
+		uint64_t heightmap_impostor : 1; // Mariner G5b.
 		uint64_t refraction_physical : 1; // Mariner F6.
 		uint64_t detail_normal_rnm : 1; // Mariner M4.
 
@@ -472,6 +473,7 @@ private:
 		mk.orm = orm;
 		mk.heightmap_self_shadow = heightmap_self_shadow;
 		mk.heightmap_depth_offset = heightmap_depth_offset;
+		mk.heightmap_impostor = heightmap_impostor;
 		mk.refraction_physical = refraction_physical;
 		mk.detail_normal_rnm = detail_normal_rnm;
 
@@ -647,6 +649,7 @@ private:
 	bool heightmap_self_shadow = false;
 	float heightmap_self_shadow_strength = 1.0;
 	bool heightmap_depth_offset = false;
+	bool heightmap_impostor = false; // Mariner G5b.
 	// Mariner M6, F5, F6, M4.
 	Color sheen_color = Color(1, 1, 1);
 	float sheen_roughness = 0.5;
@@ -845,6 +848,9 @@ public:
 	float get_heightmap_self_shadow_strength() const;
 	void set_heightmap_depth_offset(bool p_enable);
 	bool is_heightmap_depth_offset_enabled() const;
+	// Mariner G5b: deep parallax of box impostor faces - the true view ray, clipped to the face's rectangle (CUSTOM0).
+	void set_heightmap_impostor(bool p_enable);
+	bool is_heightmap_impostor_enabled() const;
 
 	void set_subsurface_scattering_strength(float p_subsurface_scattering_strength);
 	float get_subsurface_scattering_strength() const;

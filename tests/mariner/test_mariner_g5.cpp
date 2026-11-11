@@ -33,6 +33,7 @@
 TEST_FORCE_LINK(test_mariner_g5)
 
 #include "core/object/class_db.h"
+#include "scene/3d/box_impostor_baker.h"
 #include "scene/resources/material.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/shader_language.h"
@@ -41,6 +42,9 @@ TEST_FORCE_LINK(test_mariner_g5)
 // Mariner engine patch G5a: fake interiors behind windows (BaseMaterial3D.interior_*): the view ray into a box room
 // behind every window of the UV grid, looked up in a room image of an atlas; glass on top; lit windows at night.
 // Images on lavapipe: engine/tests/g/interior.gd.
+// G5b: box impostors - BoxImpostorBaker bakes a model into its bounding box with color, normals and relief per face in
+// a square atlas; BaseMaterial3D.heightmap_impostor traces the true view ray into the relief, clipped to the face's
+// rectangle (CUSTOM0). Images on lavapipe: engine/tests/g/box_impostor.gd.
 
 namespace TestMarinerG5 {
 
@@ -109,6 +113,83 @@ TEST_CASE("[Mariner][G5a] BaseMaterial3D interior mapping") {
 	CHECK(bool(material->get("interior_enabled")));
 	CHECK(ClassDB::has_property("BaseMaterial3D", "interior_texture"));
 	CHECK(ClassDB::has_property("BaseMaterial3D", "interior_mask_texture"));
+}
+
+TEST_CASE("[Mariner][G5b] BaseMaterial3D.heightmap_impostor") {
+	Ref<StandardMaterial3D> material;
+	material.instantiate();
+	CHECK_FALSE(material->is_heightmap_impostor_enabled());
+	material->set_feature(BaseMaterial3D::FEATURE_HEIGHT_MAPPING, true);
+	material->set_heightmap_deep_parallax(true);
+	CHECK_FALSE(material_code(material).contains("impostor_rect"));
+
+	material->set_heightmap_impostor(true);
+	material->set_heightmap_depth_offset(true);
+	String code = material_code(material);
+	CHECK(code.contains("varying vec4 impostor_rect;"));
+	CHECK(code.contains("impostor_rect = CUSTOM0;"));
+	CHECK(code.contains("p = view_dir.xy / max(view_dir.z, 0.05)"));
+	CHECK(code.contains("PROJECTION_MATRIX[3][3] == 1.0"));
+	CHECK(code.contains("if (impostor_miss) {"));
+	CHECK(code.contains("textureGrad(texture_heightmap, mid_ofs, impostor_dx, impostor_dy)")); // The binary search.
+	CHECK(code.contains("relief_vertex = VERTEX - impostor_eye"));
+	// Textures read with the face's gradients (the offset UV jumps at the silhouettes).
+	CHECK(code.contains("textureGrad(texture_heightmap, ofs, impostor_dx, impostor_dy)"));
+	CHECK(code.contains("textureGrad(texture_albedo, base_uv, impostor_dx, impostor_dy)"));
+	CHECK_FALSE(code.contains("texture(texture_heightmap, ofs)"));
+	String error;
+	CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
+
+	// With windows (G5a) and the normal map at once.
+	material->set_feature(BaseMaterial3D::FEATURE_NORMAL_MAPPING, true);
+	material->set_feature(BaseMaterial3D::FEATURE_INTERIOR, true);
+	CHECK_MESSAGE(compile_spatial(material_code(material), &error) == OK, error);
+
+	// Without deep parallax: no impostor mode.
+	material->set_heightmap_deep_parallax(false);
+	CHECK_FALSE(material_code(material).contains("impostor_rect"));
+}
+
+TEST_CASE("[Mariner][G5b] BoxImpostorBaker") {
+	Ref<BoxImpostorBaker> baker;
+	baker.instantiate();
+	CHECK(baker->get_texels_per_meter() == doctest::Approx(8.0));
+	CHECK(baker->get_max_size() == 2048);
+	CHECK(baker->get_padding() == 4);
+	CHECK_FALSE(baker->is_bake_bottom_enabled());
+	baker->set_max_size(10);
+	CHECK(baker->get_max_size() == 64);
+	baker->set_padding(-3);
+	CHECK(baker->get_padding() == 0);
+	ERR_PRINT_OFF;
+	CHECK(baker->bake(nullptr).is_null());
+	ERR_PRINT_ON;
+	CHECK(ClassDB::class_exists("BoxImpostorBaker"));
+
+	// Packing: no overlaps (with the padding), all inside the square.
+	Vector<Size2i> sizes;
+	sizes.push_back(Size2i(160, 80));
+	sizes.push_back(Size2i(160, 80));
+	sizes.push_back(Size2i(64, 80));
+	sizes.push_back(Size2i(64, 80));
+	sizes.push_back(Size2i(160, 64));
+	int side = 0;
+	const int pad = 4;
+	const Vector<Point2i> pos = BoxImpostorBaker::pack_square(sizes, pad, side);
+	REQUIRE(pos.size() == sizes.size());
+	CHECK(side > 0);
+	CHECK(side < 400);
+	for (int i = 0; i < sizes.size(); i++) {
+		const Rect2i a = Rect2i(pos[i] - Point2i(pad, pad), sizes[i] + Size2i(2 * pad, 2 * pad));
+		CHECK(a.position.x >= 0);
+		CHECK(a.position.y >= 0);
+		CHECK(a.get_end().x <= side);
+		CHECK(a.get_end().y <= side);
+		for (int j = i + 1; j < sizes.size(); j++) {
+			const Rect2i b = Rect2i(pos[j] - Point2i(pad, pad), sizes[j] + Size2i(2 * pad, 2 * pad));
+			CHECK_FALSE(a.intersects(b));
+		}
+	}
 }
 
 } // namespace TestMarinerG5

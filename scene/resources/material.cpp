@@ -1230,7 +1230,10 @@ uniform int heightmap_min_layers : hint_range(1, 64);
 uniform int heightmap_max_layers : hint_range(1, 64);
 uniform vec2 heightmap_flip;
 )",
-				texfilter_height_str);
+				(deep_parallax && heightmap_impostor) ? String("filter_nearest_mipmap, repeat_disable") : texfilter_height_str); // Mariner G5b: sharp cliffs at the silhouettes.
+		if (deep_parallax && heightmap_impostor) {
+			code += "varying vec4 impostor_rect; // Mariner G5b: the face's rectangle in the atlas (CUSTOM0).\n";
+		}
 		if (heightmap_self_shadow) {
 			code += "uniform float heightmap_self_shadow_strength : hint_range(0.0, 1.0, 0.01);\n";
 		}
@@ -1272,6 +1275,10 @@ uniform vec3 uv2_offset;
 	// Generate vertex shader.
 	code += R"(
 void vertex() {)";
+
+	if (features[FEATURE_HEIGHT_MAPPING] && !flags[FLAG_UV1_USE_TRIPLANAR] && deep_parallax && heightmap_impostor) {
+		code += "\n	impostor_rect = CUSTOM0; // Mariner G5b.\n";
+	}
 
 	if (flags[FLAG_SRGB_VERTEX_COLOR]) {
 		code += R"(
@@ -1600,6 +1607,14 @@ void fragment() {)";
 		}
 	}
 
+	// Mariner G5b: in impostor mode the textures are read with the gradients of the face's UV, not of the parallax
+	// offset UV, which jumps across the atlas at the silhouettes (the GPU would take the smallest mipmaps there).
+	const bool impostor_uv = features[FEATURE_HEIGHT_MAPPING] && !flags[FLAG_UV1_USE_TRIPLANAR] && deep_parallax && heightmap_impostor;
+	const int64_t height_code_start = code.length();
+	if (impostor_uv) {
+		code += "\n	vec2 impostor_dx = dFdx(base_uv);\n	vec2 impostor_dy = dFdy(base_uv);\n	bool impostor_miss = false;\n";
+	}
+
 	// Heightmapping isn't supported at the same time as triplanar mapping.
 	if (features[FEATURE_HEIGHT_MAPPING] && !flags[FLAG_UV1_USE_TRIPLANAR]) {
 		// Binormal is negative due to mikktspace. Flipping it "unflips" it.
@@ -1609,6 +1624,13 @@ void fragment() {)";
 		vec3 view_dir = normalize(normalize(-VERTEX + EYE_OFFSET) * mat3(TANGENT * heightmap_flip.x, -BINORMAL * heightmap_flip.y, NORMAL));
 		vec2 height_base_uv = base_uv; // Mariner E16: before the parallax offset.
 )";
+		const bool impostor = deep_parallax && heightmap_impostor;
+		if (impostor) {
+			// Mariner G5b: under an orthographic projection (the sun's shadow maps) every view ray is the camera's axis.
+			code += R"(		vec3 impostor_eye = PROJECTION_MATRIX[3][3] == 1.0 ? vec3(0.0, 0.0, 1.0) : normalize(-VERTEX + EYE_OFFSET);
+		view_dir = normalize(impostor_eye * mat3(TANGENT * heightmap_flip.x, -BINORMAL * heightmap_flip.y, NORMAL));
+)";
+		}
 
 		if (deep_parallax) {
 			// Multiply the heightmap scale by 0.01 to improve heightmap scale usability.
@@ -1618,7 +1640,12 @@ void fragment() {)";
 		float layer_depth = 1.0 / num_layers;
 		float current_layer_depth = 0.0;
 		vec2 p = view_dir.xy * heightmap_scale * 0.01;
-		vec2 delta = p / num_layers;
+)";
+			if (impostor) {
+				// Mariner G5b: the true ray (no offset limiting): at the bottom of the relief it has gone xy / z.
+				code += "		p = view_dir.xy / max(view_dir.z, 0.05) * heightmap_scale * 0.01;\n";
+			}
+			code += R"(		vec2 delta = p / num_layers;
 		vec2 ofs = base_uv;
 )";
 			if (flags[FLAG_INVERT_HEIGHTMAP]) {
@@ -1653,6 +1680,38 @@ void fragment() {)";
 		ofs = mix(ofs, prev_ofs, weight);
 		float hit_depth = mix(current_depth, current_depth - layer_depth, weight); // Mariner E16.
 )";
+			if (impostor) {
+				// Mariner G5b: the crossing found exactly by a binary search between the last point of the ray above the
+				// relief and the first below it (the relief is read texel by texel - no interpolation between layers, whose
+				// steps would show on a steep relief seen at grazing angles).
+				code += R"(		{
+			vec2 above_ofs = prev_ofs;
+			float above_depth = current_depth - layer_depth;
+			vec2 below_ofs = prev_ofs - delta;
+			float below_depth = current_depth;
+			for (int i = 0; i < 6; i++) {
+				vec2 mid_ofs = (above_ofs + below_ofs) * 0.5;
+				float mid_depth = (above_depth + below_depth) * 0.5;
+)";
+				code += flags[FLAG_INVERT_HEIGHTMAP] ? "				if (mid_depth >= texture(texture_heightmap, mid_ofs).r) {\n" : "				if (mid_depth >= 1.0 - texture(texture_heightmap, mid_ofs).r) {\n";
+				code += R"(					below_ofs = mid_ofs;
+					below_depth = mid_depth;
+				} else {
+					above_ofs = mid_ofs;
+					above_depth = mid_depth;
+				}
+			}
+			ofs = below_ofs;
+			hit_depth = below_depth;
+		}
+)";
+				// Mariner G5b: a ray that has left its face's rectangle went out of the box through another face, and one
+				// that reached the bottom of the relief (the impostor's empty texels) saw nothing: the silhouette comes from
+				// the relief, not from an alpha scissor (whose filtering would not match the relief's at the edges).
+				// Discarded at the end of the fragment function: derivatives after a discard (the relief's depth, the
+				// textures' mipmaps) are undefined in their quad.
+				code += "		impostor_miss = any(lessThan(ofs, impostor_rect.xy)) || any(greaterThan(ofs, impostor_rect.zw)) || hit_depth > 0.995;\n";
+			}
 
 		} else {
 			if (flags[FLAG_INVERT_HEIGHTMAP]) {
@@ -1704,6 +1763,12 @@ void fragment() {)";
 		{
 			float world_per_uv = sqrt(length(dFdx(VERTEX)) * length(dFdy(VERTEX)) / max(length(dFdx(height_base_uv)) * length(dFdy(height_base_uv)), 1e-12));
 			vec3 relief_vertex = VERTEX - normalize(-VERTEX + EYE_OFFSET) * (hit_depth * abs(heightmap_scale) * 0.01 * world_per_uv);
+)";
+			if (impostor) {
+				// Mariner G5b: along the true ray, as deep below the face as the hit.
+				code += "			relief_vertex = VERTEX - impostor_eye * (hit_depth * abs(heightmap_scale) * 0.01 * world_per_uv / max(view_dir.z, 0.05));\n";
+			}
+			code += R"(
 			LIGHT_VERTEX = relief_vertex;
 			vec4 relief_clip = PROJECTION_MATRIX * vec4(relief_vertex, 1.0);
 			DEPTH = relief_clip.z / relief_clip.w;
@@ -1719,6 +1784,14 @@ void fragment() {)";
 		code += "	}\n";
 	}
 
+	if (impostor_uv) {
+		String height_code = code.substr(height_code_start);
+		for (const char *uv : { "ofs", "prev_ofs", "mid_ofs", "shadow_uv", "base_uv" }) {
+			height_code = height_code.replace(vformat("texture(texture_heightmap, %s)", uv), vformat("textureGrad(texture_heightmap, %s, impostor_dx, impostor_dy)", uv));
+		}
+		code = code.substr(0, height_code_start) + height_code;
+	}
+
 	if (flags[FLAG_USE_POINT_SIZE]) {
 		code += R"(
 	// Use Point Size: Enabled
@@ -1730,7 +1803,7 @@ void fragment() {)";
 	vec4 albedo_tex = triplanar_texture(texture_albedo, uv1_power_normal, uv1_triplanar_pos);
 )";
 		} else {
-			code += R"(
+			code += impostor_uv ? "\n	vec4 albedo_tex = textureGrad(texture_albedo, base_uv, impostor_dx, impostor_dy);\n" : R"(
 	vec4 albedo_tex = texture(texture_albedo, base_uv);
 )";
 		}
@@ -1859,7 +1932,7 @@ void fragment() {)";
 		if (flags[FLAG_UV1_USE_TRIPLANAR]) {
 			code += "	NORMAL_MAP = triplanar_texture(texture_normal, uv1_power_normal, uv1_triplanar_pos).rgb;\n";
 		} else {
-			code += "	NORMAL_MAP = texture(texture_normal, base_uv).rgb;\n";
+			code += impostor_uv ? "	NORMAL_MAP = textureGrad(texture_normal, base_uv, impostor_dx, impostor_dy).rgb;\n" : "	NORMAL_MAP = texture(texture_normal, base_uv).rgb;\n";
 		}
 		code += "	NORMAL_MAP_DEPTH = normal_scale;\n";
 	}
@@ -2258,7 +2331,9 @@ void fragment() {)";
 		code += R"(
 	// Interior: Enabled (Mariner G5a)
 	{
-		float interior_glass = texture(texture_interior_mask, base_uv).r;
+)";
+		code += impostor_uv ? "		float interior_glass = textureGrad(texture_interior_mask, base_uv, impostor_dx, impostor_dy).r;\n" : "		float interior_glass = texture(texture_interior_mask, base_uv).r;\n";
+		code += R"(
 		// The view direction in the UV frame (x along U, y along V, z out of the surface), as for the height map.
 		vec3 interior_view = normalize(normalize(-VERTEX + EYE_OFFSET) * mat3(TANGENT, -BINORMAL, NORMAL));
 		vec2 interior_cell_uv = base_uv * interior_rooms;
@@ -2339,6 +2414,10 @@ void fragment() {)";
 			}
 		}
 		code += "	}\n";
+	}
+
+	if (impostor_uv) {
+		code += "\n	// Box impostor (Mariner G5b): the ray left the face or reached the bottom of the relief.\n	if (impostor_miss) {\n		discard;\n	}\n";
 	}
 
 	code += "}\n";
@@ -2940,7 +3019,7 @@ void BaseMaterial3D::_validate_property(PropertyInfo &p_property) const {
 		p_property.usage = PROPERTY_USAGE_NONE;
 	}
 
-	if ((p_property.name == "heightmap_min_layers" || p_property.name == "heightmap_max_layers") && !deep_parallax) {
+	if ((p_property.name == "heightmap_min_layers" || p_property.name == "heightmap_max_layers" || p_property.name == "heightmap_impostor") && !deep_parallax) {
 		p_property.usage = PROPERTY_USAGE_NONE;
 	}
 
@@ -3417,6 +3496,16 @@ void BaseMaterial3D::set_heightmap_depth_offset(bool p_enable) {
 
 bool BaseMaterial3D::is_heightmap_depth_offset_enabled() const {
 	return heightmap_depth_offset;
+}
+
+// Mariner G5b.
+void BaseMaterial3D::set_heightmap_impostor(bool p_enable) {
+	heightmap_impostor = p_enable;
+	_queue_shader_change();
+}
+
+bool BaseMaterial3D::is_heightmap_impostor_enabled() const {
+	return heightmap_impostor;
 }
 
 void BaseMaterial3D::set_heightmap_deep_parallax(bool p_enable) {
@@ -4111,6 +4200,8 @@ void BaseMaterial3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("is_detail_normal_rnm"), &BaseMaterial3D::is_detail_normal_rnm);
 	ClassDB::bind_method(D_METHOD("set_heightmap_depth_offset", "enable"), &BaseMaterial3D::set_heightmap_depth_offset);
 	ClassDB::bind_method(D_METHOD("is_heightmap_depth_offset_enabled"), &BaseMaterial3D::is_heightmap_depth_offset_enabled);
+	ClassDB::bind_method(D_METHOD("set_heightmap_impostor", "enable"), &BaseMaterial3D::set_heightmap_impostor); // Mariner G5b.
+	ClassDB::bind_method(D_METHOD("is_heightmap_impostor_enabled"), &BaseMaterial3D::is_heightmap_impostor_enabled);
 	ClassDB::bind_method(D_METHOD("set_heightmap_deep_parallax", "enable"), &BaseMaterial3D::set_heightmap_deep_parallax);
 	ClassDB::bind_method(D_METHOD("is_heightmap_deep_parallax_enabled"), &BaseMaterial3D::is_heightmap_deep_parallax_enabled);
 
@@ -4327,7 +4418,7 @@ void BaseMaterial3D::_bind_methods() {
 
 	ADD_GROUP("Height", "heightmap_");
 	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "heightmap_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_HEIGHT_MAPPING);
-	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "heightmap_scale", PROPERTY_HINT_RANGE, "-16,16,0.001"), "set_heightmap_scale", "get_heightmap_scale");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "heightmap_scale", PROPERTY_HINT_RANGE, "-16,16,0.001,or_less,or_greater"), "set_heightmap_scale", "get_heightmap_scale");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "heightmap_deep_parallax"), "set_heightmap_deep_parallax", "is_heightmap_deep_parallax_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "heightmap_min_layers", PROPERTY_HINT_RANGE, "1,64,1"), "set_heightmap_deep_parallax_min_layers", "get_heightmap_deep_parallax_min_layers");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "heightmap_max_layers", PROPERTY_HINT_RANGE, "1,64,1"), "set_heightmap_deep_parallax_max_layers", "get_heightmap_deep_parallax_max_layers");
@@ -4336,6 +4427,7 @@ void BaseMaterial3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "heightmap_self_shadow"), "set_heightmap_self_shadow", "is_heightmap_self_shadow_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "heightmap_self_shadow_strength", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_heightmap_self_shadow_strength", "get_heightmap_self_shadow_strength");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "heightmap_depth_offset"), "set_heightmap_depth_offset", "is_heightmap_depth_offset_enabled");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "heightmap_impostor"), "set_heightmap_impostor", "is_heightmap_impostor_enabled"); // Mariner G5b.
 	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "heightmap_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_HEIGHTMAP);
 	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "heightmap_flip_texture"), "set_flag", "get_flag", FLAG_INVERT_HEIGHTMAP);
 
