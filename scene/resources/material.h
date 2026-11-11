@@ -415,6 +415,7 @@ private:
 		uint64_t heightmap_self_shadow : 1; // Mariner E16.
 		uint64_t heightmap_depth_offset : 1;
 		uint64_t heightmap_impostor : 1; // Mariner G5b.
+		uint64_t heightmap_impostor_hull : 1; // Mariner G5c.
 		uint64_t refraction_physical : 1; // Mariner F6.
 		uint64_t detail_normal_rnm : 1; // Mariner M4.
 
@@ -474,6 +475,7 @@ private:
 		mk.heightmap_self_shadow = heightmap_self_shadow;
 		mk.heightmap_depth_offset = heightmap_depth_offset;
 		mk.heightmap_impostor = heightmap_impostor;
+		mk.heightmap_impostor_hull = heightmap_impostor_faces.size() >= IMPOSTOR_FACE_DATA_SIZE;
 		mk.refraction_physical = refraction_physical;
 		mk.detail_normal_rnm = detail_normal_rnm;
 
@@ -535,6 +537,7 @@ private:
 		StringName wetness_amount; // Mariner G4.
 		StringName wetness_porosity;
 		StringName wetness_puddles;
+		StringName impostor_faces; // Mariner G5c.
 		StringName interior_rooms; // Mariner G5a.
 		StringName interior_room_size;
 		StringName interior_atlas_size;
@@ -650,6 +653,7 @@ private:
 	float heightmap_self_shadow_strength = 1.0;
 	bool heightmap_depth_offset = false;
 	bool heightmap_impostor = false; // Mariner G5b.
+	PackedVector4Array heightmap_impostor_faces; // Mariner G5c.
 	// Mariner M6, F5, F6, M4.
 	Color sheen_color = Color(1, 1, 1);
 	float sheen_roughness = 0.5;
@@ -851,6 +855,12 @@ public:
 	// Mariner G5b: deep parallax of box impostor faces - the true view ray, clipped to the face's rectangle (CUSTOM0).
 	void set_heightmap_impostor(bool p_enable);
 	bool is_heightmap_impostor_enabled() const;
+	// Mariner G5c: the box impostor's faces for the visual hull (BoxImpostorBaker): 4 vectors per face (+X, -X, +Z, -Z,
+	// +Y, -Y: U, V and depth from object space, the face's tangent and sign or 0 if not baked), then the box's min and
+	// max. With them the view ray is traced through all the faces' reliefs at once.
+	static constexpr int IMPOSTOR_FACE_DATA_SIZE = 26;
+	void set_heightmap_impostor_faces(const PackedVector4Array &p_faces);
+	PackedVector4Array get_heightmap_impostor_faces() const;
 
 	void set_subsurface_scattering_strength(float p_subsurface_scattering_strength);
 	float get_subsurface_scattering_strength() const;

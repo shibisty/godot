@@ -48,6 +48,7 @@ class BoxImpostorBaker : public RefCounted {
 	int max_size = 2048;
 	int padding = 4;
 	bool bake_bottom = false;
+	bool hull = true; // Mariner G5c.
 
 	Ref<Image> albedo_image;
 	Ref<Image> normal_image;
@@ -68,6 +69,8 @@ public:
 	int get_padding() const;
 	void set_bake_bottom(bool p_enable);
 	bool is_bake_bottom_enabled() const;
+	void set_hull(bool p_enable);
+	bool is_hull_enabled() const;
 
 	Ref<ArrayMesh> bake(Node3D *p_source);
 

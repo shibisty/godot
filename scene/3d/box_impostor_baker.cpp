@@ -74,6 +74,14 @@ bool BoxImpostorBaker::is_bake_bottom_enabled() const {
 	return bake_bottom;
 }
 
+void BoxImpostorBaker::set_hull(bool p_enable) {
+	hull = p_enable;
+}
+
+bool BoxImpostorBaker::is_hull_enabled() const {
+	return hull;
+}
+
 Vector<Point2i> BoxImpostorBaker::pack_square(const Vector<Size2i> &p_sizes, int p_padding, int &r_side) {
 	const int count = p_sizes.size();
 	Vector<Point2i> positions;
@@ -570,6 +578,32 @@ void fragment() {
 	if (window_image.is_valid()) {
 		material->set_texture(BaseMaterial3D::TEXTURE_INTERIOR_MASK, ImageTexture::create_from_image(window_image));
 	}
+	if (hull) {
+		// Mariner G5c: every face's mapping from object space to its atlas UV and relief depth, and its tangent frame
+		// (BaseMaterial3D::set_heightmap_impostor_faces()), in the order of `normals`; a face not baked has sign 0.
+		PackedVector4Array data;
+		data.resize(BaseMaterial3D::IMPOSTOR_FACE_DATA_SIZE);
+		data.fill(Vector4());
+		for (uint32_t fi = 0; fi < faces.size(); fi++) {
+			const ImpostorFace &f = faces[fi];
+			const float rect_w = float(f.pixels.x) / float(side);
+			const float rect_h = float(f.pixels.y) / float(side);
+			const Vector2 rect = Vector2(f.position) / float(side);
+			const float kx = rect_w / f.cover.x;
+			const float kz = rect_h / f.cover.y;
+			const Vector3 rk = f.r * kx;
+			const Vector3 uk = -f.u * kz;
+			const Vector3 nk = f.n * (-1.0f / relief_range);
+			data.write[fi * 4 + 0] = Vector4(rk.x, rk.y, rk.z, rect.x + 0.5f * rect_w - f.center.dot(f.r) * kx);
+			data.write[fi * 4 + 1] = Vector4(uk.x, uk.y, uk.z, rect.y + 0.5f * rect_h + f.center.dot(f.u) * kz);
+			data.write[fi * 4 + 2] = Vector4(nk.x, nk.y, nk.z, (f.center.dot(f.n) - 0.03f) / relief_range);
+			const Vector3 t = Vector3(tangents[fi * 16 + 0], tangents[fi * 16 + 1], tangents[fi * 16 + 2]);
+			data.write[fi * 4 + 3] = Vector4(t.x, t.y, t.z, tangents[fi * 16 + 3] < 0.0f ? -1.0f : 1.0f);
+		}
+		data.write[24] = Vector4(bounds.position.x, bounds.position.y, bounds.position.z, 0.0);
+		data.write[25] = Vector4(bounds.get_end().x, bounds.get_end().y, bounds.get_end().z, 0.0);
+		material->set_heightmap_impostor_faces(data);
+	}
 
 	Ref<ArrayMesh> mesh;
 	mesh.instantiate();
@@ -588,6 +622,8 @@ void BoxImpostorBaker::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_padding"), &BoxImpostorBaker::get_padding);
 	ClassDB::bind_method(D_METHOD("set_bake_bottom", "enable"), &BoxImpostorBaker::set_bake_bottom);
 	ClassDB::bind_method(D_METHOD("is_bake_bottom_enabled"), &BoxImpostorBaker::is_bake_bottom_enabled);
+	ClassDB::bind_method(D_METHOD("set_hull", "enable"), &BoxImpostorBaker::set_hull);
+	ClassDB::bind_method(D_METHOD("is_hull_enabled"), &BoxImpostorBaker::is_hull_enabled);
 	ClassDB::bind_method(D_METHOD("bake", "source"), &BoxImpostorBaker::bake);
 	ClassDB::bind_method(D_METHOD("get_albedo_image"), &BoxImpostorBaker::get_albedo_image);
 	ClassDB::bind_method(D_METHOD("get_normal_image"), &BoxImpostorBaker::get_normal_image);
@@ -600,4 +636,5 @@ void BoxImpostorBaker::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "max_size", PROPERTY_HINT_RANGE, "64,16384,1"), "set_max_size", "get_max_size");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "padding", PROPERTY_HINT_RANGE, "0,64,1"), "set_padding", "get_padding");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "bake_bottom"), "set_bake_bottom", "is_bake_bottom_enabled");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "hull"), "set_hull", "is_hull_enabled");
 }

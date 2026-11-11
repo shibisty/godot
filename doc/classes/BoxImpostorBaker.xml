@@ -12,8 +12,8 @@
 		var mesh = baker.bake($Warehouse)
 		ResourceSaver.save(mesh, "res://warehouse_impostor.res")
 		[/codeblock]
-		In the editor: select the model's root node and use [b]Project > Tools > Bake Box Impostor[/b]; the mesh is saved next to the scene and added as a sibling [MeshInstance3D]. Switch between the model and its impostor with the visibility ranges of [GeometryInstance3D] (for example the model to 300 m, the impostor from 300 m with a fade).
-		[b]Note:[/b] each face holds a height field: a surface hidden from a face behind another one, or seen edge-on by it (the inner walls of an L-shaped building, the sides of a thin mast off the faces), is shown by the faces that see it, and from some angles a face shows its height field's columns instead. The closer a model is to its box, the better.
+		In the editor: select the model's root node and use [b]Project &gt; Tools &gt; Bake Box Impostor[/b]; the mesh is saved next to the scene and added as a sibling [MeshInstance3D]. Switch between the model and its impostor with the visibility ranges of [GeometryInstance3D] (for example the model to 300 m, the impostor from 300 m with a fade).
+		With [member hull] (the default) the ray is traced against all the faces' reliefs at once (the visual hull of the five views): inner corners and walls seen edge-on by one face are right. Still, a hollow no face sees into (a courtyard closed on four sides, a recess under a roof) is filled in.
 	</description>
 	<tutorials>
 	</tutorials>
@@ -65,6 +65,9 @@
 	<members>
 		<member name="bake_bottom" type="bool" setter="set_bake_bottom" getter="is_bake_bottom_enabled" default="false">
 			If [code]true[/code], the bottom face is baked too (for models seen from below: a bridge, a ship's hull).
+		</member>
+		<member name="hull" type="bool" setter="set_hull" getter="is_hull_enabled" default="true">
+			If [code]true[/code], the material traces the visual hull of all the faces' reliefs ([member BaseMaterial3D.heightmap_impostor_faces], Mariner G5c): right inner corners and walls seen edge-on by a face. If [code]false[/code], each face traces its own relief (cheaper, wrong in inner corners).
 		</member>
 		<member name="max_size" type="int" setter="set_max_size" getter="get_max_size" default="2048">
 			The largest side of the atlas in texels: when the faces do not fit at [member texels_per_meter], the density is lowered.

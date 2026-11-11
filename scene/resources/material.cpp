@@ -599,6 +599,7 @@ void BaseMaterial3D::init_shaders() {
 	shader_names->wetness_amount = "wetness_amount"; // Mariner G4.
 	shader_names->wetness_porosity = "wetness_porosity";
 	shader_names->wetness_puddles = "wetness_puddles";
+	shader_names->impostor_faces = "impostor_faces"; // Mariner G5c.
 	shader_names->interior_rooms = "interior_rooms"; // Mariner G5a.
 	shader_names->interior_room_size = "interior_room_size";
 	shader_names->interior_atlas_size = "interior_atlas_size";
@@ -756,6 +757,9 @@ void BaseMaterial3D::_update_shader() {
 		case TEXTURE_FILTER_MAX:
 			break; // Internal value, skip.
 	}
+
+	// Mariner G5c: the box impostor's visual hull (the faces' data set by BoxImpostorBaker).
+	const bool impostor_hull = features[FEATURE_HEIGHT_MAPPING] && !flags[FLAG_UV1_USE_TRIPLANAR] && deep_parallax && heightmap_impostor && heightmap_impostor_faces.size() >= IMPOSTOR_FACE_DATA_SIZE;
 
 	// Mariner G5a: the interior atlas is sampled by room, never repeated.
 	const String texfilter_interior_str = texfilter_str + ", repeat_disable";
@@ -1234,6 +1238,14 @@ uniform vec2 heightmap_flip;
 		if (deep_parallax && heightmap_impostor) {
 			code += "varying vec4 impostor_rect; // Mariner G5b: the face's rectangle in the atlas (CUSTOM0).\n";
 		}
+		if (impostor_hull) {
+			code += vformat(R"(uniform vec4 impostor_faces[%d]; // Mariner G5c.
+varying vec3 impostor_obj;
+varying vec3 impostor_obj_eye;
+varying vec3 impostor_obj_axis;
+)",
+					IMPOSTOR_FACE_DATA_SIZE);
+		}
 		if (heightmap_self_shadow) {
 			code += "uniform float heightmap_self_shadow_strength : hint_range(0.0, 1.0, 0.01);\n";
 		}
@@ -1278,6 +1290,14 @@ void vertex() {)";
 
 	if (features[FEATURE_HEIGHT_MAPPING] && !flags[FLAG_UV1_USE_TRIPLANAR] && deep_parallax && heightmap_impostor) {
 		code += "\n	impostor_rect = CUSTOM0; // Mariner G5b.\n";
+	}
+	if (impostor_hull) {
+		// Mariner G5c: the ray in object space - from the camera (or along its axis for an orthographic one).
+		code += R"(	impostor_obj = VERTEX;
+	mat4 impostor_inv_model = inverse(MODEL_MATRIX);
+	impostor_obj_eye = (impostor_inv_model * vec4(CAMERA_POSITION_WORLD, 1.0)).xyz;
+	impostor_obj_axis = (impostor_inv_model * vec4(-INV_VIEW_MATRIX[2].xyz, 0.0)).xyz;
+)";
 	}
 
 	if (flags[FLAG_SRGB_VERTEX_COLOR]) {
@@ -1573,6 +1593,50 @@ vec4 triplanar_texture(sampler2D p_sampler, vec3 p_weights, vec3 p_triplanar_pos
 )";
 	}
 
+	if (impostor_hull) {
+		// Mariner G5c: a point is solid where it lies behind the surface every baked face sees (the visual hull of the
+		// faces' reliefs); its face is the one that sees it on its surface (facing the ray).
+		code += R"(
+vec2 impostor_face_uv(int p_face, vec3 p_point) {
+	return vec2(dot(p_point, impostor_faces[p_face * 4].xyz) + impostor_faces[p_face * 4].w, dot(p_point, impostor_faces[p_face * 4 + 1].xyz) + impostor_faces[p_face * 4 + 1].w);
+}
+
+float impostor_face_error(int p_face, vec3 p_point, vec2 p_dx, vec2 p_dy) {
+	float depth = dot(p_point, impostor_faces[p_face * 4 + 2].xyz) + impostor_faces[p_face * 4 + 2].w;
+)";
+		code += flags[FLAG_INVERT_HEIGHTMAP] ? "	float surface = textureGrad(texture_heightmap, impostor_face_uv(p_face, p_point), p_dx, p_dy).r;\n" : "	float surface = 1.0 - textureGrad(texture_heightmap, impostor_face_uv(p_face, p_point), p_dx, p_dy).r;\n";
+		code += R"(	return depth - surface;
+}
+
+bool impostor_solid(vec3 p_point, vec2 p_dx, vec2 p_dy) {
+	for (int f = 0; f < 6; f++) {
+		if (impostor_faces[f * 4 + 3].w != 0.0 && impostor_face_error(f, p_point, p_dx, p_dy) < 0.0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+int impostor_seeing_face(vec3 p_point, vec3 p_dir, vec2 p_dx, vec2 p_dy) {
+	int best = 0;
+	float best_score = 1e20;
+	for (int f = 0; f < 6; f++) {
+		if (impostor_faces[f * 4 + 3].w == 0.0) {
+			continue;
+		}
+		// The face's outward normal is -impostor_faces[f * 4 + 2].xyz (the depth grows inward): a face the ray enters.
+		float facing = dot(-impostor_faces[f * 4 + 2].xyz, p_dir) < 0.0 ? 0.0 : 1.0;
+		float score = abs(impostor_face_error(f, p_point, p_dx, p_dy)) + facing;
+		if (score < best_score) {
+			best_score = score;
+			best = f;
+		}
+	}
+	return best;
+}
+)";
+	}
+
 	// Generate fragment shader.
 	code += R"(
 void fragment() {)";
@@ -1615,8 +1679,67 @@ void fragment() {)";
 		code += "\n	vec2 impostor_dx = dFdx(base_uv);\n	vec2 impostor_dy = dFdy(base_uv);\n	bool impostor_miss = false;\n";
 	}
 
-	// Heightmapping isn't supported at the same time as triplanar mapping.
-	if (features[FEATURE_HEIGHT_MAPPING] && !flags[FLAG_UV1_USE_TRIPLANAR]) {
+	if (impostor_hull) {
+		// Mariner G5c: the view ray traced through the box in object space against all the faces' reliefs at once
+		// (steps over the ray's length in the box, then a binary search); the color, normal and depth of the face that
+		// sees the hit.
+		code += R"(
+	vec3 impostor_normal_obj = vec3(0.0, 1.0, 0.0);
+	{
+		// Height: Box impostor, visual hull (Mariner G5c)
+		vec3 hull_dir = normalize(PROJECTION_MATRIX[3][3] == 1.0 ? impostor_obj_axis : impostor_obj - impostor_obj_eye);
+		hull_dir = vec3(abs(hull_dir.x) < 1e-5 ? 1e-5 : hull_dir.x, abs(hull_dir.y) < 1e-5 ? 1e-5 : hull_dir.y, abs(hull_dir.z) < 1e-5 ? 1e-5 : hull_dir.z);
+		vec3 hull_far = mix(impostor_faces[24].xyz, impostor_faces[25].xyz, step(0.0, hull_dir));
+		vec3 hull_t3 = (hull_far - impostor_obj) / hull_dir;
+		float hull_exit = max(min(min(hull_t3.x, hull_t3.y), hull_t3.z), 0.0);
+		int hull_steps = max(heightmap_max_layers, 1);
+		float hull_dt = hull_exit / float(hull_steps);
+		float hull_t0 = 0.0;
+		float hull_t1 = 0.0;
+		bool hull_hit = false;
+		for (int i = 0; i <= hull_steps; i++) {
+			hull_t1 = float(i) * hull_dt;
+			if (impostor_solid(impostor_obj + hull_dir * hull_t1, impostor_dx, impostor_dy)) {
+				hull_hit = true;
+				break;
+			}
+			hull_t0 = hull_t1;
+		}
+		for (int i = 0; i < 6 && hull_hit; i++) {
+			float hull_mid = (hull_t0 + hull_t1) * 0.5;
+			if (impostor_solid(impostor_obj + hull_dir * hull_mid, impostor_dx, impostor_dy)) {
+				hull_t1 = hull_mid;
+			} else {
+				hull_t0 = hull_mid;
+			}
+		}
+		vec3 hull_point = impostor_obj + hull_dir * hull_t1;
+		int hull_face = impostor_seeing_face(hull_point, hull_dir, impostor_dx, impostor_dy);
+		base_uv = impostor_face_uv(hull_face, hull_point);
+		impostor_miss = !hull_hit;
+)";
+		if (features[FEATURE_NORMAL_MAPPING]) {
+			code += R"(		// The normal map in the seeing face's tangent frame, to object space.
+		vec2 hull_nm = textureGrad(texture_normal, base_uv, impostor_dx, impostor_dy).rg * 2.0 - 1.0;
+		vec3 hull_n = normalize(-impostor_faces[hull_face * 4 + 2].xyz);
+		vec3 hull_t = impostor_faces[hull_face * 4 + 3].xyz;
+		vec3 hull_b = normalize(cross(hull_n, hull_t)) * impostor_faces[hull_face * 4 + 3].w;
+		impostor_normal_obj = normalize(hull_t * hull_nm.x + hull_b * hull_nm.y + hull_n * sqrt(max(0.0, 1.0 - dot(hull_nm, hull_nm))));
+)";
+		} else {
+			code += "		impostor_normal_obj = normalize(-impostor_faces[hull_face * 4 + 2].xyz);\n";
+		}
+		if (heightmap_depth_offset) {
+			code += R"(		// The hit's depth (intersections, the sun's shadow maps) and the position its light is computed at.
+		vec3 hull_view = (VIEW_MATRIX * (MODEL_MATRIX * vec4(hull_point, 1.0))).xyz;
+		LIGHT_VERTEX = hull_view;
+		vec4 hull_clip = PROJECTION_MATRIX * vec4(hull_view, 1.0);
+		DEPTH = hull_clip.z / hull_clip.w;
+)";
+		}
+		code += "	}\n";
+	} else if (features[FEATURE_HEIGHT_MAPPING] && !flags[FLAG_UV1_USE_TRIPLANAR]) {
+		// Heightmapping isn't supported at the same time as triplanar mapping.
 		// Binormal is negative due to mikktspace. Flipping it "unflips" it.
 		code += R"(
 	{
@@ -1925,7 +2048,7 @@ void fragment() {)";
 )";
 	}
 
-	if (features[FEATURE_NORMAL_MAPPING]) {
+	if (features[FEATURE_NORMAL_MAPPING] && !impostor_hull) {
 		code += R"(
 	// Normal Map: Enabled
 )";
@@ -1935,6 +2058,10 @@ void fragment() {)";
 			code += impostor_uv ? "	NORMAL_MAP = textureGrad(texture_normal, base_uv, impostor_dx, impostor_dy).rgb;\n" : "	NORMAL_MAP = texture(texture_normal, base_uv).rgb;\n";
 		}
 		code += "	NORMAL_MAP_DEPTH = normal_scale;\n";
+	}
+	if (impostor_hull) {
+		// Mariner G5c: the hit's normal (the seeing face's normal map, in object space), not the drawn face's.
+		code += "	NORMAL = normalize((VIEW_MATRIX * (MODEL_MATRIX * vec4(impostor_normal_obj, 0.0))).xyz);\n";
 	}
 
 	if (features[FEATURE_BENT_NORMAL_MAPPING]) {
@@ -3019,7 +3146,7 @@ void BaseMaterial3D::_validate_property(PropertyInfo &p_property) const {
 		p_property.usage = PROPERTY_USAGE_NONE;
 	}
 
-	if ((p_property.name == "heightmap_min_layers" || p_property.name == "heightmap_max_layers" || p_property.name == "heightmap_impostor") && !deep_parallax) {
+	if ((p_property.name == "heightmap_min_layers" || p_property.name == "heightmap_max_layers" || p_property.name == "heightmap_impostor" || p_property.name == "heightmap_impostor_faces") && !deep_parallax) {
 		p_property.usage = PROPERTY_USAGE_NONE;
 	}
 
@@ -3506,6 +3633,22 @@ void BaseMaterial3D::set_heightmap_impostor(bool p_enable) {
 
 bool BaseMaterial3D::is_heightmap_impostor_enabled() const {
 	return heightmap_impostor;
+}
+
+// Mariner G5c.
+void BaseMaterial3D::set_heightmap_impostor_faces(const PackedVector4Array &p_faces) {
+	const bool hull_changed = (heightmap_impostor_faces.size() >= IMPOSTOR_FACE_DATA_SIZE) != (p_faces.size() >= IMPOSTOR_FACE_DATA_SIZE);
+	heightmap_impostor_faces = p_faces;
+	if (p_faces.size() >= IMPOSTOR_FACE_DATA_SIZE) {
+		_material_set_param(shader_names->impostor_faces, p_faces.slice(0, IMPOSTOR_FACE_DATA_SIZE));
+	}
+	if (hull_changed) {
+		_queue_shader_change();
+	}
+}
+
+PackedVector4Array BaseMaterial3D::get_heightmap_impostor_faces() const {
+	return heightmap_impostor_faces;
 }
 
 void BaseMaterial3D::set_heightmap_deep_parallax(bool p_enable) {
@@ -4202,6 +4345,8 @@ void BaseMaterial3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("is_heightmap_depth_offset_enabled"), &BaseMaterial3D::is_heightmap_depth_offset_enabled);
 	ClassDB::bind_method(D_METHOD("set_heightmap_impostor", "enable"), &BaseMaterial3D::set_heightmap_impostor); // Mariner G5b.
 	ClassDB::bind_method(D_METHOD("is_heightmap_impostor_enabled"), &BaseMaterial3D::is_heightmap_impostor_enabled);
+	ClassDB::bind_method(D_METHOD("set_heightmap_impostor_faces", "faces"), &BaseMaterial3D::set_heightmap_impostor_faces); // Mariner G5c.
+	ClassDB::bind_method(D_METHOD("get_heightmap_impostor_faces"), &BaseMaterial3D::get_heightmap_impostor_faces);
 	ClassDB::bind_method(D_METHOD("set_heightmap_deep_parallax", "enable"), &BaseMaterial3D::set_heightmap_deep_parallax);
 	ClassDB::bind_method(D_METHOD("is_heightmap_deep_parallax_enabled"), &BaseMaterial3D::is_heightmap_deep_parallax_enabled);
 
@@ -4428,6 +4573,7 @@ void BaseMaterial3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "heightmap_self_shadow_strength", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_heightmap_self_shadow_strength", "get_heightmap_self_shadow_strength");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "heightmap_depth_offset"), "set_heightmap_depth_offset", "is_heightmap_depth_offset_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "heightmap_impostor"), "set_heightmap_impostor", "is_heightmap_impostor_enabled"); // Mariner G5b.
+	ADD_PROPERTY(PropertyInfo(Variant::PACKED_VECTOR4_ARRAY, "heightmap_impostor_faces", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_STORAGE | PROPERTY_USAGE_EDITOR | PROPERTY_USAGE_READ_ONLY), "set_heightmap_impostor_faces", "get_heightmap_impostor_faces"); // Mariner G5c.
 	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "heightmap_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_HEIGHTMAP);
 	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "heightmap_flip_texture"), "set_flag", "get_flag", FLAG_INVERT_HEIGHTMAP);
 

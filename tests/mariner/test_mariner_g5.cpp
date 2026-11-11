@@ -192,4 +192,45 @@ TEST_CASE("[Mariner][G5b] BoxImpostorBaker") {
 	}
 }
 
+TEST_CASE("[Mariner][G5c] BaseMaterial3D.heightmap_impostor_faces: the visual hull") {
+	Ref<StandardMaterial3D> material;
+	material.instantiate();
+	material->set_feature(BaseMaterial3D::FEATURE_HEIGHT_MAPPING, true);
+	material->set_feature(BaseMaterial3D::FEATURE_NORMAL_MAPPING, true);
+	material->set_heightmap_deep_parallax(true);
+	material->set_heightmap_impostor(true);
+	material->set_heightmap_depth_offset(true);
+	CHECK_FALSE(material_code(material).contains("impostor_solid"));
+
+	PackedVector4Array faces;
+	faces.resize(BaseMaterial3D::IMPOSTOR_FACE_DATA_SIZE);
+	faces.fill(Vector4(0, 0, 1, 1));
+	material->set_heightmap_impostor_faces(faces);
+	CHECK(material->get_heightmap_impostor_faces().size() == BaseMaterial3D::IMPOSTOR_FACE_DATA_SIZE);
+	String code = material_code(material);
+	CHECK(code.contains("uniform vec4 impostor_faces[26];"));
+	CHECK(code.contains("bool impostor_solid("));
+	CHECK(code.contains("impostor_obj_eye = (impostor_inv_model * vec4(CAMERA_POSITION_WORLD, 1.0)).xyz;"));
+	CHECK(code.contains("NORMAL = normalize((VIEW_MATRIX * (MODEL_MATRIX * vec4(impostor_normal_obj, 0.0))).xyz);"));
+	CHECK_FALSE(code.contains("NORMAL_MAP ="));
+	CHECK(code.contains("DEPTH = hull_clip.z / hull_clip.w;"));
+	CHECK(code.contains("if (impostor_miss) {"));
+	String error;
+	CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
+
+	// Without the normal map, with windows and wetness.
+	material->set_feature(BaseMaterial3D::FEATURE_NORMAL_MAPPING, false);
+	material->set_feature(BaseMaterial3D::FEATURE_INTERIOR, true);
+	material->set_feature(BaseMaterial3D::FEATURE_WETNESS, true);
+	CHECK_MESSAGE(compile_spatial(material_code(material), &error) == OK, error);
+
+	// Too few vectors: the faces' mode (G5b).
+	material->set_heightmap_impostor_faces(PackedVector4Array());
+	CHECK_FALSE(material_code(material).contains("impostor_solid"));
+
+	Ref<BoxImpostorBaker> baker;
+	baker.instantiate();
+	CHECK(baker->is_hull_enabled());
+}
+
 } // namespace TestMarinerG5
