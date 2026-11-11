@@ -3697,6 +3697,14 @@
 				If [code]true[/code], particles will emit once and then stop. Equivalent to [member GPUParticles3D.one_shot].
 			</description>
 		</method>
+		<method name="particles_set_overhead_map_collision">
+			<return type="void" />
+			<param index="0" name="particles" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<description>
+				If [param enable] is [code]true[/code], the particles collide with the overhead map of the environment. Equivalent to [member GPUParticles3D.collision_overhead_map].
+			</description>
+		</method>
 		<method name="particles_set_pre_process_time">
 			<return type="void" />
 			<param index="0" name="particles" type="RID" />

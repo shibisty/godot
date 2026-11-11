@@ -33,6 +33,7 @@
 TEST_FORCE_LINK(test_mariner_g1)
 
 #include "core/object/class_db.h"
+#include "scene/3d/gpu_particles_3d.h"
 #include "scene/resources/environment.h"
 #include "servers/rendering/renderer_rd/effects/overhead_map.h"
 #include "servers/rendering/rendering_server.h"
@@ -49,7 +50,8 @@ TEST_FORCE_LINK(test_mariner_g1)
 // Mariner engine patch G1a: the overhead map (Environment.overhead_map_*) - the depth of the scene from above around
 // the camera - and the sky occlusion of the ambient light and the sky reflection from it (Forward+; images on
 // lavapipe: engine/tests/g/overhead_map.gd). G1b: the fragment built-ins SKY_OCCLUSION and OVERHEAD_COVER from the map
-// (and their VisualShader inputs).
+// (and their VisualShader inputs). G1c: GPU particles collide with the map (GPUParticles3D.collision_overhead_map;
+// engine/tests/g/overhead_particles.gd).
 
 namespace TestMarinerG1 {
 
@@ -168,5 +170,18 @@ TEST_CASE("[Mariner][G1b] VisualShader inputs sky_occlusion and overhead_cover")
 	CHECK(input->get_input_type_by_name("overhead_cover") == VisualShaderNode::PORT_TYPE_SCALAR);
 }
 #endif
+
+TEST_CASE("[Mariner][G1c] GPUParticles3D collision with the overhead map") {
+	GPUParticles3D *particles = memnew(GPUParticles3D);
+	CHECK_FALSE(particles->is_overhead_map_collision());
+	particles->set_overhead_map_collision(true);
+	CHECK(particles->is_overhead_map_collision());
+	PropertyInfo pi;
+	CHECK(ClassDB::get_property_info("GPUParticles3D", "collision_overhead_map", &pi));
+	memdelete(particles);
+	MethodBind *m = ClassDB::get_method("RenderingServer", "particles_set_overhead_map_collision");
+	REQUIRE(m != nullptr);
+	CHECK(m->get_argument_count() == 2);
+}
 
 } // namespace TestMarinerG1

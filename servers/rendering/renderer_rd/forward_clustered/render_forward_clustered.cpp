@@ -2567,6 +2567,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			RENDER_TIMESTAMP("Overhead Map");
 			_render_particle_collider_heightfield(om_buffers->framebuffer, om_xform, om_proj, om.instances);
 			overhead_map->update(om_buffers, om);
+			// Mariner G1c: for the particles of the next frame (GPUParticles3D.collision_overhead_map).
+			const Size2i om_view = rb->get_internal_size();
+			RendererRD::ParticlesStorage::get_singleton()->overhead_collision_set(RSG::rasterizer->get_frame_number(), uint64_t(om_view.width) * uint64_t(om_view.height), om_buffers->height, om.box_min, om.box_max);
 		} else {
 			overhead_map->deactivate(rb.ptr());
 		}

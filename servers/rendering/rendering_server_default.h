@@ -662,6 +662,7 @@ public:
 	FUNC2(particles_set_subemitter, RID, RID)
 	FUNC2(particles_set_collision_base_size, RID, float)
 	FUNC2(particles_set_screen_space_collision, RID, bool)
+	FUNC2(particles_set_overhead_map_collision, RID, bool) // Mariner G1c.
 
 	FUNC2(particles_set_transform_align, RID, RSE::ParticlesTransformAlign)
 	FUNC2(particles_set_transform_align_channel_filter, RID, RSE::ParticlesTransformAlignCustomSrc)
