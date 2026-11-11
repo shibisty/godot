@@ -250,6 +250,7 @@ public:
 		FEATURE_INTERIOR, // Mariner G5a.
 		FEATURE_PLANAR_REFLECTION, // Mariner G6.
 		FEATURE_DISPLACEMENT, // Mariner G7.
+		FEATURE_SNOW, // Mariner G4b.
 		FEATURE_MAX
 	};
 
@@ -543,6 +544,11 @@ private:
 		StringName wetness_amount; // Mariner G4.
 		StringName wetness_porosity;
 		StringName wetness_puddles;
+		StringName snow_amount; // Mariner G4b.
+		StringName snow_color;
+		StringName snow_roughness;
+		StringName snow_max_slope;
+		StringName snow_relief;
 		StringName impostor_faces; // Mariner G5c.
 		StringName planar_reflection_amount; // Mariner G6.
 		StringName planar_reflection_distortion;
@@ -677,6 +683,11 @@ private:
 	float wetness_amount = 1.0; // Mariner G4.
 	float wetness_porosity = 0.5;
 	float wetness_puddles = 0.0;
+	float snow_amount = 1.0; // Mariner G4b.
+	Color snow_color = Color(0.9, 0.92, 0.95);
+	float snow_roughness = 0.8;
+	float snow_max_slope = 55.0;
+	float snow_relief = 0.5;
 	Vector2 interior_rooms = Vector2(1, 1); // Mariner G5a.
 	Vector3 interior_room_size = Vector3(4, 3, 4);
 	Vector2i interior_atlas_size = Vector2i(1, 1);
@@ -828,6 +839,18 @@ public:
 	float get_wetness_porosity() const;
 	void set_wetness_puddles(float p_value);
 	float get_wetness_puddles() const;
+
+	// Mariner G4b: how snow lies on the material with Environment.snow (SNOW) outside cover (OVERHEAD_COVER).
+	void set_snow_amount(float p_value);
+	float get_snow_amount() const;
+	void set_snow_color(const Color &p_color);
+	Color get_snow_color() const;
+	void set_snow_roughness(float p_value);
+	float get_snow_roughness() const;
+	void set_snow_max_slope(float p_degrees);
+	float get_snow_max_slope() const;
+	void set_snow_relief(float p_value);
+	float get_snow_relief() const;
 
 	// Mariner G5a: fake interiors behind the windows (interior mapping): rooms of an atlas seen through the glass.
 	void set_interior_rooms(const Vector2 &p_value);

@@ -1347,3 +1347,17 @@ float RendererEnvironmentStorage::environment_get_wetness(RID p_env) const {
 	ERR_FAIL_NULL_V(env, 0.0f);
 	return env->wetness;
 }
+
+// Snow on the world (Mariner G4b).
+
+void RendererEnvironmentStorage::environment_set_snow(RID p_env, float p_snow) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->snow = CLAMP(p_snow, 0.0f, 1.0f);
+}
+
+float RendererEnvironmentStorage::environment_get_snow(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, 0.0f);
+	return env->snow;
+}

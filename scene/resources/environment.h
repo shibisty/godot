@@ -334,6 +334,7 @@ private:
 	void _update_overhead_map();
 
 	float wetness = 0.0; // Mariner G4.
+	float snow = 0.0; // Mariner G4b.
 
 protected:
 	static void _bind_methods();
@@ -682,6 +683,8 @@ public:
 	// Wetness of the world (Mariner G4).
 	void set_wetness(float p_wetness);
 	float get_wetness() const;
+	void set_snow(float p_snow); // Mariner G4b.
+	float get_snow() const;
 
 	// Overhead map (Mariner G1a).
 	void set_overhead_map_enabled(bool p_enabled);

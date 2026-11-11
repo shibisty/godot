@@ -1341,7 +1341,8 @@ MaterialStorage::MaterialStorage() {
 		actions.renames["MAIN_LIGHT_SHADOW"] = "main_light_shadow";
 		actions.renames["SKY_OCCLUSION"] = "sky_occlusion_builtin"; // Mariner G1b.
 		actions.renames["OVERHEAD_COVER"] = "overhead_cover_builtin";
-		actions.renames["WETNESS"] = "0.0"; // Mariner G4.
+		actions.renames["WETNESS"] = "scene_data_block.data.weather.x"; // Mariner G4.
+		actions.renames["SNOW"] = "scene_data_block.data.weather.y"; // Mariner G4b.
 		actions.renames["AO"] = "ao";
 		actions.renames["AO_LIGHT_AFFECT"] = "ao_light_affect";
 		actions.renames["EMISSION"] = "emission";

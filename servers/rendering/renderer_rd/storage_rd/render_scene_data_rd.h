@@ -193,7 +193,7 @@ private:
 		uint32_t camera_visible_layers;
 		float pass_alpha_multiplier;
 
-		float weather[4]; // Mariner G4: x the wetness of the world (Environment.wetness), yzw reserved.
+		float weather[4]; // Mariner G4: x the wetness of the world (Environment.wetness); G4b: y the snow (Environment.snow); zw reserved.
 		float clip_plane[4]; // Mariner G6: view space; (0, 0, 0, 1) - none.
 	};
 

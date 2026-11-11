@@ -515,6 +515,24 @@
 		<member name="sheen_texture" type="Texture2D" setter="set_texture" getter="get_texture">
 			Texture for the sheen: RGB multiplies [member sheen_color], alpha multiplies [member sheen_roughness].
 		</member>
+		<member name="snow_amount" type="float" setter="set_snow_amount" getter="get_snow_amount" default="1.0">
+			How much of the world's snow ([member Environment.snow]) this material takes: [code]0.0[/code] none (a warm roof, a hull in the spray), [code]1.0[/code] all.
+		</member>
+		<member name="snow_color" type="Color" setter="set_snow_color" getter="get_snow_color" default="Color(0.9, 0.92, 0.95, 1)">
+			The color of the snow.
+		</member>
+		<member name="snow_enabled" type="bool" setter="set_feature" getter="get_feature" default="false">
+			If [code]true[/code], snow lies on the material as [member Environment.snow] says: on what faces up (with the normal map's detail, so the upper sides of planks and bricks hold it first), up to [member snow_max_slope], and nowhere under cover from above (the overhead map, [member Environment.overhead_map_enabled]). Snow takes [member snow_color] and [member snow_roughness], is not metallic and smooths the normal map. With a height map, the low places fill first ([member snow_relief]). All three renderers.
+		</member>
+		<member name="snow_max_slope" type="float" setter="set_snow_max_slope" getter="get_snow_max_slope" default="55.0">
+			The steepest slope, in degrees from the horizontal, that holds snow when the world's snow is deep; steeper faces stay bare. Less snow lies on less steep faces only.
+		</member>
+		<member name="snow_relief" type="float" setter="set_snow_relief" getter="get_snow_relief" default="0.5">
+			With height mapping on: how much the low places of [member heightmap_texture] fill before the high ones (between planks, in the joints of a pavement).
+		</member>
+		<member name="snow_roughness" type="float" setter="set_snow_roughness" getter="get_snow_roughness" default="0.8">
+			The roughness of the snow.
+		</member>
 		<member name="specular_mode" type="int" setter="set_specular_mode" getter="get_specular_mode" enum="BaseMaterial3D.SpecularMode" default="0">
 			The method for rendering the specular blob.
 			[b]Note:[/b] [member specular_mode] only applies to the specular blob. It does not affect specular reflections from the sky, screen-space reflections, [VoxelGI], SDFGI or [ReflectionProbe]s. To disable reflections from these sources as well, set [member metallic_specular] to [code]0.0[/code] instead.
@@ -836,7 +854,10 @@
 		<constant name="FEATURE_DISPLACEMENT" value="18" enum="Feature">
 			Constant for setting [member displacement_enabled].
 		</constant>
-		<constant name="FEATURE_MAX" value="19" enum="Feature">
+		<constant name="FEATURE_SNOW" value="19" enum="Feature">
+			Constant for setting [member snow_enabled].
+		</constant>
+		<constant name="FEATURE_MAX" value="20" enum="Feature">
 			Represents the size of the [enum Feature] enum.
 		</constant>
 		<constant name="METAL_ALUMINUM" value="0" enum="Metal">

@@ -698,6 +698,15 @@ float RendererSceneRender::environment_get_wetness(RID p_env) const {
 	return environment_storage.environment_get_wetness(p_env);
 }
 
+// Mariner G4b.
+void RendererSceneRender::environment_set_snow(RID p_env, float p_snow) {
+	environment_storage.environment_set_snow(p_env, p_snow);
+}
+
+float RendererSceneRender::environment_get_snow(RID p_env) const {
+	return environment_storage.environment_get_snow(p_env);
+}
+
 bool RendererSceneRender::environment_get_ddgi_enabled(RID p_env) const {
 	return environment_storage.environment_get_ddgi_enabled(p_env);
 }

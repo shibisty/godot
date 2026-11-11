@@ -1715,6 +1715,14 @@
 				Sets the rotation of the background [Sky] expressed as a [Basis]. Equivalent to [member Environment.sky_rotation], where the rotation vector is used to construct the [Basis].
 			</description>
 		</method>
+		<method name="environment_set_snow">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="snow" type="float" />
+			<description>
+				Sets the snow on the world, from [code]0.0[/code] to [code]1.0[/code]. See [member Environment.snow].
+			</description>
+		</method>
 		<method name="environment_set_ssao">
 			<return type="void" />
 			<param index="0" name="env" type="RID" />

@@ -287,6 +287,7 @@ private:
 		OverheadMapSettings overhead_map;
 
 		float wetness = 0.0; // Mariner G4.
+		float snow = 0.0; // Mariner G4b.
 	};
 
 	mutable RID_Owner<Environment, true> environment_owner;
@@ -503,4 +504,6 @@ public:
 	// Wetness of the world (Mariner G4).
 	void environment_set_wetness(RID p_env, float p_wetness);
 	float environment_get_wetness(RID p_env) const;
+	void environment_set_snow(RID p_env, float p_snow);
+	float environment_get_snow(RID p_env) const;
 };

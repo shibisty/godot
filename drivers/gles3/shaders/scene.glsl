@@ -237,6 +237,7 @@ struct SceneData {
 	bool pancake_shadows;
 
 	vec4 clip_plane; // Mariner G6: clip space; (0, 0, 0, 1) - none.
+	vec4 weather; // Mariner G4 / G4b: x the wetness (Environment.wetness), y the snow (Environment.snow); zw reserved.
 };
 
 // The containing data block is for historic reasons.
@@ -1253,6 +1254,7 @@ struct SceneData {
 	bool pancake_shadows;
 
 	vec4 clip_plane; // Mariner G6: clip space; (0, 0, 0, 1) - none.
+	vec4 weather; // Mariner G4 / G4b: x the wetness (Environment.wetness), y the snow (Environment.snow); zw reserved.
 };
 
 layout(std140) uniform SceneDataBlock { // ubo:2

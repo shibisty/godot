@@ -599,6 +599,11 @@ void BaseMaterial3D::init_shaders() {
 	shader_names->wetness_amount = "wetness_amount"; // Mariner G4.
 	shader_names->wetness_porosity = "wetness_porosity";
 	shader_names->wetness_puddles = "wetness_puddles";
+	shader_names->snow_amount = "snow_amount"; // Mariner G4b.
+	shader_names->snow_color = "snow_color";
+	shader_names->snow_roughness = "snow_roughness";
+	shader_names->snow_max_slope = "snow_max_slope";
+	shader_names->snow_relief = "snow_relief";
 	shader_names->impostor_faces = "impostor_faces"; // Mariner G5c.
 	shader_names->planar_reflection_amount = "planar_reflection_amount"; // Mariner G6.
 	shader_names->planar_reflection_distortion = "planar_reflection_distortion";
@@ -1151,6 +1156,15 @@ uniform sampler2D texture_clearcoat : hint_default_white, %s;
 uniform float wetness_amount : hint_range(0.0, 1.0, 0.01);
 uniform float wetness_porosity : hint_range(0.0, 1.0, 0.01);
 uniform float wetness_puddles : hint_range(0.0, 1.0, 0.01);
+)";
+	}
+	if (features[FEATURE_SNOW]) {
+		code += R"(
+uniform float snow_amount : hint_range(0.0, 1.0, 0.01);
+uniform vec4 snow_color : source_color;
+uniform float snow_roughness : hint_range(0.0, 1.0, 0.01);
+uniform float snow_max_slope : hint_range(0.0, 90.0, 0.1);
+uniform float snow_relief : hint_range(0.0, 1.0, 0.01);
 )";
 	}
 	if (features[FEATURE_PLANAR_REFLECTION] && shading_mode != SHADING_MODE_UNSHADED) {
@@ -2615,6 +2629,42 @@ void fragment() {)";
 		code += "	}\n";
 	}
 
+	if (features[FEATURE_SNOW]) {
+		// Mariner G4b: snow on what faces up - the normal with the normal map's detail (the up-facing sides of bricks
+		// and planks hold it first), up to the steepest slope it rests on; with a height map, the low places fill
+		// first. Under cover (OVERHEAD_COVER) none. Snow is white, rough, not metallic and smooths the detail.
+		code += R"(
+	// Snow: Enabled (Mariner G4b)
+	{
+		float snow_level = clamp(SNOW * snow_amount * (1.0 - OVERHEAD_COVER), 0.0, 1.0);
+		vec3 snow_n = NORMAL;
+)";
+		if (features[FEATURE_NORMAL_MAPPING] && !impostor_hull) {
+			code += R"(		vec3 snow_nm = NORMAL_MAP * 2.0 - 1.0;
+		snow_nm.z = sqrt(max(0.0, 1.0 - dot(snow_nm.xy, snow_nm.xy)));
+		snow_n = normalize(mix(NORMAL, TANGENT * snow_nm.x + BINORMAL * snow_nm.y + NORMAL * snow_nm.z, NORMAL_MAP_DEPTH));
+)";
+		}
+		code += R"(		float snow_up = (INV_VIEW_MATRIX * vec4(snow_n, 0.0)).y;
+		float snow_steepest = cos(radians(snow_max_slope));
+		float snow_hold = smoothstep(snow_steepest, mix(snow_steepest, 1.0, 0.35), snow_up);
+		float snow_depth = snow_level * snow_hold;
+)";
+		if (features[FEATURE_HEIGHT_MAPPING] && !flags[FLAG_UV1_USE_TRIPLANAR] && !impostor_hull) {
+			code += flags[FLAG_INVERT_HEIGHTMAP] ? "		float snow_height = 1.0 - texture(texture_heightmap, base_uv).r;\n" : "		float snow_height = texture(texture_heightmap, base_uv).r;\n";
+			code += "		snow_depth += (0.5 - snow_height) * snow_relief * snow_level * snow_hold;\n";
+		}
+		code += R"(		float snow_cover = smoothstep(0.05, 0.35, snow_depth);
+		ALBEDO = mix(ALBEDO, snow_color.rgb, snow_cover);
+		ROUGHNESS = mix(ROUGHNESS, snow_roughness, snow_cover);
+		METALLIC = mix(METALLIC, 0.0, snow_cover);
+)";
+		if (features[FEATURE_NORMAL_MAPPING] && !impostor_hull) {
+			code += "		NORMAL_MAP = mix(NORMAL_MAP, vec3(0.5, 0.5, 1.0), snow_cover * 0.7);\n";
+		}
+		code += "	}\n";
+	}
+
 	if (features[FEATURE_PLANAR_REFLECTION] && shading_mode != SHADING_MODE_UNSHADED) {
 		// Mariner G6: the reflection camera's image is mirrored along X (its basis kept right-handed), so the mirror's
 		// point of the screen is at (1 - u, v). Tilted by the normal map, blurred by the roughness (8 taps on a disc).
@@ -3337,7 +3387,7 @@ void BaseMaterial3D::_validate_property(PropertyInfo &p_property) const {
 		}
 
 		if (p_property.name.begins_with("sheen") || p_property.name.begins_with("iridescence") || p_property.name.begins_with("wetness")) {
-			p_property.usage = PROPERTY_USAGE_NONE; // Mariner M6, F5, G4.
+			p_property.usage = PROPERTY_USAGE_NONE; // Mariner M6, F5, G4 (snow stays: an unshaded surface is white with it too).
 		}
 
 		if (p_property.name.begins_with("normal")) {
@@ -3512,6 +3562,51 @@ void BaseMaterial3D::set_wetness_puddles(float p_value) {
 
 float BaseMaterial3D::get_wetness_puddles() const {
 	return wetness_puddles;
+}
+
+void BaseMaterial3D::set_snow_amount(float p_value) {
+	snow_amount = CLAMP(p_value, 0.0f, 1.0f);
+	_material_set_param(shader_names->snow_amount, snow_amount);
+}
+
+float BaseMaterial3D::get_snow_amount() const {
+	return snow_amount;
+}
+
+void BaseMaterial3D::set_snow_color(const Color &p_color) {
+	snow_color = p_color;
+	_material_set_param(shader_names->snow_color, snow_color);
+}
+
+Color BaseMaterial3D::get_snow_color() const {
+	return snow_color;
+}
+
+void BaseMaterial3D::set_snow_roughness(float p_value) {
+	snow_roughness = CLAMP(p_value, 0.0f, 1.0f);
+	_material_set_param(shader_names->snow_roughness, snow_roughness);
+}
+
+float BaseMaterial3D::get_snow_roughness() const {
+	return snow_roughness;
+}
+
+void BaseMaterial3D::set_snow_max_slope(float p_degrees) {
+	snow_max_slope = CLAMP(p_degrees, 0.0f, 90.0f);
+	_material_set_param(shader_names->snow_max_slope, snow_max_slope);
+}
+
+float BaseMaterial3D::get_snow_max_slope() const {
+	return snow_max_slope;
+}
+
+void BaseMaterial3D::set_snow_relief(float p_value) {
+	snow_relief = CLAMP(p_value, 0.0f, 1.0f);
+	_material_set_param(shader_names->snow_relief, snow_relief);
+}
+
+float BaseMaterial3D::get_snow_relief() const {
+	return snow_relief;
 }
 
 // Mariner G5a.
@@ -4455,6 +4550,16 @@ void BaseMaterial3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_wetness_porosity"), &BaseMaterial3D::get_wetness_porosity);
 	ClassDB::bind_method(D_METHOD("set_wetness_puddles", "value"), &BaseMaterial3D::set_wetness_puddles);
 	ClassDB::bind_method(D_METHOD("get_wetness_puddles"), &BaseMaterial3D::get_wetness_puddles);
+	ClassDB::bind_method(D_METHOD("set_snow_amount", "value"), &BaseMaterial3D::set_snow_amount); // Mariner G4b.
+	ClassDB::bind_method(D_METHOD("get_snow_amount"), &BaseMaterial3D::get_snow_amount);
+	ClassDB::bind_method(D_METHOD("set_snow_color", "color"), &BaseMaterial3D::set_snow_color);
+	ClassDB::bind_method(D_METHOD("get_snow_color"), &BaseMaterial3D::get_snow_color);
+	ClassDB::bind_method(D_METHOD("set_snow_roughness", "value"), &BaseMaterial3D::set_snow_roughness);
+	ClassDB::bind_method(D_METHOD("get_snow_roughness"), &BaseMaterial3D::get_snow_roughness);
+	ClassDB::bind_method(D_METHOD("set_snow_max_slope", "degrees"), &BaseMaterial3D::set_snow_max_slope);
+	ClassDB::bind_method(D_METHOD("get_snow_max_slope"), &BaseMaterial3D::get_snow_max_slope);
+	ClassDB::bind_method(D_METHOD("set_snow_relief", "value"), &BaseMaterial3D::set_snow_relief);
+	ClassDB::bind_method(D_METHOD("get_snow_relief"), &BaseMaterial3D::get_snow_relief);
 	ClassDB::bind_method(D_METHOD("set_interior_rooms", "value"), &BaseMaterial3D::set_interior_rooms); // Mariner G5a.
 	ClassDB::bind_method(D_METHOD("get_interior_rooms"), &BaseMaterial3D::get_interior_rooms);
 	ClassDB::bind_method(D_METHOD("set_interior_room_size", "value"), &BaseMaterial3D::set_interior_room_size);
@@ -4685,6 +4790,14 @@ void BaseMaterial3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wetness_amount", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_wetness_amount", "get_wetness_amount");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wetness_porosity", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_wetness_porosity", "get_wetness_porosity");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wetness_puddles", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_wetness_puddles", "get_wetness_puddles");
+
+	ADD_GROUP("Snow", "snow_"); // Mariner G4b.
+	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "snow_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_SNOW);
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "snow_amount", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_snow_amount", "get_snow_amount");
+	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "snow_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_snow_color", "get_snow_color");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "snow_roughness", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_snow_roughness", "get_snow_roughness");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "snow_max_slope", PROPERTY_HINT_RANGE, "0,90,0.1,degrees"), "set_snow_max_slope", "get_snow_max_slope");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "snow_relief", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_snow_relief", "get_snow_relief");
 
 	// Mariner G5a.
 	ADD_GROUP("Interior", "interior_");
@@ -4934,6 +5047,7 @@ void BaseMaterial3D::_bind_methods() {
 	BIND_ENUM_CONSTANT(FEATURE_INTERIOR); // Mariner G5a.
 	BIND_ENUM_CONSTANT(FEATURE_PLANAR_REFLECTION); // Mariner G6.
 	BIND_ENUM_CONSTANT(FEATURE_DISPLACEMENT); // Mariner G7.
+	BIND_ENUM_CONSTANT(FEATURE_SNOW); // Mariner G4b.
 	BIND_ENUM_CONSTANT(FEATURE_MAX);
 
 	BIND_ENUM_CONSTANT(METAL_ALUMINUM);
@@ -5072,6 +5186,11 @@ BaseMaterial3D::BaseMaterial3D(bool p_orm) :
 	set_wetness_amount(1.0); // Mariner G4.
 	set_wetness_porosity(0.5);
 	set_wetness_puddles(0.0);
+	set_snow_amount(1.0); // Mariner G4b.
+	set_snow_color(Color(0.9, 0.92, 0.95));
+	set_snow_roughness(0.8);
+	set_snow_max_slope(55.0);
+	set_snow_relief(0.5);
 	set_interior_rooms(Vector2(1, 1)); // Mariner G5a.
 	set_interior_room_size(Vector3(4, 3, 4));
 	set_interior_atlas_size(Vector2i(1, 1));

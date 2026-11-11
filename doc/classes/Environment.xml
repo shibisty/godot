@@ -442,6 +442,9 @@
 		<member name="sky_rotation" type="Vector3" setter="set_sky_rotation" getter="get_sky_rotation" default="Vector3(0, 0, 0)">
 			The rotation to use for sky rendering.
 		</member>
+		<member name="snow" type="float" setter="set_snow" getter="get_snow" default="0.0">
+			The snow on the world, from [code]0.0[/code] (none) to [code]1.0[/code] (deep) - set by the game's weather. Read by materials with [member BaseMaterial3D.snow_enabled] and by spatial shaders through the fragment built-in [code]SNOW[/code] (Mariner G4b). Under cover from above (the overhead map, [member overhead_map_enabled]) materials stay bare. All three renderers.
+		</member>
 		<member name="ssao_ao_channel_affect" type="float" setter="set_ssao_ao_channel_affect" getter="get_ssao_ao_channel_affect" default="0.0">
 			The screen-space ambient occlusion intensity on materials that have an AO texture defined. Values higher than [code]0[/code] will make the SSAO effect visible in areas darkened by AO textures.
 		</member>
@@ -578,7 +581,7 @@
 			Enables temporal reprojection in the volumetric fog. Temporal reprojection blends the current frame's volumetric fog with the last frame's volumetric fog to smooth out jagged edges. The performance cost is minimal; however, it leads to moving [FogVolume]s and [Light3D]s "ghosting" and leaving a trail behind them. When temporal reprojection is enabled, try to avoid moving [FogVolume]s or [Light3D]s too fast. Short-lived dynamic lighting effects should have [member Light3D.light_volumetric_fog_energy] set to [code]0.0[/code] to avoid ghosting.
 		</member>
 		<member name="wetness" type="float" setter="set_wetness" getter="get_wetness" default="0.0">
-			The wetness of the world, from [code]0.0[/code] (dry) to [code]1.0[/code] (soaked) - set by the game's weather (rain raises it, drying lowers it over time). Read by materials with [member BaseMaterial3D.wetness_enabled] and by spatial shaders through the fragment built-in [code]WETNESS[/code] (Mariner G4). Under cover from above (the overhead map, [member overhead_map_enabled]) materials stay dry. Forward+ and Mobile; [code]WETNESS[/code] is [code]0.0[/code] in the Compatibility renderer.
+			The wetness of the world, from [code]0.0[/code] (dry) to [code]1.0[/code] (soaked) - set by the game's weather (rain raises it, drying lowers it over time). Read by materials with [member BaseMaterial3D.wetness_enabled] and by spatial shaders through the fragment built-in [code]WETNESS[/code] (Mariner G4). Under cover from above (the overhead map, [member overhead_map_enabled]) materials stay dry. All three renderers.
 		</member>
 	</members>
 	<constants>

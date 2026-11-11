@@ -274,6 +274,8 @@ public:
 	RendererEnvironmentStorage::OverheadMapSettings environment_get_overhead_map(RID p_env) const;
 	void environment_set_wetness(RID p_env, float p_wetness); // Mariner G4.
 	float environment_get_wetness(RID p_env) const;
+	void environment_set_snow(RID p_env, float p_snow); // Mariner G4b.
+	float environment_get_snow(RID p_env) const;
 	void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness);
 	void environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise); // Mariner E20.
 	bool environment_get_ssao_gtao(RID p_env) const;

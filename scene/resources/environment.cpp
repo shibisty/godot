@@ -1645,6 +1645,17 @@ float Environment::get_wetness() const {
 	return wetness;
 }
 
+// Snow on the world (Mariner G4b).
+
+void Environment::set_snow(float p_snow) {
+	snow = CLAMP(p_snow, 0.0f, 1.0f);
+	RS::get_singleton()->environment_set_snow(environment, snow);
+}
+
+float Environment::get_snow() const {
+	return snow;
+}
+
 // Overhead map (Mariner G1a).
 
 void Environment::set_overhead_map_enabled(bool p_enabled) {
@@ -2421,8 +2432,11 @@ void Environment::_bind_methods() {
 	// Mariner G4.
 	ClassDB::bind_method(D_METHOD("set_wetness", "wetness"), &Environment::set_wetness);
 	ClassDB::bind_method(D_METHOD("get_wetness"), &Environment::get_wetness);
+	ClassDB::bind_method(D_METHOD("set_snow", "snow"), &Environment::set_snow); // Mariner G4b.
+	ClassDB::bind_method(D_METHOD("get_snow"), &Environment::get_snow);
 	ADD_GROUP("Weather", "");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wetness", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_wetness", "get_wetness");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "snow", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_snow", "get_snow"); // Mariner G4b.
 
 	ADD_GROUP("Overhead Map", "overhead_map_");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "overhead_map_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_overhead_map_enabled", "is_overhead_map_enabled");

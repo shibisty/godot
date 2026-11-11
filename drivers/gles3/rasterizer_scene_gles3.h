@@ -467,6 +467,7 @@ private:
 			bool pancake_shadows;
 
 			float clip_plane[4]; // Mariner G6: clip space; (0, 0, 0, 1) - none.
+			float weather[4]; // Mariner G4 / G4b: x the wetness, y the snow; zw reserved.
 		};
 		static_assert(sizeof(UBO) % 16 == 0, "Scene UBO size must be a multiple of 16 bytes");
 		static_assert(sizeof(UBO) < 16384, "Scene UBO size must be 16384 bytes or smaller");

@@ -914,6 +914,7 @@ public:
 	FUNC4(environment_set_ddgi_sea, RID, bool, float, const Color &)
 	FUNC9(environment_set_overhead_map, RID, bool, float, float, int, uint32_t, float, float, float) // Mariner G1a.
 	FUNC2(environment_set_wetness, RID, float) // Mariner G4.
+	FUNC2(environment_set_snow, RID, float) // Mariner G4b.
 	FUNC4(environment_set_ssao_gtao, RID, bool, bool, float)
 	FUNC13(environment_set_color_grading, RID, bool, float, float, const Color &, const Color &, const Color &, const Vector4 &, const Vector3 &, const Vector3 &, const Vector3 &, float, bool)
 	FUNC5(environment_set_color_grading_night_vision, RID, float, const Color &, float, float)

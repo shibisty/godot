@@ -4,7 +4,7 @@
 		Splits a mesh's triangles to a target edge length, for displacement (Mariner G7).
 	</brief_description>
 	<description>
-		Tessellation as a mesh operation, for all renderers and graphics APIs: [method tessellate] splits the triangles until no edge is longer than [member target_edge_length], optionally rounding them out by Phong tessellation, and builds the LODs on the shape the material's displacement ([member BaseMaterial3D.displacement_enabled]) gives the mesh - the GPU's LOD selection then coarsens the mesh with the distance without flattening the relief. In the editor: [b]Mesh > Tessellate Mesh...[/b] on a [MeshInstance3D].
+		Tessellation as a mesh operation, for all renderers and graphics APIs: [method tessellate] splits the triangles until no edge is longer than [member target_edge_length], optionally rounding them out by Phong tessellation, and builds the LODs on the shape the material's displacement ([member BaseMaterial3D.displacement_enabled]) gives the mesh - the GPU's LOD selection then coarsens the mesh with the distance without flattening the relief. In the editor: [b]Mesh &gt; Tessellate Mesh...[/b] on a [MeshInstance3D].
 		[codeblock]
 		var tessellator = MeshTessellator.new()
 		tessellator.target_edge_length = 0.05

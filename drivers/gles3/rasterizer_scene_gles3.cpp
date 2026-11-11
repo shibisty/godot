@@ -1613,6 +1613,13 @@ void RasterizerSceneGLES3::_setup_environment(const RenderDataGLES3 *p_render_da
 		scene_state.data.clip_plane[3] = 1.0;
 	}
 
+	// Mariner G4 / G4b: the weather (WETNESS, SNOW).
+	const bool has_env = is_environment(p_render_data->environment);
+	scene_state.data.weather[0] = has_env ? environment_get_wetness(p_render_data->environment) : 0.0f;
+	scene_state.data.weather[1] = has_env ? environment_get_snow(p_render_data->environment) : 0.0f;
+	scene_state.data.weather[2] = 0.0f;
+	scene_state.data.weather[3] = 0.0f;
+
 	if (p_render_data->view_count > 1) {
 		scene_state.multiview_data.view_index = 0;
 		for (uint32_t v = 0; v < p_render_data->view_count; v++) {
