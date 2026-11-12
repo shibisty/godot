@@ -3140,8 +3140,9 @@
 			<param index="3" name="color_format" type="bool" default="false" />
 			<param index="4" name="custom_data_format" type="bool" default="false" />
 			<param index="5" name="use_indirect" type="bool" default="false" />
+			<param index="6" name="custom_data2_format" type="bool" default="false" />
 			<description>
-				Sets up the multimesh using the specified data. The number of instances is set by [param instances]. The format of the instance transforms is set by [param transform_format], which should be set according to whether the multimesh is meant to be rendered in 2D or 3D. If [param color_format] is [code]true[/code], each instance will have a color associated with it. If [param custom_data_format] is [code]true[/code], each instance will have a custom data vector associated with it. If [param use_indirect] is [code]true[/code], an indirect command buffer will be created for this multimesh, allowing the instance count to be modified directly on the GPU. See also [method multimesh_get_command_buffer_rd_rid].
+				Sets up the multimesh using the specified data. The number of instances is set by [param instances]. The format of the instance transforms is set by [param transform_format], which should be set according to whether the multimesh is meant to be rendered in 2D or 3D. If [param color_format] is [code]true[/code], each instance will have a color associated with it. If [param custom_data_format] is [code]true[/code], each instance will have a custom data vector associated with it. If [param use_indirect] is [code]true[/code], an indirect command buffer will be created for this multimesh, allowing the instance count to be modified directly on the GPU. See also [method multimesh_get_command_buffer_rd_rid]. If [param custom_data2_format] is [code]true[/code] (with [param custom_data_format] and 3D transforms), each instance has a second custom data vector after the first, [code]INSTANCE_CUSTOM2[/code] in the vertex shader (Mariner E14c).
 			</description>
 		</method>
 		<method name="multimesh_create">
@@ -3257,6 +3258,14 @@
 				Returns the custom data associated with the specified instance.
 			</description>
 		</method>
+		<method name="multimesh_instance_get_custom_data2" qualifiers="const">
+			<return type="Color" />
+			<param index="0" name="multimesh" type="RID" />
+			<param index="1" name="index" type="int" />
+			<description>
+				Returns the second custom data of the instance (Mariner E14c). See [member MultiMesh.use_custom_data2].
+			</description>
+		</method>
 		<method name="multimesh_instance_get_transform" qualifiers="const">
 			<return type="Transform3D" />
 			<param index="0" name="multimesh" type="RID" />
@@ -3298,6 +3307,15 @@
 			<param index="2" name="custom_data" type="Color" />
 			<description>
 				Sets the custom data for this instance. Custom data is passed as a [Color], but is interpreted as a [code]vec4[/code] in the shader. Equivalent to [method MultiMesh.set_instance_custom_data].
+			</description>
+		</method>
+		<method name="multimesh_instance_set_custom_data2">
+			<return type="void" />
+			<param index="0" name="multimesh" type="RID" />
+			<param index="1" name="index" type="int" />
+			<param index="2" name="custom_data" type="Color" />
+			<description>
+				Sets the second custom data of the instance, [code]INSTANCE_CUSTOM2[/code] in the vertex shader (Mariner E14c). See [member MultiMesh.use_custom_data2].
 			</description>
 		</method>
 		<method name="multimesh_instance_set_transform">
@@ -3418,6 +3436,13 @@
 			<param index="1" name="visible" type="int" />
 			<description>
 				Sets the number of instances visible at a given time. If -1, all instances that have been allocated are drawn. Equivalent to [member MultiMesh.visible_instance_count].
+			</description>
+		</method>
+		<method name="multimesh_uses_custom_data2" qualifiers="const">
+			<return type="bool" />
+			<param index="0" name="multimesh" type="RID" />
+			<description>
+				Returns [code]true[/code] if the multimesh was allocated with a second custom data per instance (Mariner E14c).
 			</description>
 		</method>
 		<method name="occluder_create">

@@ -36,6 +36,7 @@
 #include "core/object/callable_mp.h"
 #include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
+#include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/rendering_light_culler.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
@@ -1489,7 +1490,8 @@ void RendererSceneCull::_update_instance_shadow_cache_class(Instance *p_instance
 			dynamic = true; // Skeleton or blend shapes.
 		} else if (static_cast<InstanceGeometryData *>(p_instance->base_data)->material_is_animated) {
 			dynamic = true; // TIME in the vertex shader, or in the fragment shader with discard.
-		} else if (p_instance->base_type == RSE::INSTANCE_MULTIMESH && RSG::mesh_storage->multimesh_get_command_buffer_rd_rid(p_instance->base).is_valid()) {
+		} else if (p_instance->base_type == RSE::INSTANCE_MULTIMESH && !RendererCompositor::is_low_end() && RSG::mesh_storage->multimesh_get_command_buffer_rd_rid(p_instance->base).is_valid()) {
+			// (Mariner E14c fix: the Compatibility renderer has no indirect multimeshes; asking printed an error for each.)
 			dynamic = true; // Indirect multimesh: instance data and count are written on the GPU.
 		}
 	}

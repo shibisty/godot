@@ -134,6 +134,11 @@ bool sc_multimesh_has_color() {
 	return ((sc_packed_1() >> 2) & 1U) != 0;
 }
 
+// Mariner E14c.
+bool sc_multimesh_has_custom_data2() {
+	return ((sc_packed_1() >> 6) & 1U) != 0;
+}
+
 bool sc_multimesh_has_custom_data() {
 	return ((sc_packed_1() >> 3) & 1U) != 0;
 }

@@ -216,6 +216,7 @@ uint multimesh_stride() {
 	uint stride = sc_multimesh_format_2d() ? 2 : 3;
 	stride += sc_multimesh_has_color() ? 1 : 0;
 	stride += sc_multimesh_has_custom_data() ? 1 : 0;
+	stride += sc_multimesh_has_custom_data2() ? 1 : 0; // Mariner E14c.
 	return stride;
 }
 
@@ -234,6 +235,7 @@ void vertex_shader(vec3 vertex_input,
 		in bool is_prev_frame,
 		out vec4 screen_pos) {
 	vec4 instance_custom = vec4(0.0);
+	vec4 instance_custom2 = vec4(0.0); // Mariner E14c.
 #if defined(COLOR_USED)
 	color_interp = color_attrib;
 #endif
@@ -330,6 +332,9 @@ void vertex_shader(vec3 vertex_input,
 
 		if (sc_multimesh_has_custom_data()) {
 			instance_custom = transforms.data[offset];
+		}
+		if (sc_multimesh_has_custom_data2()) {
+			instance_custom2 = transforms.data[offset + 1]; // Mariner E14c.
 		}
 
 #endif

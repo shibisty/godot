@@ -1348,6 +1348,7 @@ MaterialStorage::MaterialStorage() {
 		actions.renames["EMISSION"] = "emission";
 		actions.renames["POINT_COORD"] = "gl_PointCoord";
 		actions.renames["INSTANCE_CUSTOM"] = "instance_custom";
+		actions.renames["INSTANCE_CUSTOM2"] = "vec4(0.0)"; // Mariner E14c: not in this renderer (no vertex attribute left).
 		actions.renames["SCREEN_UV"] = "screen_uv";
 		actions.renames["DEPTH"] = "gl_FragDepth";
 		actions.renames["FOG"] = "fog";

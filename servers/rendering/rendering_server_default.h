@@ -434,7 +434,7 @@ public:
 
 	FUNCRIDSPLIT(multimesh)
 
-	FUNC6(multimesh_allocate_data, RID, int, RSE::MultimeshTransformFormat, bool, bool, bool)
+	FUNC7(multimesh_allocate_data, RID, int, RSE::MultimeshTransformFormat, bool, bool, bool, bool)
 	FUNC1RC(int, multimesh_get_instance_count, RID)
 
 	FUNC2(multimesh_set_mesh, RID, RID)
@@ -453,6 +453,9 @@ public:
 	FUNC2RC(Transform2D, multimesh_instance_get_transform_2d, RID, int)
 	FUNC2RC(Color, multimesh_instance_get_color, RID, int)
 	FUNC2RC(Color, multimesh_instance_get_custom_data, RID, int)
+	FUNC3(multimesh_instance_set_custom_data2, RID, int, const Color &) // Mariner E14c.
+	FUNC2RC(Color, multimesh_instance_get_custom_data2, RID, int)
+	FUNC1RC(bool, multimesh_uses_custom_data2, RID)
 
 	FUNC2(multimesh_set_buffer, RID, const Vector<float> &)
 	FUNC1RC(RID, multimesh_get_command_buffer_rd_rid, RID)

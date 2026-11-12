@@ -110,6 +110,7 @@ public:
 				uint32_t scene_use_reflection_color : 1;
 				uint32_t scene_use_reflection_cubemap : 1;
 				uint32_t scene_roughness_limiter_enabled : 1;
+				uint32_t multimesh_has_custom_data2 : 1; // Mariner E14c (was padding).
 
 				uint32_t soft_shadow_samples : 6;
 				uint32_t penumbra_shadow_samples : 6;
