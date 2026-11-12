@@ -182,11 +182,11 @@ TEST_CASE("[Mariner][M5] Height and cavity from a normal map") {
 	CHECK(height->get_format() == Image::FORMAT_RF);
 	const float centre = height->get_pixel(32, 32).r;
 	const float rim = height->get_pixel(32, 32 + 14).r;
-	const float far = height->get_pixel(4, 4).r;
-	MESSAGE("height: centre ", centre, ", rim ", rim, ", far ", far);
+	const float far_value = height->get_pixel(4, 4).r;
+	MESSAGE("height: centre ", centre, ", rim ", rim, ", far ", far_value);
 	CHECK(rim - centre > 4.0); // About 6 texels deep.
 	CHECK(rim - centre < 7.5);
-	CHECK(Math::abs(far - rim) < 1.0); // Flat outside.
+	CHECK(Math::abs(far_value - rim) < 1.0); // Flat outside.
 
 	// Green down (DirectX convention) read as such gives the same height.
 	Ref<Image> dx = normal_map->duplicate();

@@ -308,12 +308,12 @@ TEST_CASE("[Mariner][G7] MeshTessellator LODs on the displaced shape") {
 	// The LODs keep their vertices on the bump: its share of the indices grows as they coarsen; the flat plane's LODs
 	// have no reason to.
 	const auto near_share = [&](const PackedInt32Array &p_indices) {
-		int near = 0;
+		int near_count = 0;
 		for (int i = 0; i < p_indices.size(); i++) {
 			const Vector3 &p = v[p_indices[i]];
-			near += Vector2(p.x, p.z).length() < 0.3 ? 1 : 0;
+			near_count += Vector2(p.x, p.z).length() < 0.3 ? 1 : 0;
 		}
-		return float(near) / MAX(1, p_indices.size());
+		return float(near_count) / MAX(1, p_indices.size());
 	};
 	const auto best_share = [&](const Dictionary &p_lods, const String &p_what) {
 		float best = 0.0;
