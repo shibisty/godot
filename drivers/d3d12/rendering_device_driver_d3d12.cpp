@@ -2815,6 +2815,7 @@ void RenderingDeviceDriverD3D12::command_pool_free(CommandPoolID p_cmd_pool) {
 		cmd_buf_info->cmd_list_1.Reset();
 		cmd_buf_info->cmd_list_4.Reset();
 		cmd_buf_info->cmd_list_5.Reset();
+		cmd_buf_info->cmd_list_6.Reset();
 		cmd_buf_info->cmd_list_7.Reset();
 		cmd_buf_info->cmd_allocator.Reset();
 
@@ -2886,6 +2887,7 @@ RDD::CommandBufferID RenderingDeviceDriverD3D12::command_buffer_create(CommandPo
 	cmd_list->QueryInterface(cmd_buf_info->cmd_list_1.GetAddressOf());
 	cmd_list->QueryInterface(cmd_buf_info->cmd_list_4.GetAddressOf());
 	cmd_list->QueryInterface(cmd_buf_info->cmd_list_5.GetAddressOf());
+	cmd_list->QueryInterface(cmd_buf_info->cmd_list_6.GetAddressOf());
 	cmd_list->QueryInterface(cmd_buf_info->cmd_list_7.GetAddressOf());
 
 	cmd_buf_info->uav_alloc = uav_alloc;
@@ -5372,20 +5374,59 @@ void RenderingDeviceDriverD3D12::command_render_draw_indirect_count(CommandBuffe
 	cmd_buf_info->cmd_list->ExecuteIndirect(indirect_cmd_signatures.draw.Get(), p_max_draw_count, indirect_buf_info->resource, p_offset, count_buf_info->resource, p_count_buffer_offset);
 }
 
-// Mariner E7: mesh shading. Not supported on Direct3D 12: shaders reach D3D12 as SPIR-V translated to DXIL by
-// Mesa (NIR to DXIL, drivers/d3d12/rendering_shader_container_d3d12.cpp), and Mesa's DXIL backend has no mesh /
-// amplification shader kinds (see engine/README.md of the Mariner project). RenderingDevice never calls these because
-// SUPPORTS_MESH_SHADER is false.
+// Mariner E7b: mesh shading. The shaders of mesh pipelines are compiled by DXC (RenderingShaderContainerD3D12), the
+// draws are DispatchMesh() / ExecuteIndirect() with D3D12_DISPATCH_MESH_ARGUMENTS (the same three group counts as
+// VkDrawMeshTasksIndirectCommandEXT).
+static Error create_command_signature(ID3D12Device *device, D3D12_INDIRECT_ARGUMENT_TYPE p_type, uint32_t p_stride, ComPtr<ID3D12CommandSignature> *r_cmd_sig);
+
+ID3D12CommandSignature *RenderingDeviceDriverD3D12::_get_dispatch_mesh_command_signature(uint32_t p_stride) {
+	const uint32_t stride = MAX(p_stride, (uint32_t)sizeof(D3D12_DISPATCH_MESH_ARGUMENTS));
+	MutexLock lock(indirect_cmd_signatures.dispatch_mesh_mutex);
+	HashMap<uint32_t, ComPtr<ID3D12CommandSignature>>::Iterator it = indirect_cmd_signatures.dispatch_mesh.find(stride);
+	if (it != indirect_cmd_signatures.dispatch_mesh.end()) {
+		return it->value.Get();
+	}
+	ComPtr<ID3D12CommandSignature> signature;
+	Error err = create_command_signature(device.Get(), D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, stride, &signature);
+	ERR_FAIL_COND_V(err != OK, nullptr);
+	indirect_cmd_signatures.dispatch_mesh.insert(stride, signature);
+	return signature.Get();
+}
+
 void RenderingDeviceDriverD3D12::command_render_draw_mesh_tasks(CommandBufferID p_cmd_buffer, uint32_t p_group_count_x, uint32_t p_group_count_y, uint32_t p_group_count_z) {
-	ERR_FAIL_MSG("Mesh shaders are not supported by this rendering driver.");
+	CommandBufferInfo *cmd_buf_info = (CommandBufferInfo *)p_cmd_buffer.id;
+	ERR_FAIL_COND_MSG(!mesh_shader_capabilities.supported || !cmd_buf_info->cmd_list_6, "Mesh shaders are not supported by this device.");
+	cmd_buf_info->cmd_list_6->DispatchMesh(p_group_count_x, p_group_count_y, p_group_count_z);
 }
 
 void RenderingDeviceDriverD3D12::command_render_draw_mesh_tasks_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) {
-	ERR_FAIL_MSG("Mesh shaders are not supported by this rendering driver.");
+	CommandBufferInfo *cmd_buf_info = (CommandBufferInfo *)p_cmd_buffer.id;
+	ERR_FAIL_COND_MSG(!mesh_shader_capabilities.supported, "Mesh shaders are not supported by this device.");
+	ID3D12CommandSignature *signature = _get_dispatch_mesh_command_signature(p_stride);
+	ERR_FAIL_NULL(signature);
+	BufferInfo *indirect_buf_info = (BufferInfo *)p_indirect_buffer.id;
+	if (!barrier_capabilities.enhanced_barriers_supported) {
+		_resource_transition_batch(cmd_buf_info, indirect_buf_info, 0, 1, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+		_resource_transitions_flush(cmd_buf_info);
+	}
+
+	cmd_buf_info->cmd_list->ExecuteIndirect(signature, p_draw_count, indirect_buf_info->resource, p_offset, nullptr, 0);
 }
 
 void RenderingDeviceDriverD3D12::command_render_draw_mesh_tasks_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) {
-	ERR_FAIL_MSG("Mesh shaders are not supported by this rendering driver.");
+	CommandBufferInfo *cmd_buf_info = (CommandBufferInfo *)p_cmd_buffer.id;
+	ERR_FAIL_COND_MSG(!mesh_shader_capabilities.supported, "Mesh shaders are not supported by this device.");
+	ID3D12CommandSignature *signature = _get_dispatch_mesh_command_signature(p_stride);
+	ERR_FAIL_NULL(signature);
+	BufferInfo *indirect_buf_info = (BufferInfo *)p_indirect_buffer.id;
+	BufferInfo *count_buf_info = (BufferInfo *)p_count_buffer.id;
+	if (!barrier_capabilities.enhanced_barriers_supported) {
+		_resource_transition_batch(cmd_buf_info, indirect_buf_info, 0, 1, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+		_resource_transition_batch(cmd_buf_info, count_buf_info, 0, 1, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+		_resource_transitions_flush(cmd_buf_info);
+	}
+
+	cmd_buf_info->cmd_list->ExecuteIndirect(signature, p_max_draw_count, indirect_buf_info->resource, p_offset, count_buf_info->resource, p_count_buffer_offset);
 }
 
 void RenderingDeviceDriverD3D12::command_render_bind_vertex_buffers(CommandBufferID p_cmd_buffer, uint32_t p_binding_count, const BufferID *p_buffers, const uint64_t *p_offsets, uint64_t p_dynamic_offsets) {
@@ -5803,7 +5844,39 @@ RDD::PipelineID RenderingDeviceDriverD3D12::render_pipeline_create(
 	device->QueryInterface(device_2.GetAddressOf());
 	ComPtr<ID3D12PipelineState> pso;
 	HRESULT res = E_FAIL;
-	if (device_2) {
+	if (final_stages_bytecode.has(SHADER_STAGE_MESH)) {
+		// Mariner E7b: a mesh pipeline (amplification, mesh and pixel shaders), the same states.
+		ERR_FAIL_COND_V_MSG(!mesh_shader_capabilities.supported || !device_2, PipelineID(), "Mesh shaders are not supported by this device.");
+		CD3DX12_PIPELINE_STATE_STREAM2 mesh_desc = {};
+		mesh_desc.Flags = pipeline_desc.Flags;
+		mesh_desc.NodeMask = pipeline_desc.NodeMask;
+		mesh_desc.pRootSignature = pipeline_desc.pRootSignature;
+		mesh_desc.PrimitiveTopologyType = pipeline_desc.PrimitiveTopologyType;
+		mesh_desc.PS = pipeline_desc.PS;
+		if (final_stages_bytecode.has(SHADER_STAGE_TASK)) {
+			mesh_desc.AS = D3D12_SHADER_BYTECODE{
+				final_stages_bytecode[SHADER_STAGE_TASK].ptr(),
+				(SIZE_T)final_stages_bytecode[SHADER_STAGE_TASK].size()
+			};
+		}
+		mesh_desc.MS = D3D12_SHADER_BYTECODE{
+			final_stages_bytecode[SHADER_STAGE_MESH].ptr(),
+			(SIZE_T)final_stages_bytecode[SHADER_STAGE_MESH].size()
+		};
+		mesh_desc.BlendState = pipeline_desc.BlendState;
+		mesh_desc.DepthStencilState = pipeline_desc.DepthStencilState;
+		mesh_desc.DSVFormat = pipeline_desc.DSVFormat;
+		mesh_desc.RasterizerState = pipeline_desc.RasterizerState;
+		mesh_desc.RTVFormats = pipeline_desc.RTVFormats;
+		mesh_desc.SampleDesc = pipeline_desc.SampleDesc;
+		mesh_desc.SampleMask = pipeline_desc.SampleMask;
+		mesh_desc.ViewInstancingDesc = pipeline_desc.ViewInstancingDesc;
+
+		D3D12_PIPELINE_STATE_STREAM_DESC pssd = {};
+		pssd.pPipelineStateSubobjectStream = &mesh_desc;
+		pssd.SizeInBytes = sizeof(mesh_desc);
+		res = device_2->CreatePipelineState(&pssd, IID_PPV_ARGS(pso.GetAddressOf()));
+	} else if (device_2) {
 		D3D12_PIPELINE_STATE_STREAM_DESC pssd = {};
 		pssd.pPipelineStateSubobjectStream = &pipeline_desc;
 		pssd.SizeInBytes = sizeof(pipeline_desc);
@@ -6650,7 +6723,43 @@ uint64_t RenderingDeviceDriverD3D12::get_lazily_memory_used() {
 uint64_t RenderingDeviceDriverD3D12::limit_get(Limit p_limit) {
 	uint64_t safe_unbounded = ((uint64_t)1 << 30);
 	if (p_limit >= LIMIT_MAX_TASK_WORKGROUP_COUNT_X && p_limit <= LIMIT_MAX_MESH_PREFERRED_MESH_WORKGROUP_INVOCATIONS) {
-		return 0; // Mariner E7: no mesh shaders on this driver.
+		// Mariner E7b: the fixed limits of D3D12 mesh shaders (tier 1).
+		if (!mesh_shader_capabilities.supported) {
+			return 0;
+		}
+		switch (p_limit) {
+			case LIMIT_MAX_TASK_WORKGROUP_COUNT_X:
+			case LIMIT_MAX_TASK_WORKGROUP_COUNT_Y:
+			case LIMIT_MAX_TASK_WORKGROUP_COUNT_Z:
+			case LIMIT_MAX_MESH_WORKGROUP_COUNT_X:
+			case LIMIT_MAX_MESH_WORKGROUP_COUNT_Y:
+			case LIMIT_MAX_MESH_WORKGROUP_COUNT_Z:
+				return 65535;
+			case LIMIT_MAX_TASK_WORKGROUP_TOTAL_COUNT:
+			case LIMIT_MAX_MESH_WORKGROUP_TOTAL_COUNT:
+				return 1 << 22;
+			case LIMIT_MAX_TASK_WORKGROUP_INVOCATIONS:
+			case LIMIT_MAX_TASK_WORKGROUP_SIZE_X:
+			case LIMIT_MAX_TASK_WORKGROUP_SIZE_Y:
+			case LIMIT_MAX_TASK_WORKGROUP_SIZE_Z:
+			case LIMIT_MAX_MESH_WORKGROUP_INVOCATIONS:
+			case LIMIT_MAX_MESH_WORKGROUP_SIZE_X:
+			case LIMIT_MAX_MESH_WORKGROUP_SIZE_Y:
+			case LIMIT_MAX_MESH_WORKGROUP_SIZE_Z:
+				return 128;
+			case LIMIT_MAX_TASK_PAYLOAD_SIZE:
+				return 16384;
+			case LIMIT_MAX_MESH_OUTPUT_VERTICES:
+			case LIMIT_MAX_MESH_OUTPUT_PRIMITIVES:
+				return 256;
+			case LIMIT_MAX_MESH_SHARED_MEMORY_SIZE:
+				return 28672;
+			case LIMIT_MAX_MESH_PREFERRED_TASK_WORKGROUP_INVOCATIONS:
+			case LIMIT_MAX_MESH_PREFERRED_MESH_WORKGROUP_INVOCATIONS:
+				return MAX(subgroup_capabilities.size, 32u);
+			default:
+				return 0;
+		}
 	}
 	switch (p_limit) {
 		case LIMIT_MAX_BOUND_UNIFORM_SETS:
@@ -6762,6 +6871,9 @@ bool RenderingDeviceDriverD3D12::has_feature(Features p_feature) {
 			return raytracing_capabilities.ray_query_supported;
 		case SUPPORTS_RAYTRACING_PIPELINE:
 			return raytracing_capabilities.raytracing_pipeline_supported;
+		case SUPPORTS_MESH_SHADER: // Mariner E7b.
+		case SUPPORTS_MESH_SHADER_INDIRECT_COUNT:
+			return mesh_shader_capabilities.supported;
 		case SUPPORTS_HDR_OUTPUT:
 			return true;
 		case SUPPORTS_GPU_MAPPABLE_BUFFER:
@@ -7094,6 +7206,20 @@ Error RenderingDeviceDriverD3D12::_check_capabilities() {
 	if (SUCCEEDED(res)) {
 		raytracing_capabilities.ray_query_supported = options5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1;
 		raytracing_capabilities.raytracing_pipeline_supported = options5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_0;
+	}
+
+	// Mariner E7b: mesh shaders (tier 1, shader model 6.5); their HLSL is compiled by DXC.
+	D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7 = {};
+	res = device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7));
+	if (SUCCEEDED(res) && options7.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1 && shader_capabilities.shader_model >= D3D_SHADER_MODEL_6_5) {
+#if NIR_ENABLED
+		mesh_shader_capabilities.supported = RenderingShaderContainerD3D12::is_dxc_available();
+		if (!mesh_shader_capabilities.supported) {
+			print_verbose("D3D12: the device supports mesh shaders, but dxcompiler.dll (DirectX Shader Compiler) wasn't found; mesh shaders are disabled.");
+		}
+#else
+		mesh_shader_capabilities.supported = true; // Shaders are baked.
+#endif
 	}
 
 	D3D12_FEATURE_DATA_D3D12_OPTIONS6 options6 = {};

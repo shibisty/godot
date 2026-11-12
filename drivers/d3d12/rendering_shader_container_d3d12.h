@@ -87,7 +87,7 @@ public:
 	// Mariner E5d: runtime-sized descriptor arrays (`texture2D textures[]`) get this many descriptors (the unused
 	// ones are null), as many as on Vulkan (RenderingDeviceDriverVulkan::MAX_UNBOUNDED_DESCRIPTOR_COUNT).
 	static constexpr uint32_t UNBOUNDED_DESCRIPTOR_COUNT = 16384;
-	static constexpr uint32_t FORMAT_VERSION = 2; // Mariner: ray tracing shader configs (PR #118654), storage buffer arrays.
+	static constexpr uint32_t FORMAT_VERSION = 3; // Mariner: ray tracing shader configs (PR #118654), storage buffer arrays; E7b: mesh pipelines.
 	static constexpr uint32_t SHADER_STAGES_BIT_OFFSET_INDICES[RenderingDeviceCommons::SHADER_STAGE_MAX] = {
 		0, // SHADER_STAGE_VERTEX
 		1, // SHADER_STAGE_FRAGMENT
@@ -99,6 +99,8 @@ public:
 		5, // SHADER_STAGE_CLOSEST_HIT
 		6, // SHADER_STAGE_MISS
 		7, // SHADER_STAGE_INTERSECTION
+		0, // SHADER_STAGE_TASK (Mariner E7b: compiled by DXC, no specialization constant patching; the vertex slot is unused in mesh pipelines).
+		0, // SHADER_STAGE_MESH
 	};
 
 	struct ReflectionBindingSetDataD3D12 {
@@ -151,6 +153,7 @@ protected:
 	bool _convert_spirv_to_nir(Span<ReflectShaderStage> p_spirv, const nir_shader_compiler_options *p_compiler_options, HashMap<int, nir_shader *> &r_stages_nir_shaders, Vector<RenderingDeviceCommons::ShaderStage> &r_stages, BitField<RenderingDeviceCommons::ShaderStage> &r_stages_processed, Vector<ShaderConfigDataD3D12> &r_shader_configs);
 	bool _convert_nir_to_dxil(const HashMap<int, nir_shader *> &p_stages_nir_shaders, BitField<RenderingDeviceCommons::ShaderStage> p_stages_processed, HashMap<RenderingDeviceCommons::ShaderStage, Vector<uint8_t>> &r_dxil_blobs);
 	bool _convert_spirv_to_dxil(Span<ReflectShaderStage> p_spirv, HashMap<RenderingDeviceCommons::ShaderStage, Vector<uint8_t>> &r_dxil_blobs, Vector<RenderingDeviceCommons::ShaderStage> &r_stages, BitField<RenderingDeviceCommons::ShaderStage> &r_stages_processed, Vector<ShaderConfigDataD3D12> &r_shader_configs);
+	bool _convert_spirv_to_dxil_dxc(Span<ReflectShaderStage> p_spirv, HashMap<RenderingDeviceCommons::ShaderStage, Vector<uint8_t>> &r_dxil_blobs, Vector<RenderingDeviceCommons::ShaderStage> &r_stages, BitField<RenderingDeviceCommons::ShaderStage> &r_stages_processed, Vector<ShaderConfigDataD3D12> &r_shader_configs);
 	bool _generate_root_signature(BitField<RenderingDeviceCommons::ShaderStage> p_stages_processed);
 
 	// GodotNirCallbacks.
@@ -187,6 +190,9 @@ public:
 		uint32_t root_signature_crc = 0;
 		Vector<ShaderConfigDataD3D12> shader_config_data_d3d12;
 	};
+
+	// Mariner E7b: dxcompiler.dll could be loaded (mesh pipelines need it).
+	static bool is_dxc_available();
 
 	RenderingShaderContainerD3D12();
 	RenderingShaderContainerD3D12(void *p_lib_d3d12);

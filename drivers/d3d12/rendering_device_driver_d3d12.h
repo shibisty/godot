@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/os/mutex.h"
 #include "core/templates/a_hash_map.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/hash_set.h"
@@ -122,6 +123,11 @@ class RenderingDeviceDriverD3D12 : public RenderingDeviceDriver {
 		bool raytracing_pipeline_supported = false;
 	};
 
+	// Mariner E7b: mesh shader tier 1, shader model 6.5 and DXC to compile the mesh pipelines' HLSL.
+	struct MeshShaderCapabilities {
+		bool supported = false;
+	};
+
 	RenderingContextDriverD3D12 *context_driver = nullptr;
 	RenderingContextDriver::Device context_device;
 	Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
@@ -139,6 +145,7 @@ class RenderingDeviceDriverD3D12 : public RenderingDeviceDriver {
 	MiscFeaturesSupport misc_features_support;
 	SamplerCapabilities sampler_capabilities;
 	RaytracingCapabilities raytracing_capabilities;
+	MeshShaderCapabilities mesh_shader_capabilities;
 	RenderingShaderContainerFormatD3D12 shader_container_format;
 	String pipeline_cache_id;
 	D3D12_HEAP_TYPE dynamic_persistent_upload_heap = D3D12_HEAP_TYPE_UPLOAD;
@@ -198,7 +205,12 @@ class RenderingDeviceDriverD3D12 : public RenderingDeviceDriver {
 		Microsoft::WRL::ComPtr<ID3D12CommandSignature> draw;
 		Microsoft::WRL::ComPtr<ID3D12CommandSignature> draw_indexed;
 		Microsoft::WRL::ComPtr<ID3D12CommandSignature> dispatch;
+		// Mariner E7b: DispatchMesh() arguments, by stride (the arguments are 12 bytes; the stride is free).
+		HashMap<uint32_t, Microsoft::WRL::ComPtr<ID3D12CommandSignature>> dispatch_mesh;
+		Mutex dispatch_mesh_mutex;
 	} indirect_cmd_signatures;
+
+	ID3D12CommandSignature *_get_dispatch_mesh_command_signature(uint32_t p_stride);
 
 	static void STDMETHODCALLTYPE _debug_message_func(D3D12_MESSAGE_CATEGORY p_category, D3D12_MESSAGE_SEVERITY p_severity, D3D12_MESSAGE_ID p_id, LPCSTR p_description, void *p_context);
 	void _set_object_name(ID3D12Object *p_object, String p_object_name);
@@ -530,6 +542,7 @@ private:
 		Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList1> cmd_list_1;
 		Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList4> cmd_list_4;
 		Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList5> cmd_list_5;
+		Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList6> cmd_list_6; // Mariner E7b: DispatchMesh().
 		Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList7> cmd_list_7;
 
 		ID3D12PipelineState *graphics_pso = nullptr;
@@ -848,7 +861,7 @@ public:
 	virtual void command_render_draw_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) override final;
 	virtual void command_render_draw_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) override final;
 
-	// Mariner E7: mesh shading is not supported by this driver (SUPPORTS_MESH_SHADER is false).
+	// Mariner E7b: mesh shading (D3D12 mesh shader tier 1).
 	virtual void command_render_draw_mesh_tasks(CommandBufferID p_cmd_buffer, uint32_t p_group_count_x, uint32_t p_group_count_y, uint32_t p_group_count_z) override final;
 	virtual void command_render_draw_mesh_tasks_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) override final;
 	virtual void command_render_draw_mesh_tasks_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) override final;

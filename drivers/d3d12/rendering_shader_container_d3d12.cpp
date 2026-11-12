@@ -31,6 +31,7 @@
 #include "rendering_shader_container_d3d12.h"
 
 #include "core/templates/sort_array.h"
+#include "drivers/d3d12/d3d12_spirv_to_hlsl.h"
 #include "drivers/d3d12/dxil_hash.h"
 
 #include <drivers/d3d12/godot_d3d12ma.h>
@@ -38,6 +39,14 @@
 #include <drivers/d3d12/godot_nir.h>
 #include <wrl/client.h>
 #include <zlib.h>
+
+// Mariner E7b: the DXC API (dxcompiler.dll is loaded at runtime), the header shipped with Mesa (as in
+// rendering_context_driver_d3d12.cpp).
+GODOT_GCC_WARNING_PUSH_AND_IGNORE("-Wnon-virtual-dtor")
+GODOT_CLANG_WARNING_PUSH_AND_IGNORE("-Wnon-virtual-dtor")
+#include <dxcapi.h>
+GODOT_GCC_WARNING_POP
+GODOT_CLANG_WARNING_POP
 
 extern "C" {
 void dxil_reassign_driver_locations(nir_shader *s, nir_variable_mode modes,
@@ -141,6 +150,10 @@ static D3D12_SHADER_VISIBILITY stages_to_d3d12_visibility(uint32_t p_stages_mask
 			return D3D12_SHADER_VISIBILITY_VERTEX;
 		case RenderingDeviceCommons::SHADER_STAGE_FRAGMENT_BIT:
 			return D3D12_SHADER_VISIBILITY_PIXEL;
+		case RenderingDeviceCommons::SHADER_STAGE_TASK_BIT: // Mariner E7b.
+			return D3D12_SHADER_VISIBILITY_AMPLIFICATION;
+		case RenderingDeviceCommons::SHADER_STAGE_MESH_BIT:
+			return D3D12_SHADER_VISIBILITY_MESH;
 		default:
 			return D3D12_SHADER_VISIBILITY_ALL;
 	}
@@ -621,6 +634,185 @@ bool RenderingShaderContainerD3D12::_convert_spirv_to_dxil(Span<ReflectShaderSta
 	return true;
 }
 
+// Mariner E7b: mesh pipelines (task, mesh and fragment stages) go SPIR-V -> HLSL (SPIRV-Cross) -> DXIL (DXC):
+// Mesa's SPIR-V to DXIL translation has no mesh / amplification shader stages.
+
+static const GUID MARINER_IID_IDxcCompiler3 = { 0x228b4687, 0x5a6a, 0x4730, { 0x90, 0x0c, 0x97, 0x02, 0xb2, 0x20, 0x3f, 0x54 } };
+static const GUID MARINER_IID_IDxcResult = { 0x58346cda, 0xdde7, 0x4497, { 0x94, 0x61, 0x6f, 0x87, 0xaf, 0x5e, 0x06, 0x59 } };
+static const GUID MARINER_IID_IDxcBlob = { 0x8ba5fb08, 0x5195, 0x40e2, { 0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02 } };
+static const GUID MARINER_IID_IDxcBlobUtf8 = { 0x3da636c9, 0xba71, 0x4024, { 0xa3, 0x01, 0x30, 0xcb, 0xf1, 0x25, 0x30, 0x5b } };
+
+static DxcCreateInstanceProc _get_dxc_create_instance() {
+	static DxcCreateInstanceProc create_instance = []() -> DxcCreateInstanceProc {
+		HMODULE module = LoadLibraryW(L"dxcompiler.dll");
+		if (module == nullptr) {
+			return nullptr;
+		}
+		return (DxcCreateInstanceProc)(void *)GetProcAddress(module, "DxcCreateInstance");
+	}();
+	return create_instance;
+}
+
+bool RenderingShaderContainerD3D12::is_dxc_available() {
+	return _get_dxc_create_instance() != nullptr;
+}
+
+static bool _compile_hlsl_with_dxc(const String &p_hlsl, const wchar_t *p_profile, const String &p_name, Vector<uint8_t> &r_dxil, String &r_error) {
+	DxcCreateInstanceProc create_instance = _get_dxc_create_instance();
+	if (create_instance == nullptr) {
+		r_error = "dxcompiler.dll (DirectX Shader Compiler) was not found next to the executable.";
+		return false;
+	}
+
+	Microsoft::WRL::ComPtr<IDxcCompiler3> compiler;
+	HRESULT res = create_instance(CLSID_DxcCompiler, MARINER_IID_IDxcCompiler3, (void **)compiler.GetAddressOf());
+	if (!SUCCEEDED(res)) {
+		r_error = vformat("DxcCreateInstance failed with error 0x%08ux.", (uint64_t)res);
+		return false;
+	}
+
+	const CharString source = p_hlsl.utf8();
+	DxcBuffer buffer = {};
+	buffer.Ptr = source.get_data();
+	buffer.Size = source.length();
+	buffer.Encoding = DXC_CP_UTF8;
+
+	// With dxil.dll next to dxcompiler.dll, DXC validates its output (clearer errors); without it validation is
+	// skipped. Either way the container signs the DXIL (RenderingDXIL::sign_bytecode()).
+	static const bool validator_available = LoadLibraryW(L"dxil.dll") != nullptr;
+	LPCWSTR args[] = { L"-E", L"main", L"-T", p_profile, DXC_ARG_OPTIMIZATION_LEVEL3, DXC_ARG_SKIP_VALIDATION };
+	const uint32_t arg_count = validator_available ? ARRAY_SIZE(args) - 1 : ARRAY_SIZE(args);
+	Microsoft::WRL::ComPtr<IDxcResult> result;
+	res = compiler->Compile(&buffer, args, arg_count, nullptr, MARINER_IID_IDxcResult, (void **)result.GetAddressOf());
+	if (!SUCCEEDED(res) || !result) {
+		r_error = vformat("IDxcCompiler3::Compile failed with error 0x%08ux.", (uint64_t)res);
+		return false;
+	}
+
+	HRESULT status = E_FAIL;
+	result->GetStatus(&status);
+	if (!SUCCEEDED(status)) {
+		Microsoft::WRL::ComPtr<IDxcBlobUtf8> errors;
+		result->GetOutput(DXC_OUT_ERRORS, MARINER_IID_IDxcBlobUtf8, (void **)errors.GetAddressOf(), nullptr);
+		r_error = "DXC failed to compile the HLSL of " + p_name;
+		if (errors && errors->GetStringLength() > 0) {
+			r_error += ":\n" + String::utf8(errors->GetStringPointer(), errors->GetStringLength());
+		}
+		r_error += "\nHLSL:\n" + p_hlsl;
+		return false;
+	}
+
+	Microsoft::WRL::ComPtr<IDxcBlob> object;
+	res = result->GetOutput(DXC_OUT_OBJECT, MARINER_IID_IDxcBlob, (void **)object.GetAddressOf(), nullptr);
+	if (!SUCCEEDED(res) || !object || object->GetBufferSize() == 0) {
+		r_error = "DXC produced no DXIL for " + p_name + ".";
+		return false;
+	}
+
+	r_dxil.resize(object->GetBufferSize());
+	memcpy(r_dxil.ptrw(), object->GetBufferPointer(), object->GetBufferSize());
+	return true;
+}
+
+bool RenderingShaderContainerD3D12::_convert_spirv_to_dxil_dxc(Span<ReflectShaderStage> p_spirv, HashMap<RenderingDeviceCommons::ShaderStage, Vector<uint8_t>> &r_dxil_blobs, Vector<RenderingDeviceCommons::ShaderStage> &r_stages, BitField<RenderingDeviceCommons::ShaderStage> &r_stages_processed, Vector<ShaderConfigDataD3D12> &r_shader_configs) {
+	r_dxil_blobs.clear();
+	r_stages_processed.clear();
+
+	for (uint64_t i = 0; i < p_spirv.size(); i++) {
+		const RenderingDeviceCommons::ShaderStage stage = p_spirv[i].shader_stage;
+		const wchar_t *profile = nullptr;
+		switch (stage) {
+			case RenderingDeviceCommons::SHADER_STAGE_TASK: {
+				profile = L"as_6_5";
+			} break;
+			case RenderingDeviceCommons::SHADER_STAGE_MESH: {
+				profile = L"ms_6_5";
+			} break;
+			case RenderingDeviceCommons::SHADER_STAGE_FRAGMENT: {
+				profile = L"ps_6_5";
+			} break;
+			default: {
+				ERR_FAIL_V_MSG(false, vformat("Shader stage %s can't be part of a mesh pipeline on Direct3D 12.", RenderingDeviceCommons::SHADER_STAGE_NAMES[stage]));
+			}
+		}
+
+		const String name = vformat("stage %s of shader '%s'", RenderingDeviceCommons::SHADER_STAGE_NAMES[stage], String(shader_name.get_data()));
+		const Span<uint32_t> spirv = p_spirv[i].spirv();
+		D3D12SpirvToHlslResult hlsl;
+		if (!d3d12_spirv_to_hlsl(stage, spirv.ptr(), spirv.size(), GODOT_NIR_DESCRIPTOR_SET_MULTIPLIER, GODOT_NIR_BINDING_MULTIPLIER, ROOT_CONSTANT_REGISTER, 65, hlsl)) {
+			ERR_FAIL_V_MSG(false, "SPIR-V to HLSL translation of " + name + " failed: " + hlsl.error);
+		}
+
+		Vector<uint8_t> dxil;
+		String error;
+		if (!_compile_hlsl_with_dxc(hlsl.hlsl, profile, name, dxil, error)) {
+			ERR_FAIL_V_MSG(false, error);
+		}
+
+		// What the NIR path learns from Mesa's callbacks (_nir_report_resource()).
+		if (hlsl.uses_push_constants) {
+			reflection_data_d3d12.dxil_push_constant_stages |= (1 << stage);
+		}
+		for (uint32_t key : hlsl.used_bindings) {
+			const uint32_t set = key >> 16;
+			const uint32_t binding = key & 0xFFFF;
+			ERR_CONTINUE(set >= (uint32_t)reflection_binding_set_uniforms_count.size());
+			uint32_t binding_start = 0;
+			for (uint32_t j = 0; j < set; j++) {
+				binding_start += reflection_binding_set_uniforms_count[j];
+			}
+			for (uint32_t j = 0; j < reflection_binding_set_uniforms_count[set]; j++) {
+				const ReflectionBindingData &uniform = reflection_binding_set_uniforms_data[binding_start + j];
+				if (uniform.binding != binding) {
+					continue;
+				}
+				ReflectionBindingDataD3D12 &uniform_d3d12 = reflection_binding_set_uniforms_data_d3d12.ptrw()[binding_start + j];
+				uniform_d3d12.dxil_stages |= (1 << stage);
+				switch (uniform.type) {
+					case RDC::UNIFORM_TYPE_SAMPLER: {
+						uniform_d3d12.has_sampler = 1;
+					} break;
+					case RDC::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: {
+						uniform_d3d12.has_sampler = 1;
+						uniform_d3d12.resource_class = RES_CLASS_SRV;
+					} break;
+					case RDC::UNIFORM_TYPE_TEXTURE:
+					case RDC::UNIFORM_TYPE_INPUT_ATTACHMENT:
+					case RDC::UNIFORM_TYPE_ACCELERATION_STRUCTURE: {
+						uniform_d3d12.resource_class = RES_CLASS_SRV;
+					} break;
+					case RDC::UNIFORM_TYPE_IMAGE: {
+						uniform_d3d12.resource_class = RES_CLASS_UAV;
+					} break;
+					case RDC::UNIFORM_TYPE_UNIFORM_BUFFER:
+					case RDC::UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC: {
+						uniform_d3d12.resource_class = RES_CLASS_CBV;
+					} break;
+					case RDC::UNIFORM_TYPE_STORAGE_BUFFER:
+					case RDC::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC: {
+						uniform_d3d12.resource_class = uniform.writable ? RES_CLASS_UAV : RES_CLASS_SRV;
+					} break;
+					default: {
+						ERR_FAIL_V_MSG(false, vformat("Uniform type %d is not supported in mesh pipelines on Direct3D 12.", uniform.type));
+					}
+				}
+			}
+		}
+
+		r_dxil_blobs.insert(stage, dxil);
+		r_stages.push_back(stage);
+		r_stages_processed.set_flag((RenderingDeviceCommons::ShaderStage)(1 << stage));
+		r_shader_configs.push_back(ShaderConfigDataD3D12());
+	}
+
+	if (!reflection_specialization_data.is_empty()) {
+		// SPIRV-Cross bakes the default values in; pipelines can't change them.
+		WARN_PRINT(vformat("Shader '%s': specialization constants of mesh pipelines keep their default values on Direct3D 12.", String(shader_name.get_data())));
+	}
+
+	return true;
+}
+
 bool RenderingShaderContainerD3D12::_generate_root_signature(BitField<RenderingDeviceCommons::ShaderStage> p_stages_processed) {
 	// Root (push) constants.
 	LocalVector<D3D12_ROOT_PARAMETER1> root_params;
@@ -1012,11 +1204,12 @@ bool RenderingShaderContainerD3D12::_set_code_from_spirv(const ReflectShader &p_
 	const LocalVector<ReflectShaderStage> &p_spirv = p_shader.shader_stages;
 
 	// Mariner E7: Mesa's NIR to DXIL backend has no mesh / amplification shader kinds (DXIL shader kinds 13/14,
-	// shader model 6.5), so task and mesh stages can't be translated. The engine reports SUPPORTS_MESH_SHADER = false
-	// on Direct3D 12; this keeps containers created by other paths (e.g. the shader baker) from reaching NIR.
+	// shader model 6.5), so task and mesh stages can't be translated by it.
+	// Mariner E7b: they go through SPIRV-Cross and DXC instead (_convert_spirv_to_dxil_dxc()), with the rest of the
+	// mesh pipeline.
+	bool mesh_pipeline = false;
 	for (const ReflectShaderStage &stage : p_spirv) {
-		ERR_FAIL_COND_V_MSG(stage.shader_stage == RenderingDeviceCommons::SHADER_STAGE_TASK || stage.shader_stage == RenderingDeviceCommons::SHADER_STAGE_MESH, false,
-				"Mesh and task shaders are not supported on Direct3D 12 (Mesa's SPIR-V to DXIL translation has no mesh/amplification stages). Use the Vulkan rendering driver.");
+		mesh_pipeline = mesh_pipeline || stage.shader_stage == RenderingDeviceCommons::SHADER_STAGE_TASK || stage.shader_stage == RenderingDeviceCommons::SHADER_STAGE_MESH;
 	}
 	reflection_data_d3d12.nir_runtime_data_root_param_idx = UINT32_MAX;
 
@@ -1029,7 +1222,11 @@ bool RenderingShaderContainerD3D12::_set_code_from_spirv(const ReflectShader &p_
 	HashMap<RenderingDeviceCommons::ShaderStage, Vector<uint8_t>> dxil_blobs;
 	Vector<RenderingDeviceCommons::ShaderStage> stages;
 	BitField<RenderingDeviceCommons::ShaderStage> stages_processed = {};
-	if (!_convert_spirv_to_dxil(p_spirv, dxil_blobs, stages, stages_processed, shader_config_data_d3d12)) {
+	if (mesh_pipeline) {
+		if (!_convert_spirv_to_dxil_dxc(p_spirv, dxil_blobs, stages, stages_processed, shader_config_data_d3d12)) {
+			return false;
+		}
+	} else if (!_convert_spirv_to_dxil(p_spirv, dxil_blobs, stages, stages_processed, shader_config_data_d3d12)) {
 		return false;
 	}
 

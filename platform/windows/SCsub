@@ -154,6 +154,16 @@ if env["d3d12"]:
                 Copy("$TARGET", "$SOURCE"),
             )
 
+    # Mariner E7b: DirectX Shader Compiler, loaded at runtime to compile the HLSL of mesh pipelines (task / mesh
+    # shaders); dxil.dll validates and signs its output.
+    if env["dxc_path"] != "" and os.path.exists(env["dxc_path"]):
+        for dll in ["dxcompiler.dll", "dxil.dll"]:
+            env.CommandNoCache(
+                "#bin/" + dll,
+                env["dxc_path"] + "/bin/" + dxc_arch_subdir + "/" + dll,
+                Copy("$TARGET", "$SOURCE"),
+            )
+
     # PIX
     if env["use_pix"]:
         pix_dll = "WinPixEventRuntime.dll"
