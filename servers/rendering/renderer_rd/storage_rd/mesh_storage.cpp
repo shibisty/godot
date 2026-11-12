@@ -70,7 +70,7 @@ MeshStorage::MeshStorage() {
 		const bool rt_setting = GLOBAL_DEF_RST("rendering/raytracing/scene_acceleration_structures", false);
 		raytracing_buffers = rt_setting && rd->has_feature(RD::SUPPORTS_BUFFER_DEVICE_ADDRESS) && (rd->has_feature(RD::SUPPORTS_RAY_QUERY) || rd->has_feature(RD::SUPPORTS_RAYTRACING_PIPELINE));
 		if (rt_setting && !raytracing_buffers) {
-			print_verbose("Raytracing scene: not supported by the current rendering device (needs Vulkan with ray query / ray tracing pipeline and buffer device address).");
+			print_verbose("Raytracing scene: not supported by the current rendering device (needs Vulkan or Direct3D 12 with ray query / ray tracing pipeline and buffer device address).");
 		}
 	}
 

@@ -3896,7 +3896,7 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/scaling_3d/dynamic_resolution/min_scale", PROPERTY_HINT_RANGE, "0.25,1.0,0.01"), 0.5);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/scaling_3d/fsr_sharpness", PROPERTY_HINT_RANGE, "0,2,0.01"), 0.2f);
 
-	// Raytracing scene (TLAS of the visible scene for compositor effects, Forward+ on Vulkan with ray query support).
+	// Raytracing scene (TLAS of the visible scene for compositor effects, Forward+ on Vulkan or Direct3D 12 with ray query support).
 	GLOBAL_DEF_RST("rendering/raytracing/scene_acceleration_structures", false);
 	GLOBAL_DEF("rendering/raytracing/include_indirect_multimesh", false); // Mariner E12 DG2.
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/raytracing/multimesh_merged_blas_max_triangles", PROPERTY_HINT_RANGE, "0,16777216,1"), 1048576);

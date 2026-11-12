@@ -2962,12 +2962,12 @@
 		<constant name="SUPPORTS_RAY_QUERY" value="11" enum="Features">
 			Support for ray query extension.
 
-			[b]Note:[/b] This is currently only supported when using Vulkan. This is not supported on macOS and iOS (even on hardware supporting raytracing) due to MoltenVK limitations.
+			[b]Note:[/b] This is currently only supported when using Vulkan or Direct3D 12 (DXR 1.1, ray query needs shader model 6.5). This is not supported on macOS and iOS (even on hardware supporting raytracing) due to MoltenVK limitations.
 		</constant>
 		<constant name="SUPPORTS_RAYTRACING_PIPELINE" value="12" enum="Features">
 			Support for raytracing pipeline extension.
 
-			[b]Note:[/b] This is currently only supported when using Vulkan. This is not supported on macOS and iOS (even on hardware supporting raytracing) due to MoltenVK limitations.
+			[b]Note:[/b] This is currently only supported when using Vulkan or Direct3D 12 (DXR 1.1, ray query needs shader model 6.5). This is not supported on macOS and iOS (even on hardware supporting raytracing) due to MoltenVK limitations.
 		</constant>
 		<constant name="SUPPORTS_HDR_OUTPUT" value="13" enum="Features">
 			Support for high dynamic range (HDR) output.

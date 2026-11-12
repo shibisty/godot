@@ -2187,7 +2187,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool using_pathtracing = false;
 	if (rb_data.is_valid() && !is_reflection_probe && is_environment(p_render_data->environment) && environment_get_pathtracing_enabled(p_render_data->environment)) {
 		if (!RenderPathtracer::is_supported()) {
-			WARN_PRINT_ONCE("Path tracing needs Forward+ on Vulkan with ray query support and the rendering/raytracing/scene_acceleration_structures project setting; rendering rasterized.");
+			WARN_PRINT_ONCE("Path tracing needs Forward+ on Vulkan or Direct3D 12 with ray query support and the rendering/raytracing/scene_acceleration_structures project setting; rendering rasterized.");
 		} else if (!p_render_data->rt_instances) {
 			WARN_PRINT_ONCE("Path tracing needs Viewport.raytracing_scene_enabled on the viewport; rendering rasterized.");
 		} else if (!RenderPathtracer::can_render(p_render_data)) {
@@ -2204,7 +2204,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// the Light3D.light_restir lights for the opaque pass, which takes their light from ReSTIR.
 	if (rb.is_valid() && !is_reflection_probe && !using_pathtracing && is_environment(p_render_data->environment) && RendererEnvironmentStorage::get_singleton()->environment_get_restir_enabled(p_render_data->environment) && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED) {
 		if (!RenderRestirDI::is_supported()) {
-			WARN_PRINT_ONCE("ReSTIR needs Forward+ on Vulkan with ray query support and the rendering/raytracing/scene_acceleration_structures project setting; Light3D.light_restir lights are rasterized.");
+			WARN_PRINT_ONCE("ReSTIR needs Forward+ on Vulkan or Direct3D 12 with ray query support and the rendering/raytracing/scene_acceleration_structures project setting; Light3D.light_restir lights are rasterized.");
 		} else if (!p_render_data->rt_instances) {
 			WARN_PRINT_ONCE("ReSTIR needs Viewport.raytracing_scene_enabled on the viewport; Light3D.light_restir lights are rasterized.");
 		} else if (rb->get_view_count() != 1 || rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
@@ -2581,7 +2581,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		bool ddgi_updated = false;
 		if (want_ddgi) {
 			if (!RenderDDGI::is_supported()) {
-				WARN_PRINT_ONCE("DDGI needs Forward+ on Vulkan with ray query support and the rendering/raytracing/scene_acceleration_structures project setting; using the environment's ambient light.");
+				WARN_PRINT_ONCE("DDGI needs Forward+ on Vulkan or Direct3D 12 with ray query support and the rendering/raytracing/scene_acceleration_structures project setting; using the environment's ambient light.");
 			} else if (!p_render_data->rt_instances) {
 				WARN_PRINT_ONCE("DDGI needs Viewport.raytracing_scene_enabled on the viewport; using the environment's ambient light.");
 			} else {

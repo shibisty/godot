@@ -159,7 +159,7 @@
 		</member>
 		<member name="ddgi_enabled" type="bool" setter="set_ddgi_enabled" getter="is_ddgi_enabled" default="false">
 			If [code]true[/code], dynamic diffuse global illumination probes (DDGI) replace the ambient light of opaque and transparent surfaces: a grid of [member ddgi_probe_count] probes, [member ddgi_probe_spacing] apart and centered on the camera, is updated every frame by rays traced against the viewport's raytracing scene (sun, lamps with ray traced shadows, emissive materials, the sky through openings, and multiple bounces). Interiors become dark where the sky does not reach and colored surfaces tint their surroundings. The sky reflection is darkened where the probes see less light than the ambient light (see [member ddgi_specular_occlusion]). Surfaces lit by [VoxelGI], SDFGI or lightmaps keep those.
-			[b]Note:[/b] Only available in the Forward+ renderer on Vulkan with ray query support, with [member ProjectSettings.rendering/raytracing/scene_acceleration_structures] enabled and [member Viewport.raytracing_scene_enabled] on the viewport; otherwise the ambient light is used. Positional lights within the viewport's raytracing distance light the probes, also off-screen. Mariner engine patch E12.
+			[b]Note:[/b] Only available in the Forward+ renderer on Vulkan or Direct3D 12 with ray query support, with [member ProjectSettings.rendering/raytracing/scene_acceleration_structures] enabled and [member Viewport.raytracing_scene_enabled] on the viewport; otherwise the ambient light is used. Positional lights within the viewport's raytracing distance light the probes, also off-screen. Mariner engine patch E12.
 		</member>
 		<member name="ddgi_energy" type="float" setter="set_ddgi_energy" getter="get_ddgi_energy" default="1.0">
 			Multiplier for the light of the probes.
@@ -356,7 +356,7 @@
 		</member>
 		<member name="pathtracing_enabled" type="bool" setter="set_pathtracing_enabled" getter="is_pathtracing_enabled" default="false">
 			If [code]true[/code], the opaque scene of viewports using this environment is path traced on the viewport's ray tracing scene (TLAS) instead of rasterized: global illumination, reflections, refraction through dielectric media and shadows from light sampling. The sky, transparent materials, compositor effects and post-processing are rendered as usual. Samples accumulate over frames while the camera, the scene, the lights and the path tracing settings stay the same (see [member pathtracing_accumulate]).
-			[b]Note:[/b] Mariner engine patch E5c. Requires Forward+ on Vulkan with ray query support, the [member ProjectSettings.rendering/raytracing/scene_acceleration_structures] project setting and [member Viewport.raytracing_scene_enabled] on the viewport; otherwise the viewport is rasterized.
+			[b]Note:[/b] Mariner engine patch E5c. Requires Forward+ on Vulkan or Direct3D 12 with ray query support, the [member ProjectSettings.rendering/raytracing/scene_acceleration_structures] project setting and [member Viewport.raytracing_scene_enabled] on the viewport; otherwise the viewport is rasterized.
 		</member>
 		<member name="pathtracing_firefly_clamp" type="float" setter="set_pathtracing_firefly_clamp" getter="get_pathtracing_firefly_clamp" default="0.0">
 			Clamps the luminance of the indirect light of each sample to this value to suppress fireflies (bright isolated pixels) at the cost of some energy. [code]0[/code] disables the clamp.
@@ -382,7 +382,7 @@
 		<member name="restir_enabled" type="bool" setter="set_restir_enabled" getter="is_restir_enabled" default="false">
 			If [code]true[/code], the direct light of the omni and spot lights with [member Light3D.light_restir] comes from ReSTIR DI (spatiotemporal reservoir resampling): every pixel of the opaque pass takes one light sample, chosen among many candidates and reused from neighbouring pixels and previous frames, with a ray traced shadow, then the result is denoised. This lets hundreds of lights cast shadows at a fixed cost per pixel, without shadow maps.
 			The light matches the rasterizer's lights (Burley diffuse, GGX specular, distance and spot attenuation) where nothing is in the way. Transparent surfaces and [code]render_mode opaque_late[/code] surfaces still get these lights from the rasterizer, without shadows.
-			[b]Note:[/b] Needs the Forward+ renderer on Vulkan with ray query support, [member ProjectSettings.rendering/raytracing/scene_acceleration_structures] and [member Viewport.raytracing_scene_enabled] on the viewport, a single view and 3D MSAA disabled; otherwise the lights are rasterized as usual.
+			[b]Note:[/b] Needs the Forward+ renderer on Vulkan or Direct3D 12 with ray query support, [member ProjectSettings.rendering/raytracing/scene_acceleration_structures] and [member Viewport.raytracing_scene_enabled] on the viewport, a single view and 3D MSAA disabled; otherwise the lights are rasterized as usual.
 		</member>
 		<member name="restir_spatial_samples" type="int" setter="set_restir_spatial_samples" getter="get_restir_spatial_samples" default="3">
 			Neighbouring pixels whose chosen samples are reused per pixel. [code]0[/code] disables the spatial reuse.

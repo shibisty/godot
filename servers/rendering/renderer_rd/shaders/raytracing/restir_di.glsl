@@ -5,10 +5,10 @@
 #VERSION_DEFINES
 
 #extension GL_EXT_ray_query : require
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_buffer_reference2 : require
-#extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_nonuniform_qualifier : require
+#ifdef RT_NONUNIFORM_WATERFALL
+#extension GL_KHR_shader_subgroup_ballot : require
+#endif
 
 // Mariner E20: ReSTIR DI - direct light of many omni / spot lights (Light3D.light_restir) with ray traced shadows, for
 // the opaque pass of Forward+. Algorithm after Bitterli et al. 2020 ("Spatiotemporal reservoir resampling for
@@ -359,11 +359,27 @@ bool shadow_occludes(uint inst, uint prim, vec2 candidate_bary) {
 	float alpha = mat.albedo_color.a;
 	if (mat.albedo_texture_idx != 0u) {
 		vec2 uv = fetch_uv(g, i0, i1, i2, bary) * mat.uv1_scale + mat.uv1_offset;
+#ifdef RT_NONUNIFORM_WATERFALL
+		// Mariner E5d: one texture index of the wave at a time (rt_load(), pathtracer_scene_inc.glsl).
+		uint tex_idx = mat.albedo_texture_idx;
+		for (;;) {
+			uint idx = subgroupBroadcastFirst(tex_idx);
+			if (idx == tex_idx) {
+				if ((mat.flags & MAT_FLAG_POINT_FILTER) != 0u) {
+					alpha *= textureLod(sampler2D(rt_textures[idx], material_sampler_nearest), uv, 0.0).a;
+				} else {
+					alpha *= textureLod(sampler2D(rt_textures[idx], material_sampler), uv, 0.0).a;
+				}
+				break;
+			}
+		}
+#else
 		if ((mat.flags & MAT_FLAG_POINT_FILTER) != 0u) {
 			alpha *= textureLod(sampler2D(rt_textures[nonuniformEXT(mat.albedo_texture_idx)], material_sampler_nearest), uv, 0.0).a;
 		} else {
 			alpha *= textureLod(sampler2D(rt_textures[nonuniformEXT(mat.albedo_texture_idx)], material_sampler), uv, 0.0).a;
 		}
+#endif
 	}
 	if ((mat.flags & MAT_FLAG_USE_VERTEX_COLOR) != 0u) {
 		alpha *= fetch_color(g, i0, i1, i2, bary).a;

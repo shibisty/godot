@@ -148,11 +148,11 @@ void PlanarReflection3D::_update() {
 	viewport->set_size(Size2i(MAX(int(main_size.x * resolution_scale), 1), MAX(int(main_size.y * resolution_scale), 1)));
 	camera->set_global_transform(mirror_transform(cam, plane));
 	camera->set_keep_aspect_mode(main_camera->get_keep_aspect_mode());
-	const float far = max_distance > 0.0 ? max_distance : main_camera->get_far();
+	const float far_distance = max_distance > 0.0 ? max_distance : main_camera->get_far();
 	if (main_camera->get_projection() == Camera3D::PROJECTION_ORTHOGONAL) {
-		camera->set_orthogonal(main_camera->get_size(), main_camera->get_near(), far);
+		camera->set_orthogonal(main_camera->get_size(), main_camera->get_near(), far_distance);
 	} else {
-		camera->set_perspective(main_camera->get_fov(), main_camera->get_near(), far);
+		camera->set_perspective(main_camera->get_fov(), main_camera->get_near(), far_distance);
 	}
 	camera->set_cull_mask(main_camera->get_cull_mask() & cull_mask & ~(1u << (surface_layer - 1)));
 	RS::get_singleton()->camera_set_clip_plane(camera->get_camera(), true, Plane(normal, plane.d + clip_offset));

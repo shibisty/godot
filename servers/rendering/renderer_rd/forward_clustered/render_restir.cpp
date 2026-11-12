@@ -31,6 +31,7 @@
 #include "render_restir.h"
 
 #include "render_pathtracer.h"
+#include "render_raytracing.h"
 
 #include "core/templates/hash_map.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
@@ -189,7 +190,7 @@ void RenderRestirDI::_initialize() {
 	RD *rd = RD::get_singleton();
 	Vector<String> variants;
 	variants.push_back("");
-	di_shader.initialize(variants);
+	di_shader.initialize(variants, RenderRaytracing::get_scene_shader_defines());
 	di_version = di_shader.version_create();
 	di_shader_rd = di_shader.version_get_shader(di_version, 0);
 	di_pipeline = di_shader_rd.is_valid() ? rd->compute_pipeline_create(di_shader_rd) : RID();
@@ -221,7 +222,8 @@ static RID _restir_scene_uniform_set(RID p_shader, const Ref<RenderSceneBuffersR
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, rts.instance_buffer),
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, rts.material_buffer),
 			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, linear_repeat),
-			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, nearest_repeat));
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, nearest_repeat),
+			p_render_buffers->get_raytracing_geometry_buffers_uniform(30)); // Mariner E5d: RT_GEOMETRY_BUFFERS_BINDING.
 }
 
 bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_render_data, RID p_normal_roughness) {
