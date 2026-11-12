@@ -3205,6 +3205,9 @@
 		<member name="rendering/lights_and_shadows/directional_shadow/cache_light_angle_threshold" type="float" setter="" getter="" default="0.1">
 			With the directional shadow cache, the shadow follows the light direction only once it turned by more than this angle (degrees), so that a slowly moving sun does not redraw the cache every frame. The shadow direction lags the light by at most this angle.
 		</member>
+		<member name="rendering/lights_and_shadows/directional_shadow/cache_scrolling" type="bool" setter="" getter="" default="true">
+			Mariner E10c. With the directional shadow cache, a cascade that moved with the camera is scrolled instead of redrawn: the cached depth where the old and new cascades overlap is shifted to the new position (and moved along the light by the change of the near plane), and only the static casters reaching into the uncovered strips are drawn. Casters that change, appear, disappear or become static where the cascades overlap still redraw the cascade. The result is the same as redrawing.
+		</member>
 		<member name="rendering/lights_and_shadows/directional_shadow/cache_static_after_frames" type="int" setter="" getter="" default="30">
 			With the directional shadow cache, an instance in [constant GeometryInstance3D.SHADOW_CACHE_MODE_AUTO] is cached after its transform and base stayed unchanged for this many frames.
 		</member>

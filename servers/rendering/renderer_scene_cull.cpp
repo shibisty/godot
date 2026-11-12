@@ -1498,6 +1498,81 @@ void RendererSceneCull::_update_instance_shadow_cache_class(Instance *p_instance
 	p_instance->shadow_cache_dynamic = dynamic;
 }
 
+// Mariner E10c: cascade scrolling. Compares the static casters of a cascade with those drawn last frame: the cached
+// depth can be shifted to the new cascade when every caster that touches both cascades is the same, unchanged one.
+// A caster gone from the set that still reaches into the new cascade (hidden, freed, changed, became dynamic), one
+// new in the set that reached into the old cascade (became static), or a changed one, means a full redraw. A new
+// caster that reached the old cascade's rectangle only from beyond its depth range is drawn over the overlap.
+void RendererSceneCull::_shadow_cache_scroll_check(InstanceLightData *p_light, int p_cascade, const Cull::Shadow::Cascade &p_cascade_data, const PagedArray<Instance *> &p_sources, RendererSceneRender::RenderShadowData &r_data) {
+	r_data.scroll = false;
+	r_data.scroll_extra_instances.clear();
+	if (!p_light) {
+		return;
+	}
+	InstanceLightData *light = p_light;
+	InstanceLightData::ShadowCacheScroll &sc = light->shadow_cache_scroll[p_cascade];
+
+	// The test the culling uses (InstanceBounds::in_frustum), optionally without the far plane (the last one).
+	auto in_planes = [](const AABB &p_aabb, const Vector<Plane> &p_planes, int p_count) {
+		const Vector3 end = p_aabb.get_end();
+		for (int i = 0; i < p_count; i++) {
+			const Plane &pl = p_planes[i];
+			const Vector3 v(pl.normal.x > 0 ? p_aabb.position.x : end.x, pl.normal.y > 0 ? p_aabb.position.y : end.y, pl.normal.z > 0 ? p_aabb.position.z : end.z);
+			if (pl.distance_to(v) >= 0.0) {
+				return false;
+			}
+		}
+		return true;
+	};
+	const Vector<Plane> &new_planes = p_cascade_data.frustum.planes;
+	const bool comparable = sc.valid && sc.transform.basis.is_equal_approx(p_cascade_data.transform.basis) && sc.projection == p_cascade_data.projection && Math::is_equal_approx(sc.zfar, p_cascade_data.zfar) && sc.planes.size() == 6 && new_planes.size() == 6;
+
+	bool ok = comparable;
+	HashMap<uint64_t, InstanceLightData::ShadowCacheCaster> casters;
+	casters.reserve(p_sources.size());
+	LocalVector<RenderGeometryInstance *> extra;
+	for (uint32_t i = 0; i < p_sources.size(); i++) {
+		Instance *inst = p_sources[i];
+		InstanceLightData::ShadowCacheCaster c;
+		c.version = inst->version;
+		c.aabb = inst->transformed_aabb;
+		const uint64_t id = inst->self.get_id();
+		if (ok) {
+			const InstanceLightData::ShadowCacheCaster *prev = sc.casters.getptr(id);
+			if (prev) {
+				ok = prev->version == c.version;
+			} else if (in_planes(c.aabb, sc.planes, 6)) {
+				ok = false; // In the old cascade but not drawn there: it became static.
+			} else if (in_planes(c.aabb, sc.planes, 5)) {
+				InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(inst->base_data);
+				extra.push_back(geom->geometry_instance); // Beyond the old far plane: drawn over the overlap.
+			}
+		}
+		casters.insert(id, c);
+	}
+	if (ok) {
+		for (const KeyValue<uint64_t, InstanceLightData::ShadowCacheCaster> &E : sc.casters) {
+			if (!casters.has(E.key) && in_planes(E.value.aabb, new_planes, 6)) {
+				ok = false; // Still in the cascade, but no longer a static caster there.
+				break;
+			}
+		}
+	}
+	if (ok) {
+		r_data.scroll = true;
+		r_data.scroll_from_transform = sc.transform;
+		for (RenderGeometryInstance *gi : extra) {
+			r_data.scroll_extra_instances.push_back(gi);
+		}
+	}
+	sc.valid = true;
+	sc.transform = p_cascade_data.transform;
+	sc.projection = p_cascade_data.projection;
+	sc.zfar = p_cascade_data.zfar;
+	sc.planes = new_planes;
+	sc.casters = std::move(casters);
+}
+
 void RendererSceneCull::directional_shadow_cache_set_enabled(bool p_enabled) {
 	shadow_cache_enabled = p_enabled; // The renderer follows at the next frame (_render_scene).
 }
@@ -2425,6 +2500,7 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 	cull.shadow_count = p_shadow_index + 1;
 	cull.shadows[p_shadow_index].cascade_count = splits;
 	cull.shadows[p_shadow_index].light_instance = light->instance;
+	cull.shadows[p_shadow_index].light_data = light; // Mariner E10c.
 	cull.shadows[p_shadow_index].caster_mask = RSG::light_storage->light_get_shadow_caster_mask(p_instance->base);
 	cull.shadows[p_shadow_index].object_layers = scene_render->directional_object_shadow_is_supported() ? RSG::light_storage->light_directional_get_object_shadow_layers(p_instance->base) : 0;
 	cull.shadows[p_shadow_index].object_from_cascade = RSG::light_storage->light_directional_get_object_shadow_from_cascade(p_instance->base);
@@ -3548,22 +3624,32 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 					if (object_caster && k >= cull_data.cull->shadows[j].object_from_cascade) {
 						break;
 					}
-					if (!light_culler->cull_directional_light(cull_data.scenario->instance_aabbs[i], j, k)) { // pass the cascade index
+					// Mariner E10c: with the shadow cache the static casters skip the light culler (which depends on the
+					// camera), so that the cached set changes only where the cascade moves (cascade scrolling).
+					const bool light_culled = !light_culler->cull_directional_light(cull_data.scenario->instance_aabbs[i], j, k); // pass the cascade index
+					if (light_culled && !cull_data.cull->shadow_cache) {
 						continue;
 					}
 					if (IN_FRUSTUM(cull_data.cull->shadows[j].cascades[k].frustum) && VIS_CHECK) {
 						uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
 
-						const bool is_inactive_particle = (base_type == RSE::INSTANCE_PARTICLES) && RSG::particles_storage->particles_is_inactive(idata.base_rid);
-						if (((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK) && idata.flags & InstanceData::FLAG_CAST_SHADOWS && (LAYER_CHECK & cull_data.cull->shadows[j].caster_mask) && !is_inactive_particle) {
+						if (((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK) && idata.flags & InstanceData::FLAG_CAST_SHADOWS && (LAYER_CHECK & cull_data.cull->shadows[j].caster_mask)) {
+							bool is_static = false;
+							if (cull_data.cull->shadow_cache) {
+								const Instance *inst = idata.instance;
+								is_static = inst->shadow_cache_mode == RSE::SHADOW_CACHE_MODE_STATIC || (inst->shadow_cache_mode == RSE::SHADOW_CACHE_MODE_AUTO && !inst->shadow_cache_dynamic && cull_data.cull->shadow_cache_frame >= inst->version_frame + shadow_cache_settle_frames);
+								if (light_culled && !is_static) {
+									continue;
+								}
+							}
 							cull_result.directional_shadows[j].cascade_geometry_instances[k].push_back(idata.instance_geometry);
 							mesh_visible = true;
 							if (cull_data.cull->shadow_cache) {
 								// Mariner E10: split into the cached (static) and the per-frame (dynamic) part.
 								const Instance *inst = idata.instance;
-								const bool is_static = inst->shadow_cache_mode == RSE::SHADOW_CACHE_MODE_STATIC || (inst->shadow_cache_mode == RSE::SHADOW_CACHE_MODE_AUTO && !inst->shadow_cache_dynamic && cull_data.cull->shadow_cache_frame >= inst->version_frame + shadow_cache_settle_frames);
 								if (is_static) {
 									cull_result.directional_shadows[j].cascade_static_instances[k].push_back(idata.instance_geometry);
+									cull_result.directional_shadows[j].cascade_static_sources[k].push_back(idata.instance); // Mariner E10c.
 									const uint64_t h = shadow_cache_mix(uint64_t(uintptr_t(idata.instance_geometry)) ^ shadow_cache_mix(inst->version));
 									cull_result.directional_shadows[j].cascade_static_hash_sum[k] += h;
 									cull_result.directional_shadows[j].cascade_static_hash_xor[k] ^= shadow_cache_mix(h);
@@ -3877,6 +3963,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 					const uint64_t sum = scene_cull_result.directional_shadows[i].cascade_static_hash_sum[j];
 					const uint64_t x = scene_cull_result.directional_shadows[i].cascade_static_hash_xor[j];
 					render_shadow_data[max_shadows_used].static_hash = shadow_cache_mix(sum ^ shadow_cache_mix(x ^ shadow_cache_mix(render_shadow_data[max_shadows_used].static_instances.size())));
+					_shadow_cache_scroll_check(cull.shadows[i].light_data, j, c, scene_cull_result.directional_shadows[i].cascade_static_sources[j], render_shadow_data[max_shadows_used]);
 				}
 				max_shadows_used++;
 			}
@@ -4225,6 +4312,8 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		render_shadow_data[i].instances.clear();
 		render_shadow_data[i].static_instances.clear();
 		render_shadow_data[i].dynamic_instances.clear();
+		render_shadow_data[i].scroll_extra_instances.clear();
+		render_shadow_data[i].scroll = false;
 		render_shadow_data[i].cache = false;
 	}
 	max_shadows_used = 0;
@@ -5290,6 +5379,7 @@ RendererSceneCull::RendererSceneCull() {
 		render_shadow_data[i].instances.set_page_pool(&geometry_instance_cull_page_pool);
 		render_shadow_data[i].static_instances.set_page_pool(&geometry_instance_cull_page_pool);
 		render_shadow_data[i].dynamic_instances.set_page_pool(&geometry_instance_cull_page_pool);
+		render_shadow_data[i].scroll_extra_instances.set_page_pool(&geometry_instance_cull_page_pool); // Mariner E10c.
 	}
 	for (uint32_t i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
 		render_sdfgi_data[i].instances.set_page_pool(&geometry_instance_cull_page_pool);
@@ -5329,6 +5419,7 @@ RendererSceneCull::~RendererSceneCull() {
 		render_shadow_data[i].instances.reset();
 		render_shadow_data[i].static_instances.reset();
 		render_shadow_data[i].dynamic_instances.reset();
+		render_shadow_data[i].scroll_extra_instances.reset();
 	}
 	for (uint32_t i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
 		render_sdfgi_data[i].instances.reset();

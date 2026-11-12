@@ -779,6 +779,20 @@ public:
 		Basis shadow_cache_basis;
 		bool shadow_cache_basis_valid = false;
 		real_t shadow_cache_radius[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES] = {}; // Last radius per cascade.
+		// Mariner E10c: per cascade, the static casters drawn last frame (instance RID -> version and light-space
+		// bounds) and that frame's cascade, to tell whether the cached depth can be scrolled to the new cascade.
+		struct ShadowCacheCaster {
+			uint64_t version = 0;
+			AABB aabb; // World space.
+		};
+		struct ShadowCacheScroll {
+			bool valid = false;
+			Transform3D transform;
+			Projection projection;
+			real_t zfar = 0.0;
+			Vector<Plane> planes; // The culling frustum of the cascade.
+			HashMap<uint64_t, ShadowCacheCaster> casters;
+		} shadow_cache_scroll[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES];
 
 	private:
 		// Instead of a single dirty flag, we maintain a count
@@ -979,6 +993,7 @@ public:
 			// order-independent hash of the static set (sum and xor of mixed instance/version values).
 			PagedArray<RenderGeometryInstance *> cascade_static_instances[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES];
 			PagedArray<RenderGeometryInstance *> cascade_dynamic_instances[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES];
+			PagedArray<Instance *> cascade_static_sources[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES]; // Mariner E10c.
 			uint64_t cascade_static_hash_sum[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES] = {};
 			uint64_t cascade_static_hash_xor[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES] = {};
 			// Mariner E10b: casters of the object shadow and their bounds.
@@ -1011,6 +1026,7 @@ public:
 					directional_shadows[i].cascade_geometry_instances[j].clear();
 					directional_shadows[i].cascade_static_instances[j].clear();
 					directional_shadows[i].cascade_dynamic_instances[j].clear();
+					directional_shadows[i].cascade_static_sources[j].clear();
 					directional_shadows[i].cascade_static_hash_sum[j] = 0;
 					directional_shadows[i].cascade_static_hash_xor[j] = 0;
 				}
@@ -1048,6 +1064,7 @@ public:
 					directional_shadows[i].cascade_geometry_instances[j].reset();
 					directional_shadows[i].cascade_static_instances[j].reset();
 					directional_shadows[i].cascade_dynamic_instances[j].reset();
+					directional_shadows[i].cascade_static_sources[j].reset();
 				}
 				directional_shadows[i].object_instances.reset();
 				directional_shadows[i].translucent_instances.reset();
@@ -1080,6 +1097,7 @@ public:
 					directional_shadows[i].cascade_geometry_instances[j].merge_unordered(p_cull_result.directional_shadows[i].cascade_geometry_instances[j]);
 					directional_shadows[i].cascade_static_instances[j].merge_unordered(p_cull_result.directional_shadows[i].cascade_static_instances[j]);
 					directional_shadows[i].cascade_dynamic_instances[j].merge_unordered(p_cull_result.directional_shadows[i].cascade_dynamic_instances[j]);
+					directional_shadows[i].cascade_static_sources[j].merge_unordered(p_cull_result.directional_shadows[i].cascade_static_sources[j]);
 					directional_shadows[i].cascade_static_hash_sum[j] += p_cull_result.directional_shadows[i].cascade_static_hash_sum[j];
 					directional_shadows[i].cascade_static_hash_xor[j] ^= p_cull_result.directional_shadows[i].cascade_static_hash_xor[j];
 				}
@@ -1129,6 +1147,7 @@ public:
 					directional_shadows[i].cascade_geometry_instances[j].set_page_pool(p_geometry_instance_pool);
 					directional_shadows[i].cascade_static_instances[j].set_page_pool(p_geometry_instance_pool);
 					directional_shadows[i].cascade_dynamic_instances[j].set_page_pool(p_geometry_instance_pool);
+					directional_shadows[i].cascade_static_sources[j].set_page_pool(p_instance_pool);
 				}
 				directional_shadows[i].object_instances.set_page_pool(p_geometry_instance_pool);
 				directional_shadows[i].translucent_instances.set_page_pool(p_geometry_instance_pool);
@@ -1268,6 +1287,7 @@ public:
 	struct Cull {
 		struct Shadow {
 			RID light_instance;
+			InstanceLightData *light_data = nullptr; // Mariner E10c.
 			uint32_t caster_mask;
 			// Mariner E10b: object shadow layers (0 = none) and the first cascade they are left out of.
 			uint32_t object_layers = 0;
@@ -1317,6 +1337,7 @@ public:
 		uint32_t rt_cull_mask = 0;
 		AABB rt_aabb;
 	} cull;
+	void _shadow_cache_scroll_check(InstanceLightData *p_light, int p_cascade, const Cull::Shadow::Cascade &p_cascade_data, const PagedArray<Instance *> &p_sources, RendererSceneRender::RenderShadowData &r_data); // Mariner E10c.
 
 	struct VisibilityCullData {
 		uint64_t viewport_mask;

@@ -337,6 +337,14 @@ public:
 		uint64_t static_hash = 0;
 		PagedArray<RenderGeometryInstance *> static_instances;
 		PagedArray<RenderGeometryInstance *> dynamic_instances;
+		// Mariner E10c: cascade scrolling. With `scroll`, the static casters of the cascade drawn with
+		// `scroll_from_transform` (the last frame's cascade: same orientation, projection and depth range) are the
+		// same ones, unchanged, where the two cascades overlap - the cached depth can be shifted to the new position
+		// and only the uncovered strips drawn. `scroll_extra_instances`: static casters that newly reach into the
+		// overlap from beyond the last depth range (drawn over it).
+		bool scroll = false;
+		Transform3D scroll_from_transform;
+		PagedArray<RenderGeometryInstance *> scroll_extra_instances;
 	};
 
 	struct RenderSDFGIData {
