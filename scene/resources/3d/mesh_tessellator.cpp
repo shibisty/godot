@@ -425,6 +425,44 @@ PackedVector3Array MeshTessellator::get_displaced_vertices(const Array &p_arrays
 	return positions;
 }
 
+float MeshTessellator::get_displacement_texture_lod(const Ref<Mesh> &p_mesh, const Ref<Material> &p_material, float p_edge_length) {
+	ERR_FAIL_COND_V(p_mesh.is_null(), -1.0f);
+	DisplacementSampler sampler;
+	if (!sampler.setup(p_material) || p_edge_length <= 0.0f) {
+		return -1.0f;
+	}
+	// The texels per meter on the surface: the UV area (in texels) over the area, over all the triangles.
+	double texel_area = 0.0;
+	double area = 0.0;
+	for (int s = 0; s < p_mesh->get_surface_count(); s++) {
+		if (p_mesh->surface_get_primitive_type(s) != Mesh::PRIMITIVE_TRIANGLES) {
+			continue;
+		}
+		const Array arrays = p_mesh->surface_get_arrays(s);
+		const PackedVector3Array v = arrays[Mesh::ARRAY_VERTEX];
+		const PackedVector2Array uv = arrays[Mesh::ARRAY_TEX_UV];
+		if (uv.size() != v.size()) {
+			continue;
+		}
+		const PackedInt32Array indices = surface_indices(arrays);
+		for (int i = 0; i + 2 < indices.size(); i += 3) {
+			const int a = indices[i];
+			const int b = indices[i + 1];
+			const int c = indices[i + 2];
+			area += 0.5 * (v[b] - v[a]).cross(v[c] - v[a]).length();
+			const Vector2 ta = uv[a] * sampler.uv_scale * Vector2(sampler.width, sampler.height);
+			const Vector2 tb = uv[b] * sampler.uv_scale * Vector2(sampler.width, sampler.height);
+			const Vector2 tc = uv[c] * sampler.uv_scale * Vector2(sampler.width, sampler.height);
+			texel_area += 0.5 * Math::abs((tb - ta).cross(tc - ta));
+		}
+	}
+	if (area <= 0.0 || texel_area <= 0.0) {
+		return -1.0f;
+	}
+	const double texels_per_edge = Math::sqrt(texel_area / area) * p_edge_length;
+	return MAX(0.0f, float(Math::log2(texels_per_edge)));
+}
+
 Ref<ArrayMesh> MeshTessellator::tessellate(const Ref<Mesh> &p_mesh, const Ref<Material> &p_material_override) const {
 	ERR_FAIL_COND_V(p_mesh.is_null(), Ref<ArrayMesh>());
 	ERR_FAIL_COND_V_MSG(target_edge_length <= 0.0f, Ref<ArrayMesh>(), "MeshTessellator: The target edge length must be positive.");
@@ -732,6 +770,7 @@ void MeshTessellator::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_max_triangles"), &MeshTessellator::get_max_triangles);
 	ClassDB::bind_method(D_METHOD("tessellate", "mesh", "material_override"), &MeshTessellator::tessellate, DEFVAL(Ref<Material>()));
 	ClassDB::bind_static_method("MeshTessellator", D_METHOD("get_displaced_vertices", "arrays", "material"), &MeshTessellator::get_displaced_vertices);
+	ClassDB::bind_static_method("MeshTessellator", D_METHOD("get_displacement_texture_lod", "mesh", "material", "edge_length"), &MeshTessellator::get_displacement_texture_lod); // Mariner G7c.
 
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "target_edge_length", PROPERTY_HINT_RANGE, "0.001,10,0.001,or_greater,suffix:m"), "set_target_edge_length", "get_target_edge_length");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "phong_enabled"), "set_phong_enabled", "is_phong_enabled");

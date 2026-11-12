@@ -22,6 +22,15 @@
 				Returns the positions of a surface's vertices ([param arrays] as from [method Mesh.surface_get_arrays]) moved as the displacement of [param material] moves them (a [BaseMaterial3D] with [member BaseMaterial3D.displacement_enabled]), read on the CPU from the first mipmap of its texture. Without a displacement, returns them as they are.
 			</description>
 		</method>
+		<method name="get_displacement_texture_lod" qualifiers="static">
+			<return type="float" />
+			<param index="0" name="mesh" type="Mesh" />
+			<param index="1" name="material" type="Material" />
+			<param index="2" name="edge_length" type="float" />
+			<description>
+				Returns the mipmap level of [param material]'s displacement texture with about one texel per edge of [param edge_length] on [param mesh] - for [member BaseMaterial3D.displacement_texture_lod], so that texels finer than the vertices do not alias (Mariner G7c). [code]-1.0[/code] if the material has no displacement. The editor's [b]Tessellate Mesh...[/b] sets it on the material it uses.
+			</description>
+		</method>
 		<method name="tessellate" qualifiers="const">
 			<return type="ArrayMesh" />
 			<param index="0" name="mesh" type="Mesh" />

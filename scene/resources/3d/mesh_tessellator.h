@@ -70,4 +70,8 @@ public:
 
 	// The positions of a surface's vertices as the material's displacement moves them (none: as they are).
 	static PackedVector3Array get_displaced_vertices(const Array &p_arrays, const Ref<Material> &p_material);
+
+	// Mariner G7c: the mipmap of the material's displacement texture that has about one texel per edge of that length
+	// on the mesh (BaseMaterial3D.displacement_texture_lod): finer texels than vertices would alias. -1 without one.
+	static float get_displacement_texture_lod(const Ref<Mesh> &p_mesh, const Ref<Material> &p_material, float p_edge_length);
 };

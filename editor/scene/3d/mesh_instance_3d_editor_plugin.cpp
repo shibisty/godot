@@ -771,6 +771,13 @@ void MeshInstance3DEditor::_tessellate_mesh() {
 	ur->create_action(TTR("Tessellate Mesh"));
 	ur->add_do_method(node, "set_mesh", tessellated);
 	ur->add_undo_method(node, "set_mesh", mesh);
+	// Mariner G7c: the displacement read at the mipmap of about one texel per edge (no aliasing).
+	Ref<BaseMaterial3D> displaced = material.is_valid() ? material : mesh->surface_get_material(0);
+	const float lod = MeshTessellator::get_displacement_texture_lod(tessellated, displaced, tessellator->get_target_edge_length());
+	if (lod >= 0.0f) {
+		ur->add_do_method(displaced.ptr(), "set_displacement_texture_lod", lod);
+		ur->add_undo_method(displaced.ptr(), "set_displacement_texture_lod", displaced->get_displacement_texture_lod());
+	}
 	ur->commit_action();
 }
 
