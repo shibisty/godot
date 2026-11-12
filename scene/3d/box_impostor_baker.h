@@ -84,4 +84,9 @@ public:
 	// Packs rectangles of the given sizes (each with p_padding around it) into a square of side r_side, rows of
 	// rectangles sorted by height. Returns the positions (of the rectangles, inside their padding).
 	static Vector<Point2i> pack_square(const Vector<Size2i> &p_sizes, int p_padding, int &r_side);
+
+	// Mariner G5e: shared with OctahedralImpostorBaker. Fills the empty texels near covered ones with their neighbours'
+	// average; scales the alpha of an RGBA8 image's mipmaps to keep the coverage of the alpha scissor (0.5).
+	static void dilate_image(Ref<Image> &p_image, const Vector<uint8_t> &p_covered, int p_iterations);
+	static void preserve_alpha_coverage_mipmaps(Ref<Image> &p_image);
 };

@@ -33,11 +33,12 @@
 #include "editor/plugins/editor_plugin.h"
 
 // Mariner G5b: Project > Tools > "Bake Box Impostor": bakes every selected Node3D (BoxImpostorBaker), saves the mesh
-// next to the scene and adds it as a sibling MeshInstance3D at the same transform.
+// next to the scene and adds it as a sibling MeshInstance3D at the same transform. Mariner G5e: "Bake Octahedral
+// Impostor" does the same with OctahedralImpostorBaker.
 class BoxImpostorEditorPlugin : public EditorPlugin {
 	GDCLASS(BoxImpostorEditorPlugin, EditorPlugin);
 
-	void _bake_selected();
+	void _bake_selected(bool p_octahedral);
 
 public:
 	virtual String get_plugin_name() const override { return "BoxImpostor"; }

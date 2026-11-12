@@ -1828,6 +1828,9 @@ void fragment() {)";
 		vec4 hull_clip = PROJECTION_MATRIX * vec4(hull_view, 1.0);
 		DEPTH = hull_clip.z / hull_clip.w;
 )";
+			if (OS::get_singleton()->get_current_rendering_method() == "gl_compatibility") {
+				code += "		DEPTH = DEPTH * 0.5 + 0.5; // Mariner G5e: OpenGL's clip space depth is -1 .. 1.\n";
+			}
 		}
 		code += "	}\n";
 	} else if (features[FEATURE_HEIGHT_MAPPING] && !flags[FLAG_UV1_USE_TRIPLANAR]) {
@@ -1987,7 +1990,11 @@ void fragment() {)";
 			LIGHT_VERTEX = relief_vertex;
 			vec4 relief_clip = PROJECTION_MATRIX * vec4(relief_vertex, 1.0);
 			DEPTH = relief_clip.z / relief_clip.w;
-		}
+)";
+			if (OS::get_singleton()->get_current_rendering_method() == "gl_compatibility") {
+				code += "			DEPTH = DEPTH * 0.5 + 0.5; // Mariner G5e: OpenGL's clip space depth is -1 .. 1.\n";
+			}
+			code += R"(		}
 )";
 		}
 

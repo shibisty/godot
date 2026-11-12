@@ -281,6 +281,14 @@ void max_mipmaps(Ref<Image> &p_image) {
 
 } // namespace
 
+void BoxImpostorBaker::dilate_image(Ref<Image> &p_image, const Vector<uint8_t> &p_covered, int p_iterations) {
+	dilate(p_image, p_covered, p_iterations);
+}
+
+void BoxImpostorBaker::preserve_alpha_coverage_mipmaps(Ref<Image> &p_image) {
+	preserve_alpha_coverage(p_image);
+}
+
 Ref<ArrayMesh> BoxImpostorBaker::bake(Node3D *p_source) {
 	ERR_FAIL_NULL_V(p_source, Ref<ArrayMesh>());
 	ERR_FAIL_COND_V_MSG(!p_source->is_inside_tree(), Ref<ArrayMesh>(), "The source of a box impostor must be inside the scene tree.");

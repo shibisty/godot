@@ -263,6 +263,7 @@
 #include "scene/3d/multimesh_instance_3d.h"
 #include "scene/3d/node_3d.h"
 #include "scene/3d/occluder_instance_3d.h"
+#include "scene/3d/octahedral_impostor_baker.h" // Mariner G5e.
 #include "scene/3d/path_3d.h"
 #include "scene/3d/planar_reflection_3d.h" // Mariner G6.
 #include "scene/3d/reflection_probe.h"
@@ -676,6 +677,7 @@ void register_scene_types() {
 	GDREGISTER_CLASS(ReflectionProbe);
 	GDREGISTER_CLASS(Decal);
 	GDREGISTER_CLASS(BoxImpostorBaker); // Mariner G5b.
+	GDREGISTER_CLASS(OctahedralImpostorBaker); // Mariner G5e.
 	GDREGISTER_CLASS(MeshTessellator); // Mariner G7.
 	GDREGISTER_CLASS(PlanarReflection3D); // Mariner G6.
 	GDREGISTER_CLASS(VoxelGI);

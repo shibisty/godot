@@ -37,8 +37,9 @@
 #include "editor/editor_undo_redo_manager.h"
 #include "scene/3d/box_impostor_baker.h"
 #include "scene/3d/mesh_instance_3d.h"
+#include "scene/3d/octahedral_impostor_baker.h"
 
-void BoxImpostorEditorPlugin::_bake_selected() {
+void BoxImpostorEditorPlugin::_bake_selected(bool p_octahedral) {
 	Node *scene_root = EditorNode::get_singleton()->get_edited_scene();
 	List<Node3D *> sources;
 	if (scene_root) {
@@ -50,22 +51,29 @@ void BoxImpostorEditorPlugin::_bake_selected() {
 		}
 	}
 	if (sources.is_empty()) {
-		EditorNode::get_singleton()->show_warning(TTR("Select one or more Node3D (not the scene's root) whose children are the model to bake into a box impostor."));
+		EditorNode::get_singleton()->show_warning(p_octahedral ? TTR("Select one or more Node3D (not the scene's root) whose children are the model to bake into an octahedral impostor.") : TTR("Select one or more Node3D (not the scene's root) whose children are the model to bake into a box impostor."));
 		return;
 	}
 
 	const String scene_path = scene_root->get_scene_file_path();
 	const String dir = scene_path.is_empty() ? String("res://") : scene_path.get_base_dir();
 	EditorUndoRedoManager *ur = EditorUndoRedoManager::get_singleton();
-	ur->create_action(TTR("Bake Box Impostor"));
+	ur->create_action(p_octahedral ? TTR("Bake Octahedral Impostor") : TTR("Bake Box Impostor"));
 	for (Node3D *source : sources) {
-		Ref<BoxImpostorBaker> baker;
-		baker.instantiate();
-		Ref<ArrayMesh> mesh = baker->bake(source);
+		Ref<ArrayMesh> mesh;
+		if (p_octahedral) {
+			Ref<OctahedralImpostorBaker> baker; // Mariner G5e.
+			baker.instantiate();
+			mesh = baker->bake(source);
+		} else {
+			Ref<BoxImpostorBaker> baker;
+			baker.instantiate();
+			mesh = baker->bake(source);
+		}
 		if (mesh.is_null()) {
 			continue;
 		}
-		const String path = dir.path_join(String(source->get_name()).validate_filename() + "_impostor.res");
+		const String path = dir.path_join(String(source->get_name()).validate_filename() + (p_octahedral ? "_octahedral_impostor.res" : "_impostor.res"));
 		ResourceSaver::save(mesh, path, ResourceSaver::FLAG_CHANGE_PATH);
 		MeshInstance3D *mi = memnew(MeshInstance3D);
 		mi->set_name(String(source->get_name()) + "Impostor");
@@ -81,9 +89,11 @@ void BoxImpostorEditorPlugin::_bake_selected() {
 }
 
 BoxImpostorEditorPlugin::BoxImpostorEditorPlugin() {
-	add_tool_menu_item(TTR("Bake Box Impostor"), callable_mp(this, &BoxImpostorEditorPlugin::_bake_selected));
+	add_tool_menu_item(TTR("Bake Box Impostor"), callable_mp(this, &BoxImpostorEditorPlugin::_bake_selected).bind(false));
+	add_tool_menu_item(TTR("Bake Octahedral Impostor"), callable_mp(this, &BoxImpostorEditorPlugin::_bake_selected).bind(true));
 }
 
 BoxImpostorEditorPlugin::~BoxImpostorEditorPlugin() {
 	remove_tool_menu_item(TTR("Bake Box Impostor"));
+	remove_tool_menu_item(TTR("Bake Octahedral Impostor"));
 }
