@@ -96,6 +96,19 @@
 				Returns the FSR sharpness value used while rendering the 3D content (if [method get_scaling_3d_mode] is an FSR mode).
 			</description>
 		</method>
+		<method name="get_hiz">
+			<return type="RID" />
+			<param index="0" name="update" type="bool" default="false" />
+			<description>
+				Returns the depth pyramid (Hi-Z) of the frame (Mariner E13b): an [code]RG32F[/code] texture of the internal size with all its mipmaps (and a layer per view), [code]r[/code] the farthest raw depth each texel covers (the smallest, the depth is reverse Z: [code]0.0[/code] is the far plane, the sky), [code]g[/code] the nearest. Odd-sized levels give their last row and column to the last texel of the next, so every level covers the whole depth. For occlusion culling and effects on the GPU (compute shaders of a [CompositorEffect], Terra's culling). Built from the depth buffer at the first call of the frame - call it from an effect after the opaque pass ([constant CompositorEffect.EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT] also works with the Mobile renderer) - or again with [param update] [code]true[/code] after more depth was drawn. Forward+ and Mobile.
+			</description>
+		</method>
+		<method name="get_hiz_mipmap_count" qualifiers="const">
+			<return type="int" />
+			<description>
+				Returns the number of mipmaps of [method get_hiz]'s texture (down to 1 x 1).
+			</description>
+		</method>
 		<method name="get_internal_size" qualifiers="const">
 			<return type="Vector2i" />
 			<description>

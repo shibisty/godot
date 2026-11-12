@@ -290,6 +290,11 @@ public:
 	}
 
 	bool has_depth_texture();
+	// Mariner E13b: the depth pyramid of the frame (RG32F, r the farthest raw depth, g the nearest; a layer per view,
+	// all mipmaps), built from the depth buffer at the first call of the frame (or when p_update).
+	RID get_hiz(bool p_update = false);
+	uint32_t get_hiz_mipmap_count() const;
+
 	RID get_depth_texture();
 	RID get_depth_texture(const uint32_t p_layer);
 
@@ -542,6 +547,7 @@ public:
 	   Forward+ renderer in the frames where late opaque surfaces are visible. Exposed to compositor effects. */
 
 	uint64_t opaque_late_frame = UINT64_MAX; // Frame the copy was last made in.
+	uint64_t hiz_frame = UINT64_MAX; // Mariner E13b: the frame the depth pyramid was last built in.
 
 	void set_opaque_late_frame(uint64_t p_frame) { opaque_late_frame = p_frame; }
 	bool has_opaque_late_textures() const;

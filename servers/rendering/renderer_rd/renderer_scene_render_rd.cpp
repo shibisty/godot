@@ -2013,6 +2013,7 @@ void RendererSceneRenderRD::init() {
 		cas = memnew(RendererRD::CAS); // Mariner E23.
 	}
 	copy_effects = memnew(RendererRD::CopyEffects(raster_effects));
+	hiz_pyramid = memnew(RendererRD::HiZPyramid); // Mariner E13b (compute, also with the Mobile renderer).
 	debug_effects = memnew(RendererRD::DebugEffects);
 	luminance = memnew(RendererRD::Luminance(!can_use_storage));
 	smaa = memnew(RendererRD::SMAA);
@@ -2055,6 +2056,10 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
 	}
 	if (copy_effects) {
 		memdelete(copy_effects);
+	}
+	if (hiz_pyramid) {
+		memdelete(hiz_pyramid); // Mariner E13b.
+		hiz_pyramid = nullptr;
 	}
 	if (debug_effects) {
 		memdelete(debug_effects);
