@@ -1213,6 +1213,15 @@ bool RenderingShaderContainerD3D12::_set_code_from_spirv(const ReflectShader &p_
 	}
 	reflection_data_d3d12.nir_runtime_data_root_param_idx = UINT32_MAX;
 
+	// Mariner E24c: a register number holds set * GODOT_NIR_DESCRIPTOR_SET_MULTIPLIER + binding *
+	// GODOT_NIR_BINDING_MULTIPLIER (the multipliers are compiled into Mesa as well), so binding 1000 already reads
+	// back as the next set. Fail with a message instead of an out of bounds access in _nir_report_resource().
+	for (int64_t i = 0; i < reflection_binding_set_uniforms_data.size(); i++) {
+		const uint32_t binding = reflection_binding_set_uniforms_data[i].binding;
+		ERR_FAIL_COND_V_MSG(binding >= GODOT_NIR_DESCRIPTOR_SET_MULTIPLIER / GODOT_NIR_BINDING_MULTIPLIER, false,
+				vformat("Binding %d is not supported by the Direct3D 12 driver (the limit is %d).", binding, GODOT_NIR_DESCRIPTOR_SET_MULTIPLIER / GODOT_NIR_BINDING_MULTIPLIER - 1));
+	}
+
 	for (int64_t i = 0; i < reflection_specialization_data.size(); i++) {
 		DEV_ASSERT(reflection_specialization_data[i].constant_id < (sizeof(reflection_data_d3d12.spirv_specialization_constants_ids_mask) * 8) && "Constant IDs with values above 31 are not supported.");
 		reflection_data_d3d12.spirv_specialization_constants_ids_mask |= (1 << reflection_specialization_data[i].constant_id);

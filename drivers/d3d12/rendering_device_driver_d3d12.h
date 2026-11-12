@@ -599,8 +599,14 @@ private:
 		TightLocalVector<FramebufferID> framebuffers;
 		RDD::DataFormat data_format = DATA_FORMAT_MAX;
 		RDD::ColorSpace color_space = COLOR_SPACE_MAX;
+		// Mariner E24c: an extra image presented before the frame's own (FSR 3 frame generation). DXGI presents the
+		// current back buffer, so the extra image takes the current one and the frame's framebuffer is pointed at the
+		// next one until both are presented (the two framebuffers' contents are swapped meanwhile).
+		uint32_t extra_current = UINT32_MAX;
+		uint32_t extra_next = UINT32_MAX;
 	};
 
+	void _swap_chain_extra_restore(SwapChain *p_swap_chain);
 	void _swap_chain_release(SwapChain *p_swap_chain);
 	void _swap_chain_release_buffers(SwapChain *p_swap_chain);
 	RenderPassID _swap_chain_create_render_pass(RDD::DataFormat p_format);
@@ -610,6 +616,7 @@ public:
 	virtual SwapChainID swap_chain_create(RenderingContextDriver::SurfaceID p_surface) override;
 	virtual Error swap_chain_resize(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, uint32_t p_desired_framebuffer_count) override;
 	virtual FramebufferID swap_chain_acquire_framebuffer(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, bool &r_resize_required) override;
+	virtual FramebufferID swap_chain_acquire_extra_framebuffer(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain) override;
 	virtual RenderPassID swap_chain_get_render_pass(SwapChainID p_swap_chain) override;
 	virtual DataFormat swap_chain_get_format(SwapChainID p_swap_chain) override;
 	virtual ColorSpace swap_chain_get_color_space(SwapChainID p_swap_chain) override;

@@ -1346,7 +1346,7 @@ public:
 	// Mariner E24b (frame generation): a screen can show an extra image per frame, presented before the frame's own
 	// (pacing: the present mode; FIFO shows each for a vertical blank). Enabling it gives the swap chain one more
 	// image (recreated on the next acquisition). After screen_prepare_for_drawing(), screen_prepare_extra_for_drawing()
-	// acquires the extra image and draw_list_begin_for_screen_extra() draws it. Vulkan only for now (ERR_UNAVAILABLE).
+	// acquires the extra image and draw_list_begin_for_screen_extra() draws it. Vulkan and Direct3D 12 (E24c); other drivers: ERR_UNAVAILABLE.
 	void screen_set_extra_present_enabled(DisplayServerEnums::WindowID p_screen, bool p_enabled);
 	bool screen_is_extra_present_enabled(DisplayServerEnums::WindowID p_screen) const;
 	Error screen_prepare_extra_for_drawing(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID);

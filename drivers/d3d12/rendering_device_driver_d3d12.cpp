@@ -2737,6 +2737,15 @@ Error RenderingDeviceDriverD3D12::command_queue_execute_and_present(CommandQueue
 	bool any_present_failed = false;
 	for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
 		SwapChain *swap_chain = (SwapChain *)(p_swap_chains[i].id);
+		if (swap_chain->extra_current != UINT32_MAX) {
+			// Mariner E24c: the extra image (current back buffer) first, then the frame's own (the next one).
+			DEV_ASSERT(swap_chain->d3d_swap_chain->GetCurrentBackBufferIndex() == swap_chain->extra_current);
+			res = swap_chain->d3d_swap_chain->Present(swap_chain->sync_interval, swap_chain->present_flags);
+			if (!SUCCEEDED(res)) {
+				print_verbose(vformat("D3D12: Presenting the extra image failed with error 0x%08ux.", (uint64_t)res));
+			}
+			_swap_chain_extra_restore(swap_chain);
+		}
 		res = swap_chain->d3d_swap_chain->Present(swap_chain->sync_interval, swap_chain->present_flags);
 		if (!SUCCEEDED(res)) {
 			print_verbose(vformat("D3D12: Presenting swapchain failed with error 0x%08ux.", (uint64_t)res));
@@ -2976,6 +2985,7 @@ void RenderingDeviceDriverD3D12::_swap_chain_release(SwapChain *p_swap_chain) {
 }
 
 void RenderingDeviceDriverD3D12::_swap_chain_release_buffers(SwapChain *p_swap_chain) {
+	_swap_chain_extra_restore(p_swap_chain);
 	for (ID3D12Resource *render_target : p_swap_chain->render_targets) {
 		render_target->Release();
 	}
@@ -3244,7 +3254,8 @@ Error RenderingDeviceDriverD3D12::swap_chain_resize(CommandQueueID p_cmd_queue, 
 RDD::FramebufferID RenderingDeviceDriverD3D12::swap_chain_acquire_framebuffer(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, bool &r_resize_required) {
 	DEV_ASSERT(p_swap_chain.id != 0);
 
-	const SwapChain *swap_chain = (const SwapChain *)(p_swap_chain.id);
+	SwapChain *swap_chain = (SwapChain *)(p_swap_chain.id);
+	_swap_chain_extra_restore(swap_chain); // Mariner E24c: an extra image that wasn't presented.
 	if (context_driver->surface_get_needs_resize(swap_chain->surface)) {
 		r_resize_required = true;
 		return FramebufferID();
@@ -3253,6 +3264,39 @@ RDD::FramebufferID RenderingDeviceDriverD3D12::swap_chain_acquire_framebuffer(Co
 	const uint32_t buffer_index = swap_chain->d3d_swap_chain->GetCurrentBackBufferIndex();
 	DEV_ASSERT(buffer_index < swap_chain->framebuffers.size());
 	return swap_chain->framebuffers[buffer_index];
+}
+
+RDD::FramebufferID RenderingDeviceDriverD3D12::swap_chain_acquire_extra_framebuffer(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain) {
+	DEV_ASSERT(p_swap_chain.id != 0);
+	SwapChain *swap_chain = (SwapChain *)(p_swap_chain.id);
+	if (swap_chain->d3d_swap_chain == nullptr || swap_chain->extra_current != UINT32_MAX || context_driver->surface_get_needs_resize(swap_chain->surface)) {
+		return FramebufferID(); // Only one extra image per frame.
+	}
+	const uint32_t count = swap_chain->framebuffers.size();
+	if (count < 3) {
+		return FramebufferID(); // The frame's image and the extra one, while another may still be shown.
+	}
+	// The frame's framebuffer (already given to RenderingDevice) now draws the next back buffer, the one presented
+	// after the extra image; the extra image is drawn into the current back buffer, presented first.
+	const uint32_t current = swap_chain->d3d_swap_chain->GetCurrentBackBufferIndex();
+	const uint32_t next = (current + 1) % count;
+	FramebufferInfo *frame_fb = (FramebufferInfo *)swap_chain->framebuffers[current].id;
+	FramebufferInfo *extra_fb = (FramebufferInfo *)swap_chain->framebuffers[next].id;
+	SWAP(*frame_fb, *extra_fb);
+	swap_chain->extra_current = current;
+	swap_chain->extra_next = next;
+	return swap_chain->framebuffers[next];
+}
+
+void RenderingDeviceDriverD3D12::_swap_chain_extra_restore(SwapChain *p_swap_chain) {
+	if (p_swap_chain->extra_current == UINT32_MAX) {
+		return;
+	}
+	FramebufferInfo *a = (FramebufferInfo *)p_swap_chain->framebuffers[p_swap_chain->extra_current].id;
+	FramebufferInfo *b = (FramebufferInfo *)p_swap_chain->framebuffers[p_swap_chain->extra_next].id;
+	SWAP(*a, *b);
+	p_swap_chain->extra_current = UINT32_MAX;
+	p_swap_chain->extra_next = UINT32_MAX;
 }
 
 RDD::RenderPassID RenderingDeviceDriverD3D12::swap_chain_get_render_pass(SwapChainID p_swap_chain) {
