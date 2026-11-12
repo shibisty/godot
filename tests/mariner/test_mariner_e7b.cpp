@@ -150,8 +150,14 @@ TEST_CASE("[Mariner][E7b] D3D12 shader container: a mesh pipeline compiled by DX
 		MESSAGE("dxcompiler.dll not found next to the executable: skipped.");
 		return;
 	}
+	// d3d12.dll of the system (open_dynamic_library() wants an existing path), or one next to the executable.
 	void *lib_d3d12 = nullptr;
-	REQUIRE(OS::get_singleton()->open_dynamic_library("d3d12.dll", lib_d3d12) == OK);
+	const String system_d3d12 = OS::get_singleton()->get_environment("WINDIR").path_join("System32").path_join("d3d12.dll");
+	if (OS::get_singleton()->open_dynamic_library(system_d3d12, lib_d3d12) != OK) {
+		const String local_d3d12 = OS::get_singleton()->get_executable_path().get_base_dir().path_join("d3d12.dll");
+		REQUIRE(OS::get_singleton()->open_dynamic_library(local_d3d12, lib_d3d12) == OK);
+	}
+	REQUIRE(lib_d3d12 != nullptr);
 
 	Vector<RD::ShaderStageSPIRVData> stages;
 	const RD::ShaderStage stage_kinds[3] = { RD::SHADER_STAGE_TASK, RD::SHADER_STAGE_MESH, RD::SHADER_STAGE_FRAGMENT };
