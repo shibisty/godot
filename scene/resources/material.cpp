@@ -618,6 +618,9 @@ void BaseMaterial3D::init_shaders() {
 	shader_names->interior_lights = "interior_lights";
 	shader_names->interior_lit_fraction = "interior_lit_fraction";
 	shader_names->interior_light_color = "interior_light_color";
+	shader_names->interior_curtains = "interior_curtains"; // Mariner G5d.
+	shader_names->interior_blinds = "interior_blinds";
+	shader_names->interior_curtain_color = "interior_curtain_color";
 	shader_names->iridescence = "iridescence";
 	shader_names->iridescence_ior = "iridescence_ior";
 	shader_names->iridescence_thickness_min = "iridescence_thickness_min";
@@ -1199,6 +1202,9 @@ uniform float interior_brightness : hint_range(0.0, 16.0, 0.01);
 uniform float interior_lights : hint_range(0.0, 16.0, 0.01);
 uniform float interior_lit_fraction : hint_range(0.0, 1.0, 0.01);
 uniform vec4 interior_light_color : source_color;
+uniform float interior_curtains : hint_range(0.0, 1.0, 0.01);
+uniform float interior_blinds : hint_range(0.0, 1.0, 0.01);
+uniform vec4 interior_curtain_color : source_color;
 )",
 				texfilter_interior_str, texfilter_str);
 	}
@@ -2583,6 +2589,33 @@ void fragment() {)";
 		vec3 interior_room = textureGrad(texture_interior, (interior_tile + interior_room_uv) * interior_tile_size, interior_grad_x, interior_grad_y).rgb;
 		float interior_lit = interior_r2 < interior_lit_fraction ? 1.0 : 0.0;
 		vec3 interior_light = interior_room * (interior_brightness + interior_lit * interior_lights * interior_light_color.rgb);
+		// Mariner G5d: curtains or blinds in some windows, 15 cm behind the glass: drawn to a random width (curtains,
+		// folded, from both sides) or lowered to a random height, the slats more or less closed (blinds). Lit from the room
+		// behind them when its lamps are on.
+		uint interior_h2 = interior_h * 747796405u + 2891336453u;
+		interior_h2 = ((interior_h2 >> ((interior_h2 >> 28u) + 4u)) ^ interior_h2) * 277803737u;
+		interior_h2 = (interior_h2 >> 22u) ^ interior_h2;
+		float interior_r3 = float(interior_h2 & 65535u) / 65536.0;
+		float interior_r4 = float((interior_h2 >> 16u) & 32767u) / 32768.0;
+		if (interior_r3 < interior_curtains + interior_blinds) {
+			vec2 interior_cp = interior_p.xy + interior_dir.xy * ((0.15 / max(interior_room_size.z, 0.01)) / interior_dir.z);
+			float interior_cover;
+			float interior_shade;
+			if (interior_r3 < interior_curtains) {
+				float interior_half = 0.5 * (0.25 + 0.75 * interior_r4); // Each side covers this much of the width (drawn open: 12.5 %).
+				float interior_side = min(interior_cp.x, 1.0 - interior_cp.x);
+				interior_cover = 1.0 - smoothstep(interior_half - 0.01, interior_half + 0.01, interior_side);
+				interior_shade = 0.82 + 0.18 * sin(interior_cp.x * 70.0 + interior_r4 * 20.0);
+			} else {
+				float interior_lowered = 0.25 + 0.75 * interior_r4; // From the top of the window (V grows down).
+				float interior_slat = fract(interior_cp.y * 14.0);
+				interior_cover = (1.0 - smoothstep(interior_lowered - 0.01, interior_lowered + 0.01, interior_cp.y)) * step(interior_slat, mix(0.55, 0.95, (interior_r3 - interior_curtains) / max(interior_blinds, 0.001)));
+				interior_shade = 0.75 + 0.25 * interior_slat;
+			}
+			interior_cover *= step(0.0, interior_cp.x) * step(interior_cp.x, 1.0) * step(0.0, interior_cp.y) * step(interior_cp.y, 1.0);
+			vec3 interior_curtain = interior_curtain_color.rgb * interior_shade * (interior_brightness * 0.6 + interior_lit * interior_lights * 0.5 * interior_light_color.rgb);
+			interior_light = mix(interior_light, interior_curtain, interior_cover);
+		}
 )";
 		if (shading_mode == SHADING_MODE_UNSHADED) {
 			code += "		ALBEDO = mix(ALBEDO, interior_light, interior_glass);\n";
@@ -3673,6 +3706,33 @@ float BaseMaterial3D::get_interior_lit_fraction() const {
 	return interior_lit_fraction;
 }
 
+void BaseMaterial3D::set_interior_curtains(float p_value) {
+	interior_curtains = CLAMP(p_value, 0.0f, 1.0f);
+	_material_set_param(shader_names->interior_curtains, interior_curtains);
+}
+
+float BaseMaterial3D::get_interior_curtains() const {
+	return interior_curtains;
+}
+
+void BaseMaterial3D::set_interior_blinds(float p_value) {
+	interior_blinds = CLAMP(p_value, 0.0f, 1.0f);
+	_material_set_param(shader_names->interior_blinds, interior_blinds);
+}
+
+float BaseMaterial3D::get_interior_blinds() const {
+	return interior_blinds;
+}
+
+void BaseMaterial3D::set_interior_curtain_color(const Color &p_value) {
+	interior_curtain_color = p_value;
+	_material_set_param(shader_names->interior_curtain_color, interior_curtain_color);
+}
+
+Color BaseMaterial3D::get_interior_curtain_color() const {
+	return interior_curtain_color;
+}
+
 void BaseMaterial3D::set_interior_light_color(const Color &p_value) {
 	interior_light_color = p_value;
 	_material_set_param(shader_names->interior_light_color, interior_light_color);
@@ -4576,6 +4636,12 @@ void BaseMaterial3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_interior_lit_fraction"), &BaseMaterial3D::get_interior_lit_fraction);
 	ClassDB::bind_method(D_METHOD("set_interior_light_color", "value"), &BaseMaterial3D::set_interior_light_color);
 	ClassDB::bind_method(D_METHOD("get_interior_light_color"), &BaseMaterial3D::get_interior_light_color);
+	ClassDB::bind_method(D_METHOD("set_interior_curtains", "value"), &BaseMaterial3D::set_interior_curtains); // Mariner G5d.
+	ClassDB::bind_method(D_METHOD("get_interior_curtains"), &BaseMaterial3D::get_interior_curtains);
+	ClassDB::bind_method(D_METHOD("set_interior_blinds", "value"), &BaseMaterial3D::set_interior_blinds);
+	ClassDB::bind_method(D_METHOD("get_interior_blinds"), &BaseMaterial3D::get_interior_blinds);
+	ClassDB::bind_method(D_METHOD("set_interior_curtain_color", "value"), &BaseMaterial3D::set_interior_curtain_color);
+	ClassDB::bind_method(D_METHOD("get_interior_curtain_color"), &BaseMaterial3D::get_interior_curtain_color);
 	ClassDB::bind_method(D_METHOD("set_sheen_color", "value"), &BaseMaterial3D::set_sheen_color);
 	ClassDB::bind_method(D_METHOD("get_sheen_color"), &BaseMaterial3D::get_sheen_color);
 	ClassDB::bind_method(D_METHOD("set_sheen_roughness", "value"), &BaseMaterial3D::set_sheen_roughness);
@@ -4812,6 +4878,9 @@ void BaseMaterial3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "interior_lights", PROPERTY_HINT_RANGE, "0,16,0.01,or_greater"), "set_interior_lights", "get_interior_lights");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "interior_lit_fraction", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_interior_lit_fraction", "get_interior_lit_fraction");
 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "interior_light_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_interior_light_color", "get_interior_light_color");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "interior_curtains", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_interior_curtains", "get_interior_curtains"); // Mariner G5d.
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "interior_blinds", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_interior_blinds", "get_interior_blinds");
+	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "interior_curtain_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_interior_curtain_color", "get_interior_curtain_color");
 
 	// Mariner G6.
 	ADD_GROUP("Planar Reflection", "planar_reflection_");
@@ -5199,6 +5268,9 @@ BaseMaterial3D::BaseMaterial3D(bool p_orm) :
 	set_interior_lights(0.0);
 	set_interior_lit_fraction(0.3);
 	set_interior_light_color(Color(1.0, 0.8, 0.55));
+	set_interior_curtains(0.0); // Mariner G5d.
+	set_interior_blinds(0.0);
+	set_interior_curtain_color(Color(0.75, 0.7, 0.6));
 	set_planar_reflection_amount(1.0); // Mariner G6.
 	set_planar_reflection_distortion(0.03);
 	set_displacement_scale(0.1); // Mariner G7.

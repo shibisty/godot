@@ -328,8 +328,17 @@
 		<member name="interior_back_wall" type="float" setter="set_interior_back_wall" getter="get_interior_back_wall" default="0.5">
 			The share of a room image taken by the back wall (in both directions): how the images of [member interior_texture] were made - a perspective view from the window, the side walls, ceiling and floor around the back wall. [code]0.5[/code]: the back wall is the middle half of the image.
 		</member>
+		<member name="interior_blinds" type="float" setter="set_interior_blinds" getter="get_interior_blinds" default="0.0">
+			The share of the windows with blinds, after those with curtains ([member interior_curtains]): lowered from the top of the window to a random height (a quarter to all of it), the slats more or less closed, in [member interior_curtain_color].
+		</member>
 		<member name="interior_brightness" type="float" setter="set_interior_brightness" getter="get_interior_brightness" default="1.0">
 			The light of the rooms without their lamps (the daylight in them): the room images are seen as emission times this. Lower it at night.
+		</member>
+		<member name="interior_curtain_color" type="Color" setter="set_interior_curtain_color" getter="get_interior_curtain_color" default="Color(0.75, 0.7, 0.6, 1)">
+			The color of the curtains and the blinds.
+		</member>
+		<member name="interior_curtains" type="float" setter="set_interior_curtains" getter="get_interior_curtains" default="0.0">
+			The share of the windows with curtains, 15 cm behind the glass (Mariner G5d): drawn from both sides to a random width (from 12.5 % on each side to closed), folded, in [member interior_curtain_color]; lit from the room behind them when its lamps are on ([member interior_lit_fraction]).
 		</member>
 		<member name="interior_enabled" type="bool" setter="set_feature" getter="get_feature" default="false">
 			If [code]true[/code], fake interiors are seen through the windows (interior mapping, Mariner G5a): a box room behind every window of the UV grid ([member interior_rooms]), drawn from [member interior_texture] with the right perspective from any angle, without geometry inside. The glass ([member interior_mask_texture]) is dark and smooth and reflects the world; the room shows through it as emission, less at grazing angles. Needs the mesh's tangents (as normal mapping); not with triplanar mapping.

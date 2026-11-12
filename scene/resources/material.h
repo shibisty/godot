@@ -563,6 +563,9 @@ private:
 		StringName interior_lights;
 		StringName interior_lit_fraction;
 		StringName interior_light_color;
+		StringName interior_curtains; // Mariner G5d.
+		StringName interior_blinds;
+		StringName interior_curtain_color;
 		StringName iridescence;
 		StringName iridescence_ior;
 		StringName iridescence_thickness_min;
@@ -696,6 +699,9 @@ private:
 	float interior_lights = 0.0;
 	float interior_lit_fraction = 0.3;
 	Color interior_light_color = Color(1.0, 0.8, 0.55);
+	float interior_curtains = 0.0; // Mariner G5d.
+	float interior_blinds = 0.0;
+	Color interior_curtain_color = Color(0.75, 0.7, 0.6);
 	float iridescence = 1.0;
 	float iridescence_ior = 1.3;
 	float iridescence_thickness_min = 100.0;
@@ -867,6 +873,12 @@ public:
 	float get_interior_lights() const;
 	void set_interior_lit_fraction(float p_value);
 	float get_interior_lit_fraction() const;
+	void set_interior_curtains(float p_value); // Mariner G5d.
+	float get_interior_curtains() const;
+	void set_interior_blinds(float p_value);
+	float get_interior_blinds() const;
+	void set_interior_curtain_color(const Color &p_value);
+	Color get_interior_curtain_color() const;
 	void set_interior_light_color(const Color &p_value);
 	Color get_interior_light_color() const;
 	void set_iridescence(float p_value);
