@@ -16,6 +16,13 @@
 				The reflection's image (the internal viewport's texture), or [code]null[/code] outside the scene tree.
 			</description>
 		</method>
+		<method name="is_in_view" qualifiers="const">
+			<return type="bool" />
+			<param index="0" name="camera" type="Camera3D" />
+			<description>
+				Returns [code]true[/code] if the mirror's rectangle ([member size], in the node's XZ plane) is at least partly in [param camera]'s frustum. A mirror out of view renders no reflection (Mariner G6b).
+			</description>
+		</method>
 		<method name="is_reflection_active" qualifiers="const">
 			<return type="bool" />
 			<description>
@@ -46,7 +53,7 @@
 			The reflection's resolution relative to the viewport's.
 		</member>
 		<member name="size" type="Vector2" setter="set_size" getter="get_size" default="Vector2(10, 10)">
-			The mirror's extent in the node's XZ plane (for the editor).
+			The mirror's extent in the node's XZ plane, centered on the node: shown by the editor's gizmo (with handles), and the reflection is not rendered while it is out of the camera's view ([method is_in_view]). In the editor the reflection is previewed with the editor's camera, without changing the scene.
 		</member>
 		<member name="surface_layer" type="int" setter="set_surface_layer" getter="get_surface_layer" default="20">
 			The render layer the node puts its children (the mirror's surfaces) on and the reflection camera leaves out, so that they do not reflect themselves. Keep it on the main camera's cull mask.

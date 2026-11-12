@@ -30,12 +30,36 @@
 
 #include "planar_reflection_3d.h"
 
+#include "core/config/engine.h"
 #include "core/object/class_db.h"
 #include "scene/3d/camera_3d.h"
 #include "scene/3d/mesh_instance_3d.h"
 #include "scene/main/viewport.h"
 #include "scene/resources/material.h"
 #include "servers/rendering/rendering_server.h"
+
+Camera3D *(*PlanarReflection3D::editor_camera_func)() = nullptr;
+
+bool PlanarReflection3D::is_in_view(Camera3D *p_camera) const {
+	ERR_FAIL_NULL_V(p_camera, false);
+	const Transform3D gt = get_global_transform();
+	const Vector2 h = size * 0.5;
+	const Vector3 corners[4] = { gt.xform(Vector3(-h.x, 0, -h.y)), gt.xform(Vector3(h.x, 0, -h.y)), gt.xform(Vector3(h.x, 0, h.y)), gt.xform(Vector3(-h.x, 0, h.y)) };
+	// Out of view: all the corners outside one plane of the frustum (the planes face out).
+	for (const Plane &plane : p_camera->get_frustum()) {
+		bool outside = true;
+		for (const Vector3 &c : corners) {
+			if (!plane.is_point_over(c)) {
+				outside = false;
+				break;
+			}
+		}
+		if (outside) {
+			return false;
+		}
+	}
+	return true;
+}
 
 Transform3D PlanarReflection3D::mirror_transform(const Transform3D &p_camera, const Plane &p_plane) {
 	const Vector3 n = p_plane.normal;
@@ -48,17 +72,25 @@ Transform3D PlanarReflection3D::mirror_transform(const Transform3D &p_camera, co
 	return t;
 }
 
-void PlanarReflection3D::_assign_surfaces(Node *p_node) {
+void PlanarReflection3D::_assign_surfaces(Node *p_node, bool p_preview) {
 	GeometryInstance3D *gi = Object::cast_to<GeometryInstance3D>(p_node);
 	if (gi) {
-		// Hidden from the reflection camera.
-		if (!gi->get_layer_mask_value(surface_layer)) {
+		// Hidden from the reflection camera. The editor's preview changes only what is drawn, not the node or its
+		// material (the scene would be saved with them).
+		if (p_preview) {
+			RS::get_singleton()->instance_set_layer_mask(gi->get_instance(), gi->get_layer_mask() | (1u << (surface_layer - 1)));
+		} else if (!gi->get_layer_mask_value(surface_layer)) {
 			gi->set_layer_mask_value(surface_layer, true);
 		}
 		const Ref<Texture2D> texture = get_reflection_texture();
 		auto assign = [&](const Ref<Material> &p_material) {
 			Ref<BaseMaterial3D> bm = p_material;
-			if (bm.is_valid() && bm->get_feature(BaseMaterial3D::FEATURE_PLANAR_REFLECTION) && bm->get_texture(BaseMaterial3D::TEXTURE_PLANAR_REFLECTION) != texture) {
+			if (bm.is_null() || !bm->get_feature(BaseMaterial3D::FEATURE_PLANAR_REFLECTION) || texture.is_null()) {
+				return;
+			}
+			if (p_preview) {
+				RS::get_singleton()->material_set_param(bm->get_rid(), "texture_planar_reflection", texture->get_rid());
+			} else if (bm->get_texture(BaseMaterial3D::TEXTURE_PLANAR_REFLECTION) != texture) {
 				bm->set_texture(BaseMaterial3D::TEXTURE_PLANAR_REFLECTION, texture);
 			}
 		};
@@ -72,7 +104,7 @@ void PlanarReflection3D::_assign_surfaces(Node *p_node) {
 	}
 	for (int i = 0; i < p_node->get_child_count(); i++) {
 		if (p_node->get_child(i) != viewport) {
-			_assign_surfaces(p_node->get_child(i));
+			_assign_surfaces(p_node->get_child(i), p_preview);
 		}
 	}
 }
@@ -91,7 +123,13 @@ void PlanarReflection3D::_update() {
 	}
 	Viewport *main_viewport = get_viewport();
 	Camera3D *main_camera = main_viewport ? main_viewport->get_camera_3d() : nullptr;
-	if (!main_camera || main_camera == camera) {
+	// Mariner G6b: in the editor, the editor's camera (its viewport is the one the surfaces are seen in).
+	const bool preview = Engine::get_singleton()->is_editor_hint();
+	if (preview) {
+		main_camera = editor_camera_func ? editor_camera_func() : nullptr;
+		main_viewport = main_camera ? main_camera->get_viewport() : nullptr;
+	}
+	if (!main_camera || main_camera == camera || !main_viewport) {
 		_set_active(false);
 		return;
 	}
@@ -99,8 +137,8 @@ void PlanarReflection3D::_update() {
 	const Vector3 normal = gt.basis.get_column(1).normalized();
 	const Plane plane(normal, gt.origin);
 	const Transform3D cam = main_camera->get_global_transform();
-	// The camera behind the mirror sees no reflection.
-	if (plane.distance_to(cam.origin) <= 0.0) {
+	// The camera behind the mirror sees no reflection, nor does one that does not see the mirror (Mariner G6b).
+	if (plane.distance_to(cam.origin) <= 0.0 || !is_in_view(main_camera)) {
 		_set_active(false);
 		return;
 	}
@@ -119,7 +157,7 @@ void PlanarReflection3D::_update() {
 	camera->set_cull_mask(main_camera->get_cull_mask() & cull_mask & ~(1u << (surface_layer - 1)));
 	RS::get_singleton()->camera_set_clip_plane(camera->get_camera(), true, Plane(normal, plane.d + clip_offset));
 
-	_assign_surfaces(this);
+	_assign_surfaces(this, preview);
 }
 
 void PlanarReflection3D::_notification(int p_what) {
@@ -212,6 +250,7 @@ float PlanarReflection3D::get_max_distance() const {
 }
 
 void PlanarReflection3D::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("is_in_view", "camera"), &PlanarReflection3D::is_in_view); // Mariner G6b.
 	ClassDB::bind_method(D_METHOD("set_size", "size"), &PlanarReflection3D::set_size);
 	ClassDB::bind_method(D_METHOD("get_size"), &PlanarReflection3D::get_size);
 	ClassDB::bind_method(D_METHOD("set_resolution_scale", "scale"), &PlanarReflection3D::set_resolution_scale);

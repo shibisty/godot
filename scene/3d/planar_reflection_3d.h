@@ -57,7 +57,7 @@ class PlanarReflection3D : public Node3D {
 
 	void _update();
 	void _set_active(bool p_active);
-	void _assign_surfaces(Node *p_node);
+	void _assign_surfaces(Node *p_node, bool p_preview);
 
 protected:
 	void _notification(int p_what);
@@ -83,6 +83,12 @@ public:
 	// The camera mirrored in a plane, with its X axis turned so that the basis stays right-handed (the image is then
 	// mirrored along X: the material reads it at (1 - u, v)).
 	static Transform3D mirror_transform(const Transform3D &p_camera, const Plane &p_plane);
+
+	// Mariner G6b: the editor's camera (set by the editor), for the preview in the editor's 3D viewports.
+	static Camera3D *(*editor_camera_func)();
+
+	// Whether the mirror's rectangle (size, in the node's XZ plane) is in a camera's view.
+	bool is_in_view(Camera3D *p_camera) const;
 
 	PlanarReflection3D();
 };
