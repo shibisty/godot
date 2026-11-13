@@ -40,6 +40,7 @@
 #include "core/os/os.h"
 #include "core/version.h"
 #include "scene/main/scene_tree.h"
+#include "scene/resources/alpha_mask_bake.h"
 #include "scene/resources/texture.h"
 #include "servers/rendering/rendering_server.h"
 
@@ -664,6 +665,7 @@ void BaseMaterial3D::init_shaders() {
 	shader_names->texture_names[TEXTURE_INTERIOR_MASK] = "texture_interior_mask";
 	shader_names->texture_names[TEXTURE_PLANAR_REFLECTION] = "texture_planar_reflection"; // Mariner G6.
 	shader_names->texture_names[TEXTURE_DISPLACEMENT] = "texture_displacement"; // Mariner G7.
+	shader_names->texture_names[TEXTURE_ALPHA_MASK] = "texture_alpha_mask"; // Mariner AA2.
 	shader_names->texture_names[TEXTURE_RIM] = "texture_rim";
 	shader_names->texture_names[TEXTURE_CLEARCOAT] = "texture_clearcoat";
 	shader_names->texture_names[TEXTURE_FLOWMAP] = "texture_flowmap";
@@ -1033,6 +1035,11 @@ uniform float distance_fade_max : hint_range(0.0, 4096.0, 0.01);
 uniform float msdf_pixel_range : hint_range(1.0, 100.0, 1.0);
 uniform float msdf_outline_size : hint_range(0.0, 250.0, 1.0);
 )";
+	}
+
+	if (alpha_mask_mode != ALPHA_MASK_ALBEDO && transparency != TRANSPARENCY_DISABLED) {
+		// Mariner AA2: the alpha mask (a distance field; RenderRaytracing reads this marker for the path tracer).
+		code += vformat("uniform sampler2D texture_alpha_mask : hint_default_white, %s; // Mariner AA2: alpha mask %s\n", texfilter_str, alpha_mask_mode == ALPHA_MASK_MSDF ? "MSDF" : "SDF");
 	}
 
 	// Alpha scissor is only valid if there is no antialiasing edge.
@@ -2280,7 +2287,17 @@ void fragment() {)";
 		}
 
 	} else if (transparency != TRANSPARENCY_DISABLED || flags[FLAG_USE_SHADOW_TO_OPACITY] || (distance_fade == DISTANCE_FADE_PIXEL_ALPHA) || proximity_fade_enabled) {
-		code += "	ALPHA *= albedo.a * albedo_tex.a;\n";
+		if (alpha_mask_mode != ALPHA_MASK_ALBEDO && transparency != TRANSPARENCY_DISABLED) {
+			// Mariner AA2: a distance field instead of the albedo alpha (0.5 on the contour).
+			if (alpha_mask_mode == ALPHA_MASK_MSDF) {
+				code += "	vec3 alpha_mask_tex = texture(texture_alpha_mask, base_uv).rgb;\n";
+				code += "	ALPHA *= albedo.a * max(min(alpha_mask_tex.r, alpha_mask_tex.g), min(max(alpha_mask_tex.r, alpha_mask_tex.g), alpha_mask_tex.b));\n";
+			} else {
+				code += "	ALPHA *= albedo.a * texture(texture_alpha_mask, base_uv).r;\n";
+			}
+		} else {
+			code += "	ALPHA *= albedo.a * albedo_tex.a;\n";
+		}
 	}
 	if (transparency == TRANSPARENCY_ALPHA_HASH) {
 		code += "	ALPHA_HASH_SCALE = alpha_hash_scale;\n";
@@ -2289,8 +2306,13 @@ void fragment() {)";
 	}
 	if (alpha_antialiasing_mode == ALPHA_ANTIALIASING_FRINGE) {
 		if (transparency == TRANSPARENCY_ALPHA_SCISSOR) {
-			// Mariner AA: the albedo texture's texels drive the mip selector (far away the edge is the mask's own coverage).
-			code += "	ALPHA_FRINGE_COORDINATE = UV * vec2(albedo_texture_size);\n";
+			if (alpha_mask_mode == ALPHA_MASK_ALBEDO) {
+				// Mariner AA: the albedo texture's texels drive the mip selector (far away the edge is the mask's own coverage).
+				code += "	ALPHA_FRINGE_COORDINATE = UV * vec2(albedo_texture_size);\n";
+			} else {
+				// Mariner AA2: a distance field is not coverage - no mip selector (the sharpened edge at every distance).
+				code += "	ALPHA_FRINGE_FAR = vec2(0.0);\n";
+			}
 		}
 	} else if (alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF && (transparency == TRANSPARENCY_ALPHA_HASH || transparency == TRANSPARENCY_ALPHA_SCISSOR)) {
 		code += "	ALPHA_ANTIALIASING_EDGE = alpha_antialiasing_edge;\n";
@@ -3071,6 +3093,25 @@ BaseMaterial3D::Transparency BaseMaterial3D::get_transparency() const {
 	return transparency;
 }
 
+void BaseMaterial3D::set_alpha_mask_mode(AlphaMaskMode p_mode) {
+	ERR_FAIL_INDEX(p_mode, ALPHA_MASK_MAX);
+	if (alpha_mask_mode == p_mode) {
+		return;
+	}
+	alpha_mask_mode = p_mode;
+	_queue_shader_change();
+	notify_property_list_changed();
+}
+
+BaseMaterial3D::AlphaMaskMode BaseMaterial3D::get_alpha_mask_mode() const {
+	return alpha_mask_mode;
+}
+
+Ref<Image> BaseMaterial3D::bake_alpha_mask(const Ref<Image> &p_source, const Vector2i &p_size, AlphaMaskMode p_mode, float p_range) {
+	ERR_FAIL_COND_V_MSG(p_mode != ALPHA_MASK_SDF && p_mode != ALPHA_MASK_MSDF, Ref<Image>(), "Bake an SDF or an MSDF alpha mask.");
+	return alpha_mask_bake(p_source, p_size, p_mode == ALPHA_MASK_MSDF, p_range);
+}
+
 void BaseMaterial3D::set_alpha_antialiasing(AlphaAntiAliasing p_alpha_aa) {
 	if (alpha_antialiasing_mode == p_alpha_aa) {
 		return;
@@ -3336,6 +3377,14 @@ void BaseMaterial3D::_validate_property(PropertyInfo &p_property) const {
 	// we can't choose an antialiasing mode if alpha isn't possible
 	if (p_property.name == "alpha_antialiasing_edge" && !alpha_aa_enabled) {
 		p_property.usage = PROPERTY_USAGE_NONE;
+	}
+
+	// Mariner AA2: the alpha mask only with transparency, its texture only for a distance field.
+	if ((p_property.name == "alpha_mask_mode" || p_property.name == "alpha_mask_texture") && transparency == TRANSPARENCY_DISABLED) {
+		p_property.usage = PROPERTY_USAGE_NO_EDITOR;
+	}
+	if (p_property.name == "alpha_mask_texture" && alpha_mask_mode == ALPHA_MASK_ALBEDO) {
+		p_property.usage = PROPERTY_USAGE_NO_EDITOR;
 	}
 
 	if (p_property.name == "blend_mode" && alpha_aa_enabled) {
@@ -4694,6 +4743,10 @@ void BaseMaterial3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_displacement_scale"), &BaseMaterial3D::get_displacement_scale);
 	ClassDB::bind_method(D_METHOD("set_displacement_midlevel", "value"), &BaseMaterial3D::set_displacement_midlevel);
 	ClassDB::bind_method(D_METHOD("get_displacement_midlevel"), &BaseMaterial3D::get_displacement_midlevel);
+	ClassDB::bind_method(D_METHOD("set_alpha_mask_mode", "mode"), &BaseMaterial3D::set_alpha_mask_mode);
+	ClassDB::bind_method(D_METHOD("get_alpha_mask_mode"), &BaseMaterial3D::get_alpha_mask_mode);
+	ClassDB::bind_static_method("BaseMaterial3D", D_METHOD("bake_alpha_mask", "source", "size", "mode", "range"), &BaseMaterial3D::bake_alpha_mask, DEFVAL(4.0));
+
 	ClassDB::bind_method(D_METHOD("set_displacement_texture_lod", "value"), &BaseMaterial3D::set_displacement_texture_lod);
 	ClassDB::bind_method(D_METHOD("get_displacement_texture_lod"), &BaseMaterial3D::get_displacement_texture_lod);
 	ClassDB::bind_method(D_METHOD("set_displacement_normal", "enable"), &BaseMaterial3D::set_displacement_normal);
@@ -4793,6 +4846,8 @@ void BaseMaterial3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "alpha_scissor_threshold", PROPERTY_HINT_RANGE, "0,1,0.001"), "set_alpha_scissor_threshold", "get_alpha_scissor_threshold");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "alpha_hash_scale", PROPERTY_HINT_RANGE, "0,2,0.01"), "set_alpha_hash_scale", "get_alpha_hash_scale");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "alpha_antialiasing_mode", PROPERTY_HINT_ENUM, "Disabled,Alpha Edge Blend,Alpha Edge Clip,Fringe"), "set_alpha_antialiasing", "get_alpha_antialiasing");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "alpha_mask_mode", PROPERTY_HINT_ENUM, "Albedo Alpha,SDF,MSDF"), "set_alpha_mask_mode", "get_alpha_mask_mode");
+	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "alpha_mask_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_ALPHA_MASK);
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "alpha_antialiasing_edge", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_alpha_antialiasing_edge", "get_alpha_antialiasing_edge");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "blend_mode", PROPERTY_HINT_ENUM, "Mix,Add,Subtract,Multiply,Premultiplied Alpha"), "set_blend_mode", "get_blend_mode");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "cull_mode", PROPERTY_HINT_ENUM, "Back,Front,Disabled"), "set_cull_mode", "get_cull_mode");
@@ -5073,6 +5128,7 @@ void BaseMaterial3D::_bind_methods() {
 	BIND_ENUM_CONSTANT(TEXTURE_INTERIOR_MASK);
 	BIND_ENUM_CONSTANT(TEXTURE_PLANAR_REFLECTION); // Mariner G6.
 	BIND_ENUM_CONSTANT(TEXTURE_DISPLACEMENT); // Mariner G7.
+	BIND_ENUM_CONSTANT(TEXTURE_ALPHA_MASK); // Mariner AA2.
 	BIND_ENUM_CONSTANT(TEXTURE_RIM);
 	BIND_ENUM_CONSTANT(TEXTURE_CLEARCOAT);
 	BIND_ENUM_CONSTANT(TEXTURE_FLOWMAP);
@@ -5158,6 +5214,10 @@ void BaseMaterial3D::_bind_methods() {
 	BIND_ENUM_CONSTANT(ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE);
 	BIND_ENUM_CONSTANT(ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE_AND_TO_ONE);
 	BIND_ENUM_CONSTANT(ALPHA_ANTIALIASING_FRINGE);
+
+	BIND_ENUM_CONSTANT(ALPHA_MASK_ALBEDO);
+	BIND_ENUM_CONSTANT(ALPHA_MASK_SDF);
+	BIND_ENUM_CONSTANT(ALPHA_MASK_MSDF);
 
 	BIND_ENUM_CONSTANT(DEPTH_DRAW_OPAQUE_ONLY);
 	BIND_ENUM_CONSTANT(DEPTH_DRAW_ALWAYS);

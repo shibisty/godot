@@ -32,6 +32,7 @@
 
 TEST_FORCE_LINK(test_mariner_aa1)
 
+#include "scene/resources/alpha_mask_bake.h"
 #include "scene/resources/material.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/shader_language.h"
@@ -102,6 +103,144 @@ TEST_CASE("[Mariner][AA1] BaseMaterial3D alpha antialiasing: fringe") {
 	CHECK(code.contains("alpha_to_coverage_and_one"));
 	CHECK(code.contains("ALPHA_ANTIALIASING_EDGE = alpha_antialiasing_edge;"));
 	CHECK_FALSE(code.contains("alpha_fringe"));
+}
+
+// Mariner AA2: alpha masks (distance fields) baked from an alpha image.
+static Ref<Image> make_mask(int p_size, bool p_square) {
+	Ref<Image> img = Image::create_empty(p_size, p_size, false, Image::FORMAT_LA8);
+	const float c = p_size * 0.5f;
+	const float r = p_size * 0.3f;
+	for (int y = 0; y < p_size; y++) {
+		for (int x = 0; x < p_size; x++) {
+			// 4 x 4 supersampled coverage.
+			int n = 0;
+			for (int sy = 0; sy < 4; sy++) {
+				for (int sx = 0; sx < 4; sx++) {
+					const float px = x + (sx + 0.5f) / 4.0f - c;
+					const float py = y + (sy + 0.5f) / 4.0f - c;
+					n += p_square ? (Math::abs(px) < r && Math::abs(py) < r) : (px * px + py * py < r * r);
+				}
+			}
+			img->set_pixel(x, y, Color(1, 1, 1, n / 16.0f));
+		}
+	}
+	return img;
+}
+
+// The mask as a texture sampler sees it: bilinear (per channel, then the median for an MSDF) at texel coordinates.
+static float mask_sample(const Ref<Image> &p_mask, bool p_msdf, float p_u, float p_v) {
+	const int w = p_mask->get_width();
+	const int h = p_mask->get_height();
+	const float u = p_u - 0.5f;
+	const float v = p_v - 0.5f;
+	const int x0 = int(Math::floor(u));
+	const int y0 = int(Math::floor(v));
+	const float fx = u - x0;
+	const float fy = v - y0;
+	auto px = [&](int p_x, int p_y) { return p_mask->get_pixel(CLAMP(p_x, 0, w - 1), CLAMP(p_y, 0, h - 1)); };
+	const Color m = (px(x0, y0) * (1 - fx) + px(x0 + 1, y0) * fx) * (1 - fy) + (px(x0, y0 + 1) * (1 - fx) + px(x0 + 1, y0 + 1) * fx) * fy;
+	return p_msdf ? MAX(MIN(m.r, m.g), MIN(MAX(m.r, m.g), m.b)) : m.r;
+}
+
+// Area inside the contour (8 x 8 samples per texel).
+static float mask_area(const Ref<Image> &p_mask, bool p_msdf) {
+	int inside = 0;
+	for (int y = 0; y < p_mask->get_height() * 8; y++) {
+		for (int x = 0; x < p_mask->get_width() * 8; x++) {
+			inside += mask_sample(p_mask, p_msdf, (x + 0.5f) / 8.0f, (y + 0.5f) / 8.0f) > 0.5f ? 1 : 0;
+		}
+	}
+	return inside / 64.0f;
+}
+
+// Share of wrong inside / outside answers (16 x 16 samples per texel) within a texel of the corners of the square
+// [p_lo, p_hi]^2 (texel units).
+static float corner_error(const Ref<Image> &p_mask, bool p_msdf, float p_lo, float p_hi) {
+	int wrong = 0;
+	int total = 0;
+	const float corners[4][2] = { { p_lo, p_lo }, { p_hi, p_lo }, { p_lo, p_hi }, { p_hi, p_hi } };
+	for (const float *c : corners) {
+		for (int y = 0; y < 32; y++) {
+			for (int x = 0; x < 32; x++) {
+				const float u = c[0] - 1.0f + (x + 0.5f) / 16.0f;
+				const float v = c[1] - 1.0f + (y + 0.5f) / 16.0f;
+				const bool inside = u > p_lo && u < p_hi && v > p_lo && v < p_hi;
+				wrong += (mask_sample(p_mask, p_msdf, u, v) > 0.5f) != inside ? 1 : 0;
+				total++;
+			}
+		}
+	}
+	return float(wrong) / total;
+}
+
+TEST_CASE("[Mariner][AA2] BaseMaterial3D.bake_alpha_mask: SDF and MSDF from an alpha image") {
+	// A disc of radius 0.3 * 256 = 76.8 source pixels -> a 64 x 64 SDF, range 4 texels.
+	const Ref<Image> disc = make_mask(256, false);
+	const Ref<Image> sdf = BaseMaterial3D::bake_alpha_mask(disc, Vector2i(64, 64), BaseMaterial3D::ALPHA_MASK_SDF, 4.0);
+	REQUIRE(sdf.is_valid());
+	CHECK(sdf->get_format() == Image::FORMAT_L8);
+	CHECK(sdf->get_width() == 64);
+	CHECK(sdf->get_pixel(32, 32).r > 0.9f); // Deep inside: clamped high.
+	CHECK(sdf->get_pixel(1, 1).r < 0.1f); // Far outside.
+	// Encoding: 0.5 + d / (2 * range); the contour (r = 19.2 texels) between texels 51 and 52 along the row 32.
+	const float d51 = (sdf->get_pixel(51, 32).r - 0.5f) * 8.0f; // Texel centre at 19.5 from the centre: -0.3 texel.
+	const float d50 = (sdf->get_pixel(50, 32).r - 0.5f) * 8.0f; // 18.5: +0.7 texel.
+	CHECK(Math::abs(d51 + 0.3f) < 0.15f);
+	CHECK(Math::abs(d50 - 0.7f) < 0.15f);
+	const float exact_disc = Math::PI * 19.2f * 19.2f;
+	CHECK(Math::abs(mask_area(sdf, false) / exact_disc - 1.0f) < 0.01f);
+
+	// A square (corners): the MSDF keeps them, the single-channel SDF rounds them off.
+	const Ref<Image> square = make_mask(256, true);
+	const Ref<Image> sq_sdf = BaseMaterial3D::bake_alpha_mask(square, Vector2i(32, 32), BaseMaterial3D::ALPHA_MASK_SDF, 4.0);
+	const Ref<Image> sq_msdf = BaseMaterial3D::bake_alpha_mask(square, Vector2i(32, 32), BaseMaterial3D::ALPHA_MASK_MSDF, 4.0);
+	REQUIRE(sq_sdf.is_valid());
+	REQUIRE(sq_msdf.is_valid());
+	CHECK(sq_msdf->get_format() == Image::FORMAT_RGB8);
+	// Square [0.2, 0.8] x 32 texels = [6.4, 25.6].
+	const float err_sdf = corner_error(sq_sdf, false, 6.4f, 25.6f);
+	const float err_msdf = corner_error(sq_msdf, true, 6.4f, 25.6f);
+	INFO("square corners, wrong answers: SDF ", err_sdf, ", MSDF ", err_msdf);
+	CHECK(err_msdf < 0.02f);
+	CHECK(err_msdf < err_sdf * 0.7f); // 1.2 % against 2.2 % (8 bit, a 32 texel square).
+	CHECK(Math::abs(mask_area(sq_msdf, true) / ((0.6f * 32.0f) * (0.6f * 32.0f)) - 1.0f) < 0.01f);
+
+	// Errors: nothing to trace, wrong mode.
+	ERR_PRINT_OFF;
+	CHECK(BaseMaterial3D::bake_alpha_mask(Image::create_empty(16, 16, false, Image::FORMAT_LA8), Vector2i(8, 8), BaseMaterial3D::ALPHA_MASK_SDF, 4.0).is_null());
+	CHECK(BaseMaterial3D::bake_alpha_mask(disc, Vector2i(8, 8), BaseMaterial3D::ALPHA_MASK_ALBEDO, 4.0).is_null());
+	ERR_PRINT_ON;
+}
+
+TEST_CASE("[Mariner][AA2] BaseMaterial3D.alpha_mask_mode: the generated shader") {
+	Ref<StandardMaterial3D> material;
+	material.instantiate();
+	material->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA_SCISSOR);
+	String code = material_code(material);
+	CHECK_FALSE(code.contains("texture_alpha_mask"));
+	CHECK(code.contains("ALPHA *= albedo.a * albedo_tex.a;"));
+
+	material->set_alpha_mask_mode(BaseMaterial3D::ALPHA_MASK_SDF);
+	code = material_code(material);
+	CHECK(code.contains("uniform sampler2D texture_alpha_mask"));
+	CHECK(code.contains("// Mariner AA2: alpha mask SDF")); // The path tracer reads this marker.
+	CHECK(code.contains("ALPHA *= albedo.a * texture(texture_alpha_mask, base_uv).r;"));
+	String error;
+	CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
+
+	material->set_alpha_mask_mode(BaseMaterial3D::ALPHA_MASK_MSDF);
+	material->set_alpha_antialiasing(BaseMaterial3D::ALPHA_ANTIALIASING_FRINGE);
+	code = material_code(material);
+	CHECK(code.contains("// Mariner AA2: alpha mask MSDF"));
+	CHECK(code.contains("max(min(alpha_mask_tex.r, alpha_mask_tex.g), min(max(alpha_mask_tex.r, alpha_mask_tex.g), alpha_mask_tex.b))"));
+	CHECK(code.contains("ALPHA_FRINGE_FAR = vec2(0.0);")); // No mip selector for a distance field.
+	CHECK_FALSE(code.contains("ALPHA_FRINGE_COORDINATE"));
+	CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
+
+	// No transparency: no mask.
+	material->set_transparency(BaseMaterial3D::TRANSPARENCY_DISABLED);
+	code = material_code(material);
+	CHECK_FALSE(code.contains("texture_alpha_mask"));
 }
 
 } // namespace TestMarinerAA1
