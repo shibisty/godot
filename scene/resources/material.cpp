@@ -1344,6 +1344,16 @@ uniform vec3 uv2_offset;
 		code += "uniform float fov_override : hint_range(1.0, 179.0, 0.1);\n";
 	}
 
+	const bool wire_aa = wire_antialiasing && transparency == TRANSPARENCY_ALPHA; // Mariner AA3.
+	if (wire_aa) {
+		code += R"(
+// Mariner AA3: wire antialiasing (Persson) - widened to at least a pixel, faded by the true width.
+varying float wire_fade;
+varying float wire_r_px;
+varying float wire_u_px;
+)";
+	}
+
 	// Generate vertex shader.
 	code += R"(
 void vertex() {)";
@@ -1619,6 +1629,37 @@ void vertex() {)";
 		code += R"(
 	// Grow: Enabled
 	VERTEX += NORMAL * grow;
+)";
+	}
+
+	if (wire_aa) {
+		// Mariner AA3: the tube's axis is the local Y axis, its radius the vertex's distance from it (tapers work). The
+		// tube is widened to at least a pixel plus 0.75 pixel for the edge, its alpha faded by the true width; the
+		// edge is the screen distance from the axis (u, along the direction perpendicular to the axis and the view:
+		// linear in the position, so exact once interpolated). Shadows keep the true tube.
+		code += R"(
+	// Wire Antialiasing: Enabled
+	wire_fade = 1.0;
+	wire_r_px = 1.0e6;
+	wire_u_px = 0.0;
+	float wire_r = length(VERTEX.xz);
+	if (!IN_SHADOW_PASS && wire_r > 1.0e-7) {
+		vec3 wire_radial = vec3(VERTEX.x, 0.0, VERTEX.z) / wire_r;
+		vec3 wire_c = vec3(0.0, VERTEX.y, 0.0);
+		vec4 wire_vc = MODELVIEW_MATRIX * vec4(wire_c, 1.0);
+		float wire_scale = length(MODELVIEW_MATRIX[0].xyz);
+		bool wire_ortho = PROJECTION_MATRIX[3][3] != 0.0;
+		float wire_px = 2.0 * (wire_ortho ? 1.0 : -wire_vc.z) / (abs(PROJECTION_MATRIX[1][1]) * VIEWPORT_SIZE.y); // World size of a pixel.
+		float wire_rp = wire_r * wire_scale / wire_px;
+		wire_r_px = max(wire_rp, 0.5);
+		wire_fade = wire_rp / wire_r_px;
+		float wire_geo_px = wire_r_px + 0.75;
+		mat4 wire_inv_model = inverse(MODEL_MATRIX);
+		vec3 wire_eye = wire_ortho ? -(wire_inv_model * vec4(INV_VIEW_MATRIX[2].xyz, 0.0)).xyz * 1.0e6 : (wire_inv_model * vec4(CAMERA_POSITION_WORLD, 1.0)).xyz;
+		vec3 wire_perp = normalize(cross(vec3(0.0, 1.0, 0.0), wire_eye - wire_c));
+		wire_u_px = dot(wire_radial, wire_perp) * wire_geo_px;
+		VERTEX = wire_c + wire_radial * (wire_geo_px * wire_px / wire_scale);
+	}
 )";
 	}
 
@@ -2317,6 +2358,10 @@ void fragment() {)";
 	} else if (alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF && (transparency == TRANSPARENCY_ALPHA_HASH || transparency == TRANSPARENCY_ALPHA_SCISSOR)) {
 		code += "	ALPHA_ANTIALIASING_EDGE = alpha_antialiasing_edge;\n";
 		code += "	ALPHA_TEXTURE_COORDINATE = UV * vec2(albedo_texture_size);\n";
+	}
+
+	if (wire_aa) {
+		code += "	ALPHA *= clamp(wire_r_px - abs(wire_u_px) + 0.5, 0.0, 1.0) * wire_fade; // Mariner AA3: wire antialiasing.\n";
 	}
 
 	if (proximity_fade_enabled) {
@@ -3375,6 +3420,10 @@ void BaseMaterial3D::_validate_property(PropertyInfo &p_property) const {
 	}
 
 	// we can't choose an antialiasing mode if alpha isn't possible
+	if (p_property.name == "wire_antialiasing" && transparency != TRANSPARENCY_ALPHA) {
+		p_property.usage = PROPERTY_USAGE_NO_EDITOR; // Mariner AA3: needs alpha blending.
+	}
+
 	if (p_property.name == "alpha_antialiasing_edge" && !alpha_aa_enabled) {
 		p_property.usage = PROPERTY_USAGE_NONE;
 	}
@@ -4069,6 +4118,18 @@ bool BaseMaterial3D::get_heightmap_deep_parallax_flip_binormal() const {
 	return heightmap_parallax_flip_binormal;
 }
 
+void BaseMaterial3D::set_wire_antialiasing(bool p_enable) {
+	if (wire_antialiasing == p_enable) {
+		return;
+	}
+	wire_antialiasing = p_enable;
+	_queue_shader_change();
+}
+
+bool BaseMaterial3D::is_wire_antialiasing() const {
+	return wire_antialiasing;
+}
+
 void BaseMaterial3D::set_grow_enabled(bool p_enable) {
 	grow_enabled = p_enable;
 	_queue_shader_change();
@@ -4518,7 +4579,7 @@ Shader::Mode BaseMaterial3D::get_shader_mode() const {
 }
 
 void BaseMaterial3D::_bind_methods() {
-	static_assert(sizeof(MaterialKey) == 16, "MaterialKey should be 16 bytes");
+	static_assert(sizeof(MaterialKey) == 24, "MaterialKey should be 24 bytes"); // Mariner AA3: was 16.
 
 	ClassDB::bind_method(D_METHOD("set_albedo", "albedo"), &BaseMaterial3D::set_albedo);
 	ClassDB::bind_method(D_METHOD("get_albedo"), &BaseMaterial3D::get_albedo);
@@ -4781,6 +4842,8 @@ void BaseMaterial3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_alpha_hash_scale", "threshold"), &BaseMaterial3D::set_alpha_hash_scale);
 	ClassDB::bind_method(D_METHOD("get_alpha_hash_scale"), &BaseMaterial3D::get_alpha_hash_scale);
 
+	ClassDB::bind_method(D_METHOD("set_wire_antialiasing", "enable"), &BaseMaterial3D::set_wire_antialiasing);
+	ClassDB::bind_method(D_METHOD("is_wire_antialiasing"), &BaseMaterial3D::is_wire_antialiasing);
 	ClassDB::bind_method(D_METHOD("set_grow_enabled", "enable"), &BaseMaterial3D::set_grow_enabled);
 	ClassDB::bind_method(D_METHOD("is_grow_enabled"), &BaseMaterial3D::is_grow_enabled);
 
@@ -4849,6 +4912,7 @@ void BaseMaterial3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "alpha_mask_mode", PROPERTY_HINT_ENUM, "Albedo Alpha,SDF,MSDF"), "set_alpha_mask_mode", "get_alpha_mask_mode");
 	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "alpha_mask_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_ALPHA_MASK);
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "alpha_antialiasing_edge", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_alpha_antialiasing_edge", "get_alpha_antialiasing_edge");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "wire_antialiasing"), "set_wire_antialiasing", "is_wire_antialiasing");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "blend_mode", PROPERTY_HINT_ENUM, "Mix,Add,Subtract,Multiply,Premultiplied Alpha"), "set_blend_mode", "get_blend_mode");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "cull_mode", PROPERTY_HINT_ENUM, "Back,Front,Disabled"), "set_cull_mode", "get_cull_mode");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "depth_draw_mode", PROPERTY_HINT_ENUM, "Opaque Only,Always,Never"), "set_depth_draw_mode", "get_depth_draw_mode");

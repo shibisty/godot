@@ -243,4 +243,27 @@ TEST_CASE("[Mariner][AA2] BaseMaterial3D.alpha_mask_mode: the generated shader")
 	CHECK_FALSE(code.contains("texture_alpha_mask"));
 }
 
+// Mariner AA3: wire antialiasing (Persson) - BaseMaterial3D.wire_antialiasing.
+TEST_CASE("[Mariner][AA3] BaseMaterial3D.wire_antialiasing: the generated shader") {
+	Ref<StandardMaterial3D> material;
+	material.instantiate();
+	material->set_wire_antialiasing(true);
+	String code = material_code(material);
+	CHECK_FALSE(code.contains("wire_fade")); // Needs alpha blending.
+
+	material->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA);
+	code = material_code(material);
+	CHECK(code.contains("varying float wire_fade;"));
+	CHECK(code.contains("if (!IN_SHADOW_PASS && wire_r > 1.0e-7) {")); // Shadows keep the true tube.
+	CHECK(code.contains("wire_r_px = max(wire_rp, 0.5);")); // At least a pixel wide.
+	CHECK(code.contains("abs(PROJECTION_MATRIX[1][1])")); // RD projections carry a Y flip.
+	CHECK(code.contains("ALPHA *= clamp(wire_r_px - abs(wire_u_px) + 0.5, 0.0, 1.0) * wire_fade;"));
+	String error;
+	CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
+
+	material->set_wire_antialiasing(false);
+	code = material_code(material);
+	CHECK_FALSE(code.contains("wire_fade"));
+}
+
 } // namespace TestMarinerAA1

@@ -682,6 +682,9 @@
 		<member name="wetness_puddles" type="float" setter="set_wetness_puddles" getter="get_wetness_puddles" default="0.0">
 			The water level for puddles on the height map ([code]0.0[/code]: none; [code]0.5[/code]: the lower half of the height map is under water when fully wet; rises with the wetness). Puddles are smooth (roughness [code]0.02[/code]), flatten the normal map, and are not metallic. Needs [member heightmap_enabled] (not triplanar).
 		</member>
+		<member name="wire_antialiasing" type="bool" setter="set_wire_antialiasing" getter="is_wire_antialiasing" default="false">
+			Antialiasing of thin tubes - wires, cables, rigging, thin branches - whose axis is the mesh's local Y axis (a [CylinderMesh], or a tube modelled along Y; the radius is each vertex's distance from the axis, so tapered tubes work). Needs [constant TRANSPARENCY_ALPHA]. The tube is widened in the vertex shader to at least a pixel (plus 0.75 pixel for the edge) and faded by its true width, and its edge is computed from the screen distance to the axis (Persson's wire antialiasing): a wire thinner than a pixel stays a continuous line of the right brightness instead of breaking into dashes, without MSAA or temporal history (TAA erases wires below half a pixel). Shadow passes keep the true tube. Uniform scale only. Not compatible with billboards or [member grow].
+		</member>
 		<member name="z_clip_scale" type="float" setter="set_z_clip_scale" getter="get_z_clip_scale" default="1.0">
 			Scales the object being rendered towards the camera to avoid clipping into things like walls. This is intended to be used for objects that are fixed with respect to the camera like player arms, tools, etc. Lighting and shadows will continue to work correctly when this setting is adjusted, but screen-space effects like SSAO and SSR may break with lower scales. Therefore, try to keep this setting as close to [code]1.0[/code] as possible.
 		</member>

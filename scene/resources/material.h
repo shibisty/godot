@@ -442,6 +442,9 @@ private:
 		uint32_t feature_mask;
 		uint32_t flags;
 
+		// Mariner AA3: the first word of bit fields is full (24 bytes; hashed and compared as bytes, zeroed by memset).
+		uint64_t wire_antialiasing : 1;
+
 		MaterialKey() {
 			memset(this, 0, sizeof(MaterialKey));
 		}
@@ -486,6 +489,7 @@ private:
 		mk.billboard_mode = billboard_mode;
 		mk.deep_parallax = deep_parallax;
 		mk.grow = grow_enabled;
+		mk.wire_antialiasing = wire_antialiasing;
 		mk.proximity_fade = proximity_fade_enabled;
 		mk.distance_fade = distance_fade;
 		mk.emission_op = emission_op;
@@ -657,6 +661,7 @@ private:
 	float alpha_hash_scale = 0.0f;
 	float alpha_antialiasing_edge = 0.0f;
 	bool grow_enabled = false;
+	bool wire_antialiasing = false; // Mariner AA3.
 	float ao_light_affect = 0.0f;
 	float grow = 0.0f;
 	int particles_anim_h_frames = 0;
@@ -1051,6 +1056,10 @@ public:
 
 	void set_grow_enabled(bool p_enable);
 	bool is_grow_enabled() const;
+
+	// Mariner AA3: thin tubes (wires, cables, thin branches) along the local Y axis, at least a pixel wide.
+	void set_wire_antialiasing(bool p_enable);
+	bool is_wire_antialiasing() const;
 
 	void set_grow(float p_grow);
 	float get_grow() const;
