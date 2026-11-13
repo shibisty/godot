@@ -600,13 +600,28 @@ private:
 		RDD::DataFormat data_format = DATA_FORMAT_MAX;
 		RDD::ColorSpace color_space = COLOR_SPACE_MAX;
 		// Mariner E24c: an extra image presented before the frame's own (FSR 3 frame generation). DXGI presents the
-		// current back buffer, so the extra image takes the current one and the frame's framebuffer is pointed at the
-		// next one until both are presented (the two framebuffers' contents are swapped meanwhile).
-		uint32_t extra_current = UINT32_MAX;
-		uint32_t extra_next = UINT32_MAX;
+		// current back buffer and only the current one may be written by the GPU, so the extra image is drawn into
+		// the current back buffer and the frame itself into an intermediate texture (the two framebuffers' contents
+		// are swapped meanwhile); after the first Present() the intermediate is copied into the new current back
+		// buffer and presented.
+		bool extra_active = false;
+		uint32_t extra_back_buffer = UINT32_MAX;
+		ID3D12Resource *extra_resource = nullptr;
+		TextureInfo extra_texture_info;
+		FramebufferID extra_framebuffer;
+		TightLocalVector<Microsoft::WRL::ComPtr<ID3D12CommandAllocator>> extra_allocators;
+		TightLocalVector<uint64_t> extra_allocator_values;
+		uint32_t extra_allocator_index = 0;
+		Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> extra_cmd_list;
+		Microsoft::WRL::ComPtr<ID3D12Fence> extra_fence;
+		uint64_t extra_fence_value = 0;
 	};
 
 	void _swap_chain_extra_restore(SwapChain *p_swap_chain);
+	bool _swap_chain_extra_prepare(SwapChain *p_swap_chain);
+	void _swap_chain_extra_wait_idle(SwapChain *p_swap_chain);
+	void _swap_chain_extra_release(SwapChain *p_swap_chain);
+	void _swap_chain_extra_copy(SwapChain *p_swap_chain, ID3D12CommandQueue *p_queue);
 	void _swap_chain_release(SwapChain *p_swap_chain);
 	void _swap_chain_release_buffers(SwapChain *p_swap_chain);
 	RenderPassID _swap_chain_create_render_pass(RDD::DataFormat p_format);
