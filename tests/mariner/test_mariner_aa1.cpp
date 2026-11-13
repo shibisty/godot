@@ -34,6 +34,7 @@ TEST_FORCE_LINK(test_mariner_aa1)
 
 #include "scene/resources/alpha_mask_bake.h"
 #include "scene/resources/material.h"
+#include "servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/shader_language.h"
 #include "servers/rendering/shader_types.h"
@@ -264,6 +265,17 @@ TEST_CASE("[Mariner][AA3] BaseMaterial3D.wire_antialiasing: the generated shader
 	material->set_wire_antialiasing(false);
 	code = material_code(material);
 	CHECK_FALSE(code.contains("wire_fade"));
+}
+
+TEST_CASE("[Mariner][AA4] Mobile: the alpha_fringe_pass specialization bit") {
+	// scene_forward_mobile_inc.glsl reads sc_alpha_fringe_pass() as bit 31 of packed_1.
+	RendererSceneRenderImplementation::SceneShaderForwardMobile::ShaderSpecialization specialization = {};
+	specialization.alpha_fringe_pass = 1;
+	CHECK(specialization.packed_0 == 0u);
+	CHECK(specialization.packed_1 == (1u << 31));
+	specialization = {};
+	specialization.directional_light_blend_splits = 255;
+	CHECK((specialization.packed_1 >> 31) == 0u);
 }
 
 } // namespace TestMarinerAA1

@@ -133,11 +133,6 @@ bool sc_multimesh_has_color() {
 	return ((sc_packed_0() >> 14) & 1U) != 0;
 }
 
-// Mariner E14c.
-bool sc_multimesh_has_custom_data2() {
-	return ((sc_packed_0() >> 19) & 1U) != 0;
-}
-
 bool sc_multimesh_has_custom_data() {
 	return ((sc_packed_0() >> 15) & 1U) != 0;
 }
@@ -236,6 +231,16 @@ half sc_luminance_multiplier() {
 
 bool sc_material_feedback() {
 	return ((sc_packed_2() >> 1) & 1U) != 0;
+}
+
+// Mariner E14c.
+bool sc_multimesh_has_custom_data2() {
+	return ((sc_packed_2() >> 2) & 1U) != 0;
+}
+
+// Mariner AA: render_mode alpha_fringe, drawing the edge (alpha list).
+bool sc_alpha_fringe_pass() {
+	return ((sc_packed_2() >> 3) & 1U) != 0;
 }
 
 layout(constant_id = 3) const bool sc_emulate_point_size = false;

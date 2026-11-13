@@ -1315,7 +1315,7 @@ void fragment_shader(in SceneData scene_data) {
 
 	// Mariner AA (render_mode alpha_fringe): ALPHA_FRINGE_COORDINATE, ALPHA_FRINGE_FAR.
 	vec2 alpha_fringe_coordinate = vec2(0.0);
-	vec2 alpha_fringe_far = vec2(0.5, 1.5);
+	vec2 alpha_fringe_far = vec2(0.0, 2.0); // Mariner AA4: the AA bench optimum (leaves 0.083 -> 0.079).
 
 	mat4 inv_view_matrix = transpose(mat4(scene_data.inv_view_matrix[0],
 			scene_data.inv_view_matrix[1],
