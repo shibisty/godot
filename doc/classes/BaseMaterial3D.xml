@@ -935,6 +935,9 @@
 		<constant name="ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE_AND_TO_ONE" value="2" enum="AlphaAntiAliasing">
 			Enables AlphaToCoverage and forces all non-zero alpha values to [code]1[/code]. Alpha values in the material are passed to the AntiAliasing sample mask.
 		</constant>
+		<constant name="ALPHA_ANTIALIASING_FRINGE" value="3" enum="AlphaAntiAliasing">
+			Analytic edge of the alpha scissor (Forward+ only, needs [constant TRANSPARENCY_ALPHA_SCISSOR]; no MSAA or temporal history). The pixel's coverage is the alpha sharpened at [member alpha_scissor_threshold] ([code](alpha - threshold) / fwidth(alpha) + 0.5[/code]); fully covered pixels are drawn opaque, the edge pixels are blended over what is behind in the transparent pass. Far away (the albedo texture minified past mip level 0.5…1.5) the mipmapped alpha itself is the coverage, so thin alpha-tested geometry (distant grass, leaves) does not vanish. Shadows use the plain threshold. Mobile and Compatibility renderers fall back to the plain alpha scissor. In a [Shader], use [code]render_mode alpha_fringe[/code] with [code]ALPHA_SCISSOR_THRESHOLD[/code], and optionally [code]ALPHA_FRINGE_COORDINATE[/code] (texel coordinate of the mask) and [code]ALPHA_FRINGE_FAR[/code] (mip range of the transition).
+		</constant>
 		<constant name="DEPTH_DRAW_OPAQUE_ONLY" value="0" enum="DepthDrawMode">
 			Default depth draw mode. Depth is drawn only for opaque objects during the opaque prepass (if any) and during the opaque pass.
 		</constant>

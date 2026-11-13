@@ -151,11 +151,8 @@ bool sc_cluster_has_area_light() {
 	return ((sc_packed_1() >> 5) & 1U) != 0;
 }
 
-bool sc_use_lightmap_specular() {
-	return ((sc_packed_1() >> 6) & 1U) != 0;
-}
-
-bool sc_material_feedback() {
+// Mariner AA: render_mode alpha_fringe, drawing the edge (transparent pass).
+bool sc_alpha_fringe_pass() {
 	return ((sc_packed_1() >> 7) & 1U) != 0;
 }
 

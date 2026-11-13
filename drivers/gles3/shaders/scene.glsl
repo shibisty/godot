@@ -2359,6 +2359,10 @@ void main() {
 	vec2 alpha_texture_coordinate = vec2(0.0, 0.0);
 #endif // ALPHA_ANTIALIASING_EDGE_USED
 
+	// Mariner AA: render_mode alpha_fringe is Forward+ only; here it is the plain alpha scissor.
+	vec2 alpha_fringe_coordinate = vec2(0.0);
+	vec2 alpha_fringe_far = vec2(0.5, 1.5);
+
 #ifdef LIGHT_VERTEX_USED
 	vec3 light_vertex = vertex;
 #endif //LIGHT_VERTEX_USED

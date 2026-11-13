@@ -674,6 +674,8 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 		actions.renames["ALPHA_HASH_SCALE"] = "alpha_hash_scale_highp";
 		actions.renames["ALPHA_ANTIALIASING_EDGE"] = "alpha_antialiasing_edge_highp";
 		actions.renames["ALPHA_TEXTURE_COORDINATE"] = "alpha_texture_coordinate";
+		actions.renames["ALPHA_FRINGE_COORDINATE"] = "alpha_fringe_coordinate"; // Mariner AA (Forward+ only).
+		actions.renames["ALPHA_FRINGE_FAR"] = "alpha_fringe_far";
 
 		//builtins
 
