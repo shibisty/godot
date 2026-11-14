@@ -1039,6 +1039,15 @@ layout(location = 0) out vec4 normal_roughness_output_buffer;
 layout(location = 1) out uvec2 voxel_gi_buffer;
 #endif
 
+#ifdef MODE_RENDER_GBUFFER
+// Mariner GB1: the thin G-buffer - rgb the albedo (sqrt: gamma 2), a the surface class / 255.
+#ifdef MODE_RENDER_VOXEL_GI
+layout(location = 2) out vec4 gbuffer_output_buffer;
+#else
+layout(location = 1) out vec4 gbuffer_output_buffer;
+#endif
+#endif
+
 #endif //MODE_RENDER_NORMAL
 #else // RENDER DEPTH
 
@@ -1316,6 +1325,7 @@ void fragment_shader(in SceneData scene_data) {
 	// Mariner AA (render_mode alpha_fringe): ALPHA_FRINGE_COORDINATE, ALPHA_FRINGE_FAR.
 	vec2 alpha_fringe_coordinate = vec2(0.0);
 	vec2 alpha_fringe_far = vec2(0.0, 2.0); // Mariner AA4: the AA bench optimum (leaves 0.083 -> 0.079).
+	int surface_class = 0; // Mariner GB1: SURFACE_CLASS (the thin G-buffer, Forward+).
 
 	mat4 inv_view_matrix = transpose(mat4(scene_data.inv_view_matrix[0],
 			scene_data.inv_view_matrix[1],
@@ -3411,6 +3421,10 @@ void fragment_shader(in SceneData scene_data) {
 		voxel_gi_buffer.x = 0xFF;
 		voxel_gi_buffer.y = 0xFF;
 	}
+#endif
+
+#ifdef MODE_RENDER_GBUFFER
+	gbuffer_output_buffer = vec4(sqrt(clamp(albedo, vec3(0.0), vec3(1.0))), float(clamp(surface_class, 0, 255)) * (1.0 / 255.0));
 #endif
 
 #endif //MODE_RENDER_NORMAL_ROUGHNESS

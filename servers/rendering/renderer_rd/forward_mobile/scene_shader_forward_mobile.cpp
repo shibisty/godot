@@ -684,6 +684,7 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 		actions.renames["ALPHA_TEXTURE_COORDINATE"] = "alpha_texture_coordinate";
 		actions.renames["ALPHA_FRINGE_COORDINATE"] = "alpha_fringe_coordinate"; // Mariner AA.
 		actions.renames["ALPHA_FRINGE_FAR"] = "alpha_fringe_far";
+		actions.renames["SURFACE_CLASS"] = "surface_class"; // Mariner GB1.
 
 		//builtins
 

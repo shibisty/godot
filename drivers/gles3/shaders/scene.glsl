@@ -2362,6 +2362,7 @@ void main() {
 	// Mariner AA: render_mode alpha_fringe is Forward+ and Mobile; here it is the plain alpha scissor.
 	vec2 alpha_fringe_coordinate = vec2(0.0);
 	vec2 alpha_fringe_far = vec2(0.0, 2.0); // Mariner AA4: the AA bench optimum (leaves 0.083 -> 0.079).
+	int surface_class = 0; // Mariner GB1: SURFACE_CLASS (the thin G-buffer, Forward+).
 
 #ifdef LIGHT_VERTEX_USED
 	vec3 light_vertex = vertex;
