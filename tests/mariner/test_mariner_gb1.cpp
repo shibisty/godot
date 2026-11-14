@@ -38,9 +38,10 @@ TEST_FORCE_LINK(test_mariner_gb1)
 #include "servers/rendering/shader_language.h"
 #include "servers/rendering/shader_types.h"
 
-// Mariner engine patch GB1: the thin G-buffer from the Forward+ depth prepass (CompositorEffect.needs_gbuffer): rgb the
-// albedo (square root), a the surface class / 255 (BaseMaterial3D.surface_class, SURFACE_CLASS). Images and checks on
-// lavapipe: engine/tests/gb/gbuffer.gd.
+// Mariner engine patches GB1 / GB2: the thin G-buffer from the Forward+ depth prepass (CompositorEffect.needs_gbuffer):
+// rgb the albedo (square root), a the surface class / 255 (BaseMaterial3D.surface_class, SURFACE_CLASS); surface decals
+// (render_mode surface_decal) drawn into the decal buffer after the prepass and applied by the opaque pass. Images and
+// checks on lavapipe: engine/tests/gb/gbuffer.gd, engine/tests/gb/decals.gd.
 
 namespace TestMarinerGB1 {
 
@@ -103,6 +104,29 @@ TEST_CASE("[Mariner][GB1] CompositorEffect.needs_gbuffer") {
 	CHECK_FALSE(effect->get_needs_gbuffer());
 	effect->set_needs_gbuffer(true);
 	CHECK(effect->get_needs_gbuffer());
+}
+
+TEST_CASE("[Mariner][GB2] render_mode surface_decal and its built-ins") {
+	const ShaderLanguage::FunctionInfo &fragment = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL)["fragment"];
+	// What the decal reads (the surface under it) - read only.
+	const char *inputs[] = { "DECAL_POSITION", "DECAL_SURFACE_CLASS", "DECAL_SURFACE_ALBEDO", "DECAL_SURFACE_NORMAL" };
+	const ShaderLanguage::DataType input_types[] = { ShaderLanguage::TYPE_VEC3, ShaderLanguage::TYPE_INT, ShaderLanguage::TYPE_VEC3, ShaderLanguage::TYPE_VEC3 };
+	for (int i = 0; i < 4; i++) {
+		REQUIRE_MESSAGE(fragment.built_ins.has(inputs[i]), inputs[i]);
+		CHECK(fragment.built_ins[inputs[i]].type == input_types[i]);
+		CHECK(fragment.built_ins[inputs[i]].constant);
+	}
+	// What it adds - written.
+	const char *outputs[] = { "DECAL_HEIGHT", "DECAL_WETNESS", "DECAL_ROUGHNESS" };
+	for (int i = 0; i < 3; i++) {
+		REQUIRE_MESSAGE(fragment.built_ins.has(outputs[i]), outputs[i]);
+		CHECK(fragment.built_ins[outputs[i]].type == ShaderLanguage::TYPE_FLOAT);
+		CHECK_FALSE(fragment.built_ins[outputs[i]].constant);
+	}
+	String error;
+	CHECK_MESSAGE(compile_spatial("shader_type spatial;\nrender_mode surface_decal;\nvoid fragment() {\n\tfloat dip = 1.0 - smoothstep(0.0, 0.5, length(DECAL_POSITION.xz));\n\tif (DECAL_SURFACE_CLASS == 3) {\n\t\tDECAL_HEIGHT = -0.1 * dip;\n\t\tDECAL_WETNESS = dip;\n\t}\n\tDECAL_ROUGHNESS = -0.2 * dip;\n\tALBEDO = DECAL_SURFACE_ALBEDO * 0.5;\n\tALPHA = dip * max(DECAL_SURFACE_NORMAL.y, 0.0);\n}\n", &error) == OK, error);
+	CHECK(compile_spatial("shader_type spatial;\nvoid fragment() { DECAL_SURFACE_CLASS = 1; }\n", &error) != OK); // Read only.
+	CHECK(compile_spatial("shader_type spatial;\nvoid vertex() { DECAL_HEIGHT = 1.0; }\n", &error) != OK); // Fragment only.
 }
 
 } // namespace TestMarinerGB1

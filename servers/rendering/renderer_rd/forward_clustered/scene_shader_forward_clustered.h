@@ -69,7 +69,8 @@ public:
 		constexpr static uint16_t SHADER_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI_AND_GBUFFER = 10;
 		constexpr static uint16_t SHADER_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_GBUFFER_MULTIVIEW = 11;
 		constexpr static uint16_t SHADER_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI_AND_GBUFFER_MULTIVIEW = 12;
-		constexpr static uint16_t SHADER_VERSION_COLOR_PASS = 13;
+		constexpr static uint16_t SHADER_VERSION_SURFACE_DECAL = 13; // Mariner GB2: render_mode surface_decal.
+		constexpr static uint16_t SHADER_VERSION_COLOR_PASS = 14;
 	};
 
 	enum ShaderColorPassFlags {
@@ -95,6 +96,7 @@ public:
 		PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI_AND_GBUFFER,
 		PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_GBUFFER_MULTIVIEW,
 		PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI_AND_GBUFFER_MULTIVIEW,
+		PIPELINE_VERSION_SURFACE_DECAL, // Mariner GB2.
 		PIPELINE_VERSION_COLOR_PASS,
 		PIPELINE_VERSION_MAX
 	};
@@ -278,6 +280,7 @@ public:
 		bool uses_time = false;
 		bool uses_transparent_motion_vectors = false; // Mariner: render_mode motion_vectors_transparent
 		bool uses_opaque_late = false; // Mariner: render_mode opaque_late
+		bool uses_surface_decal = false; // Mariner GB2: render_mode surface_decal - drawn only into the decal buffer
 		bool uses_alpha_fringe = false; // Mariner AA: render_mode alpha_fringe (also drawn in the transparent pass: the edge)
 		bool uses_vertex_time = false;
 		bool uses_fragment_time = false;
