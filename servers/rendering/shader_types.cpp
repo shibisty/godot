@@ -186,6 +186,9 @@ ShaderTypes::ShaderTypes() {
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["WETNESS"] = constt(ShaderLanguage::TYPE_FLOAT);
 	// Mariner G4b: the snow on the world (Environment.snow, 0 none .. 1 deep).
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["SNOW"] = constt(ShaderLanguage::TYPE_FLOAT);
+	// Mariner G4c: the wet film (0..1, written by the material): the share of the micro-relief a film of water covers.
+	// After the fragment the engine smooths the roughness the way water does on rough ground (Forward+).
+	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["WET_FILM"] = ShaderLanguage::TYPE_FLOAT;
 	// Mariner GB1: the surface class (0..255) written to the thin G-buffer (how surface decals treat it: mud, snow,
 	// metal...). 0 - generic.
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["SURFACE_CLASS"] = ShaderLanguage::TYPE_INT;

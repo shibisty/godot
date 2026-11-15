@@ -815,6 +815,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 		actions.renames["ALPHA_FRINGE_COORDINATE"] = "alpha_fringe_coordinate";
 		actions.renames["ALPHA_FRINGE_FAR"] = "alpha_fringe_far";
 		actions.renames["SURFACE_CLASS"] = "surface_class"; // Mariner GB1.
+		actions.renames["WET_FILM"] = "wet_film"; // Mariner G4c (Forward+; declared and ignored on Mobile and Compatibility).
 		actions.renames["DECAL_POSITION"] = "decal_position"; // Mariner GB2 (render_mode surface_decal).
 		actions.renames["DECAL_SURFACE_CLASS"] = "decal_surface_class";
 		actions.renames["DECAL_SURFACE_ALBEDO"] = "decal_surface_albedo";

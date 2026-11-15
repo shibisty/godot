@@ -1332,6 +1332,7 @@ void fragment_shader(in SceneData scene_data) {
 	vec2 alpha_fringe_coordinate = vec2(0.0);
 	vec2 alpha_fringe_far = vec2(0.0, 2.0); // Mariner AA4: the AA bench optimum (leaves 0.083 -> 0.079).
 	int surface_class = 0; // Mariner GB1: SURFACE_CLASS (the thin G-buffer, Forward+).
+	float wet_film = 0.0; // Mariner G4c: WET_FILM (Forward+ applies it; Mobile and Compatibility ignore).
 
 	mat4 inv_view_matrix = transpose(mat4(scene_data.inv_view_matrix[0],
 			scene_data.inv_view_matrix[1],
@@ -1808,7 +1809,7 @@ void fragment_shader(in SceneData scene_data) {
 		float sd_wet = clamp(sd0.g, 0.0, 1.0);
 		albedo *= mix(1.0, 0.45, sd_wet * 0.6);
 		roughness = clamp(roughness + sd0.b, 0.0, 1.0);
-		roughness = mix(roughness, 0.06, sd_wet * 0.7);
+		wet_film = max(wet_film, sd_wet * 0.7); // The film of water (G4c) smooths the roughness below.
 #ifdef NORMAL_USED
 		// The slope of the added height turns the normal (surface gradient after Mikkelsen 2010, "Bump Mapping
 		// Unparametrized Surfaces on the GPU"): of the two one-pixel differences the smaller one (not across an edge).
@@ -1827,6 +1828,20 @@ void fragment_shader(in SceneData scene_data) {
 			normal = normalize(abs(sd_det) * normal - sign(sd_det) * (sd_hx * sd_r1 + sd_hy * sd_r2));
 		}
 #endif
+	}
+
+	// Mariner G4c: the wet film. WET_FILM (0..1, the share of the micro-relief a film of water covers; the material sets it,
+	// wet surface decals add) smooths the surface the way water does on rough ground: the film fills the relief only in
+	// part (roughness x0.45, kept within 0.06..0.25, never rougher than before), and toward the horizon the smooth water
+	// surface takes over (Fresnel: roughness toward 0.04 by (1 - N.V)^3).
+	if (wet_film > 0.0) {
+		float wf = clamp(wet_film, 0.0, 1.0);
+		float wf_rough = mix(roughness, min(roughness, clamp(roughness * 0.45, 0.06, 0.25)), wf);
+#ifdef NORMAL_USED
+		float wf_g = 1.0 - clamp(dot(normal, view), 0.0, 1.0);
+		wf_rough = mix(wf_rough, min(wf_rough, 0.04), wf * wf_g * wf_g * wf_g * 0.8);
+#endif
+		roughness = wf_rough;
 	}
 
 	//pack albedo until needed again, saves 2 VGPRs in the meantime
