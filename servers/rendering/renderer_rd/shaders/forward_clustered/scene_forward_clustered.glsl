@@ -2345,6 +2345,13 @@ void fragment_shader(in SceneData scene_data) {
 		}
 		indirect_specular_light *= ddgi_channels.x;
 		ambient_light = ddgi_sky * ddgi_channels.x + ddgi_lights * ddgi_channels.y;
+#ifndef USE_MULTIVIEW
+		// Mariner L1: the screen space probes over the grids, where one fits this pixel's surface.
+		if (ddgi_screen_sh.header.w != 0u) {
+			vec4 screen_gi = ddgi_screen_probe_irradiance(gl_FragCoord.xy, ddgi_world_pos, ddgi_world_normal, -vertex.z);
+			ambient_light = mix(ambient_light, screen_gi.rgb, screen_gi.a);
+		}
+#endif
 	}
 #endif // !USE_LIGHTMAP
 

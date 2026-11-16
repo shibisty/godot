@@ -91,3 +91,21 @@ vec2 ddgi_atlas_uv(ivec3 slot, ivec3 count, vec3 dir, int texels, vec2 inv_atlas
 	vec2 px = vec2(ddgi_tile_origin(slot, count, texels) + 1) + oct * float(texels);
 	return px * inv_atlas_size;
 }
+
+// Mariner L1: screen space probes (one per tile of pixels on the visible surface; ddgi_screen_probes.glsl).
+struct DDGIScreenProbe {
+	vec4 position; // xyz: world position, w: linear view depth (0: no probe in this tile).
+	vec4 normal; // xyz: world normal, w: unused.
+};
+
+#define DDGI_SCREEN_PROBE_TEXELS 8 // Octahedral radiance texels per probe side (world directions).
+
+// Irradiance / PI (the ambient light convention) of L1 SH radiance coefficients (L00, L1-1 (y), L10 (z), L11 (x)).
+float ddgi_sh_irradiance(vec4 sh, vec3 n) {
+	return max(0.0, sh.x * 0.282095 + (2.0 / 3.0) * 0.488603 * (sh.y * n.y + sh.z * n.z + sh.w * n.x));
+}
+
+// SceneData stores the view matrices as mat3x4 rows (transposed affine): the full matrix.
+mat4 ddgi_affine_to_mat4(mat3x4 m) {
+	return transpose(mat4(m[0], m[1], m[2], vec4(0.0, 0.0, 0.0, 1.0)));
+}

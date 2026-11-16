@@ -21,7 +21,12 @@
 #define MAX_VIEWS 2
 #define PT_SCENE_SET 0
 
+#ifdef MODE_SCREEN_PROBES
+// Mariner L1: the rays of the screen space probes (x, y: texel of the probe radiance map, 8x8 per probe).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+#else
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 // clang-format off
 #include "../oct_inc.glsl"
@@ -53,10 +58,14 @@ layout(set = 0, binding = 7) uniform sampler linear_clamp_sampler;
 layout(set = 0, binding = 8) uniform sampler material_sampler; // Linear, mipmaps, repeat.
 layout(set = 0, binding = 9) uniform sampler material_sampler_nearest;
 
+#ifdef MODE_SCREEN_PROBES
+layout(set = 0, binding = 10, rgba16f) uniform restrict writeonly image2D trace_image; // Radiance (rgb), traced (a).
+#else
 layout(set = 0, binding = 10, std430) restrict writeonly buffer RayBuffer {
 	uvec4 rays[]; // packHalf2x16: sky radiance rg, (sky b, signed distance), lights radiance rg, (lights b, 0).
 }
 ray_buffer;
+#endif
 
 // Both grids (previous frame) for the bounce light at hits.
 layout(set = 0, binding = 11) uniform texture2D ddgi_irradiance_world;
@@ -68,6 +77,15 @@ layout(set = 0, binding = 18) uniform texture2D ddgi_probe_data_local;
 layout(set = 0, binding = 19) uniform texture2D ddgi_irradiance_lights_world;
 layout(set = 0, binding = 20) uniform texture2D ddgi_irradiance_lights_local;
 
+#ifdef MODE_SCREEN_PROBES
+layout(set = 0, binding = 14, std430) restrict readonly buffer ScreenProbes {
+	DDGIScreenProbe probes[];
+}
+screen_probes;
+
+// The lit color of the previous frame (rgb) and its linear depth (a, 0: none), for hits that were on screen.
+layout(set = 0, binding = 15) uniform texture2D last_color;
+#else
 layout(set = 0, binding = 14, std430) restrict readonly buffer ProbeStateBuffer {
 	DDGIProbeState probe_state[];
 }
@@ -77,12 +95,27 @@ layout(set = 0, binding = 15, std430) restrict readonly buffer SlotList {
 	uint slots[]; // Probe slots updated this frame.
 }
 slot_list;
+#endif
 
 layout(set = 1, binding = 0) uniform texture2D rt_textures[];
 
 #define DDGI_TRACE_FLAG_RADIANCE 1u // The radiance map is valid.
 #define DDGI_TRACE_FLAG_MULTI_BOUNCE 2u // The probes of the previous frame are valid.
+#define DDGI_TRACE_FLAG_LAST_COLOR 4u // Screen probes: last_color holds the previous frame.
 
+#ifdef MODE_SCREEN_PROBES
+layout(push_constant, std430) uniform Params {
+	uint light_count;
+	uint flags;
+	float ray_length;
+	uint grid_x; // Probes across.
+	uint grid_y; // Probes down.
+	uint frame_index;
+	uint pad0;
+	uint pad1;
+}
+params;
+#else
 layout(push_constant, std430) uniform Params {
 	uint light_count;
 	uint flags;
@@ -94,6 +127,7 @@ layout(push_constant, std430) uniform Params {
 	uint pad2;
 }
 params;
+#endif
 
 #define DDGI_VOLUMES ddgi_block.volumes
 #define DDGI_IRRADIANCE_0 ddgi_irradiance_world
@@ -278,6 +312,8 @@ float schlick_fresnel(float cos_i, float f0) {
 // Lambert direct light of the scene lights at a surface point (all directional lights and the positional lights in
 // range, one shadow ray each; at most 16 lights per point).
 vec3 direct_diffuse(vec3 p, vec3 n) {
+	// No continue in this loop: vkd3d-proton's DXIL -> SPIR-V made invalid structured control flow of it (D3D12 on
+	// the lavapipe stand). Each light is evaluated under one condition instead.
 	vec3 sum = vec3(0.0);
 	uint evaluated = 0u;
 	uint rng = 0u;
@@ -287,67 +323,73 @@ vec3 direct_diffuse(vec3 p, vec3 n) {
 		vec3 l;
 		float atten = 1.0;
 		float max_dist = params.ray_length;
+		bool in_range = true;
 		if (light.type == RT_LIGHT_TYPE_DIRECTIONAL) {
 			l = -normalize(light.position);
 		} else {
 			vec3 to_light = light.position - p;
 			float d2 = dot(to_light, to_light);
-			if (light.max_range_squared != 0.0 && d2 > light.max_range_squared) {
-				continue;
-			}
+			in_range = light.max_range_squared == 0.0 || d2 <= light.max_range_squared;
 			float d = sqrt(d2);
 			l = to_light / max(d, 1e-4);
 			max_dist = d;
 			LightSample ls;
 			ls.distance_sq = d2;
-			atten = lights_get_attenuation(ls, light.inv_max_range, light.attenuation);
+			atten = in_range ? lights_get_attenuation(ls, light.inv_max_range, light.attenuation) : 0.0;
 			if (light.type == RT_LIGHT_TYPE_SPOT) {
 				float scos = dot(-l, light.spot_direction);
-				if (scos <= light.cos_spot_angle) {
-					continue;
-				}
 				float spot_rim = max(1e-4, (1.0 - scos) / (1.0 - light.cos_spot_angle));
-				atten *= 1.0 - pow(spot_rim, light.inv_spot_attenuation);
+				atten = scos <= light.cos_spot_angle ? 0.0 : atten * (1.0 - pow(spot_rim, light.inv_spot_attenuation));
 			}
 		}
 		float ndl = dot(n, l);
-		if (ndl <= 0.0 || atten <= 0.0) {
-			continue;
+		if (in_range && ndl > 0.0 && atten > 0.0) {
+			evaluated++;
+			vec3 visibility = lights_trace_shadow_ray(origin, l, max_dist, rng);
+			// Light emission is energy * PI (rasterizer convention), Lambert is albedo / PI.
+			sum += light.emission * light.indirect_energy * (ndl * atten / PI) * visibility;
 		}
-		evaluated++;
-		vec3 visibility = lights_trace_shadow_ray(origin, l, max_dist, rng);
-		// Light emission is energy * PI (rasterizer convention), Lambert is albedo / PI.
-		sum += light.emission * light.indirect_energy * (ndl * atten / PI) * visibility;
 	}
 	return sum;
 }
 
-void main() {
-	const uint ray_index = gl_GlobalInvocationID.x;
-	if (gl_GlobalInvocationID.y >= params.slot_count) {
-		return;
-	}
-	const uint slot_index = slot_list.slots[gl_GlobalInvocationID.y];
-	const DDGIData d = ddgi_block.volumes[params.volume];
-	const ivec3 count = d.probe_count.xyz;
-	const uint ray_count = uint(d.probe_count.w);
-	if (ray_index >= ray_count || slot_index >= uint(count.x * count.y * count.z)) {
-		return;
-	}
+#ifdef MODE_SCREEN_PROBES
+// Mariner L1: a hit that was on screen in the previous frame takes the lit color there (all lights, bounces, the sky
+// and emission as the rasterizer drew them; one more bounce each frame through the probes): the hit point projected
+// into the previous frame, accepted where the depth there is the hit's own (not hidden then, not a different surface).
+bool sp_has_reused = false;
+vec3 sp_reused = vec3(0.0);
 
-	ivec3 slot = ddgi_slot_from_index(slot_index, count);
-	ivec3 cell = ddgi_slot_to_cell(slot, d.grid_min.xyz, count);
-	// The offset of this slot's probe, if the slot still holds this cell (else the probe starts over at the cell).
-	DDGIProbeState state = probe_buffer.probe_state[slot_index];
-	vec3 offset = state.cell_age.xyz == cell && (d.grid_min.w & DDGI_FLAG_RELOCATION) != 0 ? state.offset.xyz : vec3(0.0);
-	// Grid space -> world (the ship's grid moves with the ship; the ray directions of the maps stay in grid space).
-	vec3 origin = (d.grid_to_world * vec4((vec3(cell) + offset) * d.spacing.xyz, 1.0)).xyz;
-	vec3 dir = normalize(mat3(d.grid_to_world) * (mat3(d.ray_rotation) * ddgi_ray_direction(ray_index, ray_count)));
+bool screen_reuse(vec3 p, vec3 n, vec3 dir) {
+	if ((params.flags & DDGI_TRACE_FLAG_LAST_COLOR) == 0u || dot(n, -dir) <= 0.0) {
+		return false;
+	}
+	vec4 view = ddgi_affine_to_mat4(scene_data_block.prev_data.view_matrix) * vec4(p, 1.0);
+	vec4 clip = scene_data_block.prev_data.projection_matrix * view;
+	if (clip.w <= 1e-5) {
+		return false;
+	}
+	vec2 ndc = clip.xy / clip.w;
+	if (any(greaterThan(abs(ndc), vec2(0.999)))) {
+		return false;
+	}
+	ivec2 size = textureSize(sampler2D(last_color, material_sampler_nearest), 0);
+	ivec2 px = clamp(ivec2((ndc * 0.5 + 0.5) * vec2(size)), ivec2(0), size - 1);
+	vec4 last = texelFetch(sampler2D(last_color, material_sampler_nearest), px, 0);
+	float depth = -view.z;
+	if (last.a <= 0.0 || abs(last.a - depth) > 0.02 * depth + 0.05) {
+		return false;
+	}
+	sp_reused = last.rgb;
+	sp_has_reused = true;
+	return true;
+}
+#endif
 
-	vec3 radiance; // Sky channel.
-	vec3 radiance_lights = vec3(0.0); // Lights channel.
-	float dist;
-	pt_transmission_seed = pcg_hash(slot_index * 7919u + ray_index * 104729u + floatBitsToUint(d.ray_rotation[0][0]));
+// The light along a ray (the DDGI probe rays and the screen probe rays): sky channel (r_radiance), lights channel
+// (r_radiance_lights) and the signed hit distance (negative: the inside of closed geometry).
+void trace_radiance(DDGIData d, vec3 origin, vec3 dir, out vec3 radiance, out vec3 radiance_lights, out float dist) {
+	radiance_lights = vec3(0.0);
 	RayHit r = trace_closest_two_sided(origin, dir, params.ray_length);
 
 	// DG4: the sea as an endless plane, where it is closer than the scene's geometry (the ocean mesh, if it is in the
@@ -448,7 +490,75 @@ void main() {
 			dist = r.t;
 		}
 	}
+}
+
+#ifndef MODE_SCREEN_PROBES
+void main() {
+	const uint ray_index = gl_GlobalInvocationID.x;
+	if (gl_GlobalInvocationID.y >= params.slot_count) {
+		return;
+	}
+	const uint slot_index = slot_list.slots[gl_GlobalInvocationID.y];
+	const DDGIData d = ddgi_block.volumes[params.volume];
+	const ivec3 count = d.probe_count.xyz;
+	const uint ray_count = uint(d.probe_count.w);
+	if (ray_index >= ray_count || slot_index >= uint(count.x * count.y * count.z)) {
+		return;
+	}
+
+	ivec3 slot = ddgi_slot_from_index(slot_index, count);
+	ivec3 cell = ddgi_slot_to_cell(slot, d.grid_min.xyz, count);
+	// The offset of this slot's probe, if the slot still holds this cell (else the probe starts over at the cell).
+	DDGIProbeState state = probe_buffer.probe_state[slot_index];
+	vec3 offset = state.cell_age.xyz == cell && (d.grid_min.w & DDGI_FLAG_RELOCATION) != 0 ? state.offset.xyz : vec3(0.0);
+	// Grid space -> world (the ship's grid moves with the ship; the ray directions of the maps stay in grid space).
+	vec3 origin = (d.grid_to_world * vec4((vec3(cell) + offset) * d.spacing.xyz, 1.0)).xyz;
+	vec3 dir = normalize(mat3(d.grid_to_world) * (mat3(d.ray_rotation) * ddgi_ray_direction(ray_index, ray_count)));
+
+	vec3 radiance; // Sky channel.
+	vec3 radiance_lights; // Lights channel.
+	float dist;
+	pt_transmission_seed = pcg_hash(slot_index * 7919u + ray_index * 104729u + floatBitsToUint(d.ray_rotation[0][0]));
+	trace_radiance(d, origin, dir, radiance, radiance_lights, dist);
 	radiance = clamp(radiance, vec3(0.0), vec3(65000.0));
 	radiance_lights = clamp(radiance_lights, vec3(0.0), vec3(65000.0));
 	ray_buffer.rays[slot_index * ray_count + ray_index] = uvec4(packHalf2x16(radiance.rg), packHalf2x16(vec2(radiance.b, clamp(dist, -65000.0, 65000.0))), packHalf2x16(radiance_lights.rg), packHalf2x16(vec2(radiance_lights.b, 0.0)));
 }
+#else
+void main() {
+	const uvec2 texel = gl_GlobalInvocationID.xy;
+	const uvec2 probe = texel / uint(DDGI_SCREEN_PROBE_TEXELS);
+	if (probe.x >= params.grid_x || probe.y >= params.grid_y) {
+		return;
+	}
+	const uvec2 local = texel % uint(DDGI_SCREEN_PROBE_TEXELS);
+	DDGIScreenProbe sp = screen_probes.probes[probe.y * params.grid_x + probe.x];
+	vec4 result = vec4(0.0);
+	if (sp.position.w > 0.0) {
+		// A direction in the texel (jittered each frame: the temporal accumulation covers the texel).
+		uint rng = pcg_hash(texel.x * 73856093u ^ texel.y * 19349663u ^ params.frame_index * 83492791u);
+		vec2 uv = (vec2(local) + rand2(rng)) / float(DDGI_SCREEN_PROBE_TEXELS);
+		vec3 dir = oct_to_vec3(uv * 2.0 - 1.0);
+		vec3 n = sp.normal.xyz;
+		if (dot(dir, n) > 0.0) {
+			// Off the surface by a little more far away (depth precision of the reconstructed position).
+			vec3 origin = sp.position.xyz + n * (0.02 + sp.position.w * 0.002);
+			const DDGIData d = ddgi_block.volumes[DDGI_VOLUME_WORLD];
+			pt_transmission_seed = rng;
+			vec3 radiance;
+			vec3 radiance_lights;
+			float dist;
+			trace_radiance(d, origin, dir, radiance, radiance_lights, dist);
+			vec3 total;
+			if (sp_has_reused) {
+				total = sp_reused;
+			} else {
+				// As the scene shader applies the probes: energy x channel multipliers.
+				total = (radiance * d.channels.x + radiance_lights * d.channels.y) * d.spacing.w;
+			}
+			result = vec4(clamp(total, vec3(0.0), vec3(65000.0)), 1.0);
+		}
+	}
+	imageStore(trace_image, ivec2(texel), result);
+}
+#endif
