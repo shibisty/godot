@@ -73,6 +73,23 @@ void RenderClusterLOD::_initialize() {
 		shader_rd[m] = shader.version_get_shader(version, m);
 		pipeline[m] = shader_rd[m].is_valid() ? RD::get_singleton()->compute_pipeline_create(shader_rd[m]) : RID();
 	}
+	dummy_buffer = RD::get_singleton()->storage_buffer_create(16);
+}
+
+uint32_t RenderClusterLOD::_stream_bindings(void *p_mesh_surface, RID r_bindings[3]) {
+	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+	const RID stream = mesh_storage->mesh_surface_get_cluster_stream(p_mesh_surface);
+	RendererRD::ClusterStreaming *streaming = mesh_storage->get_cluster_streaming();
+	if (stream.is_null() || !streaming || !streaming->is_enabled()) {
+		r_bindings[0] = dummy_buffer;
+		r_bindings[1] = dummy_buffer;
+		r_bindings[2] = dummy_buffer;
+		return 0;
+	}
+	r_bindings[0] = stream;
+	r_bindings[1] = streaming->get_residency();
+	r_bindings[2] = streaming->get_feedback();
+	return 0x80000000u | streaming->get_feedback_words();
 }
 
 void RenderClusterLOD::_free_cut(Cut &r_cut) {
@@ -162,6 +179,8 @@ const RenderClusterLOD::Cut *RenderClusterLOD::select(uint64_t p_key, void *p_me
 	push.misc[0] = scale > 0.0f ? 1.0f / scale : 1.0f;
 	push.misc[1] = scene_data->cam_orthogonal ? 0.0f : 1.0f;
 	push.cluster_count = cluster_count;
+	RID stream_bindings[3];
+	push.pad[2] = _stream_bindings(p_mesh_surface, stream_bindings);
 	Vector4 planes[4];
 	RendererRD::MultiMeshShadowCull::get_side_planes(scene_data->cam_projection * Projection(scene_data->cam_transform.affine_inverse()) * Projection(p_transform), planes);
 	for (int p = 0; p < 4; p++) {
@@ -177,7 +196,10 @@ const RenderClusterLOD::Cut *RenderClusterLOD::select(uint64_t p_key, void *p_me
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, cut.camera_buffer),
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, cut.shadow_buffer),
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, cut.commands),
-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, stats));
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, stats),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, stream_bindings[0]),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, stream_bindings[1]),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, stream_bindings[2]));
 	if (request.uniform_set.is_null()) {
 		return nullptr;
 	}
@@ -248,6 +270,7 @@ int RenderClusterLOD::shadow_add(void *p_mesh_surface, const Transform3D &p_tran
 	}
 	push.cluster_count = request.cluster_count;
 	push.pad[0] = shadow_requests.size(); // The request.
+	push.pad[2] = _stream_bindings(p_mesh_surface, request.stream);
 	static_assert(sizeof(push) == sizeof(request.push));
 	memcpy(request.push, &push, sizeof(push));
 	// A cut has at most the full detail's indices: the surface's own index count.
@@ -307,9 +330,9 @@ void RenderClusterLOD::shadow_process() {
 		for (const ShadowRequest &request : shadow_requests) {
 			RID set;
 			if (mode == MODE_SHADOW_COUNT) {
-				set = UniformSetCacheRD::get_singleton()->get_cache(shader_rd[mode], 0, RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, request.clusters), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, request.indices), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, request_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, shadow_commands), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, stats));
+				set = UniformSetCacheRD::get_singleton()->get_cache(shader_rd[mode], 0, RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, request.clusters), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, request.indices), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, request_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, shadow_commands), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, stats), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, request.stream[0]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, request.stream[1]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, request.stream[2]));
 			} else {
-				set = UniformSetCacheRD::get_singleton()->get_cache(shader_rd[mode], 0, RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, request.clusters), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, request.indices), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, shared_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, request_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, shadow_commands), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, stats));
+				set = UniformSetCacheRD::get_singleton()->get_cache(shader_rd[mode], 0, RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, request.clusters), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, request.indices), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, shared_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, request_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, shadow_commands), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, stats), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, request.stream[0]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, request.stream[1]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, request.stream[2]));
 			}
 			ClusterSelectPushConstant push;
 			memcpy(&push, request.push, sizeof(push));
@@ -345,7 +368,7 @@ RenderClusterLOD::~RenderClusterLOD() {
 	if (private_stats.is_valid()) {
 		RD::get_singleton()->free_rid(private_stats);
 	}
-	for (RID rid : { shared_array, shared_buffer, request_buffer, shadow_commands }) {
+	for (RID rid : { shared_array, shared_buffer, request_buffer, shadow_commands, dummy_buffer }) {
 		if (rid.is_valid()) {
 			RD::get_singleton()->free_rid(rid);
 		}

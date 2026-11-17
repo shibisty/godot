@@ -4214,6 +4214,10 @@ void RenderForwardClustered::_view_cull_indirect_multimeshes(const RenderDataRD 
 // cut of a surface the camera sees; surfaces only in shadows are drawn whole.
 void RenderForwardClustered::_select_cluster_lods(const RenderDataRD *p_render_data) {
 	cluster_cuts.clear();
+	RendererRD::ClusterStreaming *streaming = RendererRD::MeshStorage::get_singleton()->get_cluster_streaming();
+	if (streaming && streaming->is_enabled()) {
+		streaming->update(RSG::rasterizer->get_frame_number()); // Mariner V4: loads and evictions, once a frame.
+	}
 	if (p_render_data->scene_data->view_count != 1) {
 		if (cluster_lod) {
 			cluster_lod->begin(p_render_data);

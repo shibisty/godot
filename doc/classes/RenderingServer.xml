@@ -1167,6 +1167,12 @@
 				Sets the texture [param repeat] mode to use for the canvas texture specified by the [param canvas_texture] RID.
 			</description>
 		</method>
+		<method name="cluster_streaming_get_stats" qualifiers="const">
+			<return type="Dictionary" />
+			<description>
+				Returns the state of the cluster LOD streaming ([member ProjectSettings.rendering/mesh_lod/cluster_streaming/pool_size_mb]): [code]enabled[/code], [code]pool_indices[/code] and [code]pool_used_indices[/code] (the pool's size and use, in 32-bit indices), [code]pages[/code] and [code]resident_pages[/code] (groups of clusters), [code]pages_loaded[/code] and [code]pages_evicted[/code] (since the start), [code]requests[/code] (pages the GPU asked for in the last feedback) and [code]loads_failed[/code] (no room in the pool). Empty with renderers other than Forward+ and Mobile. Mariner engine patch V4.
+			</description>
+		</method>
 		<method name="compositor_create">
 			<return type="RID" />
 			<description>

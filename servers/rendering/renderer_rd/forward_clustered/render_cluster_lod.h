@@ -82,6 +82,7 @@ private:
 	struct ShadowRequest {
 		RID clusters;
 		RID indices;
+		RID stream[3]; // V4.
 		uint8_t push[112];
 		uint32_t cluster_count = 0;
 	};
@@ -97,6 +98,9 @@ private:
 	HashMap<uint64_t, Cut> cuts; // By surface cache.
 	RID stats; // The render's stats texture (when selecting).
 	RID private_stats; // Renders without render buffers.
+	RID dummy_buffer; // V4: the stream bindings of surfaces that are not streamed.
+	// V4: the stream bindings (6: stream records, 7: residency, 8: feedback) and the push constant's word of a surface.
+	uint32_t _stream_bindings(void *p_mesh_surface, RID r_bindings[3]);
 
 	void _initialize();
 	void _free_cut(Cut &r_cut);

@@ -18,6 +18,10 @@
 //   MODE_SHADOW_PREFIX one invocation: each request's range in the shared buffer and its indirect command (requests that
 //                      no longer fit draw nothing and are counted as overflow);
 //   MODE_SHADOW_WRITE  per cluster: its indices into its request's range.
+//
+// V4, streaming (params.stream bit 31): the source indices are the streaming pool; a cluster counts only when its page
+// is resident, and a cluster too coarse for the threshold still counts when the page refining it is not resident -
+// that page is requested. Every page drawn from is marked used (ClusterStreaming reads both marks back).
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -80,6 +84,25 @@ layout(set = 0, binding = 4, std430) restrict buffer Commands {
 }
 commands;
 
+#if !defined(MODE_SHADOW_PREFIX)
+// V4: per cluster (own page, refining page, offset in the own page, 0); per page its pool offset; request bits then used
+// bits of the pages (feedback words each).
+layout(set = 0, binding = 6, std430) restrict readonly buffer Stream {
+	uvec4 data[];
+}
+stream;
+
+layout(set = 0, binding = 7, std430) restrict readonly buffer Residency {
+	uint data[];
+}
+residency;
+
+layout(set = 0, binding = 8, std430) restrict buffer Feedback {
+	uint data[];
+}
+feedback;
+#endif
+
 // Totals of the render (all surfaces): camera triangles, shadow triangles, camera clusters, shadow clusters (the camera's
 // cut); shadow pass triangles, shadow pass clusters, requests over the shared buffer, shadow pass requests (V3).
 layout(set = 0, binding = 5, r32ui) uniform restrict uimage2D stats_image;
@@ -91,7 +114,7 @@ layout(push_constant, std430) uniform Params {
 	uint cluster_count;
 	uint request; // Shadow modes: this request; MODE_SHADOW_PREFIX: the request count.
 	uint capacity; // Shadow modes: indices in the shared buffer.
-	uint pad0;
+	uint stream; // V4: bit 31 streamed; the feedback words.
 }
 params;
 
@@ -103,10 +126,47 @@ float projected_error(vec4 p_sphere, float p_error) {
 	return p_error / distance_to_sphere * params.camera.w;
 }
 
-bool selected(Cluster c, bool p_side_planes) {
-	if (!(projected_error(c.self_sphere, c.self_error) <= 1.0 && projected_error(c.parent_sphere, c.parent_error) > 1.0)) {
+#if !defined(MODE_SHADOW_PREFIX)
+const uint NO_PAGE = 0xFFFFFFFFu;
+
+// The first source index of a cluster: its own range, or (streamed) its page's place in the pool plus its offset.
+uint source_offset(Cluster c, uint p_index) {
+	if ((params.stream & 0x80000000u) == 0u) {
+		return c.index_offset;
+	}
+	uvec4 s = stream.data[p_index];
+	return residency.data[s.x] + s.z;
+}
+#endif
+
+bool selected(Cluster c, uint p_index, bool p_side_planes) {
+	if (!(projected_error(c.parent_sphere, c.parent_error) > 1.0)) {
+		return false; // The coarser clusters replace it (always resident when this one is).
+	}
+	bool fine_enough = projected_error(c.self_sphere, c.self_error) <= 1.0;
+#if !defined(MODE_SHADOW_PREFIX)
+	if ((params.stream & 0x80000000u) != 0u) {
+		uvec4 s = stream.data[p_index];
+		if (residency.data[s.x] == NO_PAGE) {
+			return false; // Not resident: its coarser ancestor stands in.
+		}
+		if (!fine_enough) {
+			if (s.y == NO_PAGE || residency.data[s.y] != NO_PAGE) {
+				return false; // The finer clusters are drawn (or this is the finest).
+			}
+			// Too coarse, but the finer page is not resident: draw this one and ask for it.
+			atomicOr(feedback.data[s.y >> 5u], 1u << (s.y & 31u));
+		}
+		uint words = params.stream & 0x7FFFFFFFu;
+		atomicOr(feedback.data[words + (s.x >> 5u)], 1u << (s.x & 31u));
+	} else if (!fine_enough) {
 		return false;
 	}
+#else
+	if (!fine_enough) {
+		return false;
+	}
+#endif
 	if (p_side_planes) {
 		for (int p = 0; p < 4; p++) {
 			if (dot(params.planes[p].xyz, c.cull_sphere.xyz) + params.planes[p].w < -c.cull_sphere.w) {
@@ -152,27 +212,29 @@ void main() {
 	}
 	Cluster c = clusters.data[index];
 #if defined(MODE_SHADOW_COUNT)
-	if (selected(c, true)) {
+	if (selected(c, index, true)) {
 		atomicAdd(requests.data[params.request * 3u], c.index_count);
 		imageAtomicAdd(stats_image, ivec2(5, 0), 1u);
 	}
 #elif defined(MODE_SHADOW_WRITE)
 	uint count = requests.data[params.request * 3u];
-	if (count == 0u || !selected(c, true)) {
+	if (count == 0u || !selected(c, index, true)) {
 		return;
 	}
 	uint at = requests.data[params.request * 3u + 1u] + atomicAdd(requests.data[params.request * 3u + 2u], c.index_count);
+	uint from = source_offset(c, index);
 	for (uint k = 0; k < c.index_count; k++) {
-		shared_indices.data[at + k] = source_indices.data[c.index_offset + k];
+		shared_indices.data[at + k] = source_indices.data[from + k];
 	}
 #else
-	if (!selected(c, false)) {
+	if (!selected(c, index, false)) {
 		return;
 	}
 	uint count = c.index_count;
+	uint from = source_offset(c, index);
 	uint shadow_offset = atomicAdd(commands.data[5], count);
 	for (uint k = 0; k < count; k++) {
-		shadow_indices.data[shadow_offset + k] = source_indices.data[c.index_offset + k];
+		shadow_indices.data[shadow_offset + k] = source_indices.data[from + k];
 	}
 	imageAtomicAdd(stats_image, ivec2(1, 0), count / 3u);
 	imageAtomicAdd(stats_image, ivec2(3, 0), 1u);
@@ -186,7 +248,7 @@ void main() {
 	}
 	uint camera_offset = atomicAdd(commands.data[0], count);
 	for (uint k = 0; k < count; k++) {
-		camera_indices.data[camera_offset + k] = source_indices.data[c.index_offset + k];
+		camera_indices.data[camera_offset + k] = source_indices.data[from + k];
 	}
 	imageAtomicAdd(stats_image, ivec2(0, 0), count / 3u);
 	imageAtomicAdd(stats_image, ivec2(2, 0), 1u);

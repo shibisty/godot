@@ -76,6 +76,9 @@ MeshStorage::MeshStorage() {
 
 	default_rd_storage_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * 4);
 
+	// Mariner V4: streaming of the cluster LOD (0: off).
+	cluster_streaming = memnew(ClusterStreaming(uint32_t(MAX(0, int(ProjectSettings::get_singleton()->get_setting("rendering/mesh_lod/cluster_streaming/pool_size_mb", 0))))));
+
 	//default rd buffers
 	{
 		Vector<uint8_t> buffer;
@@ -216,7 +219,15 @@ MeshStorage::MeshStorage() {
 	}
 }
 
+Dictionary MeshStorage::cluster_streaming_get_stats() const {
+	return cluster_streaming ? cluster_streaming->get_stats() : Dictionary();
+}
+
 MeshStorage::~MeshStorage() {
+	if (cluster_streaming) {
+		memdelete(cluster_streaming); // Mariner V4.
+		cluster_streaming = nullptr;
+	}
 	//def buffers
 	for (int i = 0; i < DEFAULT_RD_BUFFER_MAX; i++) {
 		RD::get_singleton()->free_rid(mesh_default_rd_buffers[i]);
@@ -483,7 +494,15 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 
 	// Mariner V1: the cluster LOD of the surface, for the GPU cluster selection.
 	if (new_surface.cluster_data.size() >= 64 && new_surface.cluster_index_data.size() >= 12) {
-		s->cluster_index_buffer = RD::get_singleton()->storage_buffer_create(new_surface.cluster_index_data.size(), new_surface.cluster_index_data);
+		// Mariner V4: streamed when the pool is on (else, or when it can't hold the roots, all resident).
+		if (cluster_streaming && cluster_streaming->is_enabled()) {
+			s->cluster_stream = cluster_streaming->surface_register(new_surface.cluster_data, new_surface.cluster_index_data, s->cluster_stream_buffer);
+		}
+		if (s->cluster_stream != ClusterStreaming::NO_PAGE) {
+			s->cluster_index_cpu = new_surface.cluster_index_data;
+		} else {
+			s->cluster_index_buffer = RD::get_singleton()->storage_buffer_create(new_surface.cluster_index_data.size(), new_surface.cluster_index_data);
+		}
 		s->cluster_buffer = RD::get_singleton()->storage_buffer_create(new_surface.cluster_data.size(), new_surface.cluster_data);
 		s->cluster_count = new_surface.cluster_data.size() / 64;
 		s->cluster_index_count = new_surface.cluster_index_data.size() / 4;
@@ -593,7 +612,12 @@ void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
 	}
 	if (s.cluster_index_buffer.is_valid()) { // Mariner V1.
 		RD::get_singleton()->free_rid(s.cluster_index_buffer);
+	}
+	if (s.cluster_buffer.is_valid()) {
 		RD::get_singleton()->free_rid(s.cluster_buffer);
+	}
+	if (s.cluster_stream != ClusterStreaming::NO_PAGE) { // Mariner V4.
+		cluster_streaming->surface_unregister(s.cluster_stream);
 	}
 
 	memdelete(p_mesh->surfaces[p_surface]);
@@ -753,7 +777,7 @@ RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int 
 	sd.uv_scale = s.uv_scale;
 	sd.uv_density = s.uv_density;
 	if (s.cluster_buffer.is_valid()) { // Mariner V1.
-		sd.cluster_index_data = RD::get_singleton()->buffer_get_data(s.cluster_index_buffer);
+		sd.cluster_index_data = s.cluster_index_buffer.is_valid() ? RD::get_singleton()->buffer_get_data(s.cluster_index_buffer) : s.cluster_index_cpu;
 		sd.cluster_data = RD::get_singleton()->buffer_get_data(s.cluster_buffer);
 	}
 	for (uint32_t i = 0; i < s.lod_count; i++) {
