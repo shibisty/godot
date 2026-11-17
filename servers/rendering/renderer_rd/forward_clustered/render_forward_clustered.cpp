@@ -4575,7 +4575,7 @@ void RenderForwardClustered::_render_shadow_software(const SceneState::ShadowPas
 		const StringName scope = SNAME("mariner_swraster");
 		const StringName name = SNAME("shadow_stats");
 		if (!sw_shadow_rb->has_texture(scope, name)) {
-			sw_shadow_rb->create_texture(scope, name, RD::DATA_FORMAT_R32_UINT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT, RD::TEXTURE_SAMPLES_1, Size2i(4, 1));
+			sw_shadow_rb->create_texture(scope, name, RD::DATA_FORMAT_R32_UINT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT, RD::TEXTURE_SAMPLES_1, Size2i(4, 1));
 			RD::get_singleton()->texture_clear(sw_shadow_rb->get_texture(scope, name), Color(0, 0, 0, 0), 0, 1, 0, 1); // First use.
 		}
 		stats = sw_shadow_rb->get_texture(scope, name);
