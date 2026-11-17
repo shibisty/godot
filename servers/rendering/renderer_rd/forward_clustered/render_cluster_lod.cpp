@@ -64,10 +64,15 @@ void RenderClusterLOD::_initialize() {
 	initialized = true;
 	Vector<String> modes;
 	modes.push_back("\n");
+	modes.push_back("\n#define MODE_SHADOW_COUNT\n");
+	modes.push_back("\n#define MODE_SHADOW_PREFIX\n");
+	modes.push_back("\n#define MODE_SHADOW_WRITE\n");
 	shader.initialize(modes);
 	version = shader.version_create();
-	shader_rd = shader.version_get_shader(version, 0);
-	pipeline = shader_rd.is_valid() ? RD::get_singleton()->compute_pipeline_create(shader_rd) : RID();
+	for (int m = 0; m < MODE_MAX; m++) {
+		shader_rd[m] = shader.version_get_shader(version, m);
+		pipeline[m] = shader_rd[m].is_valid() ? RD::get_singleton()->compute_pipeline_create(shader_rd[m]) : RID();
+	}
 }
 
 void RenderClusterLOD::_free_cut(Cut &r_cut) {
@@ -90,7 +95,7 @@ void RenderClusterLOD::begin(const RenderDataRD *p_render_data) {
 		const StringName scope = SNAME("mariner_cluster_lod");
 		if (!rb->has_texture(scope, SNAME("stats"))) {
 			const uint32_t usage = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
-			rb->create_texture(scope, SNAME("stats"), RD::DATA_FORMAT_R32_UINT, usage, RD::TEXTURE_SAMPLES_1, Size2i(4, 1));
+			rb->create_texture(scope, SNAME("stats"), RD::DATA_FORMAT_R32_UINT, usage, RD::TEXTURE_SAMPLES_1, Size2i(8, 1));
 		}
 		stats = rb->get_texture(scope, SNAME("stats"));
 	}
@@ -98,17 +103,18 @@ void RenderClusterLOD::begin(const RenderDataRD *p_render_data) {
 		if (private_stats.is_null()) {
 			RD::TextureFormat tf;
 			tf.format = RD::DATA_FORMAT_R32_UINT;
-			tf.width = 4;
+			tf.width = 8;
 			tf.height = 1;
 			tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 			private_stats = RD::get_singleton()->texture_create(tf, RD::TextureView());
 		}
 		stats = private_stats;
 	}
+	RD::get_singleton()->texture_clear(stats, Color(0, 0, 0, 0), 0, 1, 0, 1);
 }
 
 const RenderClusterLOD::Cut *RenderClusterLOD::select(uint64_t p_key, void *p_mesh_surface, const Transform3D &p_transform, const RenderDataRD *p_render_data) {
-	ERR_FAIL_COND_V(pipeline.is_null() || stats.is_null(), nullptr);
+	ERR_FAIL_COND_V(pipeline[MODE_CAMERA].is_null() || stats.is_null(), nullptr);
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	RID clusters;
 	RID indices;
@@ -165,7 +171,7 @@ const RenderClusterLOD::Cut *RenderClusterLOD::select(uint64_t p_key, void *p_me
 		push.planes[p][3] = planes[p].w;
 	}
 	request.commands = cut.commands;
-	request.uniform_set = UniformSetCacheRD::get_singleton()->get_cache(shader_rd, 0,
+	request.uniform_set = UniformSetCacheRD::get_singleton()->get_cache(shader_rd[MODE_CAMERA], 0,
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, clusters),
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, indices),
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, cut.camera_buffer),
@@ -185,13 +191,12 @@ void RenderClusterLOD::end() {
 	}
 	RD *rd = RD::get_singleton();
 	rd->draw_command_begin_label("Cluster LOD (Mariner V2)");
-	rd->texture_clear(stats, Color(0, 0, 0, 0), 0, 1, 0, 1);
 	static const uint32_t initial[10] = { 0, 1, 0, 0, 0, 0, 1, 0, 0, 0 };
 	for (const ClusterSelectRequest &request : cluster_select_requests) {
 		rd->buffer_update(request.commands, 0, sizeof(initial), initial);
 	}
 	RD::ComputeListID cl = rd->compute_list_begin();
-	rd->compute_list_bind_compute_pipeline(cl, pipeline);
+	rd->compute_list_bind_compute_pipeline(cl, pipeline[MODE_CAMERA]);
 	for (const ClusterSelectRequest &request : cluster_select_requests) {
 		rd->compute_list_bind_uniform_set(cl, request.uniform_set, 0);
 		rd->compute_list_set_push_constant(cl, &request.push, sizeof(ClusterSelectPushConstant));
@@ -200,6 +205,124 @@ void RenderClusterLOD::end() {
 	rd->compute_list_end();
 	rd->draw_command_end_label();
 	cluster_select_requests.clear();
+}
+
+int RenderClusterLOD::shadow_add(void *p_mesh_surface, const Transform3D &p_transform, const Projection &p_projection, const Transform3D &p_light_transform, const Size2i &p_size) {
+	_initialize();
+	if (pipeline[MODE_SHADOW_WRITE].is_null() || p_size.x <= 0 || p_size.y <= 0) {
+		return -1;
+	}
+	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+	ShadowRequest request;
+	uint32_t index_count = 0;
+	if (!mesh_storage->mesh_surface_get_cluster_lod(p_mesh_surface, request.clusters, request.indices, request.cluster_count, index_count)) {
+		return -1;
+	}
+	ClusterSelectPushConstant push = {};
+	const Transform3D mesh_from_world = p_transform.affine_inverse();
+	const Vector3 light = mesh_from_world.xform(p_light_transform.origin);
+	push.camera[0] = light.x;
+	push.camera[1] = light.y;
+	push.camera[2] = light.z;
+	const Basis basis = p_transform.basis;
+	const float scale = MAX(basis.get_column(0).length(), MAX(basis.get_column(1).length(), basis.get_column(2).length()));
+	push.misc[0] = scale > 0.0f ? 1.0f / scale : 1.0f;
+	// The error below one texel of the pass's shadow map. Orthogonal: a texel's world size, the same wherever the camera
+	// is (cached cascades stay valid); the error in the mesh's space times its scale. Perspective: as the camera's cut,
+	// from the light.
+	if (p_projection.is_orthogonal()) {
+		const float texel = 2.0f / (Math::abs(p_projection.columns[1][1]) * float(p_size.y));
+		push.misc[1] = 0.0f;
+		push.camera[3] = scale / MAX(texel, 1e-6f);
+	} else {
+		push.misc[1] = 1.0f;
+		push.camera[3] = Math::abs(p_projection.columns[1][1]) * float(p_size.y) * 0.5f;
+	}
+	Vector4 planes[4];
+	RendererRD::MultiMeshShadowCull::get_side_planes(p_projection * Projection(p_light_transform.affine_inverse()) * Projection(p_transform), planes);
+	for (int p = 0; p < 4; p++) {
+		push.planes[p][0] = planes[p].x;
+		push.planes[p][1] = planes[p].y;
+		push.planes[p][2] = planes[p].z;
+		push.planes[p][3] = planes[p].w;
+	}
+	push.cluster_count = request.cluster_count;
+	push.pad[0] = shadow_requests.size(); // The request.
+	static_assert(sizeof(push) == sizeof(request.push));
+	memcpy(request.push, &push, sizeof(push));
+	// A cut has at most the full detail's indices: the surface's own index count.
+	shadow_index_total += mesh_storage->mesh_surface_get_index_count(p_mesh_surface);
+	shadow_requests.push_back(request);
+	return int(shadow_requests.size() - 1);
+}
+
+void RenderClusterLOD::shadow_process() {
+	if (shadow_requests.is_empty()) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	const uint32_t count = shadow_requests.size();
+	// The shared buffer: room for the full detail of every request, at most 32M indices (128 MB; cuts are far smaller
+	// than full detail, a request that does not fit draws nothing and is counted).
+	const uint32_t needed = uint32_t(MIN(shadow_index_total, uint64_t(32u << 20)));
+	if (needed > shared_capacity) {
+		if (shared_array.is_valid()) {
+			rd->free_rid(shared_array);
+			rd->free_rid(shared_buffer);
+		}
+		shared_capacity = MAX(needed, MAX(shared_capacity * 2u, 1u << 16));
+		shared_capacity = MIN(shared_capacity, 32u << 20);
+		shared_buffer = rd->index_buffer_create(shared_capacity, RD::INDEX_BUFFER_FORMAT_UINT32, {}, false, RD::BUFFER_CREATION_AS_STORAGE_BIT);
+		shared_array = rd->index_array_create(shared_buffer, 0, shared_capacity);
+	}
+	if (count > request_capacity) {
+		if (request_buffer.is_valid()) {
+			rd->free_rid(request_buffer);
+			rd->free_rid(shadow_commands);
+		}
+		request_capacity = MAX(count, request_capacity * 2u);
+		request_buffer = rd->storage_buffer_create(request_capacity * 3 * sizeof(uint32_t));
+		shadow_commands = rd->storage_buffer_create(request_capacity * 5 * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+	}
+	if (stats.is_null()) {
+		begin(nullptr);
+	}
+	rd->draw_command_begin_label("Cluster LOD shadows (Mariner V3)");
+	rd->buffer_clear(request_buffer, 0, count * 3 * sizeof(uint32_t));
+	RD::ComputeListID cl = rd->compute_list_begin();
+	for (int mode : { MODE_SHADOW_COUNT, MODE_SHADOW_WRITE }) {
+		if (mode == MODE_SHADOW_WRITE) {
+			// Each request's range and command, after all are counted.
+			rd->compute_list_add_barrier(cl);
+			rd->compute_list_bind_compute_pipeline(cl, pipeline[MODE_SHADOW_PREFIX]);
+			rd->compute_list_bind_uniform_set(cl, UniformSetCacheRD::get_singleton()->get_cache(shader_rd[MODE_SHADOW_PREFIX], 0, RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, request_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, shadow_commands), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, stats)), 0);
+			ClusterSelectPushConstant push = {};
+			push.pad[0] = count;
+			push.pad[1] = shared_capacity;
+			rd->compute_list_set_push_constant(cl, &push, sizeof(push));
+			rd->compute_list_dispatch(cl, 1, 1, 1);
+			rd->compute_list_add_barrier(cl);
+		}
+		rd->compute_list_bind_compute_pipeline(cl, pipeline[mode]);
+		for (const ShadowRequest &request : shadow_requests) {
+			RID set;
+			if (mode == MODE_SHADOW_COUNT) {
+				set = UniformSetCacheRD::get_singleton()->get_cache(shader_rd[mode], 0, RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, request.clusters), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, request.indices), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, request_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, shadow_commands), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, stats));
+			} else {
+				set = UniformSetCacheRD::get_singleton()->get_cache(shader_rd[mode], 0, RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, request.clusters), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, request.indices), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, shared_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, request_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, shadow_commands), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, stats));
+			}
+			ClusterSelectPushConstant push;
+			memcpy(&push, request.push, sizeof(push));
+			push.pad[1] = shared_capacity;
+			rd->compute_list_bind_uniform_set(cl, set, 0);
+			rd->compute_list_set_push_constant(cl, &push, sizeof(push));
+			rd->compute_list_dispatch_threads(cl, request.cluster_count, 1, 1);
+		}
+	}
+	rd->compute_list_end();
+	rd->draw_command_end_label();
+	shadow_requests.clear();
+	shadow_index_total = 0;
 }
 
 void RenderClusterLOD::purge(uint64_t p_frame) {
@@ -221,6 +344,11 @@ RenderClusterLOD::~RenderClusterLOD() {
 	}
 	if (private_stats.is_valid()) {
 		RD::get_singleton()->free_rid(private_stats);
+	}
+	for (RID rid : { shared_array, shared_buffer, request_buffer, shadow_commands }) {
+		if (rid.is_valid()) {
+			RD::get_singleton()->free_rid(rid);
+		}
 	}
 	if (initialized) {
 		shader.version_free(version);

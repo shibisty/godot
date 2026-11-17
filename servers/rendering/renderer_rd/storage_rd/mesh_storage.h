@@ -527,6 +527,9 @@ public:
 	}
 
 	// Mariner V2: the cluster DAG of a surface (V1): ClusterLOD records, their uint32 indices; false if none.
+	_FORCE_INLINE_ bool mesh_surface_has_cluster_lod(void *p_surface) const {
+		return reinterpret_cast<const Mesh::Surface *>(p_surface)->cluster_count > 0;
+	}
 	_FORCE_INLINE_ bool mesh_surface_get_cluster_lod(void *p_surface, RID &r_clusters, RID &r_indices, uint32_t &r_cluster_count, uint32_t &r_index_count) const {
 		const Mesh::Surface *s = reinterpret_cast<const Mesh::Surface *>(p_surface);
 		r_clusters = s->cluster_buffer;

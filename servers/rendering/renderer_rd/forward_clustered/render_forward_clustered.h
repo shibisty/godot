@@ -286,6 +286,8 @@ private:
 		// their buffers.
 		const HashMap<uint64_t, uint32_t> *cull_sections = nullptr;
 		const HashMap<RID, RendererRD::MeshStorage::MultiMeshShadowCull> *cull_data = nullptr;
+		// Mariner V3: this shadow pass's cluster LOD requests by surface cache (their cuts in the shared index buffer).
+		const HashMap<uint64_t, uint32_t> *cluster_requests = nullptr;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false) {
 			elements = p_elements;
@@ -509,6 +511,9 @@ private:
 			bool flip_cull;
 
 			uint32_t uniform_buffer_index;
+
+			// Mariner V3: the pass's own cluster LOD cut of each surface with a cluster DAG (request by surface cache).
+			HashMap<uint64_t, uint32_t> cluster_requests;
 
 			// Mariner E10: copy this depth texture (the directional shadow cache) into `rect` before drawing.
 			RID copy_depth_from;
