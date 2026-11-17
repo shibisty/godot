@@ -141,6 +141,12 @@ private:
 
 			Vector4 uv_scale;
 
+			// Mariner V1: cluster LOD (storage buffers: uint32 indices of all clusters, ClusterLOD records).
+			RID cluster_index_buffer;
+			RID cluster_buffer;
+			uint32_t cluster_count = 0;
+			uint32_t cluster_index_count = 0;
+
 			RID blend_shape_buffer;
 			uint32_t blend_shape_buffer_size = 0;
 

@@ -479,6 +479,14 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 
 	s->uv_scale = new_surface.uv_scale;
 
+	// Mariner V1: the cluster LOD of the surface, for the GPU cluster selection.
+	if (new_surface.cluster_data.size() >= 64 && new_surface.cluster_index_data.size() >= 12) {
+		s->cluster_index_buffer = RD::get_singleton()->storage_buffer_create(new_surface.cluster_index_data.size(), new_surface.cluster_index_data);
+		s->cluster_buffer = RD::get_singleton()->storage_buffer_create(new_surface.cluster_data.size(), new_surface.cluster_data);
+		s->cluster_count = new_surface.cluster_data.size() / 64;
+		s->cluster_index_count = new_surface.cluster_index_data.size() / 4;
+	}
+
 	if (mesh->blend_shape_count > 0) {
 		s->blend_shape_buffer = RD::get_singleton()->storage_buffer_create(new_surface.blend_shape_data.size(), new_surface.blend_shape_data);
 		s->blend_shape_buffer_size = new_surface.blend_shape_data.size();
@@ -580,6 +588,10 @@ void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
 
 	if (s.blend_shape_buffer.is_valid()) {
 		RD::get_singleton()->free_rid(s.blend_shape_buffer);
+	}
+	if (s.cluster_index_buffer.is_valid()) { // Mariner V1.
+		RD::get_singleton()->free_rid(s.cluster_index_buffer);
+		RD::get_singleton()->free_rid(s.cluster_buffer);
 	}
 
 	memdelete(p_mesh->surfaces[p_surface]);
@@ -737,6 +749,11 @@ RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int 
 	}
 	sd.aabb = s.aabb;
 	sd.uv_scale = s.uv_scale;
+	sd.uv_density = s.uv_density;
+	if (s.cluster_buffer.is_valid()) { // Mariner V1.
+		sd.cluster_index_data = RD::get_singleton()->buffer_get_data(s.cluster_index_buffer);
+		sd.cluster_data = RD::get_singleton()->buffer_get_data(s.cluster_buffer);
+	}
 	for (uint32_t i = 0; i < s.lod_count; i++) {
 		RenderingServerTypes::SurfaceData::LOD lod;
 		lod.edge_length = s.lods[i].edge_length;

@@ -116,6 +116,8 @@ struct Mesh {
 		Transform3D mesh_to_skeleton_xform;
 
 		Vector4 uv_scale;
+		Vector<uint8_t> cluster_index_data; // Mariner V1: kept for saving only (no cluster rendering here).
+		Vector<uint8_t> cluster_data;
 
 		struct BlendShape {
 			GLuint vertex_buffer = 0;
