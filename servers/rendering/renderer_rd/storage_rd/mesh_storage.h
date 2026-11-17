@@ -526,6 +526,15 @@ public:
 		return reinterpret_cast<Mesh::Surface *>(p_surface)->vertex_buffer;
 	}
 
+	// Mariner V2: the cluster DAG of a surface (V1): ClusterLOD records, their uint32 indices; false if none.
+	_FORCE_INLINE_ bool mesh_surface_get_cluster_lod(void *p_surface, RID &r_clusters, RID &r_indices, uint32_t &r_cluster_count, uint32_t &r_index_count) const {
+		const Mesh::Surface *s = reinterpret_cast<const Mesh::Surface *>(p_surface);
+		r_clusters = s->cluster_buffer;
+		r_indices = s->cluster_index_buffer;
+		r_cluster_count = s->cluster_count;
+		r_index_count = s->cluster_index_count;
+		return s->cluster_count > 0 && s->cluster_buffer.is_valid() && s->cluster_index_buffer.is_valid();
+	}
 	_FORCE_INLINE_ RID mesh_surface_get_attribute_buffer(void *p_surface) const {
 		return reinterpret_cast<Mesh::Surface *>(p_surface)->attribute_buffer;
 	}

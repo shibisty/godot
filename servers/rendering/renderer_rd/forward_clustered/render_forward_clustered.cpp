@@ -31,6 +31,7 @@
 #include "render_forward_clustered.h"
 
 #include "render_ddgi.h"
+#include "render_cluster_lod.h"
 #include "render_sw_raster.h"
 #include "render_pathtracer.h"
 #include "render_raytracing.h"
@@ -650,8 +651,19 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 			}
 		}
 
+		// Mariner V2: the surface's cluster LOD cut of this scene render (the camera's list; shadow and other passes
+		// without a camera view: the whole cut).
+		const RenderClusterLOD::Cut *cluster_cut = nullptr;
+		if (!cluster_cuts.is_empty() && mesh_surface == surf->surface && !emulate_point_size) {
+			const void *const *found = cluster_cuts.getptr(uint64_t(surf));
+			cluster_cut = found ? static_cast<const RenderClusterLOD::Cut *>(*found) : nullptr;
+		}
+		constexpr bool cluster_camera_pass = p_pass_mode == PASS_MODE_COLOR || p_pass_mode == PASS_MODE_DEPTH || p_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS || p_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS_VOXEL_GI || p_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS_GBUFFER || p_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS_VOXEL_GI_GBUFFER;
+
 		if (pipeline_valid) {
-			if (!emulate_point_size) {
+			if (cluster_cut) {
+				index_array_rd = cluster_camera_pass ? cluster_cut->camera_array : cluster_cut->shadow_array;
+			} else if (!emulate_point_size) {
 				index_array_rd = mesh_storage->mesh_surface_get_index_array(mesh_surface, element_info.lod_index);
 			} else {
 				index_array_rd = RID();
@@ -726,6 +738,9 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 
 			if (element_info.visibility_resolve) {
 				RD::get_singleton()->draw_list_draw(draw_list, false, 1, 6); // Mariner V5-T2: the object's screen rectangle.
+			} else if (cluster_cut) {
+				// Mariner V2: the cut's indices, counted on the GPU.
+				RD::get_singleton()->draw_list_draw_indirect(draw_list, true, cluster_cut->commands, cluster_camera_pass ? RenderClusterLOD::CAMERA_COMMAND_OFFSET : RenderClusterLOD::SHADOW_COMMAND_OFFSET, 1, 0);
 			} else if (emulate_point_size) {
 				if (indirect) {
 					WARN_PRINT("Indirect draws are not supported when emulating point size.");
@@ -1062,7 +1077,7 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
 
 		scene_state.curr_gpu_ptr[p_render_list][i + p_offset] = instance_data;
 
-		const bool cant_repeat = instance_data.flags & INSTANCE_DATA_FLAG_MULTIMESH || inst->mesh_instance.is_valid();
+		const bool cant_repeat = instance_data.flags & INSTANCE_DATA_FLAG_MULTIMESH || inst->mesh_instance.is_valid() || cluster_cuts.has(uint64_t(surface)); // Mariner V2: own indices.
 
 		if (prev_surface != nullptr && !cant_repeat && prev_surface->sort.sort_key1 == surface->sort.sort_key1 && prev_surface->sort.sort_key2 == surface->sort.sort_key2 && prev_surface->uses_lightmap_specular == surface->uses_lightmap_specular && inst->mirror == prev_surface->owner->mirror && repeats < RenderElementInfo::MAX_REPEATS) {
 			//this element is the same as the previous one, count repeats to draw it using instancing
@@ -2382,6 +2397,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	scene_state.surface_decals_drawn = false;
 	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, PASS_MODE_COLOR, using_sdfgi, using_sdfgi || using_voxelgi, using_motion_pass);
 	_view_cull_indirect_multimeshes(p_render_data); // Mariner E25a.
+	_select_cluster_lods(p_render_data); // Mariner V2.
 	render_list[RENDER_LIST_OPAQUE].sort_by_key();
 	render_list[RENDER_LIST_MOTION].sort_by_key();
 	render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
@@ -4179,6 +4195,50 @@ void RenderForwardClustered::_view_cull_indirect_multimeshes(const RenderDataRD 
 		scene_state.view_cull_data[multimesh] = cull;
 	}
 	rd->draw_command_end_label();
+}
+
+// Mariner V2: the cluster LOD cuts of the surfaces with a cluster DAG (ArrayMesh.build_cluster_lod()) that this scene
+// render's camera sees: single meshes (not multimeshes, particles or skinned meshes), one view. A shadow pass draws the
+// cut of a surface the camera sees; surfaces only in shadows are drawn whole.
+void RenderForwardClustered::_select_cluster_lods(const RenderDataRD *p_render_data) {
+	cluster_cuts.clear();
+	if (p_render_data->scene_data->view_count != 1) {
+		return;
+	}
+	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+	bool begun = false;
+	for (uint32_t i = 0; i < p_render_data->instances->size(); i++) {
+		GeometryInstanceForwardClustered *inst = static_cast<GeometryInstanceForwardClustered *>((*p_render_data->instances)[i]);
+		if ((inst->base_flags & (INSTANCE_DATA_FLAG_MULTIMESH | INSTANCE_DATA_FLAG_PARTICLES)) || inst->mesh_instance.is_valid()) {
+			continue;
+		}
+		for (GeometryInstanceSurfaceDataCache *surf = inst->surface_caches; surf; surf = surf->next) {
+			RID clusters;
+			RID indices;
+			uint32_t cluster_count = 0;
+			uint32_t index_count = 0;
+			if (!surf->surface || !mesh_storage->mesh_surface_get_cluster_lod(surf->surface, clusters, indices, cluster_count, index_count)) {
+				continue;
+			}
+			if (!cluster_lod) {
+				cluster_lod = memnew(RenderClusterLOD);
+			}
+			if (!begun) {
+				cluster_lod->begin(p_render_data);
+				begun = true;
+			}
+			const RenderClusterLOD::Cut *cut = cluster_lod->select(uint64_t(surf), surf->surface, inst->transform, p_render_data);
+			if (cut) {
+				cluster_cuts[uint64_t(surf)] = cut;
+			}
+		}
+	}
+	if (begun) {
+		cluster_lod->end();
+	}
+	if (cluster_lod) {
+		cluster_lod->purge(RSG::rasterizer->get_frame_number());
+	}
 }
 
 void RenderForwardClustered::_apply_view_cull(RenderListParameters &r_params) const {
@@ -7156,6 +7216,10 @@ RenderForwardClustered::~RenderForwardClustered() {
 	}
 	if (sw_raster_empty_bounds.is_valid()) {
 		RD::get_singleton()->free_rid(sw_raster_empty_bounds);
+	}
+	if (cluster_lod) {
+		memdelete(cluster_lod); // Mariner V2.
+		cluster_lod = nullptr;
 	}
 	if (sw_raster) {
 		memdelete(sw_raster); // Mariner V5.

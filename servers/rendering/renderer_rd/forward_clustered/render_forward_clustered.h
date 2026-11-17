@@ -73,6 +73,7 @@ namespace RendererSceneRenderImplementation {
 class RenderPathtracer;
 class RenderDDGI;
 class RenderSoftwareRaster; // Mariner V5.
+class RenderClusterLOD; // Mariner V2.
 class RenderRestirDI;
 class RenderRaytracing;
 
@@ -872,6 +873,10 @@ private:
 	RID sw_raster_frame_textures[3];
 	RID sw_raster_empty_textures[3];
 	RID sw_raster_frame_bounds; // The objects' screen rectangles (binding 65).
+	// Mariner V2: GPU cluster LOD (created on first use); the cuts of the scene render being drawn, by surface cache.
+	RenderClusterLOD *cluster_lod = nullptr;
+	HashMap<uint64_t, const void *> cluster_cuts;
+	void _select_cluster_lods(const RenderDataRD *p_render_data);
 	RID sw_raster_empty_bounds;
 	RenderRestirDI *restir = nullptr; // Mariner E20, created on first use.
 	RendererRD::DLSSEffect *dlss_effect = nullptr;
