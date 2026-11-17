@@ -36,6 +36,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+#include "servers/rendering/rendering_server.h"
 
 using namespace RendererSceneRenderImplementation;
 
@@ -57,17 +58,19 @@ void RenderSoftwareRaster::_initialize() {
 	zero.resize(32);
 	memset(zero.ptrw(), 0, zero.size());
 	dummy_buffer = RD::get_singleton()->storage_buffer_create(zero.size(), zero);
+	bounds_buffer = RD::get_singleton()->storage_buffer_create((MAX_OBJECTS + 1) * 4 * sizeof(uint32_t));
 }
 
-void RenderSoftwareRaster::add(RID p_multimesh, const Transform3D &p_transform) {
+uint32_t RenderSoftwareRaster::add(RID p_multimesh, const Transform3D &p_transform) {
 	if (items.size() >= MAX_OBJECTS) {
-		WARN_PRINT_ONCE("Software raster: more than 256 multimeshes in a frame; the rest are not drawn.");
-		return;
+		WARN_PRINT_ONCE("Software raster: more than 127 multimeshes in a frame; the rest are not drawn.");
+		return 0;
 	}
 	Item item;
 	item.multimesh = p_multimesh;
 	item.transform = p_transform;
 	items.push_back(item);
+	return items.size(); // Object ids from 1 (0: an empty payload).
 }
 
 struct SwRasterPushConstant {
@@ -100,15 +103,18 @@ void RenderSoftwareRaster::render(const RenderDataRD *p_render_data) {
 	if (!rb->has_texture(scope, SNAME("depth")) || rb->get_texture_format(scope, SNAME("depth")).width != uint32_t(size.width) || rb->get_texture_format(scope, SNAME("depth")).height != uint32_t(size.height)) {
 		rb->clear_context(scope);
 		rb->create_texture(scope, SNAME("depth"), RD::DATA_FORMAT_R32_UINT, usage, RD::TEXTURE_SAMPLES_1, size);
-		rb->create_texture(scope, SNAME("payload"), RD::DATA_FORMAT_R32G32_UINT, usage, RD::TEXTURE_SAMPLES_1, size);
+		rb->create_texture(scope, SNAME("payload"), RD::DATA_FORMAT_R32G32B32A32_UINT, usage, RD::TEXTURE_SAMPLES_1, size);
+		rb->create_texture(scope, SNAME("attributes"), RD::DATA_FORMAT_R32G32B32A32_UINT, usage, RD::TEXTURE_SAMPLES_1, size);
 		rb->create_texture(scope, SNAME("stats"), RD::DATA_FORMAT_R32_UINT, usage, RD::TEXTURE_SAMPLES_1, Size2i(4, 1));
 	}
 	RID depth = rb->get_texture(scope, SNAME("depth"));
 	RID payload = rb->get_texture(scope, SNAME("payload"));
 	RID stats = rb->get_texture(scope, SNAME("stats"));
+	RID attributes = rb->get_texture(scope, SNAME("attributes"));
 	rd->texture_clear(depth, Color(0, 0, 0, 0), 0, 1, 0, 1);
 	rd->texture_clear(payload, Color(0, 0, 0, 0), 0, 1, 0, 1);
 	rd->texture_clear(stats, Color(0, 0, 0, 0), 0, 1, 0, 1);
+	rd->buffer_clear(bounds_buffer, 0, (MAX_OBJECTS + 1) * 4 * sizeof(uint32_t));
 
 	const Projection camera = p_render_data->scene_data->get_cam_projection() * Projection(p_render_data->scene_data->cam_transform.affine_inverse());
 	UniformSetCacheRD *cache = UniformSetCacheRD::get_singleton();
@@ -156,13 +162,36 @@ void RenderSoftwareRaster::render(const RenderDataRD *p_render_data) {
 			push.instance_count = indirect ? 0xFFFFFFFF : max_instances;
 			push.stride = mesh_storage->multimesh_get_stride(item.multimesh);
 			push.base_offset = mesh_storage->multimesh_get_current_offset(item.multimesh) * push.stride;
-			push.object_id = object;
+			push.object_id = object + 1;
 			push.width = size.width;
 			push.height = size.height;
 			push.triangle_count = index_count / 3;
 			const uint32_t vertex_count = mesh_storage->mesh_surface_get_vertex_count(surface);
 			const bool index_16 = vertex_count <= 65536 && vertex_count > 0; // As the mesh storage creates the index buffer.
 			push.flags = (index_16 ? 1 : 0) | (compressed ? 2 : 0);
+			// Normals and tangents follow the positions in the vertex buffer; colour and UV are in the attribute buffer.
+			uint32_t offsets[RSE::ARRAY_MAX];
+			uint32_t vertex_size = 0, normal_size = 0, attrib_size = 0, skin_size = 0;
+			RenderingServer::get_singleton()->mesh_surface_make_offsets_from_format(format, vertex_count, index_count, offsets, vertex_size, normal_size, attrib_size, skin_size);
+			const RID attribute_buffer = mesh_storage->mesh_surface_get_attribute_buffer(surface);
+			if (format & RSE::ARRAY_FORMAT_NORMAL) {
+				push.flags |= 4;
+				const uint32_t normal_word = offsets[RSE::ARRAY_NORMAL] / 4;
+				memcpy(&push.position_scale[3], &normal_word, 4);
+			}
+			if (format & RSE::ARRAY_FORMAT_TANGENT) {
+				push.flags |= 8;
+			}
+			uint32_t attrib_packed = (attrib_size / 4) << 16;
+			if (attribute_buffer.is_valid() && (format & RSE::ARRAY_FORMAT_COLOR)) {
+				push.flags |= 16;
+				attrib_packed |= (offsets[RSE::ARRAY_COLOR] / 4) << 8;
+			}
+			if (attribute_buffer.is_valid() && (format & RSE::ARRAY_FORMAT_TEX_UV)) {
+				push.flags |= 32;
+				attrib_packed |= offsets[RSE::ARRAY_TEX_UV] / 4;
+			}
+			memcpy(&push.position_offset[3], &attrib_packed, 4);
 
 			RID set = cache->get_cache(shader_rd[mode], 0,
 					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, vertex_buffer),
@@ -171,7 +200,10 @@ void RenderSoftwareRaster::render(const RenderDataRD *p_render_data) {
 					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, commands.is_valid() ? commands : dummy_buffer),
 					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, depth),
 					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, payload),
-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, stats));
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, stats),
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, attributes),
+					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, attribute_buffer.is_valid() ? attribute_buffer : dummy_buffer),
+					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, bounds_buffer));
 			if (set.is_null()) {
 				continue;
 			}
@@ -192,6 +224,7 @@ void RenderSoftwareRaster::render(const RenderDataRD *p_render_data) {
 RenderSoftwareRaster::~RenderSoftwareRaster() {
 	if (initialized) {
 		RD::get_singleton()->free_rid(dummy_buffer);
+		RD::get_singleton()->free_rid(bounds_buffer);
 		shader.version_free(version);
 	}
 }

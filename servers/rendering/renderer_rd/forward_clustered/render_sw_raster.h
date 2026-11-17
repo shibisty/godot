@@ -34,8 +34,11 @@
 // Mariner V5: software rasterizer of small triangles (MultiMesh.software_raster) for Forward+. The multimeshes
 // flagged for it are left out of the hardware passes of the camera; their triangles are rasterized by compute into
 // the visibility buffer of the viewport (named textures "mariner_swraster": "depth" R32UI (reverse Z float bits, 0
-// empty), "payload" RG32UI (object << 24 | instance, triangle), "stats" R32UI 4x1 (triangles, pixels, too large,
-// crossing the near plane)), which a material with render_mode visibility_resolve shades (V5-T2).
+// empty), "payload" RGBA32UI (object << 24 | instance (objects from 1), triangle, vertex colour RGBA8, bit 0: negative
+// binormal), "attributes" RGBA32UI (normal, tangent: octahedral snorm16 x 2 in object space; UV as float bits),
+// "stats" R32UI 4x1 (triangles, pixels, too large, crossing the near plane)). A material with render_mode
+// visibility_resolve shades it (V5-T2): its surface is drawn as one full screen triangle in the depth prepass and the
+// opaque pass, the fragment function gets VERTEX, NORMAL, TANGENT, UV, COLOR of the pixel from these textures.
 
 #include "core/math/projection.h"
 #include "core/templates/local_vector.h"
@@ -60,6 +63,7 @@ private:
 	RID shader_rd[2];
 	RID pipeline[2];
 	RID dummy_buffer; // Commands of a non indirect multimesh.
+	RID bounds_buffer; // The screen rectangle of each object (see sw_raster.glsl), for the resolve draws.
 	bool initialized = false;
 	LocalVector<Item> items;
 
@@ -67,12 +71,14 @@ private:
 
 public:
 	enum {
-		MAX_OBJECTS = 256, // Object ids fit in 8 bits of the payload.
+		MAX_OBJECTS = 127, // Object ids 1-127: 7 bits of the instance flags of the resolve draw (8 in the payload).
 	};
 
 	void clear() { items.clear(); }
-	void add(RID p_multimesh, const Transform3D &p_transform);
+	// Returns the object id of the multimesh in the payload (1 and up), 0 when it is not drawn.
+	uint32_t add(RID p_multimesh, const Transform3D &p_transform);
 	bool has_items() const { return !items.is_empty(); }
+	RID get_bounds_buffer() const { return bounds_buffer; }
 	uint32_t get_item_count() const { return items.size(); }
 	// Rasterizes the items of the frame into the visibility buffer of the viewport (cleared first).
 	void render(const RenderDataRD *p_render_data);

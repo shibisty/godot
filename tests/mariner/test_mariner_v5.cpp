@@ -36,10 +36,13 @@ TEST_FORCE_LINK(test_mariner_v5)
 #include "core/object/method_bind.h"
 #include "scene/resources/multimesh.h"
 #include "servers/rendering/rendering_server.h"
+#include "servers/rendering/shader_language.h"
+#include "servers/rendering/shader_types.h"
 
 // Mariner engine patch V5: the software rasterizer of small triangles. Here: the MultiMesh property and the
-// RenderingServer methods. The rasterization itself (visible instance per pixel = the hardware rasterizer's, depth
-// test, the stats) is checked on lavapipe by engine/tests/v5/sw_raster.gd.
+// RenderingServer methods, render_mode visibility_resolve (V5-T2). The rasterization itself (visible instance per
+// pixel = the hardware rasterizer's, depth test, the stats) is checked on lavapipe by engine/tests/v5/sw_raster.gd,
+// the resolve (the attributes and the lit picture = the hardware path's) by engine/tests/v5/sw_resolve.gd.
 
 namespace TestMarinerV5 {
 
@@ -64,6 +67,30 @@ TEST_CASE("[Mariner][V5] MultiMesh.software_raster and the RenderingServer metho
 	CHECK(get->get_argument_count() == 1);
 	// The dummy storage of the headless tests has no software rasterizer: false.
 	CHECK_FALSE(RS::get_singleton()->multimesh_get_software_raster(mm->get_rid()));
+}
+
+static Error compile_spatial(const String &p_code, String *r_error) {
+	ShaderLanguage sl;
+	ShaderLanguage::ShaderCompileInfo info;
+	info.functions = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL);
+	info.render_modes = ShaderTypes::get_singleton()->get_modes(RSE::SHADER_SPATIAL);
+	info.stencil_modes = ShaderTypes::get_singleton()->get_stencil_modes(RSE::SHADER_SPATIAL);
+	info.shader_types = ShaderTypes::get_singleton()->get_types();
+	ERR_PRINT_OFF;
+	const Error err = sl.compile(p_code, info);
+	ERR_PRINT_ON;
+	*r_error = sl.get_error_text();
+	return err;
+}
+
+TEST_CASE("[Mariner][V5] render_mode visibility_resolve") {
+	bool found = false;
+	for (const ShaderLanguage::ModeInfo &mode : ShaderTypes::get_singleton()->get_modes(RSE::SHADER_SPATIAL)) {
+		found = found || mode.name == "visibility_resolve";
+	}
+	CHECK(found);
+	String error;
+	CHECK_MESSAGE(compile_spatial("shader_type spatial;\nrender_mode visibility_resolve;\nvoid fragment() {\n\tALBEDO = COLOR.rgb * vec3(UV, 1.0);\n\tNORMAL_MAP = vec3(0.5, 0.5, 1.0);\n}\n", &error) == OK, error);
 }
 
 } // namespace TestMarinerV5

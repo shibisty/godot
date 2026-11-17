@@ -485,6 +485,9 @@ private:
 		bool used_opaque_stencil = false;
 		bool opaque_late_allowed = false; // Mariner: this render can split opaque_late surfaces into their own pass
 		bool used_opaque_late = false; // Mariner: RENDER_LIST_OPAQUE_LATE is not empty
+		// Mariner V5-T2: the camera pass of the software raster that RENDER_LIST_OPAQUE was last filled for (0: none).
+		uint64_t sw_raster_pass = 0;
+		uint64_t sw_raster_pass_counter = 0;
 		bool opaque_late_blocked = false; // Mariner: opaque_late surfaces went to the regular opaque list
 		bool surface_decals_allowed = false; // Mariner GB2: this render draws surface decals (one view, not a probe)
 		bool used_surface_decals = false; // Mariner GB2: RENDER_LIST_SURFACE_DECAL is not empty
@@ -559,9 +562,7 @@ private:
 				uint32_t uses_projector : 1;
 				uint32_t uses_forward_gi : 1;
 				uint32_t uses_lightmap : 1;
-
-				// This value is not part of the sort key as there are no more available bits.
-				uint32_t uses_lightmap_specular : 1;
+				uint32_t visibility_resolve : 1; // Mariner V5-T2: one full screen triangle (set by _fill_instance_data).
 			};
 			uint32_t value;
 		};
@@ -607,6 +608,7 @@ private:
 			FLAG_PASS_OPAQUE_LATE = 524288, // Mariner: render_mode opaque_late
 			FLAG_PASS_ALPHA_FRINGE = 1048576, // Mariner AA: render_mode alpha_fringe - opaque core plus the edge in the alpha pass
 			FLAG_PASS_SURFACE_DECAL = 2097152, // Mariner GB2: render_mode surface_decal - only the decal pass
+			FLAG_VISIBILITY_RESOLVE = 4194304, // Mariner V5-T2: render_mode visibility_resolve
 		};
 
 		union {
@@ -679,6 +681,9 @@ private:
 		bool can_sdfgi = false;
 		bool using_projectors = false;
 		bool using_softshadows = false;
+		// Mariner V5-T2: the object id of this software rasterized multimesh in the camera pass sw_raster_pass.
+		uint32_t sw_raster_object = 0;
+		uint64_t sw_raster_pass = 0;
 
 		//used during setup
 		uint64_t prev_transform_change_frame = 0xFFFFFFFF;
@@ -861,6 +866,12 @@ private:
 	RenderPathtracer *pathtracer = nullptr; // Path tracer (Mariner E5c, Environment.pathtracing_enabled), created on first use.
 	RenderDDGI *ddgi = nullptr; // DDGI probes (Mariner E12, Environment.ddgi_enabled).
 	RenderSoftwareRaster *sw_raster = nullptr; // Mariner V5 (created on first use).
+	// Mariner V5-T2: the visibility buffer of the scene being drawn (depth, payload, attributes; null else) for the
+	// render pass uniforms 62-64 of the opaque list, and the empty textures bound otherwise.
+	RID sw_raster_frame_textures[3];
+	RID sw_raster_empty_textures[3];
+	RID sw_raster_frame_bounds; // The objects' screen rectangles (binding 65).
+	RID sw_raster_empty_bounds;
 	RenderRestirDI *restir = nullptr; // Mariner E20, created on first use.
 	RendererRD::DLSSEffect *dlss_effect = nullptr;
 	RendererRD::SSEffects *ss_effects = nullptr;
