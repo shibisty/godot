@@ -68,6 +68,7 @@ public:
 		SECTION_LOD = 4, // Into LOD buckets by the distance from camera (lod_limits, lod_counts).
 		SECTION_LOD_ORTHOGONAL = 8, // LOD distance 1 (orthogonal camera, as the renderer).
 		SECTION_SOFTWARE = 16, // Mariner V5-T3: the last bucket - small on screen (info[2]: float radius / distance limit).
+		SECTION_SOFTWARE_ORTHOGONAL = 32, // Mariner V5a: SECTION_SOFTWARE in an orthogonal shadow pass (info[2]: radius limit).
 	};
 	struct SectionData {
 		float view_rows[3][4];

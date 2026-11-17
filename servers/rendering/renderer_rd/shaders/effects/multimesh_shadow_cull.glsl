@@ -50,6 +50,7 @@ occlusion_depth;
 #define SECTION_LOD 4
 #define SECTION_LOD_ORTHOGONAL 8
 #define SECTION_SOFTWARE 16 // Mariner V5-T3: the last bucket is the software raster's (small on screen), info.z its limit.
+#define SECTION_SOFTWARE_ORTHOGONAL 32 // Mariner V5a: an orthogonal shadow pass - info.z limits the radius itself.
 
 #define MAX_LOD_BUCKETS 8
 #define MAX_LOD_SURFACES 8
@@ -307,11 +308,11 @@ void main() {
 		}
 		if ((flags & SECTION_SOFTWARE) != 0 && buckets > 1) {
 			// Mariner V5-T3: small on screen (bounding sphere radius over its distance from the camera below the limit;
-			// orthogonal: the radius) - the software raster draws it.
+			// orthogonal: the radius) - the software raster draws it. V5a: in an orthogonal shadow pass, the radius.
 			vec3 sphere_center = (world_from_instance * vec4(params.sphere.xyz, 1.0)).xyz;
 			mat3 sphere_basis = mat3(world_from_instance);
 			float sphere_radius = params.sphere.w * max(length(sphere_basis[0]), max(length(sphere_basis[1]), length(sphere_basis[2])));
-			float sphere_distance = (flags & SECTION_LOD_ORTHOGONAL) != 0 ? 1.0 : max(distance(section_data.camera.xyz, sphere_center) - sphere_radius, 1e-4);
+			float sphere_distance = (flags & (SECTION_LOD_ORTHOGONAL | SECTION_SOFTWARE_ORTHOGONAL)) != 0 ? 1.0 : max(distance(section_data.camera.xyz, sphere_center) - sphere_radius, 1e-4);
 			if (sphere_radius / sphere_distance < uintBitsToFloat(section_data.info.z)) {
 				bucket = buckets - 1u;
 			}

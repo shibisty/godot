@@ -531,6 +531,17 @@ private:
 
 			// Mariner E14b: indirect multimeshes culled for this pass: geometry instance (pointer) -> section of its multimesh.
 			HashMap<uint64_t, uint32_t> shadow_cull_sections;
+
+			// Mariner V5a: software rasterized multimeshes culled for this orthogonal pass - their software bucket's depth
+			// (sw_raster.glsl MODE_SHADOW), with the pass's clip from world (depth corrected) and pancaking.
+			struct SoftwareItem {
+				RID multimesh;
+				Transform3D transform;
+				uint32_t section = 0;
+			};
+			LocalVector<SoftwareItem> software_items;
+			Projection software_view_projection;
+			bool software_pancake = false;
 		};
 
 		// Mariner E14b: the passes of each culled indirect multimesh in this batch of shadow passes.
@@ -983,6 +994,7 @@ private:
 	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_reverse_cull_face, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Size2i &p_viewport_size = Size2i(1, 1), const Transform3D &p_main_cam_transform = Transform3D());
 	void _render_shadow_process();
 	void _render_shadow_end();
+	void _render_shadow_software(const SceneState::ShadowPass &p_shadow_pass); // Mariner V5a.
 
 	/* Render Scene */
 	void _process_ssao(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const RID *p_normal_buffers, const Projection *p_projections);

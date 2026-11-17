@@ -39,10 +39,15 @@
 // "stats" R32UI 4x1 (triangles, pixels, too large, crossing the near plane)). A material with render_mode
 // visibility_resolve shades it (V5-T2): its surface is drawn as one full screen triangle in the depth prepass and the
 // opaque pass, the fragment function gets VERTEX, NORMAL, TANGENT, UV, COLOR of the pixel from these textures.
+// Mariner V5a: the depth of orthogonal shadow passes (directional cascades, the object map E10b) - the instances of a
+// pass's software bucket (at most MAX_TEXELS_SHADOW texels across in it) into a scratch R32UI, merged into the shadow
+// map after the pass's hardware draws.
 
 #include "core/math/projection.h"
 #include "core/templates/local_vector.h"
+#include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster_shadow.glsl.gen.h"
 #include "servers/rendering/rendering_device.h"
 
 class RenderDataRD;
@@ -66,21 +71,41 @@ public:
 	};
 
 private:
+	enum {
+		MODE_DEPTH,
+		MODE_PAYLOAD,
+		MODE_SHADOW, // Mariner V5a.
+		MODE_MAX,
+	};
 	SwRasterShaderRD shader;
 	RID version;
-	RID shader_rd[2];
-	RID pipeline[2];
+	RID shader_rd[MODE_MAX];
+	RID pipeline[MODE_MAX];
 	RID dummy_buffer; // Commands of a non indirect multimesh.
 	RID bounds_buffer; // The screen rectangle of each object (see sw_raster.glsl), for the resolve draws.
 	bool initialized = false;
 	LocalVector<Item> items;
 
+	// Mariner V5a: shadow passes.
+	SwRasterShadowShaderRD shadow_merge_shader;
+	RID shadow_merge_version;
+	PipelineCacheRD shadow_merge_pipeline;
+	RID shadow_scratch; // R32UI, grown to the largest pass.
+	Size2i shadow_scratch_size;
+	RID shadow_stats; // R32UI 4x1, as "stats", summed over the shadow passes of a scene render.
+	uint64_t shadow_stats_pass = UINT64_MAX;
+	bool shadow_stats_used = false;
+
 	void _initialize();
+	// Dispatches the triangles of an item (one invocation each) into p_depth (MODE_DEPTH / MODE_PAYLOAD: the visibility
+	// buffer; MODE_SHADOW: the scratch, p_size its used part). False if the item can't be drawn.
+	bool _dispatch(RD::ComputeListID p_list, int p_mode, const Item &p_item, uint32_t p_object_id, const Projection &p_view_projection, const Size2i &p_size, uint32_t p_extra_flags, RID p_depth, RID p_payload, RID p_stats, RID p_attributes);
 
 public:
 	enum {
 		MAX_OBJECTS = 127, // Object ids 1-127: 7 bits of the instance flags of the resolve draw (8 in the payload).
 		MAX_PIXELS_SOFTWARE = 32, // V5-T3: instances at most this many pixels across (bounding sphere) are drawn here.
+		MAX_TEXELS_SHADOW = 32, // V5a: the same in the texels of an orthogonal shadow pass.
 	};
 
 	void clear() { items.clear(); }
@@ -93,6 +118,13 @@ public:
 	uint32_t get_item_count() const { return items.size(); }
 	// Rasterizes the items of the frame into the visibility buffer of the viewport (cleared first).
 	void render(const RenderDataRD *p_render_data);
+
+	// Mariner V5a: rasterizes p_items (their sources: the pass's software bucket) with p_view_projection (clip from
+	// world, depth corrected as the pass's) into the scratch (p_size: the pass's rectangle), then merges it into the
+	// shadow map p_framebuffer at p_rect with the depth test. Call between scene passes p_scene_pass (the stats).
+	void render_shadow(const LocalVector<Item> &p_items, const Projection &p_view_projection, bool p_pancake, RID p_framebuffer, const Rect2i &p_rect, uint64_t p_scene_pass);
+	// The shadow stats of the scene pass (triangles, pixels, too large, near), RID() if no shadow pass drew.
+	RID get_shadow_stats(uint64_t p_scene_pass) const { return shadow_stats_used && shadow_stats_pass == p_scene_pass ? shadow_stats : RID(); }
 
 	~RenderSoftwareRaster();
 };

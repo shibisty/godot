@@ -2772,10 +2772,28 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	RID normal_roughness_views[RendererSceneRender::MAX_RENDER_VIEWS];
 	RID voxel_gi_views[RendererSceneRender::MAX_RENDER_VIEWS];
 
-	if (rb_data.is_valid()) {
-		if (rb_data->has_normal_roughness()) {
-			for (uint32_t v = 0; v < rb->get_view_count(); v++) {
-				normal_roughness_views[v] = rb_data->get_normal_roughness(v);
+	if (sw_raster && rb.is_valid() && !is_reflection_probe) {
+		// Mariner V5a: the software raster's shadow stats of this render, for the viewport's buffers (tests, tools).
+		const RID shadow_stats = sw_raster->get_shadow_stats(get_scene_pass());
+		if (shadow_stats.is_valid()) {
+			const StringName scope = SNAME("mariner_swraster");
+			const StringName name = SNAME("shadow_stats");
+			if (!rb->has_texture(scope, name)) {
+				rb->create_texture(scope, name, RD::DATA_FORMAT_R32_UINT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT, RD::TEXTURE_SAMPLES_1, Size2i(4, 1));
+			}
+			RD::get_singleton()->texture_copy(shadow_stats, rb->get_texture(scope, name), Vector3(), Vector3(), Vector3(4, 1, 1), 0, 0, 0, 0);
+		}
+	}
+
+	if (using_contact_shadows) {
+		RENDER_TIMESTAMP("Contact Shadows");
+		RD::get_singleton()->draw_command_begin_label("Contact Shadows");
+		const StringName scope = SNAME("mariner_contact_shadows");
+		const StringName name = SNAME("mask");
+		const Size2i size = rb->get_internal_size();
+		if (!rb->has_texture(scope, name) || rb->get_texture_format(scope, name).width != uint32_t(size.width) || rb->get_texture_format(scope, name).height != uint32_t(size.height)) {
+			if (rb->has_texture(scope, name)) {
+				rb->clear_context(scope);
 			}
 		}
 		if (rb_data->has_voxelgi()) {
@@ -4386,6 +4404,16 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 			// Mariner E14b: indirect multimeshes that cull their instances per shadow pass get a section of this pass.
 			RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 			const Projection light_clip = p_projection * Projection(p_transform.affine_inverse());
+			// Mariner V5a: in an orthogonal pass (cascades, the object map) the instances of a software rasterized
+			// multimesh at most MAX_TEXELS_SHADOW texels across (bounding sphere) go to the software raster.
+			float software_limit = 0.0f;
+			if (p_projection.is_orthogonal() && viewport_size.height > 0 && Math::abs(p_projection.columns[1][1]) > 0.0f) {
+				software_limit = float(RenderSoftwareRaster::MAX_TEXELS_SHADOW) / (Math::abs(p_projection.columns[1][1]) * float(viewport_size.height));
+				Projection correction;
+				correction.set_depth_correction(scene_data.flip_y);
+				shadow_pass.software_view_projection = correction * light_clip;
+				shadow_pass.software_pancake = p_use_pancake;
+			}
 			for (uint32_t i = 0; i < p_instances.size(); i++) {
 				const GeometryInstanceForwardClustered *inst = static_cast<const GeometryInstanceForwardClustered *>(p_instances[i]);
 				if (!(inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT) || !mesh_storage->multimesh_get_indirect_shadow_culling(inst->data->base)) {
@@ -4411,6 +4439,12 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 						pass.data.range[k] = inst->gpu_visibility_range[k];
 					}
 					pass.data.info[1] = RendererRD::MultiMeshShadowCull::SECTION_RANGE;
+				}
+				if (software_limit > 0.0f && mesh_storage->multimesh_get_software_raster(multimesh)) {
+					pass.has_data = true;
+					pass.data.info[1] |= uint32_t(RendererRD::MultiMeshShadowCull::SECTION_SOFTWARE) | uint32_t(RendererRD::MultiMeshShadowCull::SECTION_SOFTWARE_ORTHOGONAL);
+					memcpy(&pass.data.info[2], &software_limit, sizeof(float));
+					shadow_pass.software_items.push_back({ multimesh, inst->transform, pass.section });
 				}
 				passes.push_back(pass);
 				shadow_pass.shadow_cull_sections[uint64_t(inst)] = pass.section;
@@ -4444,15 +4478,26 @@ void RenderForwardClustered::_render_shadow_process() {
 			RendererRD::MeshStorage::MultiMeshShadowCull lods;
 			LocalVector<float> limits;
 			uint32_t lod_counts[RendererRD::MultiMeshShadowCull::MAX_LOD_BUCKETS * RendererRD::MultiMeshShadowCull::MAX_LOD_SURFACES] = {};
-			const uint32_t buckets = _indirect_lod_buckets(E.key, scene_state.shadow_cull_lod_threshold, limits, lods, lod_counts);
+			uint32_t lod_buckets = _indirect_lod_buckets(E.key, scene_state.shadow_cull_lod_threshold, limits, lods, lod_counts);
+			// Mariner V5a: a software rasterized multimesh in an orthogonal pass gets one more bucket (small in texels).
+			bool software = false;
+			for (const RendererRD::MultiMeshShadowCull::Pass &pass : E.value) {
+				software = software || (pass.data.info[1] & RendererRD::MultiMeshShadowCull::SECTION_SOFTWARE);
+			}
+			if (software && lod_buckets >= RendererRD::MultiMeshShadowCull::MAX_LOD_BUCKETS) {
+				limits.resize(RendererRD::MultiMeshShadowCull::MAX_LOD_BUCKETS - 2);
+				lod_buckets = RendererRD::MultiMeshShadowCull::MAX_LOD_BUCKETS - 1;
+			}
+			const uint32_t buckets = lod_buckets + (software ? 1 : 0);
 			RendererRD::MeshStorage::MultiMeshShadowCull cull;
 			if (!mesh_storage->multimesh_shadow_cull_prepare(E.key, E.value.size() * buckets, scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET, cull)) {
 				continue; // Not drawn from sections (whole, as before).
 			}
 			cull.buckets = buckets;
+			cull.software_bucket = software;
 			memcpy(cull.bucket_lods, lods.bucket_lods, sizeof(cull.bucket_lods));
 			for (RendererRD::MultiMeshShadowCull::Pass &pass : E.value) {
-				if (buckets > 1) {
+				if (lod_buckets > 1) {
 					_set_section_lods(pass.data, limits, lod_counts, false);
 					pass.has_data = true;
 				}
@@ -4493,9 +4538,45 @@ void RenderForwardClustered::_render_shadow_end() {
 			render_list_parameters.cluster_requests = &shadow_pass.cluster_requests; // Mariner V3.
 		}
 		_render_list_with_draw_list(&render_list_parameters, shadow_pass.framebuffer, shadow_pass.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, shadow_pass.rect);
+		if (!shadow_pass.software_items.is_empty()) {
+			_render_shadow_software(shadow_pass); // Mariner V5a.
+		}
 	}
 
 	RD::get_singleton()->draw_command_end_label();
+}
+
+// Mariner V5a: the software bucket of each software rasterized multimesh culled for an orthogonal shadow pass, merged
+// into the pass's rectangle after its hardware draws.
+void RenderForwardClustered::_render_shadow_software(const SceneState::ShadowPass &p_shadow_pass) {
+	LocalVector<RenderSoftwareRaster::Item> items;
+	for (const SceneState::ShadowPass::SoftwareItem &software_item : p_shadow_pass.software_items) {
+		const RendererRD::MeshStorage::MultiMeshShadowCull *cull = scene_state.shadow_cull_data.getptr(software_item.multimesh);
+		if (!cull || !cull->software_bucket) {
+			continue; // Drawn whole by the GPU.
+		}
+		const uint32_t region = software_item.section * cull->buckets + cull->buckets - 1;
+		RenderSoftwareRaster::Item item;
+		item.multimesh = software_item.multimesh;
+		item.transform = software_item.transform;
+		item.source_buffer = cull->data_buffer;
+		item.source_offset = region * cull->capacity;
+		item.source_capacity = cull->capacity;
+		item.command_buffer = cull->command_buffer;
+		item.command_word = region * cull->surface_count * RendererRD::MeshStorage::INDIRECT_MULTIMESH_COMMAND_STRIDE;
+		items.push_back(item);
+	}
+	if (items.is_empty()) {
+		return;
+	}
+	if (!sw_raster) {
+		sw_raster = memnew(RenderSoftwareRaster);
+	}
+	Rect2i rect = p_shadow_pass.rect;
+	if (rect.size == Size2i()) {
+		rect.size = RD::get_singleton()->framebuffer_get_size(p_shadow_pass.framebuffer);
+	}
+	sw_raster->render_shadow(items, p_shadow_pass.software_view_projection, p_shadow_pass.software_pancake, p_shadow_pass.framebuffer, rect, get_scene_pass());
 }
 
 void RenderForwardClustered::_render_particle_collider_heightfield(RID p_fb, const Transform3D &p_cam_transform, const Projection &p_cam_projection, const PagedArray<RenderGeometryInstance *> &p_instances) {

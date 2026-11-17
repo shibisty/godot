@@ -13,6 +13,8 @@
 //                 and the mesh attributes there (perspective correct) into the attributes, for render_mode
 //                 visibility_resolve (V5-T2): normal and tangent of the mesh (object space), UV, vertex colour.
 // 32-bit atomics only (Vulkan and Direct3D 12 alike).
+// Mariner V5a: MODE_SHADOW (with MODE_DEPTH) - the depth of a shadow pass (orthogonal: cascades, the object map) into
+// a scratch R32UI of the pass's rectangle; RenderSoftwareRaster merges it into the shadow map with the depth test.
 
 #define MAX_PIXELS_ACROSS 32 // Larger triangles are not drawn by this path.
 
@@ -39,23 +41,29 @@ layout(set = 0, binding = 3, std430) restrict readonly buffer Commands {
 commands;
 
 layout(set = 0, binding = 4, r32ui) uniform restrict uimage2D depth_image;
+#ifndef MODE_SHADOW
 // x: object << 24 | instance, y: triangle, z: vertex colour (RGBA8), w: bit 0 - the binormal is negative.
 layout(set = 0, binding = 5, rgba32ui) uniform restrict uimage2D payload_image;
+#endif
 layout(set = 0, binding = 6, r32ui) uniform restrict uimage2D stats_image; // Triangles drawn, pixels, too large, near.
+#ifndef MODE_SHADOW
 // x: normal, y: tangent (octahedral, snorm 16 x 2, object space), zw: UV (float bits, as stored: compressed 0-1).
 layout(set = 0, binding = 7, rgba32ui) uniform restrict uimage2D attribute_image;
+#endif
 
 layout(set = 0, binding = 8, std430) restrict readonly buffer Attributes {
 	uint data[];
 }
 attributes;
 
+#ifndef MODE_SHADOW
 // Per object (4 words at object id * 4), the screen rectangle of its triangles (MODE_DEPTH): ~min x, ~min y, max x + 1,
 // max y + 1 (all by atomicMax from 0: 0 - nothing), for the resolve draw.
 layout(set = 0, binding = 9, std430) restrict buffer Bounds {
 	uint data[];
 }
 bounds;
+#endif
 
 layout(push_constant, std430) uniform Params {
 	mat4 view_projection; // Camera projection * view * the multimesh node's transform.
@@ -78,6 +86,7 @@ params;
 #define FLAG_TANGENT 8u
 #define FLAG_COLOR 16u
 #define FLAG_UV 32u
+#define FLAG_PANCAKE 64u // Mariner V5a: casters in front of the near plane flattened onto it (as the shadow pass).
 
 #define M_PI 3.14159265359
 
@@ -193,6 +202,11 @@ void rasterize(uint id, inout uvec4 r_bounds) {
 		vec4 p = vec4(vertex_position(vi[k]), 1.0);
 		vec4 w = vec4(dot(r0, p), dot(r1, p), dot(r2, p), 1.0);
 		clip[k] = params.view_projection * w;
+#ifdef MODE_SHADOW
+		if ((params.flags & FLAG_PANCAKE) != 0u) {
+			clip[k].z = min(clip[k].z, 0.9999 * clip[k].w); // The scene shader's pancaking (reverse Z).
+		}
+#endif
 	}
 	if (min(clip[0].w, min(clip[1].w, clip[2].w)) <= 1e-4) {
 #ifdef MODE_DEPTH
@@ -303,7 +317,7 @@ void main() {
 	barrier();
 	uvec4 b = uvec4(0u);
 	rasterize((gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x, b);
-#ifdef MODE_DEPTH
+#if defined(MODE_DEPTH) && !defined(MODE_SHADOW)
 	// The object's screen rectangle: reduced in the work group, then 4 atomics per group.
 	if (b.z != 0u) {
 		atomicMax(group_bounds[0], b.x);
