@@ -609,6 +609,7 @@ private:
 			FLAG_PASS_ALPHA_FRINGE = 1048576, // Mariner AA: render_mode alpha_fringe - opaque core plus the edge in the alpha pass
 			FLAG_PASS_SURFACE_DECAL = 2097152, // Mariner GB2: render_mode surface_decal - only the decal pass
 			FLAG_VISIBILITY_RESOLVE = 4194304, // Mariner V5-T2: render_mode visibility_resolve
+			FLAG_VISIBILITY_RESOLVE_TWIN = 8388608, // Mariner V5-T3: the resolve draw's own copy of such a surface
 		};
 
 		union {

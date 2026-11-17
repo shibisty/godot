@@ -818,6 +818,8 @@ public:
 		static constexpr uint32_t MAX_LOD_SURFACES = 8;
 		uint32_t buckets = 1;
 		uint8_t bucket_lods[MAX_LOD_BUCKETS][MAX_LOD_SURFACES] = {};
+		// Mariner V5-T3: the last bucket holds the instances small on screen, drawn by the software raster.
+		bool software_bucket = false;
 	};
 	// Buffers for p_sections sections (grown as needed); false if the multimesh can't be culled (no data, no mesh).
 	bool multimesh_shadow_cull_prepare(RID p_multimesh, uint32_t p_sections, RID p_shader, uint32_t p_set, MultiMeshShadowCull &r_cull);

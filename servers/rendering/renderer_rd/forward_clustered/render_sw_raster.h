@@ -55,6 +55,14 @@ public:
 	struct Item {
 		RID multimesh;
 		Transform3D transform; // The multimesh node's.
+		uint64_t owner = 0; // The geometry instance.
+		// Mariner V5-T3: the instances from the camera's cull (the software bucket): data, its first instance, room;
+		// the instance count at command_word + 1 of command_buffer. Else the multimesh's own.
+		RID source_buffer;
+		uint32_t source_offset = 0;
+		uint32_t source_capacity = 0;
+		RID command_buffer;
+		uint32_t command_word = 0;
 	};
 
 private:
@@ -72,11 +80,14 @@ private:
 public:
 	enum {
 		MAX_OBJECTS = 127, // Object ids 1-127: 7 bits of the instance flags of the resolve draw (8 in the payload).
+		MAX_PIXELS_SOFTWARE = 32, // V5-T3: instances at most this many pixels across (bounding sphere) are drawn here.
 	};
 
 	void clear() { items.clear(); }
 	// Returns the object id of the multimesh in the payload (1 and up), 0 when it is not drawn.
-	uint32_t add(RID p_multimesh, const Transform3D &p_transform);
+	uint32_t add(RID p_multimesh, const Transform3D &p_transform, uint64_t p_owner = 0);
+	const Item &get_item(uint32_t p_index) const { return items[p_index]; }
+	void set_item_source(uint32_t p_index, RID p_buffer, uint32_t p_offset, uint32_t p_capacity, RID p_commands, uint32_t p_command_word);
 	bool has_items() const { return !items.is_empty(); }
 	RID get_bounds_buffer() const { return bounds_buffer; }
 	uint32_t get_item_count() const { return items.size(); }

@@ -61,7 +61,17 @@ void RenderSoftwareRaster::_initialize() {
 	bounds_buffer = RD::get_singleton()->storage_buffer_create((MAX_OBJECTS + 1) * 4 * sizeof(uint32_t));
 }
 
-uint32_t RenderSoftwareRaster::add(RID p_multimesh, const Transform3D &p_transform) {
+void RenderSoftwareRaster::set_item_source(uint32_t p_index, RID p_buffer, uint32_t p_offset, uint32_t p_capacity, RID p_commands, uint32_t p_command_word) {
+	ERR_FAIL_UNSIGNED_INDEX(p_index, items.size());
+	Item &item = items[p_index];
+	item.source_buffer = p_buffer;
+	item.source_offset = p_offset;
+	item.source_capacity = p_capacity;
+	item.command_buffer = p_commands;
+	item.command_word = p_command_word;
+}
+
+uint32_t RenderSoftwareRaster::add(RID p_multimesh, const Transform3D &p_transform, uint64_t p_owner) {
 	if (items.size() >= MAX_OBJECTS) {
 		WARN_PRINT_ONCE("Software raster: more than 127 multimeshes in a frame; the rest are not drawn.");
 		return 0;
@@ -69,6 +79,7 @@ uint32_t RenderSoftwareRaster::add(RID p_multimesh, const Transform3D &p_transfo
 	Item item;
 	item.multimesh = p_multimesh;
 	item.transform = p_transform;
+	item.owner = p_owner;
 	items.push_back(item);
 	return items.size(); // Object ids from 1 (0: an empty payload).
 }
@@ -134,15 +145,16 @@ void RenderSoftwareRaster::render(const RenderDataRD *p_render_data) {
 			const RID vertex_buffer = mesh_storage->mesh_surface_get_vertex_buffer(surface);
 			const RID index_buffer = mesh_storage->mesh_surface_get_index_buffer(surface);
 			const uint32_t index_count = mesh_storage->mesh_surface_get_index_count(surface);
-			const RID instance_buffer = mesh_storage->_multimesh_get_buffer_rd_rid(item.multimesh);
+			const bool culled = item.source_buffer.is_valid() && item.command_buffer.is_valid(); // Mariner V5-T3.
+			const RID instance_buffer = culled ? item.source_buffer : mesh_storage->_multimesh_get_buffer_rd_rid(item.multimesh);
 			if (vertex_buffer.is_null() || index_buffer.is_null() || index_count < 3 || instance_buffer.is_null() || (format & RSE::ARRAY_FLAG_USE_2D_VERTICES) || mesh_storage->multimesh_get_transform_format(item.multimesh) != RSE::MULTIMESH_TRANSFORM_3D) {
 				continue;
 			}
-			const bool indirect = mesh_storage->multimesh_is_indirect(item.multimesh);
-			const RID commands = indirect ? mesh_storage->_multimesh_get_command_buffer_rd_rid(item.multimesh) : RID();
+			const bool indirect = culled || mesh_storage->multimesh_is_indirect(item.multimesh);
+			const RID commands = culled ? item.command_buffer : (indirect ? mesh_storage->_multimesh_get_command_buffer_rd_rid(item.multimesh) : RID());
 			const int allocated = mesh_storage->_multimesh_get_instance_count(item.multimesh);
 			int visible = mesh_storage->_multimesh_get_visible_instances(item.multimesh);
-			const uint32_t max_instances = uint32_t(visible < 0 ? allocated : MIN(visible, allocated));
+			const uint32_t max_instances = culled ? item.source_capacity : uint32_t(visible < 0 ? allocated : MIN(visible, allocated));
 			if (max_instances == 0) {
 				continue;
 			}
@@ -161,14 +173,14 @@ void RenderSoftwareRaster::render(const RenderDataRD *p_render_data) {
 			}
 			push.instance_count = indirect ? 0xFFFFFFFF : max_instances;
 			push.stride = mesh_storage->multimesh_get_stride(item.multimesh);
-			push.base_offset = mesh_storage->multimesh_get_current_offset(item.multimesh) * push.stride;
+			push.base_offset = (culled ? item.source_offset : mesh_storage->multimesh_get_current_offset(item.multimesh)) * push.stride;
 			push.object_id = object + 1;
 			push.width = size.width;
 			push.height = size.height;
 			push.triangle_count = index_count / 3;
 			const uint32_t vertex_count = mesh_storage->mesh_surface_get_vertex_count(surface);
 			const bool index_16 = vertex_count <= 65536 && vertex_count > 0; // As the mesh storage creates the index buffer.
-			push.flags = (index_16 ? 1 : 0) | (compressed ? 2 : 0);
+			push.flags = (index_16 ? 1 : 0) | (compressed ? 2 : 0) | ((culled ? item.command_word : 0u) << 8);
 			// Normals and tangents follow the positions in the vertex buffer; colour and UV are in the attribute buffer.
 			uint32_t offsets[RSE::ARRAY_MAX];
 			uint32_t vertex_size = 0, normal_size = 0, attrib_size = 0, skin_size = 0;

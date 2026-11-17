@@ -34,7 +34,7 @@ layout(set = 0, binding = 2, std430) restrict readonly buffer Instances {
 instances;
 
 layout(set = 0, binding = 3, std430) restrict readonly buffer Commands {
-	uint data[]; // Indirect multimesh: [1] is the instance count of the first surface.
+	uint data[]; // Indirect multimesh: [word + 1] is the instance count of the first surface (word: flags >> 8).
 }
 commands;
 
@@ -176,7 +176,7 @@ float edge(vec2 a, vec2 b, vec2 p) {
 void rasterize(uint id, inout uvec4 r_bounds) {
 	uint instance = id / params.triangle_count;
 	uint triangle = id % params.triangle_count;
-	uint count = params.instance_count == 0xFFFFFFFFu ? commands.data[1] : params.instance_count;
+	uint count = params.instance_count == 0xFFFFFFFFu ? commands.data[(params.flags >> 8u) + 1u] : params.instance_count;
 	if (instance >= count) {
 		return;
 	}
