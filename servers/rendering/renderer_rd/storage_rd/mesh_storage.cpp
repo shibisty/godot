@@ -410,9 +410,10 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	const BitField<RD::BufferCreationBits> as_storage_flag = use_as_storage ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
 	// Raytracing scene: vertex / attribute / index buffers are read by acceleration structure builds and by
 	// hit shaders through device addresses.
-	const BitField<RD::BufferCreationBits> vertex_flags = _raytracing_buffer_bits(use_as_storage);
+	// Mariner V5: always readable as storage buffers (the software rasterizer reads positions and indices).
+	const BitField<RD::BufferCreationBits> vertex_flags = _raytracing_buffer_bits(true);
 	const BitField<RD::BufferCreationBits> attribute_flags = _raytracing_buffer_bits(false);
-	const BitField<RD::BufferCreationBits> index_flags = _raytracing_buffer_bits(false);
+	const BitField<RD::BufferCreationBits> index_flags = _raytracing_buffer_bits(true);
 
 	if (new_surface.vertex_data.size()) {
 		// If we have an uncompressed surface that contains normals, but not tangents, we need to differentiate the array
@@ -1688,6 +1689,22 @@ bool MeshStorage::multimesh_get_indirect_view_culling(RID p_multimesh) const {
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
 	ERR_FAIL_NULL_V(multimesh, false);
 	return multimesh->indirect_view_culling && multimesh->indirect;
+}
+
+// Mariner V5.
+void MeshStorage::multimesh_set_software_raster(RID p_multimesh, bool p_enable) {
+	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	ERR_FAIL_NULL(multimesh);
+	if (multimesh->software_raster != p_enable) {
+		multimesh->software_raster = p_enable;
+		multimesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MULTIMESH);
+	}
+}
+
+bool MeshStorage::multimesh_get_software_raster(RID p_multimesh) const {
+	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	ERR_FAIL_NULL_V(multimesh, false);
+	return multimesh->software_raster;
 }
 
 RID MeshStorage::multimesh_get_view_command_buffer_rd_rid(RID p_multimesh) const {

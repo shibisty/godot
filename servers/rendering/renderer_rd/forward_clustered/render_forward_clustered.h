@@ -72,6 +72,7 @@ namespace RendererSceneRenderImplementation {
 
 class RenderPathtracer;
 class RenderDDGI;
+class RenderSoftwareRaster; // Mariner V5.
 class RenderRestirDI;
 class RenderRaytracing;
 
@@ -859,6 +860,7 @@ private:
 	RenderRaytracing *raytracing = nullptr; // Raytracing scene (TLAS) for compositor effects, created on first use.
 	RenderPathtracer *pathtracer = nullptr; // Path tracer (Mariner E5c, Environment.pathtracing_enabled), created on first use.
 	RenderDDGI *ddgi = nullptr; // DDGI probes (Mariner E12, Environment.ddgi_enabled).
+	RenderSoftwareRaster *sw_raster = nullptr; // Mariner V5 (created on first use).
 	RenderRestirDI *restir = nullptr; // Mariner E20, created on first use.
 	RendererRD::DLSSEffect *dlss_effect = nullptr;
 	RendererRD::SSEffects *ss_effects = nullptr;

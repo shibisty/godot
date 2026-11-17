@@ -282,6 +282,7 @@ private:
 
 		// Mariner E25a: the same for the camera of each scene render (one section per geometry instance).
 		bool indirect_view_culling = false;
+		bool software_raster = false; // Mariner V5.
 		uint32_t view_sections = 0;
 		RID view_data_buffer;
 		RID view_command_buffer;
@@ -825,6 +826,17 @@ public:
 	// Mariner E25a: instances of an indirect multimesh culled for the camera of each scene render.
 	virtual void multimesh_set_indirect_view_culling(RID p_multimesh, bool p_enable) override;
 	virtual bool multimesh_get_indirect_view_culling(RID p_multimesh) const override;
+	virtual void multimesh_set_software_raster(RID p_multimesh, bool p_enable) override; // Mariner V5.
+	virtual bool multimesh_get_software_raster(RID p_multimesh) const override;
+	// Mariner V5: the instance data of the current frame (offset in instances, motion vectors).
+	_FORCE_INLINE_ uint32_t multimesh_get_current_offset(RID p_multimesh) const {
+		MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+		return multimesh ? multimesh->motion_vectors_current_offset : 0;
+	}
+	_FORCE_INLINE_ bool multimesh_is_indirect(RID p_multimesh) const {
+		MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+		return multimesh && multimesh->indirect;
+	}
 	virtual RID multimesh_get_view_command_buffer_rd_rid(RID p_multimesh) const override;
 	bool multimesh_view_cull_prepare(RID p_multimesh, uint32_t p_sections, RID p_shader, uint32_t p_set, MultiMeshShadowCull &r_cull);
 	void _multimesh_free_view_cull(MultiMesh *multimesh);

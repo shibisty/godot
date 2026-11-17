@@ -165,6 +165,9 @@ public:
 	// Mariner E25a.
 	virtual void multimesh_set_indirect_view_culling(RID p_multimesh, bool p_enable) {}
 	virtual bool multimesh_get_indirect_view_culling(RID p_multimesh) const { return false; }
+	// Mariner V5: drawn by the software rasterizer of the renderer (Forward+), not by the GPU's rasterizer.
+	virtual void multimesh_set_software_raster(RID p_multimesh, bool p_enable) {}
+	virtual bool multimesh_get_software_raster(RID p_multimesh) const { return false; }
 	virtual RID multimesh_get_view_command_buffer_rd_rid(RID p_multimesh) const { return RID(); }
 	virtual RID multimesh_get_buffer_rd_rid(RID p_multimesh) const;
 	virtual Vector<float> multimesh_get_buffer(RID p_multimesh) const;

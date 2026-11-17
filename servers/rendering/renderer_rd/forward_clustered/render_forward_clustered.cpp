@@ -31,6 +31,7 @@
 #include "render_forward_clustered.h"
 
 #include "render_ddgi.h"
+#include "render_sw_raster.h"
 #include "render_pathtracer.h"
 #include "render_raytracing.h"
 #include "render_restir.h"
@@ -1122,10 +1123,24 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 		}
 	}
 
+	// Mariner V5: the camera's color / prepass list leaves software rasterized multimeshes to the software rasterizer.
+	const bool sw_raster_collect = p_render_list == RENDER_LIST_OPAQUE && p_pass_mode == PASS_MODE_COLOR && p_render_data->render_buffers.is_valid() && p_render_data->reflection_probe.is_null() && p_render_data->scene_data->view_count == 1;
+	if (sw_raster_collect && !p_append && sw_raster) {
+		sw_raster->clear();
+	}
+
 	//fill list
 
 	for (int i = 0; i < (int)p_render_data->instances->size(); i++) {
 		GeometryInstanceForwardClustered *inst = static_cast<GeometryInstanceForwardClustered *>((*p_render_data->instances)[i]);
+
+		if (sw_raster_collect && (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH) && inst->data && mesh_storage->multimesh_get_software_raster(inst->data->base)) {
+			if (!sw_raster) {
+				sw_raster = memnew(RenderSoftwareRaster);
+			}
+			sw_raster->add(inst->data->base, inst->transform);
+			continue;
+		}
 
 		Vector3 center = inst->transform.origin;
 		if (p_render_data->scene_data->cam_orthogonal) {
@@ -2324,6 +2339,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	_fill_instance_data(RENDER_LIST_OPAQUE, render_info);
 	_fill_instance_data(RENDER_LIST_MOTION, render_info);
 	_fill_instance_data(RENDER_LIST_ALPHA, render_info);
+	if (sw_raster && sw_raster->has_items() && rb_data.is_valid() && !is_reflection_probe) {
+		// Mariner V5: the software rasterized multimeshes into the visibility buffer, before the passes that shade it.
+		RENDER_TIMESTAMP("Software Raster");
+		sw_raster->render(p_render_data);
+	}
 	if (scene_state.used_surface_decals) {
 		_fill_instance_data(RENDER_LIST_SURFACE_DECAL, render_info); // Mariner GB2.
 		needs_gbuffer = true; // The decals read the surface class and albedo.
@@ -6967,6 +6987,10 @@ RenderForwardClustered::~RenderForwardClustered() {
 	if (ddgi) {
 		memdelete(ddgi); // Mariner E12.
 		ddgi = nullptr;
+	}
+	if (sw_raster) {
+		memdelete(sw_raster); // Mariner V5.
+		sw_raster = nullptr;
 	}
 	if (raytracing) {
 		memdelete(raytracing);
