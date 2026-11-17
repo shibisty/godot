@@ -275,6 +275,11 @@ void RenderSoftwareRaster::render_shadow(const LocalVector<Item> &p_items, const
 		tf.height = 1;
 		tf.usage_bits = usage;
 		shadow_stats = rd->texture_create(tf, RD::TextureView());
+		Vector<String> clear_modes;
+		clear_modes.push_back("");
+		shadow_clear_shader.initialize(clear_modes);
+		shadow_clear_version = shadow_clear_shader.version_create();
+		shadow_clear_pipeline = rd->compute_pipeline_create(shadow_clear_shader.version_get_shader(shadow_clear_version, 0));
 	}
 	if (shadow_scratch.is_null() || shadow_scratch_size.width < p_rect.size.width || shadow_scratch_size.height < p_rect.size.height) {
 		if (shadow_scratch.is_valid()) {
@@ -289,16 +294,25 @@ void RenderSoftwareRaster::render_shadow(const LocalVector<Item> &p_items, const
 		shadow_scratch = rd->texture_create(tf, RD::TextureView());
 		rd->set_resource_name(shadow_scratch, "Mariner software raster shadow scratch");
 	}
-	if (shadow_stats_pass != p_scene_pass) {
-		shadow_stats_pass = p_scene_pass;
-		shadow_stats_used = false;
-		rd->texture_clear(shadow_stats, Color(0, 0, 0, 0), 0, 1, 0, 1);
-	}
+	const bool clear_stats = shadow_stats_pass != p_scene_pass;
+	shadow_stats_pass = p_scene_pass;
 	shadow_stats_used = true;
-	rd->texture_clear(shadow_scratch, Color(0, 0, 0, 0), 0, 1, 0, 1);
 
 	rd->draw_command_begin_label("Software raster shadow (Mariner V5a)");
 	RD::ComputeListID cl = rd->compute_list_begin();
+	// The pass's part of the scratch (and the stats, first in the scene pass) cleared by compute: texture_clear() more
+	// than once a frame is an invalid barrier on Direct3D 12 (sw_raster_clear.glsl).
+	RID clear_shader = shadow_clear_shader.version_get_shader(shadow_clear_version, 0);
+	rd->compute_list_bind_compute_pipeline(cl, shadow_clear_pipeline);
+	for (int k = clear_stats ? 0 : 1; k < 2; k++) {
+		const RID target = k == 0 ? shadow_stats : shadow_scratch;
+		const Size2i size = k == 0 ? Size2i(4, 1) : p_rect.size;
+		const int32_t clear_push[4] = { size.width, size.height, 0, 0 };
+		rd->compute_list_bind_uniform_set(cl, UniformSetCacheRD::get_singleton()->get_cache(clear_shader, 0, RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, target)), 0);
+		rd->compute_list_set_push_constant(cl, clear_push, sizeof(clear_push));
+		rd->compute_list_dispatch(cl, (size.width + 7) / 8, (size.height + 7) / 8, 1);
+	}
+	rd->compute_list_add_barrier(cl);
 	rd->compute_list_bind_compute_pipeline(cl, pipeline[MODE_SHADOW]);
 	bool drawn = false;
 	for (const Item &item : p_items) {
@@ -337,5 +351,6 @@ RenderSoftwareRaster::~RenderSoftwareRaster() {
 		shadow_merge_pipeline.clear();
 		RD::get_singleton()->free_rid(shadow_stats);
 		shadow_merge_shader.version_free(shadow_merge_version);
+		shadow_clear_shader.version_free(shadow_clear_version); // Frees its pipeline.
 	}
 }

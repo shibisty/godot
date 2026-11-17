@@ -47,6 +47,7 @@
 #include "core/templates/local_vector.h"
 #include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster_clear.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster_shadow.glsl.gen.h"
 #include "servers/rendering/rendering_device.h"
 
@@ -90,6 +91,9 @@ private:
 	SwRasterShadowShaderRD shadow_merge_shader;
 	RID shadow_merge_version;
 	PipelineCacheRD shadow_merge_pipeline;
+	SwRasterClearShaderRD shadow_clear_shader;
+	RID shadow_clear_version;
+	RID shadow_clear_pipeline;
 	RID shadow_scratch; // R32UI, grown to the largest pass.
 	Size2i shadow_scratch_size;
 	RID shadow_stats; // R32UI 4x1, as "stats", summed over the shadow passes of a scene render.
