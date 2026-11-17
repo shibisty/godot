@@ -884,6 +884,7 @@ private:
 	RenderPathtracer *pathtracer = nullptr; // Path tracer (Mariner E5c, Environment.pathtracing_enabled), created on first use.
 	RenderDDGI *ddgi = nullptr; // DDGI probes (Mariner E12, Environment.ddgi_enabled).
 	RenderSoftwareRaster *sw_raster = nullptr; // Mariner V5 (created on first use).
+	Ref<RenderSceneBuffersRD> sw_shadow_rb; // Mariner V5a: the render buffers of the shadow passes being drawn (their counters).
 	// Mariner V5-T2: the visibility buffer of the scene being drawn (depth, payload, attributes; null else) for the
 	// render pass uniforms 62-64 of the opaque list, and the empty textures bound otherwise.
 	RID sw_raster_frame_textures[3];

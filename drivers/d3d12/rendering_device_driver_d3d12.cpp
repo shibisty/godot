@@ -2444,9 +2444,11 @@ static void _rd_stages_and_access_to_d3d12(BitField<RDD::PipelineStageBits> p_st
 			// No valid synchronization scope was defined and no access in particular is required.
 			r_access = D3D12_BARRIER_ACCESS_NO_ACCESS;
 		} else {
-			// Access is required but the synchronization scope wasn't compatible. We fall back to the global synchronization scope and access.
+			// Access is required but the synchronization scope wasn't compatible. We fall back to the global synchronization scope.
+			// Mariner: the access is kept - a global barrier from COMMON may only go to COMMON (the debug layer: message
+			// 1331, then the command list can't be closed), e.g. a buffer read as vertex input then by a compute shader
+			// while the graph's stages before it are compute only.
 			r_sync = D3D12_BARRIER_SYNC_ALL;
-			r_access = D3D12_BARRIER_ACCESS_COMMON;
 		}
 	}
 }

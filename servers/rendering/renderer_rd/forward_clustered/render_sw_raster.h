@@ -96,9 +96,8 @@ private:
 	RID shadow_clear_pipeline;
 	RID shadow_scratch; // R32UI, grown to the largest pass.
 	Size2i shadow_scratch_size;
-	RID shadow_stats; // R32UI 4x1, as "stats", summed over the shadow passes of a scene render.
-	uint64_t shadow_stats_pass = UINT64_MAX;
-	bool shadow_stats_used = false;
+	RID shadow_stats; // R32UI 4x1: the counters when the render has no buffers to keep them in.
+	uint64_t shadow_stats_pass = UINT64_MAX; // The scene pass whose counters were cleared last.
 
 	void _initialize();
 	// Dispatches the triangles of an item (one invocation each) into p_depth (MODE_DEPTH / MODE_PAYLOAD: the visibility
@@ -125,10 +124,9 @@ public:
 
 	// Mariner V5a: rasterizes p_items (their sources: the pass's software bucket) with p_view_projection (clip from
 	// world, depth corrected as the pass's) into the scratch (p_size: the pass's rectangle), then merges it into the
-	// shadow map p_framebuffer at p_rect with the depth test. Call between scene passes p_scene_pass (the stats).
-	void render_shadow(const LocalVector<Item> &p_items, const Projection &p_view_projection, bool p_pancake, RID p_framebuffer, const Rect2i &p_rect, uint64_t p_scene_pass);
-	// The shadow stats of the scene pass (triangles, pixels, too large, near), RID() if no shadow pass drew.
-	RID get_shadow_stats(uint64_t p_scene_pass) const { return shadow_stats_used && shadow_stats_pass == p_scene_pass ? shadow_stats : RID(); }
+	// shadow map p_framebuffer at p_rect with the depth test. The counters (triangles, texels, too large, near) are
+	// summed into p_stats (R32UI 4x1, cleared at the first pass of scene pass p_scene_pass; RID(): not kept).
+	void render_shadow(const LocalVector<Item> &p_items, const Projection &p_view_projection, bool p_pancake, RID p_framebuffer, const Rect2i &p_rect, RID p_stats, uint64_t p_scene_pass);
 
 	~RenderSoftwareRaster();
 };

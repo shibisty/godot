@@ -1987,6 +1987,8 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 
 	//prepare shadow rendering
 	if (render_shadows) {
+		// Mariner V5a: the software raster's shadow counters of this render go to the viewport's buffers (tests, tools).
+		sw_shadow_rb = p_render_data->reflection_probe.is_null() ? p_render_data->render_buffers : Ref<RenderSceneBuffersRD>();
 		_render_shadow_begin();
 
 		//render directional shadows
@@ -2008,6 +2010,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 
 	if (render_shadows) {
 		_render_shadow_end();
+		sw_shadow_rb.unref();
 	}
 
 	if (translucent_shadow_job.valid) {
@@ -2772,18 +2775,6 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	RID normal_roughness_views[RendererSceneRender::MAX_RENDER_VIEWS];
 	RID voxel_gi_views[RendererSceneRender::MAX_RENDER_VIEWS];
 
-	if (sw_raster && rb.is_valid() && !is_reflection_probe) {
-		// Mariner V5a: the software raster's shadow stats of this render, for the viewport's buffers (tests, tools).
-		const RID shadow_stats = sw_raster->get_shadow_stats(get_scene_pass());
-		if (shadow_stats.is_valid()) {
-			const StringName scope = SNAME("mariner_swraster");
-			const StringName name = SNAME("shadow_stats");
-			if (!rb->has_texture(scope, name)) {
-				rb->create_texture(scope, name, RD::DATA_FORMAT_R32_UINT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT, RD::TEXTURE_SAMPLES_1, Size2i(4, 1));
-			}
-			RD::get_singleton()->texture_copy(shadow_stats, rb->get_texture(scope, name), Vector3(), Vector3(), Vector3(4, 1, 1), 0, 0, 0, 0);
-		}
-	}
 
 	if (using_contact_shadows) {
 		RENDER_TIMESTAMP("Contact Shadows");
@@ -4562,8 +4553,11 @@ void RenderForwardClustered::_render_shadow_software(const SceneState::ShadowPas
 		item.source_buffer = cull->data_buffer;
 		item.source_offset = region * cull->capacity;
 		item.source_capacity = cull->capacity;
-		item.command_buffer = cull->command_buffer;
-		item.command_word = region * cull->surface_count * RendererRD::MeshStorage::INDIRECT_MULTIMESH_COMMAND_STRIDE;
+		// The instance count from the cull's counters (the raster reads word command_word + 1), not from the draw
+		// commands: those were read as indirect arguments by the pass's draws, a storage read after that is a barrier
+		// Direct3D 12 rejects (the render graph's global barrier with mismatched stages).
+		item.command_buffer = cull->counter_buffer;
+		item.command_word = region - 1;
 		items.push_back(item);
 	}
 	if (items.is_empty()) {
@@ -4576,7 +4570,17 @@ void RenderForwardClustered::_render_shadow_software(const SceneState::ShadowPas
 	if (rect.size == Size2i()) {
 		rect.size = RD::get_singleton()->framebuffer_get_size(p_shadow_pass.framebuffer);
 	}
-	sw_raster->render_shadow(items, p_shadow_pass.software_view_projection, p_shadow_pass.software_pancake, p_shadow_pass.framebuffer, rect, get_scene_pass());
+	RID stats;
+	if (sw_shadow_rb.is_valid()) {
+		const StringName scope = SNAME("mariner_swraster");
+		const StringName name = SNAME("shadow_stats");
+		if (!sw_shadow_rb->has_texture(scope, name)) {
+			sw_shadow_rb->create_texture(scope, name, RD::DATA_FORMAT_R32_UINT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT, RD::TEXTURE_SAMPLES_1, Size2i(4, 1));
+			RD::get_singleton()->texture_clear(sw_shadow_rb->get_texture(scope, name), Color(0, 0, 0, 0), 0, 1, 0, 1); // First use.
+		}
+		stats = sw_shadow_rb->get_texture(scope, name);
+	}
+	sw_raster->render_shadow(items, p_shadow_pass.software_view_projection, p_shadow_pass.software_pancake, p_shadow_pass.framebuffer, rect, stats, get_scene_pass());
 }
 
 void RenderForwardClustered::_render_particle_collider_heightfield(RID p_fb, const Transform3D &p_cam_transform, const Projection &p_cam_projection, const PagedArray<RenderGeometryInstance *> &p_instances) {

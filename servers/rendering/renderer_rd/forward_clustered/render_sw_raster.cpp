@@ -251,7 +251,7 @@ void RenderSoftwareRaster::render(const RenderDataRD *p_render_data) {
 	rd->draw_command_end_label();
 }
 
-void RenderSoftwareRaster::render_shadow(const LocalVector<Item> &p_items, const Projection &p_view_projection, bool p_pancake, RID p_framebuffer, const Rect2i &p_rect, uint64_t p_scene_pass) {
+void RenderSoftwareRaster::render_shadow(const LocalVector<Item> &p_items, const Projection &p_view_projection, bool p_pancake, RID p_framebuffer, const Rect2i &p_rect, RID p_stats, uint64_t p_scene_pass) {
 	if (p_items.is_empty() || p_rect.size.width <= 0 || p_rect.size.height <= 0) {
 		return;
 	}
@@ -275,6 +275,7 @@ void RenderSoftwareRaster::render_shadow(const LocalVector<Item> &p_items, const
 		tf.height = 1;
 		tf.usage_bits = usage;
 		shadow_stats = rd->texture_create(tf, RD::TextureView());
+		rd->texture_clear(shadow_stats, Color(0, 0, 0, 0), 0, 1, 0, 1); // Its first use (later clears: by compute).
 		Vector<String> clear_modes;
 		clear_modes.push_back("");
 		shadow_clear_shader.initialize(clear_modes);
@@ -293,10 +294,11 @@ void RenderSoftwareRaster::render_shadow(const LocalVector<Item> &p_items, const
 		tf.usage_bits = usage;
 		shadow_scratch = rd->texture_create(tf, RD::TextureView());
 		rd->set_resource_name(shadow_scratch, "Mariner software raster shadow scratch");
+		rd->texture_clear(shadow_scratch, Color(0, 0, 0, 0), 0, 1, 0, 1); // Its first use (later clears: by compute).
 	}
 	const bool clear_stats = shadow_stats_pass != p_scene_pass;
 	shadow_stats_pass = p_scene_pass;
-	shadow_stats_used = true;
+	const RID stats = p_stats.is_valid() ? p_stats : shadow_stats; // Without render buffers: counted, not kept.
 
 	rd->draw_command_begin_label("Software raster shadow (Mariner V5a)");
 	RD::ComputeListID cl = rd->compute_list_begin();
@@ -305,7 +307,7 @@ void RenderSoftwareRaster::render_shadow(const LocalVector<Item> &p_items, const
 	RID clear_shader = shadow_clear_shader.version_get_shader(shadow_clear_version, 0);
 	rd->compute_list_bind_compute_pipeline(cl, shadow_clear_pipeline);
 	for (int k = clear_stats ? 0 : 1; k < 2; k++) {
-		const RID target = k == 0 ? shadow_stats : shadow_scratch;
+		const RID target = k == 0 ? stats : shadow_scratch;
 		const Size2i size = k == 0 ? Size2i(4, 1) : p_rect.size;
 		const int32_t clear_push[4] = { size.width, size.height, 0, 0 };
 		rd->compute_list_bind_uniform_set(cl, UniformSetCacheRD::get_singleton()->get_cache(clear_shader, 0, RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, target)), 0);
@@ -316,7 +318,7 @@ void RenderSoftwareRaster::render_shadow(const LocalVector<Item> &p_items, const
 	rd->compute_list_bind_compute_pipeline(cl, pipeline[MODE_SHADOW]);
 	bool drawn = false;
 	for (const Item &item : p_items) {
-		drawn = _dispatch(cl, MODE_SHADOW, item, 0, p_view_projection, p_rect.size, p_pancake ? 64u : 0u, shadow_scratch, RID(), shadow_stats, RID()) || drawn;
+		drawn = _dispatch(cl, MODE_SHADOW, item, 0, p_view_projection, p_rect.size, p_pancake ? 64u : 0u, shadow_scratch, RID(), stats, RID()) || drawn;
 	}
 	rd->compute_list_end();
 
