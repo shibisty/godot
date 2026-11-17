@@ -312,7 +312,8 @@ void RenderSoftwareRaster::render_shadow(const LocalVector<Item> &p_items, const
 			int32_t size[2];
 		} push = { { p_rect.position.x, p_rect.position.y }, { p_rect.size.width, p_rect.size.height } };
 		RID merge_shader = shadow_merge_shader.version_get_shader(shadow_merge_version, 0);
-		RID set = UniformSetCacheRD::get_singleton()->get_cache(merge_shader, 0, RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, shadow_scratch));
+		const RID sampler = RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+		RID set = UniformSetCacheRD::get_singleton()->get_cache(merge_shader, 0, RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, shadow_scratch), RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 1, sampler));
 		RD::DrawListID draw_list = rd->draw_list_begin(p_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, p_rect);
 		rd->draw_list_bind_render_pipeline(draw_list, shadow_merge_pipeline.get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(p_framebuffer)));
 		rd->draw_list_bind_uniform_set(draw_list, set, 0);

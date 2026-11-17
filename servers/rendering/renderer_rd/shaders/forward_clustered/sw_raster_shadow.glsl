@@ -19,7 +19,9 @@ void main() {
 
 #VERSION_DEFINES
 
-layout(set = 0, binding = 0, r32ui) uniform restrict readonly uimage2D source_depth;
+// Read as a sampled texture: a storage image in a fragment shader breaks the command list on Direct3D 12 (Mariner V5a).
+layout(set = 0, binding = 0) uniform utexture2D source_depth;
+layout(set = 0, binding = 1) uniform sampler source_sampler;
 
 layout(push_constant, std430) uniform Params {
 	ivec2 origin; // The rectangle's corner in the framebuffer.
@@ -32,7 +34,7 @@ void main() {
 	if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, params.size))) {
 		discard;
 	}
-	uint d = imageLoad(source_depth, p).r;
+	uint d = texelFetch(usampler2D(source_depth, source_sampler), p, 0).r;
 	if (d == 0u) {
 		discard; // Nothing drawn here.
 	}
