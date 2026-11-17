@@ -21,8 +21,9 @@
 #define MAX_VIEWS 2
 #define PT_SCENE_SET 0
 
-#ifdef MODE_SCREEN_PROBES
+#if defined(MODE_SCREEN_PROBES) || defined(MODE_REFLECTIONS)
 // Mariner L1: the rays of the screen space probes (x, y: texel of the probe radiance map, 8x8 per probe).
+// Mariner L2: the reflection rays (x, y: half resolution texel).
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #else
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
@@ -58,7 +59,7 @@ layout(set = 0, binding = 7) uniform sampler linear_clamp_sampler;
 layout(set = 0, binding = 8) uniform sampler material_sampler; // Linear, mipmaps, repeat.
 layout(set = 0, binding = 9) uniform sampler material_sampler_nearest;
 
-#ifdef MODE_SCREEN_PROBES
+#if defined(MODE_SCREEN_PROBES) || defined(MODE_REFLECTIONS)
 layout(set = 0, binding = 10, rgba16f) uniform restrict writeonly image2D trace_image; // Radiance (rgb), traced (a).
 #else
 layout(set = 0, binding = 10, std430) restrict writeonly buffer RayBuffer {
@@ -77,11 +78,16 @@ layout(set = 0, binding = 18) uniform texture2D ddgi_probe_data_local;
 layout(set = 0, binding = 19) uniform texture2D ddgi_irradiance_lights_world;
 layout(set = 0, binding = 20) uniform texture2D ddgi_irradiance_lights_local;
 
-#ifdef MODE_SCREEN_PROBES
+#if defined(MODE_SCREEN_PROBES) || defined(MODE_REFLECTIONS)
+#ifdef MODE_REFLECTIONS
+layout(set = 0, binding = 14) uniform texture2D depth_buffer;
+layout(set = 0, binding = 21) uniform texture2D normal_roughness_buffer;
+#else
 layout(set = 0, binding = 14, std430) restrict readonly buffer ScreenProbes {
 	DDGIScreenProbe probes[];
 }
 screen_probes;
+#endif
 
 // The lit color of the previous frame (rgb) and its linear depth (a, 0: none), for hits that were on screen.
 layout(set = 0, binding = 15) uniform texture2D last_color;
@@ -103,7 +109,19 @@ layout(set = 1, binding = 0) uniform texture2D rt_textures[];
 #define DDGI_TRACE_FLAG_MULTI_BOUNCE 2u // The probes of the previous frame are valid.
 #define DDGI_TRACE_FLAG_LAST_COLOR 4u // Screen probes: last_color holds the previous frame.
 
-#ifdef MODE_SCREEN_PROBES
+#ifdef MODE_REFLECTIONS
+layout(push_constant, std430) uniform Params {
+	uint light_count;
+	uint flags;
+	float ray_length;
+	uint grid_x; // Half resolution width.
+	uint grid_y; // Half resolution height.
+	uint frame_index;
+	float max_roughness;
+	uint pad0;
+}
+params;
+#elif defined(MODE_SCREEN_PROBES)
 layout(push_constant, std430) uniform Params {
 	uint light_count;
 	uint flags;
@@ -353,7 +371,7 @@ vec3 direct_diffuse(vec3 p, vec3 n) {
 	return sum;
 }
 
-#ifdef MODE_SCREEN_PROBES
+#if defined(MODE_SCREEN_PROBES) || defined(MODE_REFLECTIONS)
 // Mariner L1: a hit that was on screen in the previous frame takes the lit color there (all lights, bounces, the sky
 // and emission as the rasterizer drew them; one more bounce each frame through the probes): the hit point projected
 // into the previous frame, accepted where the depth there is the hit's own (not hidden then, not a different surface).
@@ -492,7 +510,7 @@ void trace_radiance(DDGIData d, vec3 origin, vec3 dir, out vec3 radiance, out ve
 	}
 }
 
-#ifndef MODE_SCREEN_PROBES
+#if !defined(MODE_SCREEN_PROBES) && !defined(MODE_REFLECTIONS)
 void main() {
 	const uint ray_index = gl_GlobalInvocationID.x;
 	if (gl_GlobalInvocationID.y >= params.slot_count) {
@@ -523,6 +541,83 @@ void main() {
 	radiance = clamp(radiance, vec3(0.0), vec3(65000.0));
 	radiance_lights = clamp(radiance_lights, vec3(0.0), vec3(65000.0));
 	ray_buffer.rays[slot_index * ray_count + ray_index] = uvec4(packHalf2x16(radiance.rg), packHalf2x16(vec2(radiance.b, clamp(dist, -65000.0, 65000.0))), packHalf2x16(radiance_lights.rg), packHalf2x16(vec2(radiance_lights.b, 0.0)));
+}
+#elif defined(MODE_REFLECTIONS)
+// GGX visible normal sampling (Heitz 2018, "Sampling the GGX Distribution of Visible Normals"), tangent space (z up).
+vec3 sample_ggx_vndf(vec3 v, float alpha, vec2 u) {
+	vec3 vh = normalize(vec3(alpha * v.x, alpha * v.y, v.z));
+	float lensq = vh.x * vh.x + vh.y * vh.y;
+	vec3 t1 = lensq > 0.0 ? vec3(-vh.y, vh.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
+	vec3 t2 = cross(vh, t1);
+	float r = sqrt(u.x);
+	float phi = 6.28318530718 * u.y;
+	float p1 = r * cos(phi);
+	float p2 = r * sin(phi);
+	float s = 0.5 * (1.0 + vh.z);
+	p2 = (1.0 - s) * sqrt(max(0.0, 1.0 - p1 * p1)) + s * p2;
+	vec3 nh = p1 * t1 + p2 * t2 + sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2)) * vh;
+	return normalize(vec3(alpha * nh.x, alpha * nh.y, max(0.0, nh.z)));
+}
+
+void main() {
+	const ivec2 half_px = ivec2(gl_GlobalInvocationID.xy);
+	if (half_px.x >= int(params.grid_x) || half_px.y >= int(params.grid_y)) {
+		return;
+	}
+	ivec2 full_size = textureSize(sampler2D(depth_buffer, material_sampler_nearest), 0);
+	ivec2 px = ddgi_reflection_pixel(half_px, params.frame_index, full_size);
+	float depth = texelFetch(sampler2D(depth_buffer, material_sampler_nearest), px, 0).r;
+	vec4 nr = texelFetch(sampler2D(normal_roughness_buffer, material_sampler_nearest), px, 0);
+	vec3 n_view = nr.xyz * 2.0 - 1.0;
+	float roughness = ddgi_decode_roughness(nr.w);
+	vec4 result = vec4(0.0);
+	if (depth > 0.0 && dot(n_view, n_view) > 0.25 && roughness <= params.max_roughness) {
+		vec4 vp = scene_data_block.data.inv_projection_matrix * vec4((vec2(px) + 0.5) / vec2(full_size) * 2.0 - 1.0, depth, 1.0);
+		vec3 view_pos = vp.xyz / vp.w;
+		mat4 inv_view = ddgi_affine_to_mat4(scene_data_block.data.inv_view_matrix);
+		vec3 p = (inv_view * vec4(view_pos, 1.0)).xyz;
+		vec3 n = normalize(mat3(inv_view) * normalize(n_view));
+		vec3 to_eye = normalize(inv_view[3].xyz - p);
+		if (dot(n, to_eye) < 0.0) {
+			n = normalize(n - dot(n, to_eye) * to_eye); // Back facing normal (normal maps): into the plane facing the eye.
+		}
+		// Tangent frame around the normal; the view vector in it; a microfacet normal; the reflection.
+		vec3 t = normalize(abs(n.y) < 0.999 ? cross(vec3(0.0, 1.0, 0.0), n) : cross(vec3(1.0, 0.0, 0.0), n));
+		vec3 b = cross(n, t);
+		vec3 v_t = vec3(dot(to_eye, t), dot(to_eye, b), max(dot(to_eye, n), 1e-4));
+		uint rng = pcg_hash(uint(half_px.x) * 73856093u ^ uint(half_px.y) * 19349663u ^ params.frame_index * 83492791u);
+		float alpha = max(roughness * roughness, 0.002);
+		// The long tail of GGX cut (Stachowiak 2015, the bias of the Frostbite SSR): with one ray per 2x2 pixels its
+		// rare far samples stay visible as dots of another colour.
+		vec2 u = rand2(rng);
+		u.x *= 0.7;
+		vec3 m_t = sample_ggx_vndf(v_t, alpha, u);
+		vec3 m = normalize(t * m_t.x + b * m_t.y + n * m_t.z);
+		vec3 dir = reflect(-to_eye, m);
+		if (dot(dir, n) <= 0.0) {
+			dir = reflect(-to_eye, n); // Below the surface: the mirror direction.
+		}
+		vec3 origin = p + n * (0.01 + view_pos.z * -0.001);
+		const DDGIData d = ddgi_block.volumes[DDGI_VOLUME_WORLD];
+		pt_transmission_seed = rng;
+		vec3 radiance;
+		vec3 radiance_lights;
+		float dist;
+		trace_radiance(d, origin, dir, radiance, radiance_lights, dist);
+		vec3 total;
+		if (sp_has_reused) {
+			total = sp_reused;
+		} else if (dist >= 1e4) {
+			// The sky as the scene shader reflects it: the radiance map at sqrt(roughness), the background energy, the
+			// sky channel multiplier (no DDGI energy); the ambient light where there is no radiance map.
+			vec3 sky = (params.flags & DDGI_TRACE_FLAG_RADIANCE) != 0u ? sky_radiance(dir, sqrt(roughness)) * scene_data_block.data.ambient_light_color_energy.a : radiance;
+			total = sky * d.channels.x;
+		} else {
+			total = (radiance * d.channels.x + radiance_lights * d.channels.y) * d.spacing.w;
+		}
+		result = vec4(clamp(total, vec3(0.0), vec3(65000.0)), 1.0);
+	}
+	imageStore(trace_image, half_px, result);
 }
 #else
 void main() {

@@ -112,6 +112,8 @@ private:
 		TRACE_RADIANCE_ARRAY,
 		TRACE_SCREEN_RADIANCE_2D, // Mariner L1: the rays of the screen space probes.
 		TRACE_SCREEN_RADIANCE_ARRAY,
+		TRACE_REFLECTIONS_2D, // Mariner L2: the reflection rays.
+		TRACE_REFLECTIONS_ARRAY,
 		TRACE_MAX,
 	};
 
@@ -121,6 +123,9 @@ private:
 		SCREEN_INTEGRATE,
 		SCREEN_FILTER,
 		SCREEN_STORE_COLOR,
+		SCREEN_REFL_TEMPORAL, // Mariner L2.
+		SCREEN_REFL_RESOLVE,
+		SCREEN_FILTER_RADIANCE,
 		SCREEN_MAX,
 	};
 	DdgiScreenProbesShaderRD screen_shader;
@@ -138,8 +143,15 @@ private:
 		float ray_length = 1000.0f;
 	} frame_trace;
 
-	// The uniforms of set 0 of ddgi_trace.glsl; bindings 10, 14 and 15 differ between the probe and the screen rays.
-	LocalVector<RD::Uniform> _trace_uniforms(RenderSceneBuffersRD *p_rb, RID p_binding_10, RID p_binding_14, RID p_binding_15, bool p_screen) const;
+	// The uniforms of set 0 of ddgi_trace.glsl; bindings 10, 14 and 15 differ between the probe, the screen probe and
+	// the reflection rays (these also read the normals, binding 21).
+	enum TraceSet {
+		TRACE_SET_PROBES,
+		TRACE_SET_SCREEN,
+		TRACE_SET_REFLECTIONS,
+	};
+	LocalVector<RD::Uniform> _trace_uniforms(RenderSceneBuffersRD *p_rb, RID p_binding_10, RID p_binding_14, RID p_binding_15, TraceSet p_set, RID p_binding_21 = RID()) const;
+	void _update_reflections(RenderSceneBuffersRD *p_rb, const RenderDataRD *p_render_data, RID p_depth, RID p_normal_roughness);
 
 	DdgiTraceShaderRD trace_shader;
 	RID trace_version;

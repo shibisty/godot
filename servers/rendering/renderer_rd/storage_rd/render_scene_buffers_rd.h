@@ -626,10 +626,19 @@ public:
 	struct DDGIScreenProbes {
 		RID trace; // RGBA16F, 8x8 texels per probe: this frame's radiance (world octahedral directions).
 		RID radiance[2]; // RGBA16F, the same layout: temporally accumulated radiance (current, previous).
+		RID radiance_filled; // L2: this frame's, the texels below each probe's horizon filled (mirror direction).
+		RID radiance_filtered; // L2: that, filtered over the neighbouring probes: rough reflections.
 		RID probes[2]; // Storage buffer: ScreenProbe (position, linear depth; normal, valid) per probe (current, previous).
 		RID sh; // Storage buffer: header + irradiance SH (3 x vec4) per probe, before the spatial filter.
 		RID sh_filtered; // The same, filtered: what the scene shader reads.
 		RID last_color; // RGBA16F, internal size: the lit color of the previous frame (rgb), linear depth (a).
+		// Mariner L2: traced reflections. Half resolution rays (rgb, traced), their accumulation (rgb, linear depth;
+		// current, previous), the filtered full resolution result (rgb, weight) for the scene shader.
+		RID refl_trace;
+		RID refl_accum[2];
+		RID reflection;
+		bool refl_has_history = false;
+		bool refl_active = false; // Traced this frame.
 		Size2i grid; // Probes across and down.
 		Size2i internal_size;
 		uint32_t tile = 0; // Pixels per probe.

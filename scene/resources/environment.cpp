@@ -1656,12 +1656,33 @@ float Environment::get_ddgi_screen_probes_hysteresis() const {
 	return ddgi_screen_probes_hysteresis;
 }
 
+// Ray traced glossy reflections (Mariner L2).
+
+void Environment::set_ddgi_reflections_enabled(bool p_enabled) {
+	ddgi_reflections_enabled = p_enabled;
+	_update_ddgi();
+}
+
+bool Environment::is_ddgi_reflections_enabled() const {
+	return ddgi_reflections_enabled;
+}
+
+void Environment::set_ddgi_reflections_max_roughness(float p_roughness) {
+	ddgi_reflections_max_roughness = CLAMP(p_roughness, 0.05f, 1.0f);
+	_update_ddgi();
+}
+
+float Environment::get_ddgi_reflections_max_roughness() const {
+	return ddgi_reflections_max_roughness;
+}
+
 void Environment::_update_ddgi() {
 	RS::get_singleton()->environment_set_ddgi(environment, ddgi_enabled, ddgi_probe_count, ddgi_probe_spacing, ddgi_rays_per_probe, ddgi_hysteresis, ddgi_energy, ddgi_bias, ddgi_specular_occlusion);
 	RS::get_singleton()->environment_set_ddgi_update(environment, ddgi_probes_per_frame, ddgi_relocation);
 	RS::get_singleton()->environment_set_ddgi_channels(environment, ddgi_sky_energy, ddgi_lights_energy);
 	RS::get_singleton()->environment_set_ddgi_sea(environment, ddgi_sea_enabled, ddgi_sea_level, ddgi_sea_color);
 	RS::get_singleton()->environment_set_ddgi_screen_probes(environment, ddgi_screen_probes_enabled, ddgi_screen_probes_size, ddgi_screen_probes_hysteresis);
+	RS::get_singleton()->environment_set_ddgi_reflections(environment, ddgi_reflections_enabled, ddgi_reflections_max_roughness);
 }
 
 // Wetness of the world (Mariner G4).
@@ -2429,6 +2450,10 @@ void Environment::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_ddgi_screen_probes_size"), &Environment::get_ddgi_screen_probes_size);
 	ClassDB::bind_method(D_METHOD("set_ddgi_screen_probes_hysteresis", "hysteresis"), &Environment::set_ddgi_screen_probes_hysteresis);
 	ClassDB::bind_method(D_METHOD("get_ddgi_screen_probes_hysteresis"), &Environment::get_ddgi_screen_probes_hysteresis);
+	ClassDB::bind_method(D_METHOD("set_ddgi_reflections_enabled", "enabled"), &Environment::set_ddgi_reflections_enabled);
+	ClassDB::bind_method(D_METHOD("is_ddgi_reflections_enabled"), &Environment::is_ddgi_reflections_enabled);
+	ClassDB::bind_method(D_METHOD("set_ddgi_reflections_max_roughness", "roughness"), &Environment::set_ddgi_reflections_max_roughness);
+	ClassDB::bind_method(D_METHOD("get_ddgi_reflections_max_roughness"), &Environment::get_ddgi_reflections_max_roughness);
 
 	ADD_GROUP("DDGI", "ddgi_");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ddgi_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_ddgi_enabled", "is_ddgi_enabled");
@@ -2449,6 +2474,8 @@ void Environment::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ddgi_screen_probes_enabled"), "set_ddgi_screen_probes_enabled", "is_ddgi_screen_probes_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "ddgi_screen_probes_size", PROPERTY_HINT_ENUM, "8 px:8,16 px:16"), "set_ddgi_screen_probes_size", "get_ddgi_screen_probes_size");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_screen_probes_hysteresis", PROPERTY_HINT_RANGE, "0,0.98,0.01"), "set_ddgi_screen_probes_hysteresis", "get_ddgi_screen_probes_hysteresis");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ddgi_reflections_enabled"), "set_ddgi_reflections_enabled", "is_ddgi_reflections_enabled");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_reflections_max_roughness", PROPERTY_HINT_RANGE, "0.05,1,0.01"), "set_ddgi_reflections_max_roughness", "get_ddgi_reflections_max_roughness");
 
 	// Overhead map (Mariner G1a).
 	ClassDB::bind_method(D_METHOD("set_overhead_map_enabled", "enabled"), &Environment::set_overhead_map_enabled);

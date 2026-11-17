@@ -5299,6 +5299,19 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		pu.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
 		pu.append_id(sp ? sp->probes[sp->current] : ddgi->get_inactive_screen_buffer());
 		uniforms.push_back(pu);
+		// Mariner L2: the probes' filtered radiance (rough reflections), the traced reflections (the opaque pass only:
+		// they belong to the surface of the depth prepass).
+		RD::Uniform ru;
+		ru.binding = 60;
+		ru.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		ru.append_id(sp && sp->radiance_filtered.is_valid() ? sp->radiance_filtered : black);
+		uniforms.push_back(ru);
+		const bool reflections = sp && sp->refl_active && sp->reflection.is_valid() && p_render_list == RENDER_LIST_OPAQUE;
+		RD::Uniform tu;
+		tu.binding = 61;
+		tu.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		tu.append_id(reflections ? sp->reflection : black);
+		uniforms.push_back(tu);
 	}
 	{
 		// Mariner E21: translucent shadow map (colour, distance); not while drawing shadows or the map itself.

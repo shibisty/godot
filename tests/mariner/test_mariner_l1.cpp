@@ -130,4 +130,42 @@ TEST_CASE("[Mariner][L1] Screen probe grid covers the internal size") {
 	}
 }
 
+TEST_CASE("[Mariner][L2] Environment reflection properties, clamping and the RenderingServer method") {
+	Ref<Environment> env;
+	env.instantiate();
+	RendererEnvironmentStorage *storage = RendererEnvironmentStorage::get_singleton();
+	REQUIRE(storage != nullptr);
+	const RID rid = env->get_rid();
+	CHECK_FALSE(env->is_ddgi_reflections_enabled());
+	CHECK(env->get_ddgi_reflections_max_roughness() == doctest::Approx(0.5));
+	CHECK_FALSE(storage->environment_get_ddgi_reflections(rid));
+	CHECK(storage->environment_get_ddgi_reflections_max_roughness(rid) == doctest::Approx(0.5));
+
+	env->set_ddgi_reflections_enabled(true);
+	env->set_ddgi_reflections_max_roughness(0.35);
+	CHECK(storage->environment_get_ddgi_reflections(rid));
+	CHECK(storage->environment_get_ddgi_reflections_max_roughness(rid) == doctest::Approx(0.35));
+	env->set_ddgi_reflections_max_roughness(0.0); // At least the fade width (0.05).
+	CHECK(env->get_ddgi_reflections_max_roughness() == doctest::Approx(0.05));
+	env->set_ddgi_reflections_max_roughness(3.0);
+	CHECK(env->get_ddgi_reflections_max_roughness() == doctest::Approx(1.0));
+
+	RS::get_singleton()->environment_set_ddgi_reflections(rid, false, -1.0);
+	CHECK_FALSE(storage->environment_get_ddgi_reflections(rid));
+	CHECK(storage->environment_get_ddgi_reflections_max_roughness(rid) == doctest::Approx(0.05));
+
+	List<PropertyInfo> props;
+	ClassDB::get_property_list("Environment", &props);
+	int found = 0;
+	for (const PropertyInfo &p : props) {
+		if (p.name == "ddgi_reflections_enabled" || p.name == "ddgi_reflections_max_roughness") {
+			found++;
+		}
+	}
+	CHECK(found == 2);
+	MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_ddgi_reflections");
+	REQUIRE(m != nullptr);
+	CHECK(m->get_argument_count() == 3);
+}
+
 } // namespace TestMarinerL1
