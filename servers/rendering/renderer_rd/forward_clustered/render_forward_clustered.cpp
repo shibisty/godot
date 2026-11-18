@@ -1186,7 +1186,8 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 		bool sw_resolve = false; // Mariner V5-T2: only the resolve draws (the visibility buffer has all instances).
 		bool sw_twins = false; // Mariner V5-T3: the resolve draws are added (with the camera-culled hardware draws or alone).
 
-		if (sw_raster_collect && (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH) && inst->data && mesh_storage->multimesh_get_software_raster(inst->data->base)) {
+		// Particles also have INSTANCE_DATA_FLAG_MULTIMESH; their base is not a multimesh.
+		if (sw_raster_collect && (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH) && !(inst->base_flags & INSTANCE_DATA_FLAG_PARTICLES) && inst->data && mesh_storage->multimesh_get_software_raster(inst->data->base)) {
 			if (!sw_raster) {
 				sw_raster = memnew(RenderSoftwareRaster);
 			}
