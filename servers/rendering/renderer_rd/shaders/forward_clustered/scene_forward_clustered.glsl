@@ -909,6 +909,12 @@ void main() {
 
 #VERSION_DEFINES
 
+#ifdef DEPTH_FARTHER_USED
+// Mariner E16b: render_mode depth_farther - the fragment function only moves DEPTH away from the camera (reverse Z:
+// to a smaller value), so the early depth test by the depth of the geometry stays valid for rejection.
+layout(depth_less) out float gl_FragDepth;
+#endif
+
 #define SHADER_IS_SRGB false
 #define SHADER_SPACE_FAR 0.0
 
