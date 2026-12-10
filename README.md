@@ -1,5 +1,7 @@
 # Godot Engine — Mariner fork
 
+**English** | [Русский](README.ru.md) | [Українська](README.ua.md)
+
 A fork of [Godot Engine](https://github.com/godotengine/godot) for *Mariner Simulator* and our future projects.
 It is based on **Godot 4.7.2-stable** and adds rendering and `RenderingDevice` extensions:
 - upscaling and frame generation: DLSS, DLSS-G and Reflex, AMD FSR 3.1 and FSR 3 frame generation, dynamic resolution;
@@ -17,7 +19,19 @@ It is based on **Godot 4.7.2-stable** and adds rendering and `RenderingDevice` e
 - materials: multiple-scattering diffuse, micro-shadowing, sheen, thin-film iridescence, physical refraction, metal F0 presets;
 - `RenderingDevice`: async compute, mesh shaders (Vulkan and D3D12), compute on a second GPU;
 - texture mip streaming;
+- 3D audio: air absorption, propagation delay, per-voice filters, exact reverb decay, convolution reverb;
 - fixes to stock bugs.
+
+## Our projects
+
+- [Game Model Viewer](https://chromewebstore.google.com/detail/game-model-viewer/fekpkhcdiimdfjhiamaadhpmfiikknof) — view game resources in Chrome.
+- [Godot fork](https://github.com/shibisty/godot) — this repository.
+
+## Support
+
+If these projects help you, consider supporting their development on Patreon ❤️
+
+[![Patreon](https://c5.patreon.com/external/logo/become_a_patron_button.png)](https://www.patreon.com/cw/shibisty)
 
 The original Godot README is in [`README.godot.md`](README.godot.md). The license is the same, MIT
 ([`LICENSE.txt`](LICENSE.txt)). Third-party SDKs keep their own licenses (see "Third-party code").
@@ -33,6 +47,8 @@ Exceptions, where a stock project looks or behaves differently:
   differently, in Forward+ and Mobile. Turn the three settings off for stock shading.
 - **Fixes of stock bugs** (E9, E14a, E16, E25c, `0040`, `0050`, `0053`, `0099`) change behaviour where stock Godot was wrong: leaks, reads
   past the end of buffers, lost uniform sets, missing depth passes.
+- **Audio fixes (AU2–AU4)**: `audio/driver/output_latency` is honored by WASAPI, a new 3D voice reaches the area
+  reverb bus at once, and the dry sound stays on its bus when an area only adds reverb.
 
 ### Detecting the fork
 
@@ -139,6 +155,16 @@ runs on stock Godot.
 | **M4, M8** | Reoriented normal mapping for the detail normal; measured F0 of 13 metals | `BaseMaterial3D.detail_normal_rnm`, `BaseMaterial3D.get_metal_albedo(Metal)` | all |
 | **M5** | Height and cavity occlusion from a normal map, for materials without an AO map | `Image.normal_map_to_height()`, `Image.normal_map_to_cavity()` | — (CPU) |
 | **F4** | The roughness limiter (specular anti-aliasing) measures normal variance in output pixels under a temporal upscaler | `rendering/anti_aliasing/screen_space_roughness_limiter/*` | Forward+, Mobile |
+| **DG-M** | **Scattering stand-ins for DDGI** (a tree canopy): part of the light a probe ray loses in the instance is scattered onward, tinted by the albedo | `GeometryInstance3D.raytracing_scattering` | Vulkan, D3D12 + ray query |
+| **L1b–L1e** | **Screen probe stability and accuracy**: probes at tile centers (optional jitter), faded out on distant ground, irradiance matching the DDGI grids, optional reuse of the previous frame | `rendering/global_illumination/ddgi/screen_probes_jitter`, `screen_probes_reuse_frame` | Vulkan, D3D12 + ray query |
+| **E19b** | **DLSS keeps its context** when only the 3D scale changes: no warm-up frames, history preserved | — | as E2 |
+| **GB4** | **Material prepass**: `fragment()` runs once in the depth prepass, the color pass only lights the pixel | `render_mode material_prepass` | Forward+ |
+| **E16b** | **Conservative depth** for shaders that only push `DEPTH` away from the camera | `render_mode depth_farther` | Forward+ |
+| **AU1** | **Sound in open air**: air absorption by ISO 9613-1, propagation delay, a free low-pass per voice | `AudioStreamPlayer3D.air_absorption`, `propagation_delay`, `lowpass_cutoff_hz`, `AudioServer.set_air_conditions` | all |
+| **AU1b** | **One parametric EQ band per voice** (ground dip and similar) | `AudioStreamPlayer3D.peak_eq_hz/_db/_q` | all |
+| **AU2** | **WASAPI without dropouts**: the requested output latency is applied, the audio thread runs as MMCSS "Pro Audio" | `audio/driver/output_latency` | Windows |
+| **AU3** | **Reverb**: exact decay time and high-frequency decay; area reverb sends fixed | `AudioEffectReverb.decay_time`, `decay_hf_ratio`, `decay_hf_reference` | all |
+| **AU4** | **Convolution reverb** with a measured impulse response (up to 12 s) | `AudioEffectConvolution` | all |
 | **fixes** | E6 async-compute barrier stage masks (`0013`); Compatibility 3D shaders failed to compile (`0035`); a material whose `Texture2DRD` lost its RD texture stopped drawing (`0040`); Mobile depth and unshaded passes failed to compile with `micro_shadowing` on (`0048`); FFX 3 backend names copied with `wcsncpy` without a terminator, sheen and iridescence outputs in VisualShader and the text shader editor (`0049`); a deadlock at startup between shader variant and pipeline compilation, stock (`0050`); directional soft shadows (PCSS): a halo around thin objects, no contact hardening, twice the light's size, self-shadowing of tilted receivers in the kernel; an uninitialized `EditorDock` layout, all stock (`0053`); the tests build on Windows (`near` / `far` macros, `0074`); the D3D12 build stops on a Mesa NIR without ray tracing, the executable relinks when the NIR libraries change (`0077`, `0079`); FSR 3 frame generation on D3D12 removed the device after a few seconds (`0081`); shader cache version 5 after E5d (`0082`); the editor singleton is not asked for in command-line runs, stock (`0099`); D3D12: debug layer messages in the log with `--gpu-validation` (`0102`), a barrier whose stages do not match its access keeps the access instead of becoming COMMON (`0104`); software rasterizer: shadow merge and clears on D3D12 (`0101`, `0103`, `0105`), particles are not asked whether they are software-rasterized (`0106`), a rectangle buffer per viewport (`0107`); `surface_tool.cpp` builds without SCU (`0107`) | — | — |
 | **core** | Fork identity: the `mariner` feature tag in every build, default build name `mariner` | `OS.has_feature("mariner")` | all |
 | **tests** | doctest coverage of all of the above, `tests/mariner/test_mariner_*.cpp`, tag `[Mariner]` | `scons tests=yes` | — |
@@ -333,7 +359,7 @@ patch series in `engine/patches/`:
 | mesh shaders on D3D12 (E7b) | SPIRV-Cross (Godot's `thirdparty/spirv-cross`); DXC (`dxcompiler.dll`, `dxil.dll`) is downloaded by `install_d3d12_sdk_windows.py`, not part of the repository | Apache 2.0; DXC: LLVM / NCSA |
 | cluster DAG (V1), distance-field masks (AA2) | meshoptimizer and msdfgen, already in Godot's `thirdparty/` | MIT |
 
-Everything else (E9–E25, F, G, M, AA, GB, L, V) is our own code, written after published papers (the software
+Everything else (E9–E25, F, G, M, AA, GB, L, V, AU) is our own code, written after published papers (the software
 rasterizer after Laine and Karras 2011 and Nanite 2021). Ideas from other engines
 (CryEngine, X-Ray, Filament, Spartan after `cb258a150`) are used without copying code. `COPYRIGHT.txt` lists every
 third-party file.
@@ -372,3 +398,9 @@ third-party file.
   `git fetch --no-tags https://github.com/godotengine/godot.git tag 4.7.2-stable`.
 * Moving to a new Godot version: apply the patch series to the new tag, resolve conflicts, bring the result into
   `master`, then run `--test-case="*Mariner*"` and `test_patches.sh`.
+
+## Support
+
+If this project helps you, consider supporting its development on Patreon ❤️
+
+[![Patreon](https://c5.patreon.com/external/logo/become_a_patron_button.png)](https://www.patreon.com/cw/shibisty)
