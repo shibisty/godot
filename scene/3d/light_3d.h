@@ -155,6 +155,9 @@ public:
 	void set_clip_volume_size(const Vector3 &p_size);
 	Vector3 get_clip_volume_size() const;
 
+	void set_allow_contact_shadows(bool p_enable);
+	bool get_allow_contact_shadows() const;
+
 	void set_bake_mode(BakeMode p_mode);
 	BakeMode get_bake_mode() const;
 
@@ -206,7 +209,6 @@ private:
 	int object_shadow_size = 2048;
 	int object_shadow_from_cascade = 1;
 	void _update_object_shadow();
-	float contact_shadow_length = 0.0; // Mariner E11.
 	RestirShadowMode restir_shadow_mode = RESTIR_SHADOW_REPLACE; // Mariner E20d.
 
 protected:
@@ -229,9 +231,6 @@ public:
 	int get_object_shadow_size() const;
 	void set_object_shadow_from_cascade(int p_cascade);
 	int get_object_shadow_from_cascade() const;
-
-	void set_contact_shadow_length(float p_length);
-	float get_contact_shadow_length() const;
 
 	void set_restir_shadow_mode(RestirShadowMode p_mode);
 	RestirShadowMode get_restir_shadow_mode() const;

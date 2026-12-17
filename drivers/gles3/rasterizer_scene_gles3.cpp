@@ -2828,14 +2828,8 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
 		glBindFramebuffer(GL_FRAMEBUFFER, fbo);
 		glViewport(0, 0, rb->internal_size.x, rb->internal_size.y);
 
-		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, spec_constant, use_wireframe);
-		if (use_clip_distance) {
-			glEnable(GL_CLIP_DISTANCE0);
-		}
-		_render_list_template<PASS_MODE_DEPTH>(&render_list_params, &render_data, 0, render_list[RENDER_LIST_OPAQUE].elements.size());
-		if (use_clip_distance) {
-			glDisable(GL_CLIP_DISTANCE0);
-		}
+		// Do depth prepass if it's explicitly enabled
+		bool use_depth_prepass = config->use_depth_prepass;
 
 		// Forcibly enable depth prepass if opaque stencil writes are used.
 		use_depth_prepass = use_depth_prepass || scene_state.used_opaque_stencil;
@@ -2871,7 +2865,13 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
 					SceneShaderGLES3::DISABLE_LIGHT_SPOT | SceneShaderGLES3::DISABLE_LIGHT_AREA;
 
 			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, spec_constant, use_wireframe);
+			if (use_clip_distance) {
+				glEnable(GL_CLIP_DISTANCE0);
+			}
 			_render_list_template<PASS_MODE_DEPTH>(&render_list_params, &render_data, 0, render_list[RENDER_LIST_OPAQUE].elements.size());
+			if (use_clip_distance) {
+				glDisable(GL_CLIP_DISTANCE0);
+			}
 
 			glColorMask(1, 1, 1, 1);
 
@@ -2990,13 +2990,13 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
 		// Render Opaque Objects.
 		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, spec_constant_base_flags, use_wireframe);
 
-	if (use_clip_distance) {
-		glEnable(GL_CLIP_DISTANCE0);
-	}
-	_render_list_template<PASS_MODE_COLOR>(&render_list_params, &render_data, 0, render_list[RENDER_LIST_OPAQUE].elements.size());
-	if (use_clip_distance) {
-		glDisable(GL_CLIP_DISTANCE0);
-	}
+		if (use_clip_distance) {
+			glEnable(GL_CLIP_DISTANCE0);
+		}
+		_render_list_template<PASS_MODE_COLOR>(&render_list_params, &render_data, 0, render_list[RENDER_LIST_OPAQUE].elements.size());
+		if (use_clip_distance) {
+			glDisable(GL_CLIP_DISTANCE0);
+		}
 
 		scene_state.enable_gl_depth_draw(false);
 		scene_state.enable_gl_stencil_test(false);
@@ -3056,13 +3056,13 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
 		//Render transparent pass
 		RenderListParameters render_list_params_alpha(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, spec_constant_base_flags, use_wireframe);
 
-	if (use_clip_distance) {
-		glEnable(GL_CLIP_DISTANCE0);
-	}
-	_render_list_template<PASS_MODE_COLOR_TRANSPARENT>(&render_list_params_alpha, &render_data, 0, render_list[RENDER_LIST_ALPHA].elements.size(), true);
-	if (use_clip_distance) {
-		glDisable(GL_CLIP_DISTANCE0);
-	}
+		if (use_clip_distance) {
+			glEnable(GL_CLIP_DISTANCE0);
+		}
+		_render_list_template<PASS_MODE_COLOR_TRANSPARENT>(&render_list_params_alpha, &render_data, 0, render_list[RENDER_LIST_ALPHA].elements.size(), true);
+		if (use_clip_distance) {
+			glDisable(GL_CLIP_DISTANCE0);
+		}
 
 		scene_state.enable_gl_stencil_test(false);
 

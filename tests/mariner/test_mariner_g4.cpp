@@ -72,7 +72,7 @@ TEST_CASE("[Mariner][G4] Environment.wetness and WETNESS") {
 	CHECK(env->get_wetness() == doctest::Approx(0.7));
 	env->set_wetness(2.0);
 	CHECK(env->get_wetness() == doctest::Approx(1.0));
-	MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_wetness");
+	const MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_wetness");
 	REQUIRE(m != nullptr);
 	CHECK(m->get_argument_count() == 2);
 

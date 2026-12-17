@@ -43,7 +43,7 @@ namespace TestMarinerE13b {
 TEST_CASE("[Mariner][E13b] RenderSceneBuffersRD.get_hiz") {
 	CHECK(ClassDB::has_method("RenderSceneBuffersRD", "get_hiz"));
 	CHECK(ClassDB::has_method("RenderSceneBuffersRD", "get_hiz_mipmap_count"));
-	MethodBind *m = ClassDB::get_method("RenderSceneBuffersRD", "get_hiz");
+	const MethodBind *m = ClassDB::get_method("RenderSceneBuffersRD", "get_hiz");
 	REQUIRE(m != nullptr);
 	CHECK(m->get_argument_count() == 1);
 	CHECK(m->get_default_argument_count() == 1);

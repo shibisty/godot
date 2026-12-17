@@ -202,6 +202,15 @@ bool Light3D::is_restir() const {
 	return restir;
 }
 
+void Light3D::set_allow_contact_shadows(bool p_enable) {
+	allow_contact_shadows = p_enable;
+	RS::get_singleton()->light_set_allow_contact_shadows(light, p_enable);
+}
+
+bool Light3D::get_allow_contact_shadows() const {
+	return allow_contact_shadows;
+}
+
 AABB Light3D::get_aabb() const {
 	if (type == RSE::LIGHT_DIRECTIONAL) {
 		return AABB(Vector3(-1, -1, -1), Vector3(2, 2, 2));
@@ -392,6 +401,9 @@ void Light3D::_validate_property(PropertyInfo &p_property) const {
 		p_property.usage = PROPERTY_USAGE_NONE;
 	} else if (get_light_type() != RSE::LIGHT_OMNI && get_light_type() != RSE::LIGHT_SPOT && p_property.name == "light_restir") {
 		p_property.usage = PROPERTY_USAGE_NONE; // Mariner E20: omni and spot lights only.
+	} else if (get_light_type() != RSE::LIGHT_DIRECTIONAL && (p_property.name == "shadow_contact_shadows_allow" || p_property.name == "shadow_contact_shadows_blur")) {
+		// Contact shadows are currently only supported on DirectionalLight3D.
+		p_property.usage = PROPERTY_USAGE_NONE;
 	}
 }
 
@@ -660,15 +672,6 @@ int DirectionalLight3D::get_object_shadow_from_cascade() const {
 	return object_shadow_from_cascade;
 }
 
-void DirectionalLight3D::set_contact_shadow_length(float p_length) {
-	contact_shadow_length = MAX(0.0f, p_length);
-	RS::get_singleton()->light_directional_set_contact_shadow(light, contact_shadow_length);
-}
-
-float DirectionalLight3D::get_contact_shadow_length() const {
-	return contact_shadow_length;
-}
-
 void DirectionalLight3D::set_restir_shadow_mode(RestirShadowMode p_mode) {
 	restir_shadow_mode = p_mode;
 	RS::get_singleton()->light_directional_set_restir_shadow_mode(light, int(p_mode));
@@ -716,11 +719,10 @@ void DirectionalLight3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_object_shadow_size"), &DirectionalLight3D::get_object_shadow_size);
 	ClassDB::bind_method(D_METHOD("set_object_shadow_from_cascade", "cascade"), &DirectionalLight3D::set_object_shadow_from_cascade);
 	ClassDB::bind_method(D_METHOD("get_object_shadow_from_cascade"), &DirectionalLight3D::get_object_shadow_from_cascade);
-	ClassDB::bind_method(D_METHOD("set_contact_shadow_length", "length"), &DirectionalLight3D::set_contact_shadow_length);
-	ClassDB::bind_method(D_METHOD("get_contact_shadow_length"), &DirectionalLight3D::get_contact_shadow_length);
 	ClassDB::bind_method(D_METHOD("set_restir_shadow_mode", "mode"), &DirectionalLight3D::set_restir_shadow_mode);
 	ClassDB::bind_method(D_METHOD("get_restir_shadow_mode"), &DirectionalLight3D::get_restir_shadow_mode);
 
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "sky_mode", PROPERTY_HINT_ENUM, "Light and Sky,Light Only,Sky Only"), "set_sky_mode", "get_sky_mode");
 	ADD_GROUP("Directional Shadow", "directional_shadow_");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "directional_shadow_mode", PROPERTY_HINT_ENUM, "Orthogonal (Fast),PSSM 2 Splits (Average),PSSM 4 Splits (Slow)"), "set_shadow_mode", "get_shadow_mode");
 	ADD_PROPERTYI(PropertyInfo(Variant::FLOAT, "directional_shadow_split_1", PROPERTY_HINT_RANGE, "0,1,0.001"), "set_param", "get_param", PARAM_SHADOW_SPLIT_1_OFFSET);
@@ -731,19 +733,13 @@ void DirectionalLight3D::_bind_methods() {
 	ADD_PROPERTYI(PropertyInfo(Variant::FLOAT, "directional_shadow_max_distance", PROPERTY_HINT_RANGE, "0,8192,0.1,or_greater,exp"), "set_param", "get_param", PARAM_SHADOW_MAX_DISTANCE);
 	ADD_PROPERTYI(PropertyInfo(Variant::FLOAT, "directional_shadow_pancake_size", PROPERTY_HINT_RANGE, "0,1024,0.1,or_greater,exp"), "set_param", "get_param", PARAM_SHADOW_PANCAKE_SIZE);
 
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "sky_mode", PROPERTY_HINT_ENUM, "Light and Sky,Light Only,Sky Only"), "set_sky_mode", "get_sky_mode");
-
 	ADD_GROUP("Object Shadow", "object_shadow_");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "object_shadow_layers", PROPERTY_HINT_LAYERS_3D_RENDER), "set_object_shadow_layers", "get_object_shadow_layers");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "object_shadow_size", PROPERTY_HINT_ENUM, "512:512,1024:1024,2048:2048,4096:4096,8192:8192"), "set_object_shadow_size", "get_object_shadow_size");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "object_shadow_from_cascade", PROPERTY_HINT_RANGE, "0,4,1"), "set_object_shadow_from_cascade", "get_object_shadow_from_cascade");
 
-	ADD_GROUP("Contact Shadow", "contact_shadow_");
-	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "contact_shadow_length", PROPERTY_HINT_RANGE, "0,10,0.01,or_greater,suffix:m"), "set_contact_shadow_length", "get_contact_shadow_length");
-
 	ADD_GROUP("ReSTIR Shadow", "restir_shadow_");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "restir_shadow_mode", PROPERTY_HINT_ENUM, "Replace,Beyond Shadow Maps"), "set_restir_shadow_mode", "get_restir_shadow_mode");
-
 	BIND_ENUM_CONSTANT(SHADOW_ORTHOGONAL);
 	BIND_ENUM_CONSTANT(SHADOW_PARALLEL_2_SPLITS);
 	BIND_ENUM_CONSTANT(SHADOW_PARALLEL_4_SPLITS);

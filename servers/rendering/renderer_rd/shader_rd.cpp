@@ -622,6 +622,15 @@ String ShaderRD::_get_cache_file_path(Version *p_version, int p_group, const Str
 	return shader_cache_dir.path_join(relative_path);
 }
 
+// Mariner fix: shader variants compile on their own thread pool. version_get_shader() waits for the compile group of
+// a version while holding the version mutex; pipeline compilation tasks of the same shader on the main pool block on
+// that mutex, so when they take every main pool thread the queued compile tasks never run (deadlock at startup, seen
+// with 2 worker threads). Same approach as upstream PR #103506, kept separate from the main pool.
+static WorkerThreadPool *_get_compilation_pool() {
+	static WorkerThreadPool *pool = WorkerThreadPool::get_named_pool(SNAME("ShaderCompilationPool")); // Thread-safe initialization (C++11).
+	return pool;
+}
+
 void ShaderRD::_load_variant_from_cache(uint32_t p_variant, CompileData p_data) {
 	uint32_t variant = group_to_variant_map[p_data.group][p_variant];
 	if (!variants_enabled[variant]) {
@@ -698,7 +707,7 @@ bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
 	// Set before spawning the group task. If a cached shader fails to load, this will be set to `false`, allowing the recompiled shader to be resaved to the cache.
 	p_version->group_loaded_from_cache.write[p_group] = true;
 
-	WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &ShaderRD::_load_variant_from_cache, compile_data, variant_count, -1, true, "LoadVariantFromCache");
+	WorkerThreadPool::GroupID group_task = _get_compilation_pool()->add_template_group_task(this, &ShaderRD::_load_variant_from_cache, compile_data, variant_count, -1, true, "LoadVariantFromCache"); // Mariner fix: the pool _compile_version_end() waits on.
 	p_version->group_compilation_tasks.write[p_group] = group_task;
 
 	return true;
@@ -729,14 +738,6 @@ void ShaderRD::_allocate_placeholders(Version *p_version, int p_group) {
 
 // Try to compile all variants for a given group.
 // Will skip variants that are disabled.
-// Mariner fix: shader variants compile on their own thread pool. version_get_shader() waits for the compile group of
-// a version while holding the version mutex; pipeline compilation tasks of the same shader on the main pool block on
-// that mutex, so when they take every main pool thread the queued compile tasks never run (deadlock at startup, seen
-// with 2 worker threads). Same approach as upstream PR #103506, kept separate from the main pool.
-static WorkerThreadPool *_get_compilation_pool() {
-	static WorkerThreadPool *pool = WorkerThreadPool::get_named_pool(SNAME("ShaderCompilationPool")); // Thread-safe initialization (C++11).
-	return pool;
-}
 
 void ShaderRD::_compile_version_start(Version *p_version, int p_group) {
 	if (!group_enabled[p_group]) {

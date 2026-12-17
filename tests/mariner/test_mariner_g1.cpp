@@ -93,7 +93,7 @@ TEST_CASE("[Mariner][G1a] Environment overhead map properties") {
 	}
 	CHECK(found == 8);
 
-	MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_overhead_map");
+	const MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_overhead_map");
 	REQUIRE(m != nullptr);
 	CHECK(m->get_argument_count() == 9);
 }
@@ -179,7 +179,7 @@ TEST_CASE("[Mariner][G1c] GPUParticles3D collision with the overhead map") {
 	PropertyInfo pi;
 	CHECK(ClassDB::get_property_info("GPUParticles3D", "collision_overhead_map", &pi));
 	memdelete(particles);
-	MethodBind *m = ClassDB::get_method("RenderingServer", "particles_set_overhead_map_collision");
+	const MethodBind *m = ClassDB::get_method("RenderingServer", "particles_set_overhead_map_collision");
 	REQUIRE(m != nullptr);
 	CHECK(m->get_argument_count() == 2);
 }

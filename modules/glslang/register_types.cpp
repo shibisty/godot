@@ -67,6 +67,11 @@ Vector<uint8_t> compile_glslang_shader(RenderingDeviceCommons::ShaderStage p_sta
 
 	// The enum values can be converted directly.
 	glslang::EShTargetClientVersion ClientVersion = (glslang::EShTargetClientVersion)p_language_version;
+	// Mariner E7 (4.8 targets SPIR-V 1.3 outside ray tracing stages): mesh shading needs SPIR-V 1.4, also in the
+	// fragment stage of a mesh pipeline when it reads per-primitive data.
+	if (p_spirv_version < RenderingDeviceCommons::SHADER_SPIRV_VERSION_1_4 && p_source_code.contains("GL_EXT_mesh_shader")) {
+		p_spirv_version = RenderingDeviceCommons::SHADER_SPIRV_VERSION_1_4;
+	}
 	glslang::EShTargetLanguageVersion TargetVersion = (glslang::EShTargetLanguageVersion)p_spirv_version;
 
 	glslang::TShader shader(stages[p_stage]);

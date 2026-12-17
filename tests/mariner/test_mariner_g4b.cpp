@@ -73,7 +73,7 @@ TEST_CASE("[Mariner][G4b] Environment.snow and SNOW") {
 	CHECK(env->get_snow() == doctest::Approx(0.4));
 	env->set_snow(-1.0);
 	CHECK(env->get_snow() == doctest::Approx(0.0));
-	MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_snow");
+	const MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_snow");
 	REQUIRE(m != nullptr);
 	CHECK(m->get_argument_count() == 2);
 

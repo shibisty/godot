@@ -615,6 +615,7 @@ void Main::print_help(const char *p_binary) {
 #endif
 	print_help_option("--debug-shaders, --generate-spirv-debug-info", "Generate SPIR-V debug information (Vulkan only). This allows source-level shader debugging with RenderDoc. In builds with NVIDIA Nsight Aftermath (use_aftermath=yes), also enables GPU crash dumps.\n");
 	print_help_option("--gpu-markers", "Emit GPU begin/end event markers for tools such as Nsight Graphics, PIX and RenderDoc (Vulkan: debug utils; D3D12: PIX V2 BeginEvent/EndEvent).\n");
+	print_help_option("--clear-shader-cache", "Clear the shader_cache directory at launch, so it's re-generated.\n");
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	print_help_option("--extra-gpu-memory-tracking", "Enables additional memory tracking (see class reference for `RenderingDevice.get_driver_and_device_memory_report()` and linked methods). Currently only implemented for Vulkan. Enabling this feature may cause crashes on some systems due to buggy drivers or bugs in the Vulkan Loader. See https://github.com/godotengine/godot/issues/95967\n", CLI_OPTION_AVAILABILITY_TEMPLATE_DEBUG);
 	print_help_option("--accurate-breadcrumbs", "Force barriers between breadcrumbs. Useful for narrowing down a command causing GPU resets. Currently only implemented for Vulkan.\n", CLI_OPTION_AVAILABILITY_TEMPLATE_DEBUG);
@@ -1340,6 +1341,8 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			Engine::singleton->generate_spirv_debug_info = true;
 		} else if (arg == "--gpu-markers") {
 			Engine::singleton->use_gpu_markers = true;
+		} else if (arg == "--clear-shader-cache") {
+			clear_shader_cache = true;
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 		} else if (arg == "--extra-gpu-memory-tracking") {
 			Engine::singleton->extra_gpu_memory_tracking = true;
@@ -5466,30 +5469,19 @@ void Main::cleanup(bool p_force) {
 		memdelete(aftermath);
 		aftermath = nullptr;
 	}
-	if (input) {
-		memdelete(input);
-	}
+	memdelete(input);
+	input = nullptr;
 
-	if (packed_data) {
-		memdelete(packed_data);
-	}
-	if (performance) {
-		memdelete(performance);
-	}
-	if (input_map) {
-		memdelete(input_map);
-	}
-	if (translation_server) {
-		memdelete(translation_server);
-	}
-	if (tsman) {
-		memdelete(tsman);
-	}
-#ifndef PHYSICS_3D_DISABLED
-	if (physics_server_3d_manager) {
-		memdelete(physics_server_3d_manager);
-	}
-#endif // PHYSICS_3D_DISABLED
+	memdelete(packed_data);
+	packed_data = nullptr;
+	memdelete(performance);
+	performance = nullptr;
+	memdelete(input_map);
+	input_map = nullptr;
+	memdelete(translation_server);
+	translation_server = nullptr;
+	memdelete(tsman);
+	tsman = nullptr;
 #ifndef PHYSICS_2D_DISABLED
 	PhysicsServer2DManager::finalize_server_manager();
 #endif // PHYSICS_2D_DISABLED

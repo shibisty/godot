@@ -183,7 +183,7 @@ static bool inside(const Vector4 p_planes[4], const Vector3 &p_point, float p_ra
 }
 
 TEST_CASE("[Mariner][E14b] API") {
-	MethodBind *m = ClassDB::get_method("RenderingServer", "multimesh_set_indirect_shadow_culling");
+	const MethodBind *m = ClassDB::get_method("RenderingServer", "multimesh_set_indirect_shadow_culling");
 	REQUIRE(m != nullptr);
 	CHECK(m->get_argument_count() == 2);
 	CHECK(ClassDB::get_method("RenderingServer", "multimesh_get_shadow_command_buffer_rd_rid") != nullptr);

@@ -264,7 +264,7 @@ TEST_SUITE("[Mariner][Pathtracing]") {
 		};
 		for (const Method &m : methods) {
 			INFO(m.cls, ".", m.name);
-			MethodBind *method = ClassDB::get_method(m.cls, m.name);
+			const MethodBind *method = ClassDB::get_method(m.cls, m.name);
 			REQUIRE(method != nullptr);
 			CHECK(method->get_argument_count() == m.args);
 		}

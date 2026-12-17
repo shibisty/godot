@@ -307,7 +307,7 @@ void AudioStreamPlayer3D::_notification(int p_what) {
 				if (propagation_delay && nearest_listener_distance > 0.0f) {
 					delay = nearest_listener_distance / AudioServer::get_singleton()->get_speed_of_sound();
 				}
-				AudioServer::get_singleton()->start_playback_stream(setplayback, bus_map, setplay.get(), actual_pitch_scale, linear_attenuation, attenuation_filter_cutoff_hz, delay, air_cutoff_hz, lowpass_cutoff_hz, peak_eq_hz, peak_eq_db, peak_eq_q);
+				AudioServer::get_singleton()->start_playback_stream(setplayback, bus_map, setplay.get(), actual_pitch_scale, linear_attenuation, attenuation_filter_cutoff_hz, false, delay, air_cutoff_hz, lowpass_cutoff_hz, peak_eq_hz, peak_eq_db, peak_eq_q);
 				setplayback.unref();
 				setplay.set(-1);
 			}

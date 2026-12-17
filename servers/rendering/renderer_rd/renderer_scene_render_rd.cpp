@@ -652,9 +652,9 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			const double speed_bright = RSG::camera_attributes->camera_attributes_get_auto_exposure_adjust_speed(p_render_data->camera_attributes);
 			const float adapt_bright = float(1.0 - Math::exp(-speed_bright * time_step));
 			const float adapt_dark = float(1.0 - Math::exp(-double(histogram.speed_dark) * time_step));
-			luminance->luminance_histogram_exposure(rb->get_internal_texture(), rb->get_internal_size(), luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, histogram.low_percentile, histogram.high_percentile, histogram.center_weight, adapt_bright, adapt_dark, set_immediate);
+			luminance->luminance_histogram_exposure(rb->get_internal_texture(0), rb->get_internal_size(), luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, histogram.low_percentile, histogram.high_percentile, histogram.center_weight, adapt_bright, adapt_dark, set_immediate);
 		} else {
-			luminance->luminance_reduction(rb->get_internal_texture(), rb->get_internal_size(), luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, step, set_immediate);
+			luminance->luminance_reduction(rb->get_internal_texture(0), rb->get_internal_size(), luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, step, set_immediate);
 		}
 
 		// Swap final reduce with prev luminance.
@@ -2031,54 +2031,21 @@ void RendererSceneRenderRD::init() {
 }
 
 RendererSceneRenderRD::~RendererSceneRenderRD() {
-	if (forward_id_storage) {
-		memdelete(forward_id_storage);
-	}
+	memdelete(forward_id_storage);
 
-	if (cas) {
-		memdelete(cas); // Mariner E23.
-		cas = nullptr;
-	}
-	if (lens_flare) {
-		memdelete(lens_flare); // Mariner E15b.
-		lens_flare = nullptr;
-	}
-	if (motion_blur) {
-		memdelete(motion_blur); // Mariner E15a.
-		motion_blur = nullptr;
-	}
-	if (gather_dof) {
-		memdelete(gather_dof); // Mariner F2.
-		gather_dof = nullptr;
-	}
-	if (bokeh_dof) {
-		memdelete(bokeh_dof);
-	}
-	if (copy_effects) {
-		memdelete(copy_effects);
-	}
-	if (hiz_pyramid) {
-		memdelete(hiz_pyramid); // Mariner E13b.
-		hiz_pyramid = nullptr;
-	}
-	if (debug_effects) {
-		memdelete(debug_effects);
-	}
-	if (luminance) {
-		memdelete(luminance);
-	}
-	if (smaa) {
-		memdelete(smaa);
-	}
-	if (tone_mapper) {
-		memdelete(tone_mapper);
-	}
-	if (vrs) {
-		memdelete(vrs);
-	}
-	if (fsr) {
-		memdelete(fsr);
-	}
+	memdelete(cas); // Mariner E23.
+	memdelete(lens_flare); // Mariner E15b.
+	memdelete(motion_blur); // Mariner E15a.
+	memdelete(gather_dof); // Mariner F2.
+	memdelete(hiz_pyramid); // Mariner E13b.
+	memdelete(bokeh_dof);
+	memdelete(copy_effects);
+	memdelete(debug_effects);
+	memdelete(luminance);
+	memdelete(smaa);
+	memdelete(tone_mapper);
+	memdelete(vrs);
+	memdelete(fsr);
 #ifdef METAL_ENABLED
 	memdelete(mfx_spatial);
 #endif

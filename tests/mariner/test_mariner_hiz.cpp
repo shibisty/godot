@@ -88,7 +88,7 @@ TEST_CASE("[Mariner][E13] Viewport and RenderingServer API") {
 	CHECK(pi.type == Variant::FLOAT);
 	CHECK(ClassDB::get_property_info("Viewport", "hiz_occlusion_reference", &pi));
 	CHECK(pi.type == Variant::TRANSFORM3D);
-	MethodBind *m = ClassDB::get_method("RenderingServer", "viewport_set_use_hiz_occlusion_culling");
+	const MethodBind *m = ClassDB::get_method("RenderingServer", "viewport_set_use_hiz_occlusion_culling");
 	REQUIRE(m != nullptr);
 	CHECK(m->get_argument_count() == 2);
 	m = ClassDB::get_method("RenderingServer", "viewport_set_hiz_occlusion_reference");

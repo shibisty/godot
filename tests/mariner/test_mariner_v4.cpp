@@ -46,7 +46,7 @@ namespace TestMarinerV4 {
 TEST_CASE("[Mariner][V4] cluster streaming setting and stats") {
 	CHECK(ProjectSettings::get_singleton()->has_setting("rendering/mesh_lod/cluster_streaming/pool_size_mb"));
 	CHECK(int(ProjectSettings::get_singleton()->get_setting("rendering/mesh_lod/cluster_streaming/pool_size_mb")) == 0); // Off by default.
-	MethodBind *method = ClassDB::get_method("RenderingServer", "cluster_streaming_get_stats");
+	const MethodBind *method = ClassDB::get_method("RenderingServer", "cluster_streaming_get_stats");
 	REQUIRE(method != nullptr);
 	CHECK(method->get_argument_count() == 0);
 	CHECK(method->is_const());

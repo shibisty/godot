@@ -294,6 +294,7 @@ private:
 		const HashMap<RID, RendererRD::MeshStorage::MultiMeshShadowCull> *cull_data = nullptr;
 		// Mariner V3: this shadow pass's cluster LOD requests by surface cache (their cuts in the shared index buffer).
 		const HashMap<uint64_t, uint32_t> *cluster_requests = nullptr;
+		bool use_material_feedback = false;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false) {
 			elements = p_elements;
@@ -357,6 +358,10 @@ private:
 		SCREEN_SPACE_EFFECTS_FLAGS_USE_SSR = (1 << 2),
 		SCREEN_SPACE_EFFECTS_FLAGS_RESOLVE_SSR = (1 << 3),
 		SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS = (1 << 4),
+		SCREEN_SPACE_EFFECTS_FLAGS_USE_GTAO = (1 << 5), // Mariner E18.
+		SCREEN_SPACE_EFFECTS_FLAGS_GTAO_BENT_NORMALS = (1 << 6),
+		SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR = (1 << 7), // Mariner E20.
+		SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW = (1 << 8), // Mariner E20b.
 	};
 
 	struct SceneState {
@@ -587,6 +592,9 @@ private:
 				uint32_t uses_projector : 1;
 				uint32_t uses_forward_gi : 1;
 				uint32_t uses_lightmap : 1;
+
+				// This value is not part of the sort key as there are no more available bits.
+				uint32_t uses_lightmap_specular : 1;
 				uint32_t visibility_resolve : 1; // Mariner V5-T2: one full screen triangle (set by _fill_instance_data).
 			};
 			uint32_t value;
@@ -910,13 +918,11 @@ private:
 	RendererRD::GTAO *gtao = nullptr; // Mariner E18, created on first use.
 	bool _gtao_active(const RenderDataRD *p_render_data) const;
 	void _process_gtao(Ref<RenderSceneBuffersRD> p_render_buffers, const RenderDataRD *p_render_data, RID p_normal_roughness);
-	RendererRD::ContactShadows *contact_shadows = nullptr; // Mariner E11.
 	RendererRD::HiZOcclusionDepth *hiz_occlusion_depth = nullptr; // Mariner E13.
 	RendererRD::ParticlesScreenCollision *particles_screen_collision = nullptr; // Mariner E22.
 	RendererRD::OverheadMap *overhead_map = nullptr; // Mariner G1a.
 	RendererRD::MultiMeshShadowCull *multimesh_shadow_cull = nullptr; // Mariner E14b.
 	uint32_t _indirect_lod_buckets(RID p_multimesh, float p_threshold, LocalVector<float> &r_limits, RendererRD::MeshStorage::MultiMeshShadowCull &r_lods, uint32_t *r_lod_counts) const; // Mariner E25c.
-	RID contact_shadow_mask; // Mariner E11: the mask of the frame being drawn (for the opaque pass), else null.
 	// Mariner E21: the translucent shadow map of this frame, drawn after the shadow passes.
 	struct TranslucentShadowJob {
 		bool valid = false;

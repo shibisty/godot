@@ -202,12 +202,12 @@ void AudioServer::_mix_step() {
 			delay_frames = (unsigned int)MIN(playback->start_delay_frames, (uint64_t)buffer_size);
 			playback->start_delay_frames -= delay_frames;
 			for (unsigned int i = 0; i < delay_frames; i++) {
-				buf[LOOKAHEAD_BUFFER_SIZE + i] = AudioFrame(0, 0);
+				buf[AuSC::LOOKAHEAD_BUFFER_SIZE + i] = AudioFrame(0, 0);
 			}
 		}
 		unsigned int mixed_frames = delay_frames;
 		if (delay_frames < buffer_size) {
-			mixed_frames += playback->stream_playback->mix(&buf[LOOKAHEAD_BUFFER_SIZE + delay_frames], playback->pitch_scale.get(), buffer_size - delay_frames);
+			mixed_frames += playback->stream_playback->mix(&buf[AuSC::LOOKAHEAD_BUFFER_SIZE + delay_frames], playback->pitch_scale.get(), buffer_size - delay_frames);
 		}
 
 		if (tag_used_audio_streams && playback->stream_playback->is_playing()) {
@@ -1178,7 +1178,7 @@ void AudioServer::start_playback_stream(Ref<AudioStreamPlayback> p_playback, con
 	start_playback_stream(p_playback, map, p_start_time, p_pitch_scale, 0, 0, p_paused);
 }
 
-void AudioServer::start_playback_stream(Ref<AudioStreamPlayback> p_playback, const HashMap<StringName, Vector<AudioFrame>> &p_bus_volumes, float p_start_time, float p_pitch_scale, float p_highshelf_gain, float p_attenuation_cutoff_hz, float p_start_delay, float p_air_cutoff_hz, float p_lowpass_cutoff_hz, float p_peak_hz, float p_peak_db, float p_peak_q) {
+void AudioServer::start_playback_stream(Ref<AudioStreamPlayback> p_playback, const HashMap<StringName, Vector<AudioFrame>> &p_bus_volumes, float p_start_time, float p_pitch_scale, float p_highshelf_gain, float p_attenuation_cutoff_hz, bool p_paused, float p_start_delay, float p_air_cutoff_hz, float p_lowpass_cutoff_hz, float p_peak_hz, float p_peak_db, float p_peak_q) {
 	ERR_FAIL_COND(p_playback.is_null());
 
 	AudioStreamPlaybackListNode *playback_node = new AudioStreamPlaybackListNode();

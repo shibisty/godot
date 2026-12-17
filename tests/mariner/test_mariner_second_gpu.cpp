@@ -57,13 +57,13 @@ namespace TestMarinerSecondGPU {
 using RD = RenderingDevice;
 
 TEST_CASE("[Mariner][E8] RenderingServer methods are bound") {
-	MethodBind *list = ClassDB::get_method("RenderingServer", "get_physical_devices");
+	const MethodBind *list = ClassDB::get_method("RenderingServer", "get_physical_devices");
 	REQUIRE(list != nullptr);
 	CHECK(list->get_argument_count() == 0);
 	CHECK(list->get_argument_type(-1) == Variant::ARRAY);
 	CHECK(list->is_const());
 
-	MethodBind *create = ClassDB::get_method("RenderingServer", "create_local_rendering_device_on");
+	const MethodBind *create = ClassDB::get_method("RenderingServer", "create_local_rendering_device_on");
 	REQUIRE(create != nullptr);
 	CHECK(create->get_argument_count() == 1);
 	CHECK(create->get_argument_type(0) == Variant::INT);
@@ -85,7 +85,7 @@ TEST_CASE("[Mariner][E8] RenderingServer methods are bound") {
 	CHECK(found);
 
 	// The upstream local device API is unchanged.
-	MethodBind *local = ClassDB::get_method("RenderingServer", "create_local_rendering_device");
+	const MethodBind *local = ClassDB::get_method("RenderingServer", "create_local_rendering_device");
 	REQUIRE(local != nullptr);
 	CHECK(local->get_argument_count() == 0);
 }

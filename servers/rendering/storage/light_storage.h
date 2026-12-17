@@ -89,9 +89,6 @@ public:
 	// Mariner E21: shadow_transform[5] holds the translucent shadow map of the light this frame.
 	virtual void light_instance_set_directional_translucent_shadow(RID p_light_instance, bool p_enabled) {}
 
-	// Mariner E11: screen space contact shadows of a directional light, ray length in meters (0: off).
-	virtual void light_directional_set_contact_shadow(RID p_light, float p_length) {}
-	virtual float light_directional_get_contact_shadow(RID p_light) const { return 0.0; }
 	virtual void light_directional_set_restir_shadow_mode(RID p_light, int p_mode) {} // Mariner E20d.
 	virtual int light_directional_get_restir_shadow_mode(RID p_light) const { return 0; }
 	virtual void light_directional_set_sky_mode(RID p_light, RSE::LightDirectionalSkyMode p_mode) = 0;

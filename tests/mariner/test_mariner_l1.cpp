@@ -72,7 +72,7 @@ TEST_CASE("[Mariner][L1] Environment screen probe properties and defaults") {
 	}
 	CHECK(found == 3);
 	CHECK(ClassDB::has_method("RenderingServer", "environment_set_ddgi_screen_probes"));
-	MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_ddgi_screen_probes");
+	const MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_ddgi_screen_probes");
 	REQUIRE(m != nullptr);
 	CHECK(m->get_argument_count() == 4);
 }
@@ -162,7 +162,7 @@ TEST_CASE("[Mariner][L2] Environment reflection properties, clamping and the Ren
 		}
 	}
 	CHECK(found == 2);
-	MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_ddgi_reflections");
+	const MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_ddgi_reflections");
 	REQUIRE(m != nullptr);
 	CHECK(m->get_argument_count() == 3);
 }

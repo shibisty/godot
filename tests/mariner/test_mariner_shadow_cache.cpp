@@ -48,18 +48,18 @@ TEST_FORCE_LINK(test_mariner_shadow_cache)
 namespace TestMarinerShadowCache {
 
 TEST_CASE("[Mariner][E10] RenderingServer API and enum") {
-	MethodBind *set_enabled = ClassDB::get_method("RenderingServer", "directional_shadow_cache_set_enabled");
+	const MethodBind *set_enabled = ClassDB::get_method("RenderingServer", "directional_shadow_cache_set_enabled");
 	REQUIRE(set_enabled != nullptr);
 	CHECK(set_enabled->get_argument_count() == 1);
 	CHECK(set_enabled->get_argument_type(0) == Variant::BOOL);
 
-	MethodBind *stats = ClassDB::get_method("RenderingServer", "directional_shadow_cache_get_stats");
+	const MethodBind *stats = ClassDB::get_method("RenderingServer", "directional_shadow_cache_get_stats");
 	REQUIRE(stats != nullptr);
 	CHECK(stats->get_argument_count() == 0);
 	CHECK(stats->get_argument_type(-1) == Variant::DICTIONARY);
 	CHECK(stats->is_const());
 
-	MethodBind *mode = ClassDB::get_method("RenderingServer", "instance_geometry_set_shadow_cache_mode");
+	const MethodBind *mode = ClassDB::get_method("RenderingServer", "instance_geometry_set_shadow_cache_mode");
 	REQUIRE(mode != nullptr);
 	CHECK(mode->get_argument_count() == 2);
 	CHECK(mode->get_argument_type(0) == Variant::RID);
@@ -194,7 +194,7 @@ TEST_CASE("[Mariner][E10b] DirectionalLight3D object shadow: properties, default
 		CHECK(valid);
 	}
 
-	MethodBind *m = ClassDB::get_method("RenderingServer", "light_directional_set_object_shadow");
+	const MethodBind *m = ClassDB::get_method("RenderingServer", "light_directional_set_object_shadow");
 	REQUIRE(m != nullptr);
 	CHECK(m->get_argument_count() == 4);
 	CHECK(m->get_argument_type(0) == Variant::RID);

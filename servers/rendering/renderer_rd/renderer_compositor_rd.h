@@ -140,7 +140,7 @@ protected:
 	void _fsr3_frame_generation_free(FSR3FrameGenerationScreen &p_screen);
 	void _fsr3_frame_generation_present(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen &p_blit);
 
-	RID _get_render_target_blit_uniform_set(RID p_rd_texture);
+	RID _get_render_target_blit_uniform_set(RID p_rd_texture, BlitMode p_mode);
 	BlitMode _set_blit_push_constant(const RenderingServerTypes::BlitToScreen &p_blit, Size2 p_screen_size, int p_screen_rotation_degrees, RD::ColorSpace p_color_space, float p_reference_multiplier, float p_output_max_value);
 
 	double time = 0.0;

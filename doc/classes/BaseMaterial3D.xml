@@ -870,6 +870,10 @@
 		<constant name="FEATURE_BENT_NORMAL_MAPPING" value="12" enum="Feature">
 			Constant for setting [member bent_normal_enabled].
 		</constant>
+		<constant name="FEATURE_PARTICLES_ANIMATION" value="13" enum="Feature">
+			Constant for setting [member particles_anim_enabled].
+		</constant>
+		<constant name="FEATURE_MAX" value="14" enum="Feature">
 		<constant name="FEATURE_SHEEN" value="13" enum="Feature">
 			Constant for setting [member sheen_enabled].
 		</constant>

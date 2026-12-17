@@ -41,7 +41,7 @@
 #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
 #include "servers/rendering/rendering_server_types.h"
 
-RID RendererCompositorRD::_get_render_target_blit_uniform_set(RID p_rd_texture) {
+RID RendererCompositorRD::_get_render_target_blit_uniform_set(RID p_rd_texture, BlitMode p_mode) {
 	HashMap<RID, RID>::Iterator it = render_target_descriptors.find(p_rd_texture);
 	if (it == render_target_descriptors.end() || !RD::get_singleton()->uniform_set_is_valid(it->value)) {
 		Vector<RD::Uniform> uniforms;
@@ -51,7 +51,7 @@ RID RendererCompositorRD::_get_render_target_blit_uniform_set(RID p_rd_texture) 
 		u.append_id(blit.sampler);
 		u.append_id(p_rd_texture);
 		uniforms.push_back(u);
-		RID uniform_set = RD::get_singleton()->uniform_set_create(uniforms, blit.shader.version_get_shader(blit.shader_version, BLIT_MODE_NORMAL), 0);
+		RID uniform_set = RD::get_singleton()->uniform_set_create(uniforms, blit.shader.version_get_shader(blit.shader_version, p_mode), 0);
 
 		it = render_target_descriptors.insert(p_rd_texture, uniform_set);
 	}
@@ -136,10 +136,9 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 		RID rd_texture = texture_storage->render_target_get_rd_texture(p_render_targets[i].render_target);
 		ERR_CONTINUE(rd_texture.is_null());
 
-		RID uniform_set = _get_render_target_blit_uniform_set(rd_texture);
-
 		Size2 screen_size(RD::get_singleton()->screen_get_width(p_screen), RD::get_singleton()->screen_get_height(p_screen));
 		BlitMode mode = _set_blit_push_constant(p_render_targets[i], screen_size, RD::get_singleton()->screen_get_pre_rotation_degrees(p_screen), color_space, reference_multiplier, output_max_value);
+		RID uniform_set = _get_render_target_blit_uniform_set(rd_texture, mode);
 
 		RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, blit_pipelines.pipelines[mode]);
 		RD::get_singleton()->draw_list_bind_index_array(draw_list, blit.array);
@@ -198,8 +197,8 @@ void RendererCompositorRD::frame_generation_capture_hudless(DisplayServerEnums::
 	const float reference_multiplier = _compute_reference_multiplier(color_space, reference_luminance, linear_luminance_scale);
 
 	BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(rd->framebuffer_get_format(hudless.framebuffer));
-	RID uniform_set = _get_render_target_blit_uniform_set(rd_texture);
 	BlitMode mode = _set_blit_push_constant(p_blit, Size2(screen_size), rd->screen_get_pre_rotation_degrees(p_screen), color_space, reference_multiplier, output_max_value);
+	RID uniform_set = _get_render_target_blit_uniform_set(rd_texture, mode);
 
 	rd->draw_command_begin_label("Frame Generation HUD-less Color");
 	// Cleared like the screen (draw_list_begin_for_screen() clears to opaque black).
@@ -305,8 +304,8 @@ void RendererCompositorRD::fsr3_frame_generation_capture(DisplayServerEnums::Win
 	const float reference_multiplier = _compute_reference_multiplier(color_space, reference_luminance, linear_luminance_scale);
 
 	BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(rd->framebuffer_get_format(fg.hudless_framebuffer));
-	RID uniform_set = _get_render_target_blit_uniform_set(rd_texture);
 	BlitMode mode = _set_blit_push_constant(p_blit, Size2(screen_size), rd->screen_get_pre_rotation_degrees(p_screen), color_space, reference_multiplier, output_max_value);
+	RID uniform_set = _get_render_target_blit_uniform_set(rd_texture, mode);
 
 	rd->draw_command_begin_label("FSR3 Frame Generation HUD-less Color");
 	Color clear_color(0, 0, 0, 1);
@@ -343,8 +342,8 @@ void RendererCompositorRD::_fsr3_frame_generation_present(DisplayServerEnums::Wi
 	// 1. The finished frame (with the UI), blitted exactly like the screen will get it.
 	{
 		BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(rd->framebuffer_get_format(fg.final_framebuffer));
-		RID uniform_set = _get_render_target_blit_uniform_set(rd_texture);
 		BlitMode mode = _set_blit_push_constant(p_blit, Size2(screen_size), rd->screen_get_pre_rotation_degrees(p_screen), color_space, reference_multiplier, output_max_value);
+		RID uniform_set = _get_render_target_blit_uniform_set(rd_texture, mode);
 		rd->draw_command_begin_label("FSR3 Frame Generation Final Color");
 		Color clear_color(0, 0, 0, 1);
 		RD::DrawListID draw_list = rd->draw_list_begin(fg.final_framebuffer, RD::DRAW_CLEAR_COLOR_0, VectorView<Color>(&clear_color, 1));
@@ -388,7 +387,7 @@ void RendererCompositorRD::_fsr3_frame_generation_present(DisplayServerEnums::Wi
 		return; // No free image in time (or the driver can't): this frame goes alone.
 	}
 	BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(rd->screen_get_framebuffer_format(p_screen));
-	RID uniform_set = _get_render_target_blit_uniform_set(fg.output);
+	RID uniform_set = _get_render_target_blit_uniform_set(fg.output, BLIT_MODE_NORMAL);
 	// Already in the swap chain's encoding: copy as is (full screen, no conversion).
 	blit.push_constant = {};
 	blit.push_constant.src_rect[2] = 1.0f;

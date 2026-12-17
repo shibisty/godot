@@ -2818,6 +2818,39 @@ void fragment() {)";
 		code += "\n	// Box impostor (Mariner G5b): the ray left the face or reached the bottom of the relief.\n	if (impostor_miss) {\n		discard;\n	}\n";
 	}
 
+	bool streaming_enabled = false;
+#ifdef MODULE_TEXTURE_STREAMING_ENABLED
+	streaming_enabled = GLOBAL_GET_CACHED(bool, "rendering/textures/streaming/enabled");
+#endif
+	if (streaming_enabled && flags[FLAG_UV1_USE_TRIPLANAR]) {
+		code += R"(
+	// Texture streaming feedback for triplanar.
+	// Keep in sync with visual shader.
+	{
+		vec3 pos_ddx = dFdx(uv1_triplanar_pos);
+		vec3 pos_ddy = dFdy(uv1_triplanar_pos);
+		vec2 uv_ddx;
+		vec2 uv_ddy;
+		if (uv1_power_normal.x >= uv1_power_normal.y && uv1_power_normal.x >= uv1_power_normal.z) {
+			uv_ddx = pos_ddx.zy;
+			uv_ddy = pos_ddy.zy;
+		} else if (uv1_power_normal.y >= uv1_power_normal.z) {
+			uv_ddx = pos_ddx.xz;
+			uv_ddy = pos_ddy.xz;
+		} else {
+			uv_ddx = pos_ddx.xy;
+			uv_ddy = pos_ddy.xy;
+		}
+
+		float uv_ddx_sq = dot(uv_ddx, uv_ddx);
+		float uv_ddy_sq = dot(uv_ddy, uv_ddy);
+		const float MAX_ANISOTROPY = 16.0;
+		float footprint_sq = max(min(uv_ddx_sq, uv_ddy_sq), max(uv_ddx_sq, uv_ddy_sq) / (MAX_ANISOTROPY * MAX_ANISOTROPY));
+		STREAMING_LOD = 0.5 * log2(max(footprint_sq, 1e-30)) + 12.0;
+	}
+)";
+	}
+
 	code += "}\n";
 
 	// We must create the shader outside the shader_map_mutex to avoid potential deadlocks with
@@ -5274,6 +5307,7 @@ void BaseMaterial3D::_bind_methods() {
 	BIND_ENUM_CONSTANT(FEATURE_REFRACTION);
 	BIND_ENUM_CONSTANT(FEATURE_DETAIL);
 	BIND_ENUM_CONSTANT(FEATURE_BENT_NORMAL_MAPPING);
+	BIND_ENUM_CONSTANT(FEATURE_PARTICLES_ANIMATION);
 	BIND_ENUM_CONSTANT(FEATURE_SHEEN);
 	BIND_ENUM_CONSTANT(FEATURE_IRIDESCENCE);
 	BIND_ENUM_CONSTANT(FEATURE_WETNESS); // Mariner G4.

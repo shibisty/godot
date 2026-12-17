@@ -59,8 +59,8 @@ TEST_CASE("[Mariner][V5] MultiMesh.software_raster and the RenderingServer metho
 		found = found || (p.name == "software_raster" && p.type == Variant::BOOL);
 	}
 	CHECK(found);
-	MethodBind *set = ClassDB::get_method("RenderingServer", "multimesh_set_software_raster");
-	MethodBind *get = ClassDB::get_method("RenderingServer", "multimesh_get_software_raster");
+	const MethodBind *set = ClassDB::get_method("RenderingServer", "multimesh_set_software_raster");
+	const MethodBind *get = ClassDB::get_method("RenderingServer", "multimesh_get_software_raster");
 	REQUIRE(set != nullptr);
 	REQUIRE(get != nullptr);
 	CHECK(set->get_argument_count() == 2);

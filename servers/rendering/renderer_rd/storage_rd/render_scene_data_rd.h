@@ -114,15 +114,16 @@ private:
 	enum SceneDataFlags {
 		SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT = 1 << 0,
 		SCENE_DATA_FLAGS_USE_AMBIENT_CUBEMAP = 1 << 1,
-		SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP = 1 << 2,
-		SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER = 1 << 3,
-		SCENE_DATA_FLAGS_USE_FOG = 1 << 4,
-		SCENE_DATA_FLAGS_USE_UV2_MATERIAL = 1 << 5,
-		SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS = 1 << 6,
-		SCENE_DATA_FLAGS_IN_SHADOW_PASS = 1 << 7, // Only used by Forward+ renderer.
-		SCENE_DATA_FLAGS_TRANSLUCENT_SHADOW_PASS = 1 << 8, // Mariner E21: the material pass writes the transmitted colour.
-		SCENE_DATA_FLAGS_SURFACE_DECALS = 1 << 9, // Mariner GB3: the opaque pass reads the decal buffer.
-		SCENE_DATA_FLAGS_MATERIAL_PREPASS = 1 << 10, // Mariner GB4: the opaque pass reads the material from the prepass.
+		SCENE_DATA_FLAGS_USE_REFLECTION_COLOR = 1 << 2,
+		SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP = 1 << 3,
+		SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER = 1 << 4,
+		SCENE_DATA_FLAGS_USE_FOG = 1 << 5,
+		SCENE_DATA_FLAGS_USE_UV2_MATERIAL = 1 << 6,
+		SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS = 1 << 7,
+		SCENE_DATA_FLAGS_IN_SHADOW_PASS = 1 << 8, // Only used by Forward+ renderer.
+		SCENE_DATA_FLAGS_TRANSLUCENT_SHADOW_PASS = 1 << 9, // Mariner E21: the material pass writes the transmitted colour.
+		SCENE_DATA_FLAGS_SURFACE_DECALS = 1 << 10, // Mariner GB3: the opaque pass reads the decal buffer.
+		SCENE_DATA_FLAGS_MATERIAL_PREPASS = 1 << 11, // Mariner GB4: the opaque pass reads the material from the prepass.
 		SCENE_DATA_FLAGS_MAX
 	};
 

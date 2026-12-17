@@ -930,6 +930,25 @@ layout(depth_less) out float gl_FragDepth;
 
 /* Varyings */
 
+#if defined(TEXTURE_STREAMING) && !defined(MODE_RENDER_DEPTH) && (defined(UV_USED) || defined(STREAMING_LOD_USED))
+// Since material feedback writes to a ssbo buffer, early fragment tests likely get disabled by the
+// driver so unless we want really bad performance, we need to force enable it again.
+//
+// To Early-Z, or Not To Early-Z
+//  - https://therealmjp.github.io/posts/to-earlyz-or-not-to-earlyz/#uavsstorage-texturesstorage-buffers
+#if defined(ALPHA_SCISSOR_USED) || defined(ALPHA_HASH_USED) || defined(ENABLE_CLIP_ALPHA) || defined(UBERSHADER) || defined(DISCARD_USED)
+#define TEXTURE_STREAMING_MAY_DISCARD
+#endif
+
+#if defined(DEPTH_TEST_DISABLED_USED) || defined(DEPTH_DRAW_NEVER_USED) || (defined(TEXTURE_STREAMING_DEPTH_PREPASS) && !defined(DEPTH_DRAW_ALWAYS_USED))
+#define TEXTURE_STREAMING_NO_DEPTH_WRITE
+#endif
+
+#if !defined(DEPTH_USED) && (!defined(TEXTURE_STREAMING_MAY_DISCARD) || (defined(TEXTURE_STREAMING_NO_DEPTH_WRITE) && !defined(STENCIL_WRITE_USED)))
+layout(early_fragment_tests) in;
+#endif
+#endif // TEXTURE_STREAMING
+
 #ifdef USE_VISIBILITY_RESOLVE
 layout(location = 0) in vec3 vertex_interp_vs;
 vec3 vertex_interp;
@@ -2601,17 +2620,20 @@ void fragment_shader(in SceneData scene_data) {
 
 	//finalize ambient light here
 	{
-#ifdef MULTI_BOUNCE_AO
-		bool multi_bounce_ao = true; // Mariner M3: for every kind of occlusion.
+#ifdef MULTI_BOUNCE_OCCLUSION_ENABLED
+		bool multi_bounce_ao = true;
 #else
-		bool multi_bounce_ao = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_GTAO);
+		bool multi_bounce_ao = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_GTAO); // Mariner E18.
 #endif
 		if (multi_bounce_ao) {
-			// Mariner E18: multiple bounces brighten the occlusion of light surfaces (Jimenez et al. 2016).
-			vec3 a = 2.0404 * albedo - 0.3324;
-			vec3 b = -4.7951 * albedo + 0.6417;
-			vec3 c = 2.7552 * albedo + 0.6903;
-			ambient_light *= max(vec3(ao), ((ao * a + b) * ao + c) * ao);
+			// Apply multi-bounce ambient-occlusion approximation to ambient light:
+			// https://blog.selfshadow.com/publications/s2016-shading-course/activision/s2016_pbs_activision_occlusion.pdf#page=78
+			vec3 a = vec3(2.0404) * albedo - vec3(0.3324);
+			vec3 b = vec3(-4.7951) * albedo + vec3(0.6417);
+			vec3 c = vec3(2.7552) * albedo + vec3(0.6903);
+			vec3 x = vec3(ao);
+			vec3 bounce_occlusion = max(x, ((x * a + b) * x + c) * x);
+			ambient_light *= bounce_occlusion;
 		} else {
 			ambient_light *= ao;
 		}
@@ -3059,11 +3081,6 @@ void fragment_shader(in SceneData scene_data) {
 							float object_shadow = sample_directional_pcf_shadow(directional_object_shadow, vec2(directional_lights.data[i].object_shadow_params.w) * directional_lights.data[i].soft_shadow_scale, object_coord, scene_data.taa_frame_count);
 							shadow = min(shadow, object_shadow);
 						}
-					}
-
-					// Mariner E11: screen space contact shadow (the mask of the depth pre-pass).
-					if (directional_lights.data[i].contact_shadow_params.x > 0.5) {
-						shadow = min(shadow, texelFetch(sampler2D(contact_shadow_mask, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0).r);
 					}
 
 					// Mariner E20b/E20c: ray traced shadow (Light3D.light_restir) in place of the shadow maps - opaque and late
@@ -3692,7 +3709,10 @@ void fragment_shader(in SceneData scene_data) {
 	{
 		// Mariner M6: the sheen layer takes its directional albedo from the base layer (energy conservation, the cloth
 		// term of the DFG table), then adds its direct light and its ambient light (irradiance; the lobe is wide).
-		float sheen_e = min(prefiltered_dfg(sheen_roughness, clamp(dot(normal, view), 0.0001, 1.0)).z, 1.0);
+		// Directional albedo of the Charlie sheen lobe (4.8 dropped the cloth term from the DFG LUT): a fit to the
+		// integral the LUT held (mean error 0.015, at most 0.19 at grazing angles of very smooth sheen).
+		float sheen_nov = clamp(dot(normal, view), 0.0001, 1.0);
+		float sheen_e = clamp((2.1317 + sheen_roughness * (-3.3635 + 1.8723 * sheen_roughness)) * exp(-(1.7267 / (sheen_roughness + 0.075) - 0.2268) * sheen_nov) - 0.0305 * sheen_roughness * (1.0 - sheen_nov), 0.0, 1.0);
 		float sheen_scaling = clamp(1.0 - max(sheen_color.r, max(sheen_color.g, sheen_color.b)) * sheen_e, 0.0, 1.0);
 		diffuse_light *= sheen_scaling;
 		ambient_light *= sheen_scaling;

@@ -73,7 +73,7 @@ TEST_CASE("[Mariner][E15a] Motion blur API and settings") {
 			}
 		}
 	}
-	MethodBind *m = ClassDB::get_method("RenderingServer", "camera_attributes_set_motion_blur");
+	const MethodBind *m = ClassDB::get_method("RenderingServer", "camera_attributes_set_motion_blur");
 	REQUIRE(m != nullptr);
 	CHECK(m->get_argument_count() == 5);
 	CHECK(ProjectSettings::get_singleton()->has_setting("rendering/camera/motion_blur/samples"));
@@ -134,7 +134,7 @@ TEST_CASE("[Mariner][E15b] Lens flare API and settings") {
 		CHECK(ClassDB::get_property_info(cls, "lens_dirt_texture", &pi));
 		CHECK(pi.type == Variant::OBJECT);
 	}
-	MethodBind *m = ClassDB::get_method("RenderingServer", "camera_attributes_set_lens_flare");
+	const MethodBind *m = ClassDB::get_method("RenderingServer", "camera_attributes_set_lens_flare");
 	REQUIRE(m != nullptr);
 	CHECK(m->get_argument_count() == 10);
 	m = ClassDB::get_method("RenderingServer", "camera_attributes_set_lens_dirt");

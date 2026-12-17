@@ -1991,17 +1991,7 @@ void main() {
 	} //Reflection probes
 
 	// finalize ambient light here
-#ifdef MULTI_BOUNCE_AO
-	{
-		// Mariner M3: multiple bounces brighten the occlusion of light surfaces (Jimenez et al. 2016).
-		hvec3 a = half(2.0404) * albedo - half(0.3324);
-		hvec3 b = half(-4.7951) * albedo + half(0.6417);
-		hvec3 c = half(2.7552) * albedo + half(0.6903);
-		ambient_light *= max(hvec3(ao), ((ao * a + b) * ao + c) * ao);
-	}
-#else
 	ambient_light *= ao;
-#endif
 #ifndef SPECULAR_OCCLUSION_DISABLED
 #ifdef BENT_NORMAL_MAP_USED
 	// Simplified bent normal occlusion.
@@ -2503,7 +2493,7 @@ void main() {
 	{
 		// Mariner M6: as Forward+, with a fit of the cloth directional albedo instead of the DFG table (error < 0.16).
 		float sheen_nov = clamp(dot(vec3(normal), vec3(view)), 0.0001, 1.0);
-		float sheen_e = min(1.0, (1.5034 - 1.0391 * sheen_roughness) * exp(-(12.483 / (sheen_roughness + 0.9523) - 5.2267) * sheen_nov));
+		float sheen_e = clamp((2.1317 + sheen_roughness * (-3.3635 + 1.8723 * sheen_roughness)) * exp(-(1.7267 / (sheen_roughness + 0.075) - 0.2268) * sheen_nov) - 0.0305 * sheen_roughness * (1.0 - sheen_nov), 0.0, 1.0); // As in Forward+.
 		half sheen_scaling = half(clamp(1.0 - max(sheen_color.r, max(sheen_color.g, sheen_color.b)) * sheen_e, 0.0, 1.0));
 		diffuse_light *= sheen_scaling;
 		ambient_light *= sheen_scaling;

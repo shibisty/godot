@@ -68,7 +68,7 @@ TEST_CASE("[Mariner][G2] CameraAttributes histogram auto exposure properties") {
 		PropertyInfo pi;
 		CHECK_MESSAGE(ClassDB::get_property_info("CameraAttributesPhysical", name, &pi), name);
 	}
-	MethodBind *m = ClassDB::get_method("RenderingServer", "camera_attributes_set_auto_exposure_histogram");
+	const MethodBind *m = ClassDB::get_method("RenderingServer", "camera_attributes_set_auto_exposure_histogram");
 	REQUIRE(m != nullptr);
 	CHECK(m->get_argument_count() == 6);
 }

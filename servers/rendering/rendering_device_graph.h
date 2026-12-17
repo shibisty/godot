@@ -889,6 +889,7 @@ private:
 	bool driver_buffer_clears_with_copy_engine : 1;
 	bool driver_texture_clears_with_copy_engine : 1;
 	bool driver_buffers_require_transitions : 1;
+	bool driver_textures_require_layout_transitions : 1;
 	// Mariner E6: this graph records the async compute queue (barriers limited to compute queue stages).
 	bool async_compute_queue = false;
 	// Mariner E6 (main graph): tracking frame of the async compute graph in this frame, -1 if none, and whether a

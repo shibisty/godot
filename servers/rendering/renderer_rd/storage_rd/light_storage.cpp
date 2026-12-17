@@ -562,20 +562,6 @@ bool LightStorage::light_instance_has_directional_object_shadow(RID p_light_inst
 	return light_instance->directional_object_shadow;
 }
 
-void LightStorage::light_directional_set_contact_shadow(RID p_light, float p_length) {
-	Light *light = light_owner.get_or_null(p_light);
-	ERR_FAIL_NULL(light);
-	light->directional_contact_shadow_length = MAX(0.0f, p_length);
-	light->version++;
-	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
-}
-
-float LightStorage::light_directional_get_contact_shadow(RID p_light) const {
-	const Light *light = light_owner.get_or_null(p_light);
-	ERR_FAIL_NULL_V(light, 0.0);
-	return light->directional_contact_shadow_length;
-}
-
 void LightStorage::light_directional_set_restir_shadow_mode(RID p_light, int p_mode) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
@@ -598,15 +584,6 @@ bool LightStorage::get_frame_sun(Vector3 &r_direction, Color &r_color, float &r_
 	r_direction = frame_sun.direction;
 	r_color = frame_sun.color;
 	r_angular_diameter = frame_sun.angular_diameter;
-	return true;
-}
-
-bool LightStorage::get_directional_contact_shadow(Vector3 &r_direction, float &r_length) const {
-	if (!directional_contact_shadow.active) {
-		return false;
-	}
-	r_direction = directional_contact_shadow.direction;
-	r_length = directional_contact_shadow.length;
 	return true;
 }
 
@@ -947,7 +924,6 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	Transform3D inverse_transform = p_camera_transform.affine_inverse();
 
 	r_directional_light_count = 0;
-	directional_contact_shadow.active = false; // Mariner E11: chosen below.
 	directional_rt_shadow_count = 0; // Mariner E20b: chosen below.
 	frame_sun.active = false; // Mariner E15b: chosen below.
 	r_positional_light_count = 0;
@@ -1096,8 +1072,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					}
 
 					float fade_start = light->param[RSE::LIGHT_PARAM_SHADOW_FADE_START];
-					light_data.fade_from = -light_data.shadow_split_offsets[3] * MIN(fade_start, 0.999); //using 1.0 would break smoothstep
-					light_data.fade_to = -light_data.shadow_split_offsets[3];
+					light_data.fade_from = -light_data.shadow_split_offsets[limit] * MIN(fade_start, 0.999); //using 1.0 would break smoothstep
+					light_data.fade_to = -light_data.shadow_split_offsets[limit];
 
 					// Mariner E10b: object shadow map (pass 4), the whole texture.
 					if (light_instance->directional_object_shadow) {
@@ -1135,14 +1111,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					light_data.translucent_shadow_params[3] = 1.0f / directional_translucent_shadow.size;
 				}
 
-				// Mariner E11: the first shadowed directional light with a contact shadow length reads the mask.
-				light_data.contact_shadow_params[0] = 0.0;
-				if (!directional_contact_shadow.active && light_data.shadow_opacity > 0.001 && light->directional_contact_shadow_length > 0.0) {
-					directional_contact_shadow.active = true;
-					directional_contact_shadow.direction = direction;
-					directional_contact_shadow.length = light->directional_contact_shadow_length;
-					light_data.contact_shadow_params[0] = 1.0;
-				}
+				light_data.contact_shadow_params[0] = 0.0; // Was Mariner E11 (4.8 has its own contact shadows).
 
 				// Mariner E20b: ray traced shadow (ReSTIR pass) for a shadowed directional light with light_restir.
 				light_data.contact_shadow_params[1] = 0.0;

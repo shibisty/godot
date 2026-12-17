@@ -418,11 +418,12 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	s->rt_invalidation_counter = s_next_rt_invalidation_counter++;
 
 	const bool use_as_storage = (new_surface.skin_data.size() || mesh->blend_shape_count > 0);
-	const BitField<RD::BufferCreationBits> as_storage_flag = use_as_storage ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
+	const bool requested_storage_buffer = (new_surface.format & RSE::ARRAY_FLAG_USE_STORAGE_BUFFER);
+	const BitField<RD::BufferCreationBits> as_storage_flag = (use_as_storage || requested_storage_buffer) ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
 	// Raytracing scene: vertex / attribute / index buffers are read by acceleration structure builds and by
 	// hit shaders through device addresses.
 	// Mariner V5: always readable as storage buffers (the software rasterizer reads positions, normals, UV, colours
-	// and indices).
+	// and indices) - this covers 4.8's ARRAY_FLAG_USE_STORAGE_BUFFER.
 	const BitField<RD::BufferCreationBits> vertex_flags = _raytracing_buffer_bits(true);
 	const BitField<RD::BufferCreationBits> attribute_flags = _raytracing_buffer_bits(true);
 	const BitField<RD::BufferCreationBits> index_flags = _raytracing_buffer_bits(true);
@@ -775,7 +776,6 @@ RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int 
 	}
 	sd.aabb = s.aabb;
 	sd.uv_scale = s.uv_scale;
-	sd.uv_density = s.uv_density;
 	if (s.cluster_buffer.is_valid()) { // Mariner V1.
 		sd.cluster_index_data = s.cluster_index_buffer.is_valid() ? RD::get_singleton()->buffer_get_data(s.cluster_index_buffer) : s.cluster_index_cpu;
 		sd.cluster_data = RD::get_singleton()->buffer_get_data(s.cluster_buffer);
@@ -1862,11 +1862,6 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 		multimesh->uniform_set_3d = RID(); //cleared by dependency
 	}
 
-	if (multimesh->command_buffer.is_valid()) {
-		RD::get_singleton()->free_rid(multimesh->command_buffer);
-		multimesh->command_buffer = RID();
-	}
-
 	if (multimesh->data_cache_dirty_regions) {
 		memdelete_arr(multimesh->data_cache_dirty_regions);
 		multimesh->data_cache_dirty_regions = nullptr;
@@ -1909,8 +1904,10 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 
 	if (multimesh->instances) {
 		uint32_t buffer_size = multimesh->instances * multimesh->stride_cache * sizeof(float);
+		LocalVector<uint8_t> zeros;
+		zeros.resize_initialized(buffer_size);
 		// Raytracing scene: per-instance data (transform, color, custom) is read through a device address.
-		multimesh->buffer = RD::get_singleton()->storage_buffer_create(buffer_size, {}, 0, raytracing_buffers ? RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT : 0);
+		multimesh->buffer = RD::get_singleton()->storage_buffer_create(buffer_size, zeros.span(), 0, raytracing_buffers ? RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT : 0);
 	}
 	multimesh->rt_change_counter++;
 
@@ -2177,29 +2174,6 @@ void MeshStorage::_multimesh_re_create_aabb(MultiMesh *multimesh, const float *p
 	}
 
 	multimesh->aabb = aabb;
-}
-
-void MeshStorage::_multimesh_create_indirect_command_buffer(MultiMesh *multimesh) {
-	ERR_FAIL_COND(!multimesh->indirect);
-	ERR_FAIL_COND(multimesh->command_buffer.is_valid());
-	Mesh *mesh = mesh_owner.get_or_null(multimesh->mesh);
-	ERR_FAIL_NULL(mesh);
-	if (mesh->surface_count == 0) {
-		return;
-	}
-	Vector<uint8_t> new_vector;
-	new_vector.resize_initialized(sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE * mesh->surface_count);
-
-	for (uint32_t i = 0; i < mesh->surface_count; i++) {
-		uint32_t count = mesh_surface_get_vertices_drawn_count(mesh->surfaces[i]);
-		new_vector.set(i * sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE, static_cast<uint8_t>(count));
-		new_vector.set(i * sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE + 1, static_cast<uint8_t>(count >> 8));
-		new_vector.set(i * sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE + 2, static_cast<uint8_t>(count >> 16));
-		new_vector.set(i * sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE + 3, static_cast<uint8_t>(count >> 24));
-	}
-
-	RID new_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE * mesh->surface_count, new_vector, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
-	multimesh->command_buffer = new_buffer;
 }
 
 void MeshStorage::_multimesh_instance_set_transform(RID p_multimesh, int p_index, const Transform3D &p_transform) {

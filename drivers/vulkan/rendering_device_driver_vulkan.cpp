@@ -605,7 +605,6 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	_register_requested_device_extension(VK_KHR_RAY_QUERY_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_NV_RAY_TRACING_VALIDATION_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, false);
-	_register_requested_device_extension(VK_KHR_RAY_QUERY_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_SPIRV_1_4_EXTENSION_NAME, false);
 
 	// Mariner E7: mesh shaders. VK_EXT_mesh_shader needs SPIR-V 1.4 (core in Vulkan 1.2), so it's only requested on
@@ -6960,7 +6959,7 @@ void RenderingDeviceDriverVulkan::acceleration_structure_instance_write(uint8_t 
 
 	if (p_instance.blas) {
 		const AccelerationStructureInfo *blas_info = (const AccelerationStructureInfo *)p_instance.blas.id;
-		vk_instance->accelerationStructureReference = blas_info->cached_device_address;
+		vk_instance.accelerationStructureReference = blas_info->cached_device_address;
 	} else {
 		vk_instance.accelerationStructureReference = 0;
 	}
@@ -8088,6 +8087,8 @@ bool RenderingDeviceDriverVulkan::has_feature(Features p_feature) {
 			return mesh_shader_capabilities.is_supported();
 		case SUPPORTS_MESH_SHADER_INDIRECT_COUNT:
 			return mesh_shader_capabilities.is_supported() && mesh_shader_capabilities.draw_indirect_count_supported;
+		case SUPPORTS_GPU_MAPPABLE_BUFFER:
+			return device_local_host_visible_host_coherent_memory_support;
 		default:
 			return false;
 	}

@@ -85,7 +85,6 @@ private:
 		uint32_t directional_object_shadow_layers = 0; // Mariner E10b.
 		int directional_object_shadow_size = 2048;
 		int directional_object_shadow_from_cascade = 1;
-		float directional_contact_shadow_length = 0.0; // Mariner E11.
 		int directional_restir_shadow_mode = 0; // Mariner E20d: 0 replace the shadow maps, 1 only beyond them.
 		RSE::LightDirectionalSkyMode directional_sky_mode = RSE::LIGHT_DIRECTIONAL_SKY_MODE_LIGHT_AND_SKY;
 		Vector2 area_size = Vector2(1, 1);
@@ -570,14 +569,8 @@ public:
 	virtual void light_instance_set_directional_object_shadow(RID p_light_instance, bool p_enabled) override;
 	virtual void light_instance_set_directional_translucent_shadow(RID p_light_instance, bool p_enabled) override;
 
-	// Mariner E11.
-	virtual void light_directional_set_contact_shadow(RID p_light, float p_length) override;
-	virtual float light_directional_get_contact_shadow(RID p_light) const override;
 	virtual void light_directional_set_restir_shadow_mode(RID p_light, int p_mode) override;
 	virtual int light_directional_get_restir_shadow_mode(RID p_light) const override;
-	// The directional light with contact shadows chosen by the last update_light_buffers() (the first with shadows
-	// and a ray length): view space direction towards the light and the length. False if none.
-	bool get_directional_contact_shadow(Vector3 &r_direction, float &r_length) const;
 	// Mariner E20b: ray traced shadows of directional lights (Light3D.light_restir) of the last update_light_buffers():
 	// the DirectionalLightData of such a light has contact_shadow_params.y = its index + 1 (channel of the mask).
 	enum {
@@ -1290,12 +1283,6 @@ private:
 	} directional_object_shadow;
 	DirectionalTranslucentShadow directional_translucent_shadow;
 	void _free_directional_translucent_shadow();
-
-	struct DirectionalContactShadow {
-		bool active = false;
-		Vector3 direction;
-		float length = 0.0;
-	} directional_contact_shadow; // Mariner E11.
 
 	// Mariner E20b: directional lights with Light3D.light_restir - shadows ray traced per pixel (ReSTIR pass).
 	DirectionalRtShadow directional_rt_shadows[MAX_DIRECTIONAL_RT_SHADOWS];

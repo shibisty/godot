@@ -136,7 +136,7 @@ bool sc_multimesh_has_color() {
 
 // Mariner E14c.
 bool sc_multimesh_has_custom_data2() {
-	return ((sc_packed_1() >> 6) & 1U) != 0;
+	return ((sc_packed_1() >> 8) & 1U) != 0;
 }
 
 bool sc_multimesh_has_custom_data() {
@@ -151,11 +151,18 @@ bool sc_cluster_has_area_light() {
 	return ((sc_packed_1() >> 5) & 1U) != 0;
 }
 
-// Mariner AA: render_mode alpha_fringe, drawing the edge (transparent pass).
-bool sc_alpha_fringe_pass() {
+bool sc_use_lightmap_specular() {
+	return ((sc_packed_1() >> 6) & 1U) != 0;
+}
+
+bool sc_material_feedback() {
 	return ((sc_packed_1() >> 7) & 1U) != 0;
 }
 
+// Mariner AA: render_mode alpha_fringe, drawing the edge (transparent pass).
+bool sc_alpha_fringe_pass() {
+	return ((sc_packed_1() >> 9) & 1U) != 0;
+}
 float sc_luminance_multiplier() {
 	// Not used in clustered renderer but we share some code with the mobile renderer that requires this.
 	return 1.0;
@@ -207,10 +214,11 @@ layout(set = 0, binding = 2) uniform sampler shadow_sampler;
 #define SCREEN_SPACE_EFFECTS_FLAGS_USE_SSIL (1 << 1)
 #define SCREEN_SPACE_EFFECTS_FLAGS_USE_SSR (1 << 2)
 #define SCREEN_SPACE_EFFECTS_FLAGS_RESOLVE_SSR (1 << 3)
-#define SCREEN_SPACE_EFFECTS_FLAGS_USE_GTAO (1 << 4) // Mariner E18: ao_buffer holds the world bent normal (rgb) and the visibility (a).
-#define SCREEN_SPACE_EFFECTS_FLAGS_GTAO_BENT_NORMALS (1 << 5)
-#define SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR (1 << 6) // Mariner E20: Light3D.light_restir lights come from restir_diffuse / restir_specular.
-#define SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW (1 << 7) // Mariner E20b/c: shadows of Light3D.light_restir directional lights from restir_shadow_mask.
+#define SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS (1 << 4)
+#define SCREEN_SPACE_EFFECTS_FLAGS_USE_GTAO (1 << 5) // Mariner E18: ao_buffer holds the world bent normal (rgb) and the visibility (a).
+#define SCREEN_SPACE_EFFECTS_FLAGS_GTAO_BENT_NORMALS (1 << 6)
+#define SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR (1 << 7) // Mariner E20: Light3D.light_restir lights come from restir_diffuse / restir_specular.
+#define SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW (1 << 8) // Mariner E20b/c: shadows of Light3D.light_restir directional lights from restir_shadow_mask.
 
 layout(set = 0, binding = 3, std430) restrict readonly buffer OmniLights {
 	LightData data[];
@@ -501,7 +509,7 @@ layout(set = 1, binding = 36) uniform texture2D ssr_mip_level_buffer;
 layout(set = 1, binding = 37) uniform texture2DArray sscs_buffer;
 #endif // USE_MULTIVIEW
 
-layout(set = 1, binding = 37) uniform texture2D directional_object_shadow; // Mariner E10b.
+layout(set = 1, binding = 67) uniform texture2D directional_object_shadow; // Mariner E10b (37 and 38 are 4.8's SSCS and material feedback).
 
 // Mariner E12: DDGI probes (parameters with DDGI_FLAG_ACTIVE clear when the environment has none this frame).
 #include "../ddgi_data_inc.glsl"

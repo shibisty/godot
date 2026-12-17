@@ -77,7 +77,7 @@ TEST_CASE("[Mariner][E14c] MultiMesh.use_custom_data2") {
 	ERR_PRINT_ON;
 
 	CHECK(ClassDB::has_property("MultiMesh", "use_custom_data2"));
-	MethodBind *m = ClassDB::get_method("RenderingServer", "multimesh_allocate_data");
+	const MethodBind *m = ClassDB::get_method("RenderingServer", "multimesh_allocate_data");
 	REQUIRE(m != nullptr);
 	CHECK(m->get_argument_count() == 7);
 	CHECK(ClassDB::has_method("RenderingServer", "multimesh_instance_set_custom_data2"));

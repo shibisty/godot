@@ -264,7 +264,7 @@ TEST_SUITE("[Mariner][FrameGeneration]") {
 	}
 
 	TEST_CASE("[Mariner][E3] RenderingServer binding, render buffers flag, PCL ping window event, renderer fallback") {
-		MethodBind *method = ClassDB::get_method("RenderingServer", "viewport_set_frame_generation");
+		const MethodBind *method = ClassDB::get_method("RenderingServer", "viewport_set_frame_generation");
 		REQUIRE(method != nullptr);
 		CHECK(method->get_argument_count() == 2);
 

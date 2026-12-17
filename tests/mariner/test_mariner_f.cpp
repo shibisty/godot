@@ -95,13 +95,12 @@ TEST_CASE("[Mariner][F3] White balance matrix") {
 	CHECK(magenta.y < magenta.z);
 }
 
-TEST_CASE("[Mariner][M1-M3] Shading overrides") {
+TEST_CASE("[Mariner][M1-M2] Shading overrides") {
 	CHECK(ProjectSettings::get_singleton()->has_setting("rendering/shading/overrides/multiscatter_diffuse"));
 	CHECK(ProjectSettings::get_singleton()->has_setting("rendering/shading/overrides/micro_shadowing"));
-	CHECK(ProjectSettings::get_singleton()->has_setting("rendering/shading/overrides/multi_bounce_ao"));
+	CHECK_FALSE(ProjectSettings::get_singleton()->has_setting("rendering/shading/overrides/multi_bounce_ao")); // M3: 4.8's multi-bounce occlusion.
 	CHECK(bool(GLOBAL_GET("rendering/shading/overrides/multiscatter_diffuse")));
 	CHECK(bool(GLOBAL_GET("rendering/shading/overrides/micro_shadowing")));
-	CHECK(bool(GLOBAL_GET("rendering/shading/overrides/multi_bounce_ao")));
 }
 
 } // namespace TestMarinerF

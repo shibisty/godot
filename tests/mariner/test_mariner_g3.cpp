@@ -68,7 +68,7 @@ TEST_CASE("[Mariner][G3] Light3D clip volume properties") {
 		PropertyInfo pi;
 		CHECK_MESSAGE(ClassDB::get_property_info("SpotLight3D", name, &pi), name);
 	}
-	MethodBind *m = ClassDB::get_method("RenderingServer", "light_set_clip_volume");
+	const MethodBind *m = ClassDB::get_method("RenderingServer", "light_set_clip_volume");
 	REQUIRE(m != nullptr);
 	CHECK(m->get_argument_count() == 4);
 	// The light buffer grew by the box: static_assert in light_storage.h (272 bytes, light_data_inc.glsl).

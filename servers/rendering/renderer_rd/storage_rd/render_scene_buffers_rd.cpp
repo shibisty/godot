@@ -501,7 +501,7 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 
 	scaling_3d_mode = p_config->get_scaling_3d_mode();
 	upscaler_ready = true;
-	msaa_3d = p_config->get_msaa_3d();
+	msaa_3d = get_nearest_supported_msaa_3d(p_config->get_msaa_3d(), can_be_storage);
 	screen_space_aa = p_config->get_screen_space_aa();
 
 	fsr_sharpness = p_config->get_fsr_sharpness();

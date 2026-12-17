@@ -89,7 +89,7 @@ TEST_CASE("[Mariner][E12] Environment DDGI properties") {
 		}
 	}
 
-	MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_ddgi");
+	const MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_ddgi");
 	REQUIRE(m != nullptr);
 	CHECK(m->get_argument_count() == 9);
 	CHECK(m->get_argument_type(2) == Variant::VECTOR3I);
@@ -313,7 +313,7 @@ TEST_CASE("[Mariner][E12] DDGIVolume3D: properties, probe layout and the Renderi
 	RenderDDGI::local_volume_layout(Transform3D(Basis().scaled(Vector3(2, 2, 2)), Vector3()), Vector3(4, 4, 4), 1.0, count, spacing, g2w);
 	CHECK(g2w.basis.is_orthonormal());
 
-	MethodBind *m = ClassDB::get_method("RenderingServer", "scenario_set_ddgi_volume");
+	const MethodBind *m = ClassDB::get_method("RenderingServer", "scenario_set_ddgi_volume");
 	REQUIRE(m != nullptr);
 	CHECK(m->get_argument_count() == 7);
 	CHECK(m->get_argument_type(2) == Variant::TRANSFORM3D);
@@ -337,7 +337,7 @@ TEST_CASE("[Mariner][E12] GeometryInstance3D raytracing mode and opacity") {
 	m->set_raytracing_opacity(-0.5);
 	CHECK(m->get_raytracing_opacity() == 0.0);
 	memdelete(m);
-	MethodBind *mb = ClassDB::get_method("RenderingServer", "instance_geometry_set_raytracing");
+	const MethodBind *mb = ClassDB::get_method("RenderingServer", "instance_geometry_set_raytracing");
 	REQUIRE(mb != nullptr);
 	CHECK(mb->get_argument_count() == 3);
 	CHECK(int(RSE::RAYTRACING_MODE_DEFAULT) == int(GeometryInstance3D::RAYTRACING_MODE_DEFAULT));

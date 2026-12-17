@@ -268,14 +268,16 @@ TEST_CASE("[Mariner][AA3] BaseMaterial3D.wire_antialiasing: the generated shader
 }
 
 TEST_CASE("[Mariner][AA4] Mobile: the alpha_fringe_pass specialization bit") {
-	// scene_forward_mobile_inc.glsl reads sc_alpha_fringe_pass() as bit 31 of packed_1.
+	// scene_forward_mobile_inc.glsl reads sc_alpha_fringe_pass() as bit 3 of packed_2 (4.8 took the padding bit 31
+	// of packed_1 for use_lightmap_specular).
 	RendererSceneRenderImplementation::SceneShaderForwardMobile::ShaderSpecialization specialization = {};
 	specialization.alpha_fringe_pass = 1;
 	CHECK(specialization.packed_0 == 0u);
-	CHECK(specialization.packed_1 == (1u << 31));
+	CHECK(specialization.packed_1 == 0u);
+	CHECK(specialization.packed_2 == (1u << 3));
 	specialization = {};
-	specialization.directional_light_blend_splits = 255;
-	CHECK((specialization.packed_1 >> 31) == 0u);
+	specialization.multimesh_has_custom_data2 = 1; // Mariner E14c: bit 2 of packed_2.
+	CHECK(specialization.packed_2 == (1u << 2));
 }
 
 } // namespace TestMarinerAA1

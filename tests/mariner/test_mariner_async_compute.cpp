@@ -134,13 +134,13 @@ TEST_CASE("[Mariner][E6] RenderingDevice async compute methods are bound") {
 	};
 	for (const Method &m : methods) {
 		INFO(m.name);
-		MethodBind *method = ClassDB::get_method("RenderingDevice", m.name);
+		const MethodBind *method = ClassDB::get_method("RenderingDevice", m.name);
 		REQUIRE(method != nullptr);
 		CHECK(method->get_argument_count() == m.arguments);
 		CHECK(method->get_argument_type(-1) == m.return_type);
 	}
 	// The compute list API is unchanged.
-	MethodBind *push_constant = ClassDB::get_method("RenderingDevice", "compute_list_set_push_constant");
+	const MethodBind *push_constant = ClassDB::get_method("RenderingDevice", "compute_list_set_push_constant");
 	REQUIRE(push_constant != nullptr);
 	CHECK(push_constant->get_argument_count() == 3);
 	CHECK(ClassDB::has_method("RenderingDevice", "compute_list_add_barrier"));

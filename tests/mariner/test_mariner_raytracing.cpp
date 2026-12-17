@@ -152,7 +152,7 @@ TEST_SUITE("[Mariner][Raytracing]") {
 	}
 
 	TEST_CASE("[Mariner][E5a] RenderingServer.viewport_set_raytracing_scene binding and project settings") {
-		MethodBind *method = ClassDB::get_method("RenderingServer", "viewport_set_raytracing_scene");
+		const MethodBind *method = ClassDB::get_method("RenderingServer", "viewport_set_raytracing_scene");
 		REQUIRE(method != nullptr);
 		CHECK(method->get_argument_count() == 4);
 		CHECK(method->get_default_argument_count() == 2);

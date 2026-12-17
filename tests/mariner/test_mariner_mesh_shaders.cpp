@@ -180,11 +180,12 @@ TEST_CASE("[Mariner][E7] Shader stages, features and limits are appended") {
 	CHECK(String(RD::SHADER_STAGE_NAMES[RD::SHADER_STAGE_TASK]) == "Task");
 	CHECK(String(RD::SHADER_STAGE_NAMES[RD::SHADER_STAGE_MESH]) == "Mesh");
 
-	// Features: appended after SUPPORTS_HDR_OUTPUT.
+	// Features: appended after 4.8's (SUPPORTS_RASTERIZATION_RATE_MAP, SUPPORTS_GPU_MAPPABLE_BUFFER).
 	CHECK(int(RD::SUPPORTS_RAYTRACING_PIPELINE) == 12);
 	CHECK(int(RD::SUPPORTS_HDR_OUTPUT) == 13);
-	CHECK(int(RD::SUPPORTS_MESH_SHADER) == 14);
-	CHECK(int(RD::SUPPORTS_MESH_SHADER_INDIRECT_COUNT) == 15);
+	CHECK(int(RD::SUPPORTS_GPU_MAPPABLE_BUFFER) == 15);
+	CHECK(int(RD::SUPPORTS_MESH_SHADER) == 16);
+	CHECK(int(RD::SUPPORTS_MESH_SHADER_INDIRECT_COUNT) == 17);
 
 	// Limits: appended after LIMIT_MAX_SHADER_VARYINGS (48), consecutive.
 	CHECK(int(RD::LIMIT_METALFX_TEMPORAL_SCALER_MIN_SCALE) == 46);
@@ -432,7 +433,7 @@ TEST_CASE("[Mariner][E7] RenderingDevice mesh shading API") {
 	};
 	for (const Method &m : methods) {
 		INFO(m.name);
-		MethodBind *method = ClassDB::get_method("RenderingDevice", m.name);
+		const MethodBind *method = ClassDB::get_method("RenderingDevice", m.name);
 		REQUIRE(method != nullptr);
 		CHECK(method->get_argument_count() == m.arguments);
 		CHECK(method->get_default_argument_count() == m.default_arguments);
@@ -440,7 +441,7 @@ TEST_CASE("[Mariner][E7] RenderingDevice mesh shading API") {
 	}
 	CHECK(RD::MESH_TASKS_INDIRECT_COMMAND_SIZE == 12);
 	// The vertex draw API is unchanged.
-	MethodBind *draw = ClassDB::get_method("RenderingDevice", "draw_list_draw");
+	const MethodBind *draw = ClassDB::get_method("RenderingDevice", "draw_list_draw");
 	REQUIRE(draw != nullptr);
 	CHECK(draw->get_argument_count() == 4);
 }
