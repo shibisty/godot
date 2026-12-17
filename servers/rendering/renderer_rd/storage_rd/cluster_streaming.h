@@ -28,7 +28,6 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-
 #pragma once
 
 // Mariner V4: streaming of the cluster LOD (V1-V3) of surfaces from memory into one index pool on the GPU, within the

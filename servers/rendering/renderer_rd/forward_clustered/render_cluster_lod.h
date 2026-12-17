@@ -28,7 +28,6 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-
 #pragma once
 
 // Mariner V2: GPU cluster LOD of single meshes (ArrayMesh.build_cluster_lod(), V1) in Forward+. For each surface with a

@@ -28,7 +28,6 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-
 #include "render_sw_raster.h"
 
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"

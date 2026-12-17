@@ -28,7 +28,6 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-
 #include "render_cluster_lod.h"
 
 #include "servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h"

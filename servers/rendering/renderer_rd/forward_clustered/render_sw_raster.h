@@ -28,7 +28,6 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-
 #pragma once
 
 // Mariner V5: software rasterizer of small triangles (MultiMesh.software_raster) for Forward+. The multimeshes

@@ -30,7 +30,6 @@
 
 #include "tests/test_macros.h"
 
-
 TEST_FORCE_LINK(test_mariner_l1)
 
 #include "core/object/class_db.h"
