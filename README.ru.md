@@ -3,7 +3,7 @@
 [English](README.md) | **Русский** | [Українська](README.ua.md)
 
 Форк [Godot Engine](https://github.com/godotengine/godot) для *Mariner Simulator* и наших будущих проектов.
-Он основан на **Godot 4.7.2-stable** и добавляет расширения рендеринга и `RenderingDevice`:
+Он основан на **Godot 4.8-stable** (переход с 4.7.2 — 17.12.2026) и добавляет расширения рендеринга и `RenderingDevice`:
 - апскейлинг и генерация кадров: DLSS, DLSS-G и Reflex, AMD FSR 3.1 и генерация кадров FSR 3, динамическое разрешение;
 - трассировка лучей на Vulkan и D3D12 (DXR 1.1): трассировщик путей, пробы DDGI с экранными пробами и трассированными отражениями,
   ReSTIR для множества источников света, тени солнца с трассировкой лучей;
@@ -36,16 +36,16 @@
 Оригинальный README Godot находится в [`README.godot.md`](README.godot.md). Лицензия та же, MIT
 ([`LICENSE.txt`](LICENSE.txt)). Сторонние SDK сохраняют собственные лицензии (см. «Сторонний код»).
 
-**Совместимость.** Проект, написанный для стокового Godot 4.7, открывается и работает в этом форке без изменений. Новые возможности
+**Совместимость.** Проект, написанный для стокового Godot 4.8, открывается и работает в этом форке без изменений. Новые возможности
 действуют только там, где они включены: режимы рендера шейдеров, настройки проекта, свойства узлов, вьюпорта и окружения, новые
 методы. Новые значения перечислений добавлены в конец. Большинство возможностей — только Forward+; Mobile и Compatibility сохраняют
 стоковое поведение, за исключением перечисленного ниже.
 
 Исключения, где стоковый проект выглядит или ведёт себя иначе:
-- **M1–M3 включены по умолчанию** (`rendering/shading/overrides/multiscatter_diffuse`, `micro_shadowing`,
-  `multi_bounce_ao`): материалы с диффузной моделью Burley по умолчанию и материалы с картой AO освещаются немного
-  иначе, в Forward+ и Mobile. Для стокового затенения выключите эти три настройки.
-- **Исправления стоковых багов** (E9, E14a, E16, E25c, `0040`, `0050`, `0053`, `0099`) меняют поведение там, где стоковый Godot был неправ: утечки, чтение
+- **M1 и M2 включены по умолчанию** (`rendering/shading/overrides/multiscatter_diffuse`, `micro_shadowing`):
+  материалы с диффузной моделью Burley по умолчанию и материалы с картой AO освещаются немного иначе, в Forward+
+  и Mobile. Для стокового затенения выключите эти две настройки. Multi-bounce AO (наш M3 на 4.7) — своё у Godot 4.8.
+- **Исправления стоковых багов** (E9, E14a, E16, E25c, `0038`, `0048`, `0051`, `0097`) меняют поведение там, где стоковый Godot был неправ: утечки, чтение
   за концом буферов, потерянные наборы uniform, пропущенные проходы глубины.
 - **Исправления звука (AU2–AU4)**: `audio/driver/output_latency` учитывается в WASAPI, новый 3D-голос сразу попадает на шину
   реверберации области, а сухой звук остаётся на своей шине, когда область только добавляет реверберацию.
@@ -71,7 +71,7 @@ var has_mesh := ClassDB.class_has_method("RenderingDevice", "draw_list_draw_mesh
 
 ---
 
-## Чем отличается от ванильной 4.7.2
+## Чем отличается от ванильной 4.8
 
 | # | что | основной API | драйверы |
 |---|---|---|---|
@@ -88,13 +88,13 @@ var has_mesh := ClassDB.class_has_method("RenderingDevice", "draw_list_draw_mesh
 | **E9** | Исправления: утечка буфера команд indirect MultiMesh (и его потеря при перевыделении); падение при выходе, когда callback асинхронного чтения RD — это лямбда GDScript | `RenderingDevice::buffer_is_valid()` (C++) | все |
 | **E10** | **Кэш теней направленного света**: статическая геометрия каждого каскада рендерится один раз и переиспользуется, динамические объекты дорисовываются поверх каждый кадр<br><img src="docs/shots/0015.png" height="96"> | `GeometryInstance3D.shadow_cache_mode`, `rendering/lights_and_shadows/directional_shadow/cache*` | Forward+ |
 | **E10b** | **Пообъектная карта теней** вдоль солнца, каждый кадр подгоняемая под объект (корабль)<br><img src="docs/shots/0016.png" height="96"> | `DirectionalLight3D.object_shadow_layers/_size/_from_cascade` | Forward+ |
-| **E11** | **Контактные тени солнца в экранном пространстве**<br><img src="docs/shots/0017.png" height="96"> | `DirectionalLight3D.contact_shadow_length`, `rendering/lights_and_shadows/contact_shadows/*` | Forward+ |
+| **E11** | *Убрано на 4.8*: в Godot 4.8 свои контактные тени в экранном пространстве | `Light3D.shadow_contact_shadows_allow`, `rendering/lights_and_shadows/contact_shadow/*` (4.8) | — |
 | **E12** | **DDGI**: пробы освещённости с трассировкой лучей. Мировая сетка прокручивается вместе с камерой, плюс сетка в системе координат корабля. Пробы выносятся из стен. Небо и источники света хранятся в раздельных каналах с живыми множителями. Лучи проб попадают в бесконечную плоскость моря. Заместители только для трассировки лучей<br><img src="docs/shots/0018.png" height="96"> | `Environment.ddgi_*`, `DDGIVolume3D`, `GeometryInstance3D.raytracing_mode/raytracing_opacity`, `RS.environment_set_ddgi_sea` | Vulkan, D3D12 + ray query |
 | **E13** | **Occlusion culling всех экземпляров** по глубине прошлых кадров (окклюдеры не нужны), с репроекцией на CPU<br><img src="docs/shots/0024.png" height="96"> | `Viewport.use_hiz_occlusion_culling`, `hiz_occlusion_reference`, `hiz_occlusion_reference_radius`, `rendering/occlusion_culling/use_hiz_occlusion_culling` | Forward+ |
 | **E14** | Instance uniforms занимают только используемые слоты (в стоке: 16 на экземпляр, ≤ 4096 экземпляров). Экземпляры indirect MultiMesh отсекаются на GPU для каждого прохода теней<br><img src="docs/shots/0025.png" height="96"> <img src="docs/shots/0026.png" height="96"> | `RS.multimesh_set_indirect_shadow_culling` | RD-рендереры / Forward+ |
 | **E15** | **Размытие в движении** по векторам движения; **блики объектива** (призраки, гало, солнечные лучи) и **грязь на объективе**<br><img src="docs/shots/0027.png" height="96"> <img src="docs/shots/0028.png" height="96"> | `CameraAttributes.motion_blur_*`, `lens_flare_*`, `lens_dirt_*` | Forward+ |
 | **E16** | **Самозатенение parallax occlusion** и смещение глубины в BaseMaterial3D, основной источник света в `fragment()`. Стоковое исправление: шейдер, пишущий `DEPTH`, получает собственный проход глубины<br><img src="docs/shots/0029.png" height="96"> | `BaseMaterial3D.heightmap_self_shadow/_strength`, `heightmap_depth_offset`; `MAIN_LIGHT_DIRECTION`, `MAIN_LIGHT_SHADOW` | Forward+, Mobile |
-| **E17** | **Стриминг мипов текстур**: большие текстуры загружают те мипы, которые нужны экрану, в пределах бюджета VRAM<br><img src="docs/shots/0030.png" height="96"> | `rendering/textures/streaming/*`, `CompressedTexture2D.get_streaming_mip()` | RD-рендереры |
+| **E17** | *Убрано на 4.8*: в Godot 4.8 свой стриминг текстур | `rendering/textures/streaming/*` (4.8) | — |
 | **E18** | **GTAO с bent normals** (портировано из Spartan Engine, MIT): небо и пробы семплируются вдоль искривлённой нормали, specular occlusion на основе конусов, multi-bounce<br><img src="docs/shots/0031.png" height="96"> | `Environment.ssao_gtao`, `ssao_bent_normals`, `RS.environment_set_ssao_gtao` | Forward+ |
 | **E19** | **Динамическое разрешение**: удерживает время кадра GPU, меняя 3D-масштаб<br><img src="docs/shots/0032.png" height="96"> | `Viewport.dynamic_resolution_*`, `rendering/scaling_3d/dynamic_resolution/*` | все |
 | **E20** | **ReSTIR DI**: множество источников света с тенями на трассировке лучей и денойзером. **E20b–d**: тени солнца и луны на трассировке лучей, включая воду из E4, при желании только за пределами карт теней. **E20e**: теневые лучи выполняют альфа-тест (карточки листвы, сети) и учитывают пропускание `raytracing_opacity`<br><img src="docs/shots/0037.png" height="96"> <img src="docs/shots/0041.png" height="96"> | `Light3D.light_restir`, `Environment.restir_*`, `DirectionalLight3D.restir_shadow_mode` | Vulkan, D3D12 + ray query |
@@ -148,7 +148,7 @@ var has_mesh := ClassDB.class_has_method("RenderingDevice", "draw_list_draw_mesh
 | **V5-T2** | **Затенение из буфера видимости**: программно растеризованные экземпляры затеняются обычным материалом Godot — экранный прямоугольник объекта в prepass и непрозрачном проходе, атрибуты пикселя из буфера, затем свет, тени, GI и туман, как для любой поверхности<br><img src="docs/shots/0094.png" height="96"> | `render_mode visibility_resolve` | Forward+ |
 | **V5-T3** | **Разделение по размеру на экране**: indirect MultiMesh с `software_raster` и отсечением по виду на GPU (E25) отдаёт программному растеризатору только экземпляры до 32 пикселей (после пирамиды видимости и Hi-Z), остальные рисуются как меши с LOD<br><img src="docs/shots/0095.png" height="96"> | `RS.multimesh_set_indirect_view_culling` | Forward+ |
 | **V5a** | **Программный растеризатор в тенях**: в каскадах солнца и пообъектной карте экземпляры до 32 текселей растеризуются compute-шейдером и их глубина вливается в карту теней; остальные — как меши<br><img src="docs/shots/0100.png" height="96"> | `RS.multimesh_set_indirect_shadow_culling` + `software_raster` | Forward+ (spot, omni: меши) |
-| **M1–M3** | **Материалы** по докладу «Material Advances in Call of Duty: WWII» (Chan 2018): диффузное отражение с многократным рассеянием, микрозатенение прямого света по AO материала, multi-bounce AO для любой окклюзии | `rendering/shading/overrides/multiscatter_diffuse`, `micro_shadowing`, `multi_bounce_ao` (включены по умолчанию) | Forward+, Mobile |
+| **M1–M2** | **Материалы** по докладу «Material Advances in Call of Duty: WWII» (Chan 2018): диффузное отражение с многократным рассеянием, микрозатенение прямого света по AO материала | `rendering/shading/overrides/multiscatter_diffuse`, `micro_shadowing` (включены по умолчанию) | Forward+, Mobile |
 | **M6** | **Sheen** (ткань): лепесток Charlie (Estevez и Kulla 2017) с энергией, забираемой у базового слоя<br><img src="docs/shots/0048.png" height="96"> | `BaseMaterial3D.sheen_*`; встроенные переменные фрагментного шейдера `SHEEN`, `SHEEN_ROUGHNESS` | Forward+, Mobile |
 | **F5** | **Тонкоплёночная иридесценция** (Belcour и Barla 2017): масло на воде, цвета побежалости | `BaseMaterial3D.iridescence_*`; `IRIDESCENCE`, `IRIDESCENCE_IOR`, `IRIDESCENCE_THICKNESS` | Forward+, Mobile |
 | **F6** | **Физическая рефракция**: показатель преломления, толщина пластины, поглощение по Бугеру — Ламберту — Беру, Френель на границе раздела | `BaseMaterial3D.refraction_physical`, `refraction_ior`, `refraction_thickness`, `refraction_absorption_color/_distance` | Forward+, Mobile |
@@ -165,17 +165,17 @@ var has_mesh := ClassDB.class_has_method("RenderingDevice", "draw_list_draw_mesh
 | **AU2** | **WASAPI без выпадений**: запрошенная задержка вывода применяется, аудиопоток работает как MMCSS «Pro Audio» | `audio/driver/output_latency` | Windows |
 | **AU3** | **Реверберация**: точное время затухания и затухание высоких частот; исправлены посылы реверберации областей | `AudioEffectReverb.decay_time`, `decay_hf_ratio`, `decay_hf_reference` | все |
 | **AU4** | **Свёрточная реверберация** с измеренной импульсной характеристикой (до 12 с) | `AudioEffectConvolution` | все |
-| **исправления** | Маски стадий барьеров асинхронных вычислений E6 (`0013`); 3D-шейдеры Compatibility не компилировались (`0035`); материал, у которого `Texture2DRD` потеряла свою RD-текстуру, переставал рисоваться (`0040`); проходы глубины и unshaded в Mobile не компилировались при включённом `micro_shadowing` (`0048`); имена бэкендов FFX 3 копировались через `wcsncpy` без терминатора, выходы sheen и иридесценции в VisualShader и текстовом редакторе шейдеров (`0049`); взаимоблокировка при запуске между компиляцией вариантов шейдеров и конвейеров, стоковая (`0050`); мягкие тени направленного света (PCSS): ореол вокруг тонких объектов, отсутствие контактного затвердения, вдвое больший размер источника, самозатенение наклонных приёмников в ядре; неинициализированная раскладка `EditorDock`, всё стоковое (`0053`); тесты собираются на Windows (макросы `near` / `far`, `0074`); сборка D3D12 останавливается на Mesa NIR без трассировки лучей, исполняемый файл перелинковывается при изменении библиотек NIR (`0077`, `0079`); генерация кадров FSR 3 на D3D12 через несколько секунд приводила к удалению устройства (`0081`); версия кэша шейдеров 5 после E5d (`0082`); синглтон редактора не запрашивается при запусках из командной строки, стоковое (`0099`); D3D12: сообщения отладочного слоя в логе с `--gpu-validation` (`0102`), барьер, стадии которого не соответствуют его доступу, сохраняет доступ вместо того, чтобы стать COMMON (`0104`); программный растеризатор: слияние и очистка теней на D3D12 (`0101`, `0103`, `0105`), у частиц не спрашивают, растеризуются ли они программно (`0106`), буфер прямоугольников на каждый вьюпорт (`0107`); `surface_tool.cpp` собирается без SCU (`0107`) | — | — |
+| **исправления** | Маски стадий барьеров асинхронных вычислений E6 (`0013`); 3D-шейдеры Compatibility не компилировались (`0033`); материал, у которого `Texture2DRD` потеряла свою RD-текстуру, переставал рисоваться (`0038`); проходы глубины и unshaded в Mobile не компилировались при включённом `micro_shadowing` (`0046`); имена бэкендов FFX 3 копировались через `wcsncpy` без терминатора, выходы sheen и иридесценции в VisualShader и текстовом редакторе шейдеров (`0047`); взаимоблокировка при запуске между компиляцией вариантов шейдеров и конвейеров, стоковая (`0048`); мягкие тени направленного света (PCSS): ореол вокруг тонких объектов, отсутствие контактного затвердения, вдвое больший размер источника, самозатенение наклонных приёмников в ядре; неинициализированная раскладка `EditorDock`, всё стоковое (`0051`); тесты собираются на Windows (макросы `near` / `far`, `0072`); сборка D3D12 останавливается на Mesa NIR без трассировки лучей, исполняемый файл перелинковывается при изменении библиотек NIR (`0075`, `0077`); генерация кадров FSR 3 на D3D12 через несколько секунд приводила к удалению устройства (`0079`); версия кэша шейдеров 5 после E5d (`0080`); синглтон редактора не запрашивается при запусках из командной строки, стоковое (`0097`); D3D12: сообщения отладочного слоя в логе с `--gpu-validation` (`0100`), барьер, стадии которого не соответствуют его доступу, сохраняет доступ вместо того, чтобы стать COMMON (`0102`); программный растеризатор: слияние и очистка теней на D3D12 (`0099`, `0101`, `0103`), у частиц не спрашивают, растеризуются ли они программно (`0104`), буфер прямоугольников на каждый вьюпорт (`0105`); `surface_tool.cpp` собирается без SCU (`0105`) | — | — |
 | **ядро** | Идентификация форка: тег возможности `mariner` в каждой сборке, имя сборки по умолчанию `mariner` | `OS.has_feature("mariner")` | все |
 | **тесты** | покрытие doctest всего перечисленного, `tests/mariner/test_mariner_*.cpp`, тег `[Mariner]` | `scons tests=yes` | — |
 
 Картинки (`docs/shots/`, по одной на патч, в каждой несколько панелей) — это кадры сквозных тестовых сцен, отрендеренные на
-RTX 2070 Max-Q с Vulkan скриптом `engine/tests/run_e2e.ps1 -Shots` из репозитория игры и собранные скриптом
-`engine/tests/shots/compose.py` (прогон от 18.11.2026, `0106`: 69 из 71 сцены ok, остальные две исправлены в `0107`).
+RTX 2070 Max-Q с Vulkan скриптом `mariner/tests/run_e2e.ps1 -Shots` и собранные скриптом
+`mariner/tests/shots/compose.py` (прогон от 18.11.2026, `0104`: 69 из 71 сцены ok, остальные две исправлены в `0105`). Номера патчей здесь — серии 4.8; картинки сохранили номера серии 4.7.2.
 
 Подробное описание каждого пункта (устройство, ограничения, примеры на GDScript, чек-листы ручного тестирования) находится в
-`engine/README.md` репозитория игры (на русском), протокол прогонов на ПК — в `engine/docs/pc_checks.md`.
-Сквозные тестовые сцены для lavapipe или реального GPU лежат там же в `engine/tests/<group>/` (`run_e2e.ps1` запускает их все,
+`mariner/README.md` (на русском), протокол прогонов на ПК — в `mariner/docs/pc_checks.md`.
+Сквозные тестовые сцены для lavapipe или реального GPU лежат в `mariner/tests/<group>/` (`run_e2e.ps1` запускает их все,
 на Vulkan или D3D12).
 
 ### Кратко об API
@@ -283,11 +283,11 @@ scons platform=windows target=editor production=yes d3d12=yes vulkan=yes
 scons platform=windows target=template_release production=yes d3d12=yes vulkan=yes
 ```
 
-В репозитории игры всё это делает `engine/build_windows.bat`:
+Всё это делает `mariner/build_windows.bat` (собирает форк, в котором лежит):
 - проверяет инструменты;
 - устанавливает зависимости D3D12 (Mesa NIR, Agility SDK);
 - скачивает Streamline (`fetch_streamline.py`, с проверкой по SHA-256);
-- включает Aftermath, если SDK помещён в `engine/deps/` (`fetch_aftermath.py`);
+- включает Aftermath, если SDK помещён в `mariner/deps/` (`fetch_aftermath.py`);
 - собирает редактор и шаблоны.
 
 `build_windows.bat editor` собирает только редактор. `build_windows.bat tests` собирает с тестами и запускает их.
@@ -332,15 +332,15 @@ godot --test --headless --test-case="*Mariner*"
 - идентификацию форка;
 - там, где доступен Vulkan (включая программный lavapipe): создание устройств и ресурсов для E6–E8 и список физических
   устройств;
-- раскладки данных и CPU-математику функций рендеринга (E10–E25, F1, F3, M1–M3), например матрицу баланса белого.
+- раскладки данных и CPU-математику функций рендеринга (E10–E25, F1, F3, M1, M2), например матрицу баланса белого.
 
-Само изображение проверяется сквозными тестовыми сценами в репозитории игры (`engine/tests/`), а не через doctest.
+Само изображение проверяется сквозными тестовыми сценами (`mariner/tests/`), а не через doctest.
 
 На обычные сборки тесты не влияют.
 
-В репозитории игры `engine/test_patches.sh [--repo <clone>] [--binary <godot built with tests=yes>]` проверяет
-серию патчей в `engine/patches/`:
-- патчи чисто накладываются на `4.7.2-stable`;
+`mariner/test_patches.sh [--repo <clone>] [--binary <godot built with tests=yes>]` проверяет
+серию патчей в `mariner/patches/`:
+- патчи чисто накладываются на `4.8-stable`;
 - результат совпадает с деревом этого форка;
 - проходят `git diff --check`, clang-format по изменённым строкам и тесты.
 
@@ -389,13 +389,15 @@ godot --test --headless --test-case="*Mariner*"
 
 ## Ветки и обновление
 
-* `master` — рабочая ветка: дерево 4.7.2-stable со всеми изменениями Mariner. Игра использует форк как
-  подмодуль (`engine/godot` в [mariner-simulator](https://github.com/shibisty/mariner-simulator)), закреплённый на
-  конкретном коммите.
-* Те же изменения, по одному патчу на задачу, хранятся в `engine/patches/` репозитория игры (`git am` поверх
-  `4.7.2-stable`). `engine/test_patches.sh` проверяет, что серия даёт в точности дерево этого форка, за исключением
-  `README.md` и `README.godot.md`. В форке нет тегов upstream; получите базу один раз командой
-  `git fetch --no-tags https://github.com/godotengine/godot.git tag 4.7.2-stable`.
+* `master` — рабочая ветка: дерево 4.8-stable со всеми изменениями Mariner (до 17.12.2026 — 4.7.2-stable; то дерево
+  сохранено в ветке `4.7.2`). Форк — отдельный репозиторий; игра
+  ([mariner-simulator](https://github.com/shibisty/mariner-simulator)) использует редактор, собранный
+  `mariner/build_windows.bat` (`mariner/bin/`).
+* Те же изменения, по одному патчу на задачу, хранятся в `mariner/patches/` (`git am` поверх `4.8-stable`; последний
+  патч, «port to Godot 4.8», — то, что потребовал переход с 4.7.2 сверх наложения серии).
+  `mariner/test_patches.sh` проверяет, что серия даёт в точности дерево этого форка, за исключением README,
+  `docs/shots/` и `mariner/`. В форке нет тегов upstream; получите базу один раз командой
+  `git fetch --no-tags https://github.com/godotengine/godot.git tag 4.8-stable`.
 * Переход на новую версию Godot: наложите серию патчей на новый тег, разрешите конфликты, перенесите результат в
   `master`, затем запустите `--test-case="*Mariner*"` и `test_patches.sh`.
 

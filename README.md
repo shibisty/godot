@@ -3,7 +3,7 @@
 **English** | [Русский](README.ru.md) | [Українська](README.ua.md)
 
 A fork of [Godot Engine](https://github.com/godotengine/godot) for *Mariner Simulator* and our future projects.
-It is based on **Godot 4.7.2-stable** and adds rendering and `RenderingDevice` extensions:
+It is based on **Godot 4.8-stable** (moved from 4.7.2 on 17.12.2026) and adds rendering and `RenderingDevice` extensions:
 - upscaling and frame generation: DLSS, DLSS-G and Reflex, AMD FSR 3.1 and FSR 3 frame generation, dynamic resolution;
 - ray tracing on Vulkan and D3D12 (DXR 1.1): a path tracer, DDGI probes with screen probes and traced reflections,
   ReSTIR for many lights, ray-traced sun shadows;
@@ -36,16 +36,16 @@ If these projects help you, consider supporting their development on Patreon ❤
 The original Godot README is in [`README.godot.md`](README.godot.md). The license is the same, MIT
 ([`LICENSE.txt`](LICENSE.txt)). Third-party SDKs keep their own licenses (see "Third-party code").
 
-**Compatibility.** A project written for stock Godot 4.7 opens and runs in this fork unchanged. New features only
+**Compatibility.** A project written for stock Godot 4.8 opens and runs in this fork unchanged. New features only
 apply where they are enabled: shader render modes, project settings, node, viewport and environment properties, new
 methods. New enum values are appended at the end. Most features are Forward+ only; Mobile and Compatibility keep
 their stock behaviour, except for the items listed below.
 
 Exceptions, where a stock project looks or behaves differently:
-- **M1–M3 are on by default** (`rendering/shading/overrides/multiscatter_diffuse`, `micro_shadowing`,
-  `multi_bounce_ao`): materials with the default Burley diffuse and materials with an AO map are lit a little
-  differently, in Forward+ and Mobile. Turn the three settings off for stock shading.
-- **Fixes of stock bugs** (E9, E14a, E16, E25c, `0040`, `0050`, `0053`, `0099`) change behaviour where stock Godot was wrong: leaks, reads
+- **M1 and M2 are on by default** (`rendering/shading/overrides/multiscatter_diffuse`, `micro_shadowing`):
+  materials with the default Burley diffuse and materials with an AO map are lit a little differently, in Forward+
+  and Mobile. Turn the two settings off for stock shading. Multi-bounce AO (our M3 on 4.7) is Godot 4.8's own.
+- **Fixes of stock bugs** (E9, E14a, E16, E25c, `0038`, `0048`, `0051`, `0097`) change behaviour where stock Godot was wrong: leaks, reads
   past the end of buffers, lost uniform sets, missing depth passes.
 - **Audio fixes (AU2–AU4)**: `audio/driver/output_latency` is honored by WASAPI, a new 3D voice reaches the area
   reverb bus at once, and the dry sound stays on its bus when an area only adds reverb.
@@ -71,7 +71,7 @@ runs on stock Godot.
 
 ---
 
-## What differs from vanilla 4.7.2
+## What differs from vanilla 4.8
 
 | # | what | main API | drivers |
 |---|---|---|---|
@@ -88,13 +88,13 @@ runs on stock Godot.
 | **E9** | Fixes: indirect MultiMesh command buffer leak (and its loss on reallocation); crash at exit when an async RD readback callback is a GDScript lambda | `RenderingDevice::buffer_is_valid()` (C++) | all |
 | **E10** | **Directional shadow cache**: static geometry of each cascade is rendered once and reused, dynamic objects are drawn on top every frame<br><img src="docs/shots/0015.png" height="96"> | `GeometryInstance3D.shadow_cache_mode`, `rendering/lights_and_shadows/directional_shadow/cache*` | Forward+ |
 | **E10b** | **Per-object shadow map** along the sun, fitted to the object every frame (a ship)<br><img src="docs/shots/0016.png" height="96"> | `DirectionalLight3D.object_shadow_layers/_size/_from_cascade` | Forward+ |
-| **E11** | **Screen-space contact shadows** of the sun<br><img src="docs/shots/0017.png" height="96"> | `DirectionalLight3D.contact_shadow_length`, `rendering/lights_and_shadows/contact_shadows/*` | Forward+ |
+| **E11** | *Removed on 4.8*: Godot 4.8 has its own screen-space contact shadows | `Light3D.shadow_contact_shadows_allow`, `rendering/lights_and_shadows/contact_shadow/*` (4.8) | — |
 | **E12** | **DDGI**: ray-traced irradiance probes. A world grid scrolls with the camera, plus a grid in the frame of a ship. Probes relocate out of walls. Sky and lights are kept in separate channels with live multipliers. An endless sea plane is hit by probe rays. Ray-tracing-only stand-ins<br><img src="docs/shots/0018.png" height="96"> | `Environment.ddgi_*`, `DDGIVolume3D`, `GeometryInstance3D.raytracing_mode/raytracing_opacity`, `RS.environment_set_ddgi_sea` | Vulkan, D3D12 + ray query |
 | **E13** | **Occlusion culling of all instances** by the depth of past frames (no occluders needed), reprojected on the CPU<br><img src="docs/shots/0024.png" height="96"> | `Viewport.use_hiz_occlusion_culling`, `hiz_occlusion_reference`, `hiz_occlusion_reference_radius`, `rendering/occlusion_culling/use_hiz_occlusion_culling` | Forward+ |
 | **E14** | Instance uniforms take only the slots they use (stock: 16 per instance, ≤ 4096 instances). Indirect MultiMesh instances are culled per shadow pass on the GPU<br><img src="docs/shots/0025.png" height="96"> <img src="docs/shots/0026.png" height="96"> | `RS.multimesh_set_indirect_shadow_culling` | RD renderers / Forward+ |
 | **E15** | **Motion blur** by the motion vectors; **lens flare** (ghosts, halo, sun starburst) and **lens dirt**<br><img src="docs/shots/0027.png" height="96"> <img src="docs/shots/0028.png" height="96"> | `CameraAttributes.motion_blur_*`, `lens_flare_*`, `lens_dirt_*` | Forward+ |
 | **E16** | **Parallax occlusion self-shadowing** and depth offset in BaseMaterial3D, the main light in `fragment()`. Stock fix: a shader writing `DEPTH` gets its own depth pass<br><img src="docs/shots/0029.png" height="96"> | `BaseMaterial3D.heightmap_self_shadow/_strength`, `heightmap_depth_offset`; `MAIN_LIGHT_DIRECTION`, `MAIN_LIGHT_SHADOW` | Forward+, Mobile |
-| **E17** | **Texture mip streaming**: large textures load the mips the screen needs, within a VRAM budget<br><img src="docs/shots/0030.png" height="96"> | `rendering/textures/streaming/*`, `CompressedTexture2D.get_streaming_mip()` | RD renderers |
+| **E17** | *Removed on 4.8*: Godot 4.8 has its own texture streaming | `rendering/textures/streaming/*` (4.8) | — |
 | **E18** | **GTAO with bent normals** (ported from Spartan Engine, MIT): sky and probes sampled along the bent normal, cone-based specular occlusion, multi-bounce<br><img src="docs/shots/0031.png" height="96"> | `Environment.ssao_gtao`, `ssao_bent_normals`, `RS.environment_set_ssao_gtao` | Forward+ |
 | **E19** | **Dynamic resolution**: holds a GPU frame time by changing the 3D scale<br><img src="docs/shots/0032.png" height="96"> | `Viewport.dynamic_resolution_*`, `rendering/scaling_3d/dynamic_resolution/*` | all |
 | **E20** | **ReSTIR DI**: many lights with ray-traced shadows and a denoiser. **E20b–d**: ray-traced shadows of the sun and the moon, including the water of E4, optionally only beyond the shadow maps. **E20e**: shadow rays run the alpha test (leaf cards, nets) and let `raytracing_opacity` through<br><img src="docs/shots/0037.png" height="96"> <img src="docs/shots/0041.png" height="96"> | `Light3D.light_restir`, `Environment.restir_*`, `DirectionalLight3D.restir_shadow_mode` | Vulkan, D3D12 + ray query |
@@ -148,7 +148,7 @@ runs on stock Godot.
 | **V5-T2** | **Shading from the visibility buffer**: software-rasterized instances are shaded by an ordinary Godot material — the object's screen rectangle in the prepass and opaque pass, the pixel's attributes from the buffer, then lights, shadows, GI and fog as for any surface<br><img src="docs/shots/0094.png" height="96"> | `render_mode visibility_resolve` | Forward+ |
 | **V5-T3** | **Split by size on screen**: an indirect MultiMesh with `software_raster` and GPU view culling (E25) gives the software rasterizer only instances up to 32 pixels (after frustum and Hi-Z), the rest are drawn as meshes with LOD<br><img src="docs/shots/0095.png" height="96"> | `RS.multimesh_set_indirect_view_culling` | Forward+ |
 | **V5a** | **Software rasterizer in shadows**: in sun cascades and the per-object map, instances up to 32 texels are rasterized by compute and their depth merged into the shadow map; the rest as meshes<br><img src="docs/shots/0100.png" height="96"> | `RS.multimesh_set_indirect_shadow_culling` + `software_raster` | Forward+ (spot, omni: meshes) |
-| **M1–M3** | **Materials** after "Material Advances in Call of Duty: WWII" (Chan 2018): multiple-scattering diffuse, micro-shadowing of direct light by the material's AO, multi-bounce AO for every occlusion | `rendering/shading/overrides/multiscatter_diffuse`, `micro_shadowing`, `multi_bounce_ao` (on by default) | Forward+, Mobile |
+| **M1–M2** | **Materials** after "Material Advances in Call of Duty: WWII" (Chan 2018): multiple-scattering diffuse, micro-shadowing of direct light by the material's AO | `rendering/shading/overrides/multiscatter_diffuse`, `micro_shadowing` (on by default) | Forward+, Mobile |
 | **M6** | **Sheen** (cloth): Charlie lobe (Estevez and Kulla 2017) with energy taken from the base layer<br><img src="docs/shots/0048.png" height="96"> | `BaseMaterial3D.sheen_*`; fragment built-ins `SHEEN`, `SHEEN_ROUGHNESS` | Forward+, Mobile |
 | **F5** | **Thin-film iridescence** (Belcour and Barla 2017): oil on water, heat tint | `BaseMaterial3D.iridescence_*`; `IRIDESCENCE`, `IRIDESCENCE_IOR`, `IRIDESCENCE_THICKNESS` | Forward+, Mobile |
 | **F6** | **Physical refraction**: index of refraction, slab thickness, Beer-Lambert absorption, Fresnel of the interface | `BaseMaterial3D.refraction_physical`, `refraction_ior`, `refraction_thickness`, `refraction_absorption_color/_distance` | Forward+, Mobile |
@@ -165,17 +165,17 @@ runs on stock Godot.
 | **AU2** | **WASAPI without dropouts**: the requested output latency is applied, the audio thread runs as MMCSS "Pro Audio" | `audio/driver/output_latency` | Windows |
 | **AU3** | **Reverb**: exact decay time and high-frequency decay; area reverb sends fixed | `AudioEffectReverb.decay_time`, `decay_hf_ratio`, `decay_hf_reference` | all |
 | **AU4** | **Convolution reverb** with a measured impulse response (up to 12 s) | `AudioEffectConvolution` | all |
-| **fixes** | E6 async-compute barrier stage masks (`0013`); Compatibility 3D shaders failed to compile (`0035`); a material whose `Texture2DRD` lost its RD texture stopped drawing (`0040`); Mobile depth and unshaded passes failed to compile with `micro_shadowing` on (`0048`); FFX 3 backend names copied with `wcsncpy` without a terminator, sheen and iridescence outputs in VisualShader and the text shader editor (`0049`); a deadlock at startup between shader variant and pipeline compilation, stock (`0050`); directional soft shadows (PCSS): a halo around thin objects, no contact hardening, twice the light's size, self-shadowing of tilted receivers in the kernel; an uninitialized `EditorDock` layout, all stock (`0053`); the tests build on Windows (`near` / `far` macros, `0074`); the D3D12 build stops on a Mesa NIR without ray tracing, the executable relinks when the NIR libraries change (`0077`, `0079`); FSR 3 frame generation on D3D12 removed the device after a few seconds (`0081`); shader cache version 5 after E5d (`0082`); the editor singleton is not asked for in command-line runs, stock (`0099`); D3D12: debug layer messages in the log with `--gpu-validation` (`0102`), a barrier whose stages do not match its access keeps the access instead of becoming COMMON (`0104`); software rasterizer: shadow merge and clears on D3D12 (`0101`, `0103`, `0105`), particles are not asked whether they are software-rasterized (`0106`), a rectangle buffer per viewport (`0107`); `surface_tool.cpp` builds without SCU (`0107`) | — | — |
+| **fixes** | E6 async-compute barrier stage masks (`0013`); Compatibility 3D shaders failed to compile (`0033`); a material whose `Texture2DRD` lost its RD texture stopped drawing (`0038`); Mobile depth and unshaded passes failed to compile with `micro_shadowing` on (`0046`); FFX 3 backend names copied with `wcsncpy` without a terminator, sheen and iridescence outputs in VisualShader and the text shader editor (`0047`); a deadlock at startup between shader variant and pipeline compilation, stock (`0048`); directional soft shadows (PCSS): a halo around thin objects, no contact hardening, twice the light's size, self-shadowing of tilted receivers in the kernel; an uninitialized `EditorDock` layout, all stock (`0051`); the tests build on Windows (`near` / `far` macros, `0072`); the D3D12 build stops on a Mesa NIR without ray tracing, the executable relinks when the NIR libraries change (`0075`, `0077`); FSR 3 frame generation on D3D12 removed the device after a few seconds (`0079`); shader cache version 5 after E5d (`0080`); the editor singleton is not asked for in command-line runs, stock (`0097`); D3D12: debug layer messages in the log with `--gpu-validation` (`0100`), a barrier whose stages do not match its access keeps the access instead of becoming COMMON (`0102`); software rasterizer: shadow merge and clears on D3D12 (`0099`, `0101`, `0103`), particles are not asked whether they are software-rasterized (`0104`), a rectangle buffer per viewport (`0105`); `surface_tool.cpp` builds without SCU (`0105`) | — | — |
 | **core** | Fork identity: the `mariner` feature tag in every build, default build name `mariner` | `OS.has_feature("mariner")` | all |
 | **tests** | doctest coverage of all of the above, `tests/mariner/test_mariner_*.cpp`, tag `[Mariner]` | `scons tests=yes` | — |
 
 The pictures (`docs/shots/`, one per patch, several panels each) are frames of the end-to-end scenes, rendered on an
-RTX 2070 Max-Q with Vulkan by `engine/tests/run_e2e.ps1 -Shots` of the game repository and put together by
-`engine/tests/shots/compose.py` (run of 18.11.2026, `0106`: 69 of 71 scenes ok, the other two fixed in `0107`).
+RTX 2070 Max-Q with Vulkan by `mariner/tests/run_e2e.ps1 -Shots` and put together by
+`mariner/tests/shots/compose.py` (run of 18.11.2026, `0104`: 69 of 71 scenes ok, the other two fixed in `0105`). Patch numbers here are those of the 4.8 series; the pictures keep the numbers of the 4.7.2 series.
 
 A detailed description of each item (design, limitations, GDScript examples, manual test checklists) is in
-`engine/README.md` of the game repository (in Russian), the record of the PC runs in `engine/docs/pc_checks.md`.
-End-to-end scenes for lavapipe or a real GPU are in `engine/tests/<group>/` there (`run_e2e.ps1` runs them all,
+`mariner/README.md` (in Russian), the record of the PC runs in `mariner/docs/pc_checks.md`.
+End-to-end scenes for lavapipe or a real GPU are in `mariner/tests/<group>/` (`run_e2e.ps1` runs them all,
 on Vulkan or D3D12).
 
 ### API in short
@@ -283,11 +283,11 @@ scons platform=windows target=editor production=yes d3d12=yes vulkan=yes
 scons platform=windows target=template_release production=yes d3d12=yes vulkan=yes
 ```
 
-In the game repository, `engine/build_windows.bat` does all of this:
+`mariner/build_windows.bat` (it builds the fork it is in) does all of this:
 - checks the tools;
 - installs the D3D12 dependencies (Mesa NIR, Agility SDK);
 - downloads Streamline (`fetch_streamline.py`, verified by SHA-256);
-- enables Aftermath if the SDK is placed in `engine/deps/` (`fetch_aftermath.py`);
+- enables Aftermath if the SDK is placed in `mariner/deps/` (`fetch_aftermath.py`);
 - builds the editor and the templates.
 
 `build_windows.bat editor` builds only the editor. `build_windows.bat tests` builds with tests and runs them.
@@ -332,15 +332,15 @@ The tests cover:
 - the fork identity;
 - where Vulkan is available (including software lavapipe): device and resource creation for E6–E8 and the physical
   device list;
-- data layouts and CPU-side math of the rendering features (E10–E25, F1, F3, M1–M3), e.g. the white balance matrix.
+- data layouts and CPU-side math of the rendering features (E10–E25, F1, F3, M1, M2), e.g. the white balance matrix.
 
-The image itself is checked by end-to-end scenes in the game repository (`engine/tests/`), not by doctest.
+The image itself is checked by end-to-end scenes (`mariner/tests/`), not by doctest.
 
 Regular builds are not affected by the tests.
 
-In the game repository, `engine/test_patches.sh [--repo <clone>] [--binary <godot built with tests=yes>]` checks the
-patch series in `engine/patches/`:
-- the patches apply cleanly to `4.7.2-stable`;
+`mariner/test_patches.sh [--repo <clone>] [--binary <godot built with tests=yes>]` checks the
+patch series in `mariner/patches/`:
+- the patches apply cleanly to `4.8-stable`;
 - the result matches this fork's tree;
 - `git diff --check`, clang-format on the changed lines, and the tests pass.
 
@@ -389,13 +389,15 @@ third-party file.
 
 ## Branches and updating
 
-* `master` is the working branch: the 4.7.2-stable tree with all Mariner changes. The game uses the fork as a
-  submodule (`engine/godot` in [mariner-simulator](https://github.com/shibisty/mariner-simulator)) pinned to a
-  specific commit.
-* The same changes, one patch per task, are kept in `engine/patches/` of the game repository (`git am` on top of
-  `4.7.2-stable`). `engine/test_patches.sh` checks that the series produces exactly this fork's tree, except
-  `README.md` and `README.godot.md`. The fork has no upstream tags; fetch the base once with
-  `git fetch --no-tags https://github.com/godotengine/godot.git tag 4.7.2-stable`.
+* `master` is the working branch: the 4.8-stable tree with all Mariner changes (on 4.7.2-stable until 17.12.2026;
+  that tree is kept in the branch `4.7.2`). The fork is a standalone repository; the game
+  ([mariner-simulator](https://github.com/shibisty/mariner-simulator)) uses the editor built by
+  `mariner/build_windows.bat` (`mariner/bin/`).
+* The same changes, one patch per task, are kept in `mariner/patches/` (`git am` on top of `4.8-stable`; the last
+  patch, "port to Godot 4.8", holds what the move from 4.7.2 took beyond replaying the series).
+  `mariner/test_patches.sh` checks that the series produces exactly this fork's tree, except the READMEs,
+  `docs/shots/` and `mariner/`. The fork has no upstream tags; fetch the base once with
+  `git fetch --no-tags https://github.com/godotengine/godot.git tag 4.8-stable`.
 * Moving to a new Godot version: apply the patch series to the new tag, resolve conflicts, bring the result into
   `master`, then run `--test-case="*Mariner*"` and `test_patches.sh`.
 
