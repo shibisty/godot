@@ -1475,16 +1475,26 @@ void fragment_shader(in SceneData scene_data) {
 #endif
 
 	// Mariner G1b: SKY_OCCLUSION / OVERHEAD_COVER from the overhead map (1 / 0 without one), at the point and its
-	// geometry normal before the fragment function.
-#if defined(SKY_OCCLUSION_USED) || defined(OVERHEAD_COVER_USED)
+	// geometry normal before the fragment function. The SDFGI pass (MODE_RENDER_SDF) has no overhead map (it is declared
+	// with the scene's other buffers outside that mode): the open sky there, else the variant did not compile and the
+	// material lost the pass (a crash with SDFGI on, Terra 13.11).
+#if (defined(SKY_OCCLUSION_USED) || defined(OVERHEAD_COVER_USED)) && !defined(MODE_RENDER_SDF)
 	vec3 overhead_builtin_position = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
 	vec3 overhead_builtin_normal = normalize(mat3(inv_view_matrix) * normal_highp);
 #endif
 #ifdef SKY_OCCLUSION_USED
+#ifdef MODE_RENDER_SDF
+	float sky_occlusion_builtin = 1.0;
+#else
 	float sky_occlusion_builtin = overhead_map_sky_visibility(overhead_builtin_position, overhead_builtin_normal);
 #endif
+#endif
 #ifdef OVERHEAD_COVER_USED
+#ifdef MODE_RENDER_SDF
+	float overhead_cover_builtin = 0.0;
+#else
 	float overhead_cover_builtin = overhead_map_cover(overhead_builtin_position, overhead_builtin_normal);
+#endif
 #endif
 
 #if defined(MATERIAL_PREPASS_USED) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_RENDER_MATERIAL) && !defined(MODE_RENDER_SDF) && !defined(USE_MULTIVIEW)
