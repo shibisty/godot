@@ -3,7 +3,27 @@
 Прогоны пользователя на ПК (RTX 2070 Max-Q, Windows; Vulkan и D3D12) — что показали, что исправлено по ним.
 Свежие — сверху. Описание патчей и как их проверять — в `../README.md`; логи прогонов — `tests/_runs/<дата_время>/`.
 
-## CI форка: сборки (18.12) — проверить на ПК
+## CI форка: сборки, второй проход (19.12) — проверить на ПК
+
+* ПК 18.12 (`574adfe87`): `-Only e12,e20` Vulkan (`20261218_222549`) — 15 из 15 ok.
+* GHA #4 (`574adfe875`): дальше, чем #3 (Linux прошёл сборку, doctest редактора 1645/1645), но FAIL:
+  * Android, Web — `GL_CLIP_DISTANCE0` нет в заголовках GLES (G6 в GLES3);
+  * Windows MSVC и MinGW — `allocator` в `_swap_chain_extra_copy()` (D3D12) скрывает член класса;
+  * Linux минимальный шаблон — тесты со ссылками на 3D-классы не линкуются (`disable_3d`); после исправления — падения
+    и SIGSEGV тестов с 3D-материалами и звуком 3D;
+  * Linux Mono release — проверка имени аргумента (имён нет в `template_release`);
+  * Linux Mono editor — проверка API GDExtension: `multimesh_allocate_data` 5/6 → 7 аргументов (методы совместимости
+    были, не было файла `misc/extension_api_validation`);
+  * Linux double + санитайзеры — **ошибка движка**: V1 (`SurfaceTool::build_cluster_lod()`) отдавал meshoptimizer
+    `Vector3` как float, а с `precision=double` это double — кластеры и LOD были мусором; и утечка 4 × 128 байт в
+    драйвере Mesa (lavapipe) при перечислении устройств — тесты E8.
+* Исправление — патч `0125-Mariner-fixes-the-builds-and-tests-of-CI-second-pass`: всё выше; V1 — позиции float копией;
+  31 тест под `_3D_DISABLED`; подавление утечки драйвера в `lsan.txt`.
+* Сервер: минимальный шаблон (как CI, без SCU) собирается и линкуется, его doctest 1232/1232; MinGW `dev_mode`
+  (template_release и editor) — все изменённые форком `.cpp` ok (D3D12 тоже); gcc double, clang editor, clang без RD —
+  ok; doctest редактора 1644/1644 (без `resolve_hostname` — нет IPv6 в песочнице); `test_patches.sh` 125 ok; полный e2e lavapipe 69/70 (`lambda_exit` — noresult, как раньше).
+
+## CI форка: сборки (18.12)
 
 * Прогон GHA #3 (`43b99b6e4b`): static checks ok, все сборки Linux/Windows/Android/Web — FAIL; macOS и iOS не
   стартовали (нет раннеров GitHub, не наша ошибка). Наши сборки не ловили это: без `dev_mode` предупреждения не ошибки,

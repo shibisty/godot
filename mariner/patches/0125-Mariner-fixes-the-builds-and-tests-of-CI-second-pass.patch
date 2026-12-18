@@ -1,0 +1,760 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mariner <mariner@localhost>
+Date: Sat, 19 Dec 2026 00:19:19 +0200
+Subject: [PATCH] Mariner fixes: the builds and tests of CI, second pass (GLES,
+ D3D12, minimal template, double precision, API validation)
+
+- GLES3: GL_CLIP_DISTANCE0 defined for the GLES headers (Android, Web); clip distances stay desktop OpenGL only.
+- D3D12: -Wshadow / C4458 of the extra swap chain copy (allocator).
+- SurfaceTool::build_cluster_lod(): meshoptimizer gets float positions (Vector3 is double with precision=double).
+- Tests that need 3D nodes or materials compile only without _3D_DISABLED (minimal template); argument names checked only with DEBUG_METHODS_ENABLED.
+- extension_api_validation: multimesh_allocate_data() with custom_data2_format (compatibility methods were already bound).
+- lsan.txt: the leak of the Mesa Vulkan driver while enumerating physical devices (E8 tests).
+---
+ .../d3d12/rendering_device_driver_d3d12.cpp   |  6 +++---
+ drivers/gles3/rasterizer_scene_gles3.cpp      |  5 +++++
+ misc/error_suppressions/lsan.txt              |  3 +++
+ .../GH-mariner-multimesh-custom-data2.txt     |  5 +++++
+ scene/resources/surface_tool.cpp              | 20 +++++++++++++------
+ tests/mariner/test_mariner_aa1.cpp            |  4 ++--
+ tests/mariner/test_mariner_au1.cpp            |  4 ++++
+ tests/mariner/test_mariner_au1b.cpp           |  4 ++++
+ tests/mariner/test_mariner_ddgi.cpp           |  4 ++--
+ tests/mariner/test_mariner_dlss.cpp           |  4 ++++
+ tests/mariner/test_mariner_e16.cpp            |  4 ++++
+ tests/mariner/test_mariner_e19.cpp            |  4 ++++
+ tests/mariner/test_mariner_e20.cpp            |  4 ++--
+ tests/mariner/test_mariner_e21.cpp            |  4 ++++
+ tests/mariner/test_mariner_e22.cpp            |  4 ++++
+ tests/mariner/test_mariner_e24.cpp            |  4 ++--
+ tests/mariner/test_mariner_e25.cpp            |  4 ++--
+ tests/mariner/test_mariner_framegen.cpp       |  4 ++++
+ tests/mariner/test_mariner_g1.cpp             |  4 ++--
+ tests/mariner/test_mariner_g3.cpp             |  4 ++--
+ tests/mariner/test_mariner_g4.cpp             |  4 ++++
+ tests/mariner/test_mariner_g4b.cpp            |  4 ++++
+ tests/mariner/test_mariner_g5.cpp             |  4 ++++
+ tests/mariner/test_mariner_g5d.cpp            |  4 ++++
+ tests/mariner/test_mariner_g5e.cpp            |  4 ++++
+ tests/mariner/test_mariner_g6.cpp             |  4 ++++
+ tests/mariner/test_mariner_g6b.cpp            |  4 ++++
+ tests/mariner/test_mariner_g7.cpp             |  4 ++++
+ tests/mariner/test_mariner_g7c.cpp            |  4 ++++
+ tests/mariner/test_mariner_gb1.cpp            |  4 ++++
+ tests/mariner/test_mariner_m.cpp              |  4 ++++
+ tests/mariner/test_mariner_raytracing.cpp     |  4 ++--
+ tests/mariner/test_mariner_second_gpu.cpp     |  7 +++++--
+ tests/mariner/test_mariner_shadow_cache.cpp   |  4 ++++
+ tests/mariner/test_mariner_v1.cpp             |  4 ++++
+ 35 files changed, 135 insertions(+), 27 deletions(-)
+ create mode 100644 misc/extension_api_validation/4.7-stable/GH-mariner-multimesh-custom-data2.txt
+
+diff --git a/drivers/d3d12/rendering_device_driver_d3d12.cpp b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+index e754ed0300..6ba0a6460d 100644
+--- a/drivers/d3d12/rendering_device_driver_d3d12.cpp
++++ b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+@@ -3413,10 +3413,10 @@ void RenderingDeviceDriverD3D12::_swap_chain_extra_copy(SwapChain *p_swap_chain,
+ 	if (fence->GetCompletedValue() < p_swap_chain->extra_allocator_values[index]) {
+ 		fence->SetEventOnCompletion(p_swap_chain->extra_allocator_values[index], nullptr); // Blocks.
+ 	}
+-	ID3D12CommandAllocator *allocator = p_swap_chain->extra_allocators[index].Get();
+-	allocator->Reset();
++	ID3D12CommandAllocator *command_allocator = p_swap_chain->extra_allocators[index].Get();
++	command_allocator->Reset();
+ 	ID3D12GraphicsCommandList *cmd_list = p_swap_chain->extra_cmd_list.Get();
+-	cmd_list->Reset(allocator, nullptr);
++	cmd_list->Reset(command_allocator, nullptr);
+ 
+ 	ID3D12Resource *src = p_swap_chain->extra_resource;
+ 	ID3D12Resource *dst = p_swap_chain->render_targets[back_buffer];
+diff --git a/drivers/gles3/rasterizer_scene_gles3.cpp b/drivers/gles3/rasterizer_scene_gles3.cpp
+index 3348866b22..aeff835b89 100644
+--- a/drivers/gles3/rasterizer_scene_gles3.cpp
++++ b/drivers/gles3/rasterizer_scene_gles3.cpp
+@@ -52,6 +52,11 @@
+ #include "servers/rendering/rendering_server_types.h"
+ #include "servers/rendering/storage/ltc_lut.gen.h"
+ 
++#ifndef GL_CLIP_DISTANCE0
++// Mariner G6: clip distances are used over desktop OpenGL only; the GLES headers (Android, Web) name it GL_CLIP_DISTANCE0_EXT.
++#define GL_CLIP_DISTANCE0 0x3000
++#endif
++
+ RasterizerSceneGLES3 *RasterizerSceneGLES3::singleton = nullptr;
+ 
+ RenderGeometryInstance *RasterizerSceneGLES3::geometry_instance_create(RID p_base) {
+diff --git a/misc/error_suppressions/lsan.txt b/misc/error_suppressions/lsan.txt
+index d6a20ea62b..27b00de67d 100644
+--- a/misc/error_suppressions/lsan.txt
++++ b/misc/error_suppressions/lsan.txt
+@@ -1,2 +1,5 @@
+ # Supported suppression types are:
+ # - leak
++
++# Mariner E8 tests create Vulkan instances: the Mesa driver of CI (lavapipe) leaks while enumerating physical devices.
++leak:vkEnumeratePhysicalDevices
+diff --git a/misc/extension_api_validation/4.7-stable/GH-mariner-multimesh-custom-data2.txt b/misc/extension_api_validation/4.7-stable/GH-mariner-multimesh-custom-data2.txt
+new file mode 100644
+index 0000000000..8e1de4da6c
+--- /dev/null
++++ b/misc/extension_api_validation/4.7-stable/GH-mariner-multimesh-custom-data2.txt
+@@ -0,0 +1,5 @@
++Validate extension JSON: Error: Field 'classes/RenderingServer/methods/multimesh_allocate_data/arguments': size changed value in new API, from 5 to 7.
++Validate extension JSON: Error: Field 'classes/RenderingServer/methods/multimesh_allocate_data/arguments': size changed value in new API, from 6 to 7.
++
++Mariner fork: an optional argument added to allocate a second custom data per instance (custom_data2_format).
++Compatibility methods registered for the 5 and 6 argument versions.
+diff --git a/scene/resources/surface_tool.cpp b/scene/resources/surface_tool.cpp
+index ef62a5f13b..c89a0fddbd 100644
+--- a/scene/resources/surface_tool.cpp
++++ b/scene/resources/surface_tool.cpp
+@@ -1434,7 +1434,7 @@ Vector4 sphere_of_spheres(const LocalVector<Vector4> &p_spheres) {
+ 	return Vector4(c.x, c.y, c.z, r);
+ }
+ 
+-void clusterize(const LocalVector<uint32_t> &p_indices, const Vector3 *p_positions, uint32_t p_vertex_count, LocalVector<LocalVector<uint32_t>> &r_clusters) {
++void clusterize(const LocalVector<uint32_t> &p_indices, const float *p_positions, uint32_t p_vertex_count, LocalVector<LocalVector<uint32_t>> &r_clusters) {
+ 	const size_t max_meshlets = SurfaceTool::build_meshlets_bound_func(p_indices.size(), SurfaceTool::CLUSTER_VERTICES, SurfaceTool::CLUSTER_TRIANGLES);
+ 	LocalVector<SurfaceTool::Meshlet> meshlets;
+ 	meshlets.resize(max_meshlets);
+@@ -1442,7 +1442,7 @@ void clusterize(const LocalVector<uint32_t> &p_indices, const Vector3 *p_positio
+ 	meshlet_vertices.resize(max_meshlets * SurfaceTool::CLUSTER_VERTICES);
+ 	LocalVector<uint8_t> meshlet_triangles;
+ 	meshlet_triangles.resize(max_meshlets * SurfaceTool::CLUSTER_TRIANGLES * 3);
+-	const size_t count = SurfaceTool::build_meshlets_func(meshlets.ptr(), meshlet_vertices.ptr(), meshlet_triangles.ptr(), p_indices.ptr(), p_indices.size(), (const float *)p_positions, p_vertex_count, sizeof(Vector3), SurfaceTool::CLUSTER_VERTICES, SurfaceTool::CLUSTER_TRIANGLES, 0.0f);
++	const size_t count = SurfaceTool::build_meshlets_func(meshlets.ptr(), meshlet_vertices.ptr(), meshlet_triangles.ptr(), p_indices.ptr(), p_indices.size(), p_positions, p_vertex_count, sizeof(float) * 3, SurfaceTool::CLUSTER_VERTICES, SurfaceTool::CLUSTER_TRIANGLES, 0.0f);
+ 	for (size_t m = 0; m < count; m++) {
+ 		const SurfaceTool::Meshlet &ml = meshlets[m];
+ 		LocalVector<uint32_t> cluster;
+@@ -1462,6 +1462,14 @@ Error SurfaceTool::build_cluster_lod(const Vector<Vector3> &p_positions, const V
+ 	const uint32_t vertex_count = p_positions.size();
+ 	ERR_FAIL_COND_V(vertex_count == 0, ERR_INVALID_PARAMETER);
+ 	const Vector3 *positions = p_positions.ptr();
++	// meshoptimizer reads floats: Vector3 is double with precision=double.
++	LocalVector<float> positions_xyz;
++	positions_xyz.resize(vertex_count * 3);
++	for (uint32_t v = 0; v < vertex_count; v++) {
++		positions_xyz[v * 3 + 0] = positions[v].x;
++		positions_xyz[v * 3 + 1] = positions[v].y;
++		positions_xyz[v * 3 + 2] = positions[v].z;
++	}
+ 	LocalVector<uint32_t> indices;
+ 	indices.resize(p_indices.size());
+ 	for (int i = 0; i < p_indices.size(); i++) {
+@@ -1483,7 +1491,7 @@ Error SurfaceTool::build_cluster_lod(const Vector<Vector3> &p_positions, const V
+ 	LocalVector<uint32_t> pending;
+ 	{
+ 		LocalVector<LocalVector<uint32_t>> level0;
+-		clusterize(indices, positions, vertex_count, level0);
++		clusterize(indices, positions_xyz.ptr(), vertex_count, level0);
+ 		for (LocalVector<uint32_t> &c : level0) {
+ 			BuildCluster bc;
+ 			bc.cull = sphere_of_points(positions, c);
+@@ -1509,7 +1517,7 @@ Error SurfaceTool::build_cluster_lod(const Vector<Vector3> &p_positions, const V
+ 			cluster_counts.push_back(clusters[ci].indices.size());
+ 		}
+ 		partition.resize(pending.size());
+-		const size_t group_count = partition_clusters_func(partition.ptr(), merged.ptr(), merged.size(), cluster_counts.ptr(), pending.size(), (const float *)positions, vertex_count, sizeof(Vector3), CLUSTER_GROUP_SIZE);
++		const size_t group_count = partition_clusters_func(partition.ptr(), merged.ptr(), merged.size(), cluster_counts.ptr(), pending.size(), positions_xyz.ptr(), vertex_count, sizeof(float) * 3, CLUSTER_GROUP_SIZE);
+ 		LocalVector<LocalVector<uint32_t>> groups;
+ 		groups.resize(group_count);
+ 		for (uint32_t k = 0; k < pending.size(); k++) {
+@@ -1535,7 +1543,7 @@ Error SurfaceTool::build_cluster_lod(const Vector<Vector3> &p_positions, const V
+ 			const size_t target = (merged.size() / 6) * 3;
+ 			simplified.resize(merged.size());
+ 			float error = 0.0f;
+-			const size_t count = target >= 3 ? simplify_with_attrib_func(simplified.ptr(), merged.ptr(), merged.size(), (const float *)positions, vertex_count, sizeof(Vector3), normals.ptr(), sizeof(float) * 3, normal_weights, 3, nullptr, target, FLT_MAX, SIMPLIFY_LOCK_BORDER | SIMPLIFY_SPARSE | SIMPLIFY_ERROR_ABSOLUTE, &error) : merged.size();
++			const size_t count = target >= 3 ? simplify_with_attrib_func(simplified.ptr(), merged.ptr(), merged.size(), positions_xyz.ptr(), vertex_count, sizeof(float) * 3, normals.ptr(), sizeof(float) * 3, normal_weights, 3, nullptr, target, FLT_MAX, SIMPLIFY_LOCK_BORDER | SIMPLIFY_SPARSE | SIMPLIFY_ERROR_ABSOLUTE, &error) : merged.size();
+ 			if (count == 0 || count > merged.size() * 85 / 100) {
+ 				continue; // No real simplification: these clusters stay roots.
+ 			}
+@@ -1547,7 +1555,7 @@ Error SurfaceTool::build_cluster_lod(const Vector<Vector3> &p_positions, const V
+ 				clusters[ci].parent_error = group_error;
+ 			}
+ 			LocalVector<LocalVector<uint32_t>> parts;
+-			clusterize(simplified, positions, vertex_count, parts);
++			clusterize(simplified, positions_xyz.ptr(), vertex_count, parts);
+ 			for (LocalVector<uint32_t> &c : parts) {
+ 				BuildCluster bc;
+ 				bc.cull = sphere_of_points(positions, c);
+diff --git a/tests/mariner/test_mariner_aa1.cpp b/tests/mariner/test_mariner_aa1.cpp
+index 0be690a8f3..a7db75559e 100644
+--- a/tests/mariner/test_mariner_aa1.cpp
++++ b/tests/mariner/test_mariner_aa1.cpp
+@@ -32,7 +32,7 @@
+ 
+ TEST_FORCE_LINK(test_mariner_aa1)
+ 
+-#ifdef RD_ENABLED
++#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+ 
+ #include "scene/resources/alpha_mask_bake.h"
+ #include "scene/resources/material.h"
+@@ -284,4 +284,4 @@ TEST_CASE("[Mariner][AA4] Mobile: the alpha_fringe_pass specialization bit") {
+ 
+ } // namespace TestMarinerAA1
+ 
+-#endif // RD_ENABLED
++#endif // defined(RD_ENABLED) && !defined(_3D_DISABLED)
+diff --git a/tests/mariner/test_mariner_au1.cpp b/tests/mariner/test_mariner_au1.cpp
+index 8a78851e80..939dcfa1bf 100644
+--- a/tests/mariner/test_mariner_au1.cpp
++++ b/tests/mariner/test_mariner_au1.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_au1)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/3d/audio_stream_player_3d.h"
+ #include "servers/audio/audio_air.h"
+@@ -128,3 +130,5 @@ TEST_CASE("[Mariner][AU1] AudioServer and AudioStreamPlayer3D API") {
+ }
+ 
+ } // namespace TestMarinerAU1
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_au1b.cpp b/tests/mariner/test_mariner_au1b.cpp
+index b2acd3334a..35be1af1b6 100644
+--- a/tests/mariner/test_mariner_au1b.cpp
++++ b/tests/mariner/test_mariner_au1b.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_au1b)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/3d/audio_stream_player_3d.h"
+ #include "servers/audio/audio_air.h"
+@@ -84,3 +86,5 @@ TEST_CASE("[Mariner][AU1b] AudioStreamPlayer3D API") {
+ }
+ 
+ } // namespace TestMarinerAU1b
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_ddgi.cpp b/tests/mariner/test_mariner_ddgi.cpp
+index c563d79694..be0e7fdeea 100644
+--- a/tests/mariner/test_mariner_ddgi.cpp
++++ b/tests/mariner/test_mariner_ddgi.cpp
+@@ -32,7 +32,7 @@
+ 
+ TEST_FORCE_LINK(test_mariner_ddgi)
+ 
+-#ifdef RD_ENABLED
++#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+ 
+ #include "core/config/project_settings.h"
+ #include "core/object/class_db.h"
+@@ -349,4 +349,4 @@ TEST_CASE("[Mariner][E12] GeometryInstance3D raytracing mode and opacity") {
+ 
+ } // namespace TestMarinerDDGI
+ 
+-#endif // RD_ENABLED
++#endif // defined(RD_ENABLED) && !defined(_3D_DISABLED)
+diff --git a/tests/mariner/test_mariner_dlss.cpp b/tests/mariner/test_mariner_dlss.cpp
+index 81109242ab..34d48329ea 100644
+--- a/tests/mariner/test_mariner_dlss.cpp
++++ b/tests/mariner/test_mariner_dlss.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_dlss)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/config/engine.h"
+ #include "core/config/project_settings.h"
+ #include "core/object/class_db.h"
+@@ -257,3 +259,5 @@ TEST_SUITE("[Mariner][DLSS]") {
+ }
+ 
+ } // namespace TestMarinerDLSS
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_e16.cpp b/tests/mariner/test_mariner_e16.cpp
+index 3f946ee9ee..f481624b79 100644
+--- a/tests/mariner/test_mariner_e16.cpp
++++ b/tests/mariner/test_mariner_e16.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_e16)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/resources/material.h"
+ #include "servers/rendering/rendering_server.h"
+@@ -115,3 +117,5 @@ TEST_CASE("[Mariner][E16] BaseMaterial3D height self-shadow and depth offset") {
+ }
+ 
+ } // namespace TestMarinerE16
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_e19.cpp b/tests/mariner/test_mariner_e19.cpp
+index fe7579473b..9a4cf3d868 100644
+--- a/tests/mariner/test_mariner_e19.cpp
++++ b/tests/mariner/test_mariner_e19.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_e19)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/config/project_settings.h"
+ #include "core/object/class_db.h"
+ #include "scene/main/viewport.h"
+@@ -97,3 +99,5 @@ TEST_CASE("[Mariner][E19] Viewport dynamic resolution properties") {
+ }
+ 
+ } // namespace TestMarinerE19
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_e20.cpp b/tests/mariner/test_mariner_e20.cpp
+index bcf8fc2bd9..0c81dabc29 100644
+--- a/tests/mariner/test_mariner_e20.cpp
++++ b/tests/mariner/test_mariner_e20.cpp
+@@ -32,7 +32,7 @@
+ 
+ TEST_FORCE_LINK(test_mariner_e20)
+ 
+-#ifdef RD_ENABLED
++#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+ 
+ #include "core/object/class_db.h"
+ #include "scene/3d/light_3d.h"
+@@ -203,4 +203,4 @@ TEST_CASE("[Mariner][E20d] Ray traced directional shadows beyond the shadow maps
+ 
+ } // namespace TestMarinerE20
+ 
+-#endif // RD_ENABLED
++#endif // defined(RD_ENABLED) && !defined(_3D_DISABLED)
+diff --git a/tests/mariner/test_mariner_e21.cpp b/tests/mariner/test_mariner_e21.cpp
+index b03bc41fd4..5543606de1 100644
+--- a/tests/mariner/test_mariner_e21.cpp
++++ b/tests/mariner/test_mariner_e21.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_e21)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/config/project_settings.h"
+ #include "core/object/class_db.h"
+ #include "scene/3d/mesh_instance_3d.h"
+@@ -61,3 +63,5 @@ TEST_CASE("[Mariner][E21] GeometryInstance3D.shadow_translucent") {
+ }
+ 
+ } // namespace TestMarinerE21
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_e22.cpp b/tests/mariner/test_mariner_e22.cpp
+index 712174379e..4718951bec 100644
+--- a/tests/mariner/test_mariner_e22.cpp
++++ b/tests/mariner/test_mariner_e22.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_e22)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/3d/gpu_particles_3d.h"
+ #include "servers/rendering/rendering_server.h"
+@@ -55,3 +57,5 @@ TEST_CASE("[Mariner][E22] GPUParticles3D.collision_screen_space") {
+ }
+ 
+ } // namespace TestMarinerE22
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_e24.cpp b/tests/mariner/test_mariner_e24.cpp
+index bc46f6329d..f37ca61b24 100644
+--- a/tests/mariner/test_mariner_e24.cpp
++++ b/tests/mariner/test_mariner_e24.cpp
+@@ -32,7 +32,7 @@
+ 
+ TEST_FORCE_LINK(test_mariner_e24)
+ 
+-#ifdef RD_ENABLED
++#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+ 
+ #include "core/object/class_db.h"
+ #include "scene/main/viewport.h"
+@@ -100,4 +100,4 @@ TEST_CASE("[Mariner][E24b] FSR 3 frame generation library") {
+ 
+ } // namespace TestMarinerE24
+ 
+-#endif // RD_ENABLED
++#endif // defined(RD_ENABLED) && !defined(_3D_DISABLED)
+diff --git a/tests/mariner/test_mariner_e25.cpp b/tests/mariner/test_mariner_e25.cpp
+index ab7fc22423..a8fd199c8a 100644
+--- a/tests/mariner/test_mariner_e25.cpp
++++ b/tests/mariner/test_mariner_e25.cpp
+@@ -32,7 +32,7 @@
+ 
+ TEST_FORCE_LINK(test_mariner_e25)
+ 
+-#ifdef RD_ENABLED
++#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+ 
+ #include "core/object/class_db.h"
+ #include "scene/3d/mesh_instance_3d.h"
+@@ -210,4 +210,4 @@ TEST_CASE("[Mariner][E25c] Section data for LOD and visibility range") {
+ 
+ } // namespace TestMarinerE25
+ 
+-#endif // RD_ENABLED
++#endif // defined(RD_ENABLED) && !defined(_3D_DISABLED)
+diff --git a/tests/mariner/test_mariner_framegen.cpp b/tests/mariner/test_mariner_framegen.cpp
+index d4dd3651b5..4f68987822 100644
+--- a/tests/mariner/test_mariner_framegen.cpp
++++ b/tests/mariner/test_mariner_framegen.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_framegen)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/config/engine.h"
+ #include "core/config/project_settings.h"
+ #include "core/object/class_db.h"
+@@ -292,3 +294,5 @@ TEST_SUITE("[Mariner][FrameGeneration]") {
+ }
+ 
+ } // namespace TestMarinerFrameGeneration
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_g1.cpp b/tests/mariner/test_mariner_g1.cpp
+index 296763fd69..8b6c424106 100644
+--- a/tests/mariner/test_mariner_g1.cpp
++++ b/tests/mariner/test_mariner_g1.cpp
+@@ -32,7 +32,7 @@
+ 
+ TEST_FORCE_LINK(test_mariner_g1)
+ 
+-#ifdef RD_ENABLED
++#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+ 
+ #include "core/object/class_db.h"
+ #include "scene/3d/gpu_particles_3d.h"
+@@ -188,4 +188,4 @@ TEST_CASE("[Mariner][G1c] GPUParticles3D collision with the overhead map") {
+ 
+ } // namespace TestMarinerG1
+ 
+-#endif // RD_ENABLED
++#endif // defined(RD_ENABLED) && !defined(_3D_DISABLED)
+diff --git a/tests/mariner/test_mariner_g3.cpp b/tests/mariner/test_mariner_g3.cpp
+index 6fd5818036..4816ff4fac 100644
+--- a/tests/mariner/test_mariner_g3.cpp
++++ b/tests/mariner/test_mariner_g3.cpp
+@@ -32,7 +32,7 @@
+ 
+ TEST_FORCE_LINK(test_mariner_g3)
+ 
+-#ifdef RD_ENABLED
++#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+ 
+ #include "core/object/class_db.h"
+ #include "scene/3d/light_3d.h"
+@@ -108,4 +108,4 @@ TEST_CASE("[Mariner][G3] Clip box rows in view space") {
+ 
+ } // namespace TestMarinerG3
+ 
+-#endif // RD_ENABLED
++#endif // defined(RD_ENABLED) && !defined(_3D_DISABLED)
+diff --git a/tests/mariner/test_mariner_g4.cpp b/tests/mariner/test_mariner_g4.cpp
+index 10cf3db16e..c1fdaaeeaa 100644
+--- a/tests/mariner/test_mariner_g4.cpp
++++ b/tests/mariner/test_mariner_g4.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_g4)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/resources/environment.h"
+ #include "scene/resources/material.h"
+@@ -119,3 +121,5 @@ TEST_CASE("[Mariner][G4] BaseMaterial3D wetness") {
+ }
+ 
+ } // namespace TestMarinerG4
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_g4b.cpp b/tests/mariner/test_mariner_g4b.cpp
+index 4027ed4bb5..4d806d85bc 100644
+--- a/tests/mariner/test_mariner_g4b.cpp
++++ b/tests/mariner/test_mariner_g4b.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_g4b)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/resources/environment.h"
+ #include "scene/resources/material.h"
+@@ -132,3 +134,5 @@ TEST_CASE("[Mariner][G4b] BaseMaterial3D snow") {
+ }
+ 
+ } // namespace TestMarinerG4b
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_g5.cpp b/tests/mariner/test_mariner_g5.cpp
+index 972af9df0c..35ddb40ff9 100644
+--- a/tests/mariner/test_mariner_g5.cpp
++++ b/tests/mariner/test_mariner_g5.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_g5)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/3d/box_impostor_baker.h"
+ #include "scene/resources/material.h"
+@@ -234,3 +236,5 @@ TEST_CASE("[Mariner][G5c] BaseMaterial3D.heightmap_impostor_faces: the visual hu
+ }
+ 
+ } // namespace TestMarinerG5
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_g5d.cpp b/tests/mariner/test_mariner_g5d.cpp
+index bb89bc4165..b1009f1f3e 100644
+--- a/tests/mariner/test_mariner_g5d.cpp
++++ b/tests/mariner/test_mariner_g5d.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_g5d)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/resources/material.h"
+ #include "servers/rendering/rendering_server.h"
+@@ -75,3 +77,5 @@ TEST_CASE("[Mariner][G5d] BaseMaterial3D interior curtains and blinds") {
+ }
+ 
+ } // namespace TestMarinerG5d
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_g5e.cpp b/tests/mariner/test_mariner_g5e.cpp
+index 7cb63c5442..e5f8c45b13 100644
+--- a/tests/mariner/test_mariner_g5e.cpp
++++ b/tests/mariner/test_mariner_g5e.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_g5e)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/3d/octahedral_impostor_baker.h"
+ #include "servers/rendering/shader_language.h"
+@@ -110,3 +112,5 @@ TEST_CASE("[Mariner][G5e] OctahedralImpostorBaker shader and properties") {
+ }
+ 
+ } // namespace TestMarinerG5e
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_g6.cpp b/tests/mariner/test_mariner_g6.cpp
+index 7db864e6ec..b40a3b2826 100644
+--- a/tests/mariner/test_mariner_g6.cpp
++++ b/tests/mariner/test_mariner_g6.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_g6)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/3d/planar_reflection_3d.h"
+ #include "scene/resources/material.h"
+@@ -134,3 +136,5 @@ TEST_CASE("[Mariner][G6] PlanarReflection3D") {
+ }
+ 
+ } // namespace TestMarinerG6
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_g6b.cpp b/tests/mariner/test_mariner_g6b.cpp
+index 62e0b465a5..fe5035b00d 100644
+--- a/tests/mariner/test_mariner_g6b.cpp
++++ b/tests/mariner/test_mariner_g6b.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_g6b)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/3d/camera_3d.h"
+ #include "scene/3d/planar_reflection_3d.h"
+@@ -72,3 +74,5 @@ TEST_CASE("[Mariner][G6b][SceneTree] PlanarReflection3D is_in_view") {
+ }
+ 
+ } // namespace TestMarinerG6b
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_g7.cpp b/tests/mariner/test_mariner_g7.cpp
+index 9f31b53b26..58928d037b 100644
+--- a/tests/mariner/test_mariner_g7.cpp
++++ b/tests/mariner/test_mariner_g7.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_g7)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/io/image.h"
+ #include "core/object/class_db.h"
+ #include "core/templates/hash_map.h"
+@@ -396,3 +398,5 @@ TEST_CASE("[Mariner][G7] MeshTessellator keeps blend shapes, skins and materials
+ }
+ 
+ } // namespace TestMarinerG7
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_g7c.cpp b/tests/mariner/test_mariner_g7c.cpp
+index 1ebb44dfaf..0b667e4094 100644
+--- a/tests/mariner/test_mariner_g7c.cpp
++++ b/tests/mariner/test_mariner_g7c.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_g7c)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/io/image.h"
+ #include "scene/resources/3d/mesh_tessellator.h"
+ #include "scene/resources/3d/primitive_meshes.h"
+@@ -62,3 +64,5 @@ TEST_CASE("[Mariner][G7c] MeshTessellator.get_displacement_texture_lod") {
+ }
+ 
+ } // namespace TestMarinerG7c
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_gb1.cpp b/tests/mariner/test_mariner_gb1.cpp
+index 1639fb972f..961a068d91 100644
+--- a/tests/mariner/test_mariner_gb1.cpp
++++ b/tests/mariner/test_mariner_gb1.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_gb1)
+ 
++#ifndef _3D_DISABLED
++
+ #include "scene/resources/compositor.h"
+ #include "scene/resources/material.h"
+ #include "servers/rendering/rendering_server.h"
+@@ -130,3 +132,5 @@ TEST_CASE("[Mariner][GB2] render_mode surface_decal and its built-ins") {
+ }
+ 
+ } // namespace TestMarinerGB1
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_m.cpp b/tests/mariner/test_mariner_m.cpp
+index 0510d1571e..62ac0ae518 100644
+--- a/tests/mariner/test_mariner_m.cpp
++++ b/tests/mariner/test_mariner_m.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_m)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/io/image.h"
+ #include "core/object/class_db.h"
+ #include "scene/resources/material.h"
+@@ -213,3 +215,5 @@ TEST_CASE("[Mariner][M5] Height and cavity from a normal map") {
+ }
+ 
+ } // namespace TestMarinerM
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_raytracing.cpp b/tests/mariner/test_mariner_raytracing.cpp
+index d594305ca1..c30529f03e 100644
+--- a/tests/mariner/test_mariner_raytracing.cpp
++++ b/tests/mariner/test_mariner_raytracing.cpp
+@@ -32,7 +32,7 @@
+ 
+ TEST_FORCE_LINK(test_mariner_raytracing)
+ 
+-#ifdef RD_ENABLED
++#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+ 
+ #include "core/config/project_settings.h"
+ #include "core/object/class_db.h"
+@@ -276,4 +276,4 @@ TEST_SUITE("[Mariner][Raytracing]") {
+ 
+ } // namespace TestMarinerRaytracing
+ 
+-#endif // RD_ENABLED
++#endif // defined(RD_ENABLED) && !defined(_3D_DISABLED)
+diff --git a/tests/mariner/test_mariner_second_gpu.cpp b/tests/mariner/test_mariner_second_gpu.cpp
+index 4b74b5a940..3d3c228a7c 100644
+--- a/tests/mariner/test_mariner_second_gpu.cpp
++++ b/tests/mariner/test_mariner_second_gpu.cpp
+@@ -32,7 +32,7 @@
+ 
+ TEST_FORCE_LINK(test_mariner_second_gpu)
+ 
+-#ifdef RD_ENABLED
++#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+ 
+ #include "core/object/class_db.h"
+ #include "core/object/method_bind.h"
+@@ -80,7 +80,10 @@ TEST_CASE("[Mariner][E8] RenderingServer methods are bound") {
+ 		if (mi.name == "create_local_rendering_device_on") {
+ 			found = true;
+ 			REQUIRE(mi.arguments.size() == 1);
++			// Argument names are bound with debug methods only (not in template_release).
++#ifdef DEBUG_METHODS_ENABLED
+ 			CHECK(mi.arguments[0].name == "device_index");
++#endif // DEBUG_METHODS_ENABLED
+ 			CHECK(mi.return_val.class_name == StringName("RenderingDevice"));
+ 		}
+ 	}
+@@ -607,4 +610,4 @@ TEST_CASE("[Mariner][E8] Vulkan: local devices bypass an interposer (Streamline)
+ 
+ } // namespace TestMarinerSecondGPU
+ 
+-#endif // RD_ENABLED
++#endif // defined(RD_ENABLED) && !defined(_3D_DISABLED)
+diff --git a/tests/mariner/test_mariner_shadow_cache.cpp b/tests/mariner/test_mariner_shadow_cache.cpp
+index fea054eb70..c69f19af6d 100644
+--- a/tests/mariner/test_mariner_shadow_cache.cpp
++++ b/tests/mariner/test_mariner_shadow_cache.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_shadow_cache)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/config/project_settings.h"
+ #include "core/object/class_db.h"
+ #include "core/object/method_bind.h"
+@@ -220,3 +222,5 @@ TEST_CASE("[Mariner][E10b] DirectionalLight3D object shadow: properties, default
+ }
+ 
+ } // namespace TestMarinerShadowCache
++
++#endif // _3D_DISABLED
+diff --git a/tests/mariner/test_mariner_v1.cpp b/tests/mariner/test_mariner_v1.cpp
+index 8a4d7dc29c..4e0c56c12c 100644
+--- a/tests/mariner/test_mariner_v1.cpp
++++ b/tests/mariner/test_mariner_v1.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_v1)
+ 
++#ifndef _3D_DISABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/resources/3d/primitive_meshes.h"
+ #include "scene/resources/mesh.h"
+@@ -183,3 +185,5 @@ TEST_CASE("[Mariner][V1] ArrayMesh: build_cluster_lod, save and load") {
+ }
+ 
+ } // namespace TestMarinerV1
++
++#endif // _3D_DISABLED
