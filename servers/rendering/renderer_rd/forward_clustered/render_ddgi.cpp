@@ -30,9 +30,8 @@
 
 #include "render_ddgi.h"
 
-#include "render_raytracing.h"
-
 #include "core/config/project_settings.h"
+#include "servers/rendering/renderer_rd/forward_clustered/render_raytracing.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"

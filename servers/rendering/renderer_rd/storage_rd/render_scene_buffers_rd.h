@@ -620,7 +620,7 @@ public:
 		RID trace; // RGBA16F, 8x8 texels per probe: this frame's radiance (world octahedral directions).
 		RID radiance[2]; // RGBA16F, the same layout: temporally accumulated radiance (current, previous).
 		RID radiance_filled; // L2: this frame's, the texels below each probe's horizon filled (mirror direction).
-		RID radiance_filtered; // L2: that, filtered over the neighbouring probes: rough reflections.
+		RID radiance_filtered; // L2: that, filtered over the neighboring probes: rough reflections.
 		RID probes[2]; // Storage buffer: ScreenProbe (position, linear depth; normal, valid) per probe (current, previous).
 		RID sh; // Storage buffer: header + irradiance SH (3 x vec4) per probe, before the spatial filter.
 		RID sh_filtered; // The same, filtered: what the scene shader reads.

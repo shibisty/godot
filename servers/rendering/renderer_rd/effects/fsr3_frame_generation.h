@@ -30,7 +30,7 @@
 
 #pragma once
 
-#include "fsr3_upscaler.h"
+#include "servers/rendering/renderer_rd/effects/fsr3_upscaler.h"
 
 // AMD FidelityFX Super Resolution 3 frame generation (FidelityFX SDK 1.1.4, MIT, see thirdparty/amd-fsr3): optical
 // flow on the HUD-less image, then frame interpolation between the previous and the current frame, with the UI of the

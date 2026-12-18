@@ -12,10 +12,6 @@
 		<link title="Faking global illumination">$DOCS_URL/tutorials/3d/global_illumination/faking_global_illumination.html</link>
 	</tutorials>
 	<members>
-		<member name="contact_shadow_length" type="float" setter="set_contact_shadow_length" getter="get_contact_shadow_length" default="0.0">
-			Length in meters of the screen space contact shadow rays of this light (0 disables them). A short ray towards the light per pixel of the depth pre-pass finds occluders the shadow map is too coarse for: gaps under objects, ropes, rivets, grass at the feet. Only for opaque surfaces, only within the screen, only for a light with shadows; the first such directional light uses them. Forward+ only; see also [member ProjectSettings.rendering/lights_and_shadows/contact_shadows/steps].
-			[b]Note:[/b] Mariner fork (patch E11).
-		</member>
 		<member name="directional_shadow_blend_splits" type="bool" setter="set_blend_splits" getter="is_blend_splits_enabled" default="false">
 			If [code]true[/code], shadow detail is sacrificed in exchange for smoother transitions between splits. Enabling shadow blend splitting also has a moderate performance cost. This is ignored when [member directional_shadow_mode] is [constant SHADOW_ORTHOGONAL].
 		</member>

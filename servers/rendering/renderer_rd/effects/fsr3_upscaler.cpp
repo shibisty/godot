@@ -30,9 +30,8 @@
 
 #include "fsr3_upscaler.h"
 
-#include "ffx3_backend.h"
-
 #include "servers/rendering/renderer_compositor.h"
+#include "servers/rendering/renderer_rd/effects/ffx3_backend.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_upscaler_accumulate_pass.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_upscaler_autogen_reactive_pass.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_upscaler_debug_view_pass.glsl.gen.h"
@@ -50,7 +49,7 @@
 // The upscaler component (its static helpers stay in this translation unit).
 FFX3_LIBRARY_BEGIN
 namespace FFX3 {
-#include "thirdparty/amd-fsr3/ffx_fsr3upscaler.cpp"
+#include <thirdparty/amd-fsr3/ffx_fsr3upscaler.cpp>
 } // namespace FFX3
 FFX3_LIBRARY_END
 // clang-format on

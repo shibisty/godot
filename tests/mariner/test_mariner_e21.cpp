@@ -37,7 +37,7 @@ TEST_FORCE_LINK(test_mariner_e21)
 #include "scene/3d/mesh_instance_3d.h"
 #include "servers/rendering/rendering_server.h"
 
-// Mariner engine patch E21: translucent (coloured) shadows of the sun (GeometryInstance3D.shadow_translucent). Here:
+// Mariner engine patch E21: translucent (colored) shadows of the sun (GeometryInstance3D.shadow_translucent). Here:
 // the property, the server call and the setting; the image (tinted light under glass and sailcloth, nothing above
 // them, opaque shadow without the flag) on lavapipe by engine/tests/e21/translucent.gd.
 

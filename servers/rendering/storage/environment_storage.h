@@ -58,7 +58,7 @@ public:
 		float night_vision_start = 0.05;
 		float night_vision_end = 0.0005;
 		// Mariner F3c: channel mixer (rows: the input weights of the output red, green, blue), contrast around the
-		// middle grey in ACEScct, vibrance (saturation weighted towards the less saturated colors), per channel curves
+		// middle gray in ACEScct, vibrance (saturation weighted towards the less saturated colors), per channel curves
 		// (power below the mid point, linear slope above it, continuous there).
 		Vector3 mixer_red = Vector3(1, 0, 0);
 		Vector3 mixer_green = Vector3(0, 1, 0);

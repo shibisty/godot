@@ -46,7 +46,7 @@ layout(set = 0, binding = 0) uniform sampler2D source_color;
 
 layout(push_constant, std430) uniform Params {
 	ivec2 size;
-	float peak; // -1 / mix(8, 5, sharpness) × amount: weight of the 4 neighbours at full contrast headroom.
+	float peak; // -1 / mix(8, 5, sharpness) × amount: weight of the 4 neighbors at full contrast headroom.
 	float inv_max_value;
 }
 params;

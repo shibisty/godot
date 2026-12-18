@@ -6,7 +6,7 @@
 
 // Mariner E22: depth and normal of a view at half resolution for the screen space collision of GPU particles. Each
 // texel keeps the nearest of its 2x2 source pixels (a thin rail is not lost); the normal comes from the depth
-// differences towards the neighbours, the smaller side on each axis (no normals across silhouette edges).
+// differences towards the neighbors, the smaller side on each axis (no normals across silhouette edges).
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 

@@ -2665,7 +2665,7 @@ void fragment() {)";
 		vec2 interior_c = interior_hit.xy - 0.5;
 		interior_c.x = (interior_h & 2147483648u) != 0u ? -interior_c.x : interior_c.x;
 		vec2 interior_room_uv = 0.5 + interior_c * interior_scale;
-		// The room's tile in the atlas, kept half a texel away from its neighbours.
+		// The room's tile in the atlas, kept half a texel away from its neighbors.
 		ivec2 interior_atlas = max(interior_atlas_size, ivec2(1));
 		int interior_index = min(int(interior_r1 * float(interior_atlas.x * interior_atlas.y)), interior_atlas.x * interior_atlas.y - 1);
 		vec2 interior_tile = vec2(float(interior_index % interior_atlas.x), float(interior_index / interior_atlas.x));

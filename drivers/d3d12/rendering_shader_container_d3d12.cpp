@@ -1139,7 +1139,7 @@ void RenderingShaderContainerD3D12::_nir_report_resource(uint32_t p_register, ui
 				DEV_ASSERT(uniform_d3d12.resource_class == (uint32_t)RES_CLASS_INVALID || uniform_d3d12.resource_class == (uint32_t)resource_class);
 				uniform_d3d12.resource_class = resource_class;
 			} else if (p_dxil_type == DXIL_RES_SAMPLER) {
-				uniform_d3d12.has_sampler = (uint32_t) true;
+				uniform_d3d12.has_sampler = (uint32_t)true;
 			} else {
 				DEV_ASSERT(false && "Unknown resource class.");
 			}

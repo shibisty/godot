@@ -35,7 +35,7 @@
 // Mariner AU1: sound in open air.
 //
 // Air absorbs sound through viscosity, heat conduction and the relaxation of oxygen and nitrogen molecules; the loss
-// in dB per metre grows roughly with the square of the frequency (ISO 9613-1). At 20 C and 50 % humidity: 1 kHz
+// in dB per meter grows roughly with the square of the frequency (ISO 9613-1). At 20 C and 50 % humidity: 1 kHz
 // 4.7 dB/km, 4 kHz 30 dB/km, 8 kHz 105 dB/km - a far shot loses its crack and keeps its thump.
 //
 // A voice is filtered by AIR_STAGES equal one-pole low-pass stages. Their cutoff for a distance is fitted to the
@@ -59,7 +59,7 @@ struct Conditions {
 	double pressure_kpa = 101.325;
 };
 
-// ISO 9613-1 pure-tone absorption coefficient, dB per metre.
+// ISO 9613-1 pure-tone absorption coefficient, dB per meter.
 inline double absorption_db_per_m(double p_frequency_hz, const Conditions &p_c) {
 	const double pr = 101.325;
 	const double t0 = 293.15;
@@ -107,7 +107,7 @@ inline double fit_distance(int p_i) {
 	return FIT_MIN_DISTANCE * std::pow(FIT_MAX_DISTANCE / FIT_MIN_DISTANCE, double(p_i) / double(FIT_DISTANCES - 1));
 }
 
-// RMS error in dB of the air filter at p_cutoff_hz against ISO 9613-1 over p_distance metres.
+// RMS error in dB of the air filter at p_cutoff_hz against ISO 9613-1 over p_distance meters.
 inline double fit_error_db(double p_cutoff_hz, double p_distance, const Conditions &p_c, double p_mix_rate) {
 	static constexpr int N = 24;
 	double sum = 0.0;

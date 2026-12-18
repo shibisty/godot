@@ -40,7 +40,7 @@
 GODOT_GCC_WARNING_PUSH_AND_IGNORE("-Wshadow")
 GODOT_CLANG_WARNING_PUSH_AND_IGNORE("-Wshadow")
 GODOT_MSVC_WARNING_PUSH_AND_IGNORE(4458) // Declaration hides a class member.
-#include "thirdparty/msdfgen/msdfgen.h"
+#include <thirdparty/msdfgen/msdfgen.h>
 GODOT_MSVC_WARNING_POP
 GODOT_CLANG_WARNING_POP
 GODOT_GCC_WARNING_POP
@@ -97,7 +97,7 @@ Ref<Image> alpha_mask_bake(const Ref<Image> &p_source, const Size2i &p_size, boo
 	ERR_FAIL_COND_V(p_size.x < 1 || p_size.y < 1 || p_size.x > 8192 || p_size.y > 8192, Ref<Image>());
 	ERR_FAIL_COND_V(p_range <= 0.0f, Ref<Image>());
 
-	// Coverage of the source: its alpha, or the red channel of an image without alpha (a grey mask).
+	// Coverage of the source: its alpha, or the red channel of an image without alpha (a gray mask).
 	Ref<Image> src = p_source->duplicate();
 	if (src->is_compressed()) {
 		ERR_FAIL_COND_V(src->decompress() != OK, Ref<Image>());
@@ -120,7 +120,7 @@ Ref<Image> alpha_mask_bake(const Ref<Image> &p_source, const Size2i &p_size, boo
 	}
 	auto val = [&](int p_x, int p_y) -> float { return v[(p_y + 1) * (w + 2) + (p_x + 1)]; };
 
-	// Marching squares over the pixel centres (x + 0.5, y + 0.5), padded with 0 so that every contour is closed.
+	// Marching squares over the pixel centers (x + 0.5, y + 0.5), padded with 0 so that every contour is closed.
 	// Edge keys: horizontal edge (x, y)-(x + 1, y) and vertical edge (x, y)-(x, y + 1).
 	const uint64_t stride = uint64_t(w + 2);
 	auto key_h = [&](int p_x, int p_y) -> uint64_t { return ((uint64_t(p_y + 1) * stride + uint64_t(p_x + 1)) << 1); };
@@ -301,7 +301,7 @@ Ref<Image> alpha_mask_bake(const Ref<Image> &p_source, const Size2i &p_size, boo
 	}
 
 	// The bitmap's row order and the sign convention are msdfgen's: pick the orientation that agrees with the
-	// source (inside above 0.5) at the texel centres.
+	// source (inside above 0.5) at the texel centers.
 	auto value = [&](int p_x, int p_y, bool p_flip) -> float {
 		const int y = p_flip ? oh - 1 - p_y : p_y;
 		if (channels == 1) {

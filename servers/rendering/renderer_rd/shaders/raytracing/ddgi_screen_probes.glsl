@@ -10,14 +10,14 @@
 //  (ddgi_trace.glsl MODE_SCREEN_PROBES traces 8x8 world octahedral directions per probe, the upper hemisphere)
 //  MODE_INTEGRATE   one work group per probe: the probe of the previous frame at the same surface point (reprojected)
 //                   gives the history of each texel; the blend is projected to L1 spherical harmonics (irradiance);
-//  MODE_FILTER      the SH of each probe averaged with its neighbours on the same surface (plane distance, normal);
+//  MODE_FILTER      the SH of each probe averaged with its neighbors on the same surface (plane distance, normal);
 //  MODE_STORE_COLOR the lit color of the frame and its linear depth, for the hits of the next frame's rays.
 
 #define MAX_VIEWS 2
 
+#include "../ddgi_data_inc.glsl"
 #include "../oct_inc.glsl"
 #include "../scene_data_inc.glsl"
-#include "../ddgi_data_inc.glsl"
 
 layout(set = 0, binding = 0, std140) uniform SceneDataBlock {
 	SceneData data;
@@ -527,7 +527,7 @@ void main() {
 
 #ifdef MODE_FILTER_RADIANCE
 
-// Mariner L2: the probes' radiance (below-horizon texels filled) averaged with the neighbours on the same surface
+// Mariner L2: the probes' radiance (below-horizon texels filled) averaged with the neighbors on the same surface
 // (5x5 probes, tent weights; plane and normal weights as MODE_FILTER): the radiance rough reflections read in the scene shader. One work group per probe.
 
 layout(local_size_x = DDGI_SCREEN_PROBE_TEXELS, local_size_y = DDGI_SCREEN_PROBE_TEXELS, local_size_z = 1) in;

@@ -514,8 +514,8 @@ void AudioServer::_mix_voice_filter(AudioStreamPlaybackListNode *p_playback, Aud
 		}
 	}
 
-	float(&as)[2][AudioAir::AIR_STAGES] = p_playback->air_state;
-	float(&ls)[2][AudioAir::LOWPASS_STAGES] = p_playback->lowpass_state;
+	float (&as)[2][AudioAir::AIR_STAGES] = p_playback->air_state;
+	float (&ls)[2][AudioAir::LOWPASS_STAGES] = p_playback->lowpass_state;
 	const float inv = 1.0f / buffer_size;
 	for (unsigned int i = 0; i < buffer_size; i++) {
 		const float t = (i + 1) * inv; // The coefficient moves to the new cutoff over the mix: no zipper noise.

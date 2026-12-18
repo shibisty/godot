@@ -180,12 +180,12 @@ TEST_CASE("[Mariner][M5] Height and cavity from a normal map") {
 	const Ref<Image> height = normal_map->normal_map_to_height();
 	REQUIRE(height.is_valid());
 	CHECK(height->get_format() == Image::FORMAT_RF);
-	const float centre = height->get_pixel(32, 32).r;
+	const float center = height->get_pixel(32, 32).r;
 	const float rim = height->get_pixel(32, 32 + 14).r;
 	const float far_value = height->get_pixel(4, 4).r;
-	MESSAGE("height: centre ", centre, ", rim ", rim, ", far ", far_value);
-	CHECK(rim - centre > 4.0); // About 6 texels deep.
-	CHECK(rim - centre < 7.5);
+	MESSAGE("height: center ", center, ", rim ", rim, ", far ", far_value);
+	CHECK(rim - center > 4.0); // About 6 texels deep.
+	CHECK(rim - center < 7.5);
 	CHECK(Math::abs(far_value - rim) < 1.0); // Flat outside.
 
 	// Green down (DirectX convention) read as such gives the same height.
@@ -198,13 +198,13 @@ TEST_CASE("[Mariner][M5] Height and cavity from a normal map") {
 		}
 	}
 	const Ref<Image> height_dx = dx->normal_map_to_height(1.0, true);
-	CHECK(height_dx->get_pixel(32, 32).r == doctest::Approx(centre).epsilon(0.02));
+	CHECK(height_dx->get_pixel(32, 32).r == doctest::Approx(center).epsilon(0.02));
 
 	const Ref<Image> cavity = normal_map->normal_map_to_cavity(1.0, 16);
 	REQUIRE(cavity.is_valid());
 	const float ao_centre = cavity->get_pixel(32, 32).r;
 	const float ao_far = cavity->get_pixel(4, 4).r;
-	MESSAGE("cavity: centre ", ao_centre, ", flat ", ao_far);
+	MESSAGE("cavity: center ", ao_centre, ", flat ", ao_far);
 	CHECK(ao_far > 0.97);
 	CHECK(ao_centre < 0.9); // Walls rise at about 0.46: cos^2 = 1 / (1 + 0.46^2) = 0.83.
 	CHECK(ao_centre > 0.75);

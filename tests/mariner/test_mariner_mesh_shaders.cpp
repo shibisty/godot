@@ -41,9 +41,9 @@ TEST_FORCE_LINK(test_mariner_mesh_shaders)
 #include "modules/modules_enabled.gen.h" // For glslang.
 
 #ifdef VULKAN_ENABLED
-#include "thirdparty/misc/smolv.h"
-
 #include "drivers/vulkan/rendering_shader_container_vulkan.h"
+
+#include <thirdparty/misc/smolv.h>
 #endif
 
 #ifdef MODULE_GLSLANG_ENABLED

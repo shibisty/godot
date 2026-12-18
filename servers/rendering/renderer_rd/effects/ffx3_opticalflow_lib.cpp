@@ -31,12 +31,12 @@
 // Mariner E24b: the FidelityFX optical flow component (FSR 3 frame generation), in its own translation unit: its
 // static helpers have the same names as the frame interpolation's.
 
-#include "ffx3_backend.h"
+#include "servers/rendering/renderer_rd/effects/ffx3_backend.h"
 
 // clang-format off
 FFX3_LIBRARY_BEGIN
 namespace FFX3 {
-#include "thirdparty/amd-fsr3/ffx_opticalflow.cpp"
+#include <thirdparty/amd-fsr3/ffx_opticalflow.cpp>
 } // namespace FFX3
 FFX3_LIBRARY_END
 // clang-format on

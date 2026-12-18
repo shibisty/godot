@@ -184,7 +184,7 @@ TEST_CASE("[Mariner][AA2] BaseMaterial3D.bake_alpha_mask: SDF and MSDF from an a
 	CHECK(sdf->get_pixel(32, 32).r > 0.9f); // Deep inside: clamped high.
 	CHECK(sdf->get_pixel(1, 1).r < 0.1f); // Far outside.
 	// Encoding: 0.5 + d / (2 * range); the contour (r = 19.2 texels) between texels 51 and 52 along the row 32.
-	const float d51 = (sdf->get_pixel(51, 32).r - 0.5f) * 8.0f; // Texel centre at 19.5 from the centre: -0.3 texel.
+	const float d51 = (sdf->get_pixel(51, 32).r - 0.5f) * 8.0f; // Texel center at 19.5 from the center: -0.3 texel.
 	const float d50 = (sdf->get_pixel(50, 32).r - 0.5f) * 8.0f; // 18.5: +0.7 texel.
 	CHECK(Math::abs(d51 + 0.3f) < 0.15f);
 	CHECK(Math::abs(d50 - 0.7f) < 0.15f);

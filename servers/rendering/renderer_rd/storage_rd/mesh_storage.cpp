@@ -422,7 +422,7 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	const BitField<RD::BufferCreationBits> as_storage_flag = (use_as_storage || requested_storage_buffer) ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
 	// Raytracing scene: vertex / attribute / index buffers are read by acceleration structure builds and by
 	// hit shaders through device addresses.
-	// Mariner V5: always readable as storage buffers (the software rasterizer reads positions, normals, UV, colours
+	// Mariner V5: always readable as storage buffers (the software rasterizer reads positions, normals, UV, colors
 	// and indices) - this covers 4.8's ARRAY_FLAG_USE_STORAGE_BUFFER.
 	const BitField<RD::BufferCreationBits> vertex_flags = _raytracing_buffer_bits(true);
 	const BitField<RD::BufferCreationBits> attribute_flags = _raytracing_buffer_bits(true);

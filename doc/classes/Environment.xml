@@ -83,13 +83,13 @@
 			The background mode.
 		</member>
 		<member name="color_grading_contrast" type="float" setter="set_color_grading_contrast" getter="get_color_grading_contrast" default="1.0">
-			Contrast around the middle grey (0.18 linear), in ACEScct after the ASC CDL: the same in every stop above and below, the hue is kept. [code]1.0[/code] — no change. Mariner engine patch F3c.
+			Contrast around the middle gray (0.18 linear), in ACEScct after the ASC CDL: the same in every stop above and below, the hue is kept. [code]1.0[/code] — no change. Mariner engine patch F3c.
 		</member>
 		<member name="color_grading_curves_highlight_scale" type="Vector3" setter="set_color_grading_curves_highlight_scale" getter="get_color_grading_curves_highlight_scale" default="Vector3(1, 1, 1)">
 			Per channel curves: above [member color_grading_curves_mid_point] the value [code]x[/code] becomes [code]mid + (x - mid) * scale[/code] — below [code]1[/code] softer highlights. Continuous with the shadow part at the mid point. Mariner engine patch F3c.
 		</member>
 		<member name="color_grading_curves_mid_point" type="Vector3" setter="set_color_grading_curves_mid_point" getter="get_color_grading_curves_mid_point" default="Vector3(0.18, 0.18, 0.18)">
-			Pivot of the per channel curves, scene-linear (middle grey [code]0.18[/code] by default); it stays unchanged. See [member color_grading_curves_shadow_gamma] and [member color_grading_curves_highlight_scale]. Mariner engine patch F3c.
+			Pivot of the per channel curves, scene-linear (middle gray [code]0.18[/code] by default); it stays unchanged. See [member color_grading_curves_shadow_gamma] and [member color_grading_curves_highlight_scale]. Mariner engine patch F3c.
 		</member>
 		<member name="color_grading_curves_shadow_gamma" type="Vector3" setter="set_color_grading_curves_shadow_gamma" getter="get_color_grading_curves_shadow_gamma" default="Vector3(1, 1, 1)">
 			Per channel curves in scene-linear light (after the saturation, before the tone mapper): below [member color_grading_curves_mid_point] the value [code]x[/code] becomes [code]mid * pow(x / mid, gamma)[/code] — above [code]1[/code] darker shadows, below lighter. Mariner engine patch F3c.
@@ -98,7 +98,7 @@
 			Mariner F3. If [code]true[/code], the color grading below is applied to the scene in linear light, after the exposure and before the tone mapper (white balance, shadows / midtones / highlights, ASC CDL, saturation), with optional gamut mapping after the tone mapper. Forward+ only (Mobile and Compatibility ignore it). The [code]adjustment_*[/code] properties still apply after it.
 		</member>
 		<member name="color_grading_gamut_mapping" type="bool" setter="set_color_grading_gamut_mapping" getter="is_color_grading_gamut_mapping" default="true">
-			If [code]true[/code], colors out of the output range after the tone mapper keep their hue: negative channels move towards the grey of the same luminance, and a color whose brightest channel exceeds the output's maximum is scaled down as a whole. Without it each channel is clipped, which shifts hues (an over-bright orange turns yellow).
+			If [code]true[/code], colors out of the output range after the tone mapper keep their hue: negative channels move towards the gray of the same luminance, and a color whose brightest channel exceeds the output's maximum is scaled down as a whole. Without it each channel is clipped, which shifts hues (an over-bright orange turns yellow).
 		</member>
 		<member name="color_grading_highlights" type="Color" setter="set_color_grading_highlights" getter="get_color_grading_highlights" default="Color(1, 1, 1, 1)">
 			Multiplier of the bright tones, see [member color_grading_shadows].
@@ -134,7 +134,7 @@
 			ASC CDL power per channel (ACEScct); above 1 darkens the mid tones.
 		</member>
 		<member name="color_grading_saturation" type="float" setter="set_color_grading_saturation" getter="get_color_grading_saturation" default="1.0">
-			Saturation around the Rec. 709 luminance after the CDL ([code]0[/code]: grey, [code]1[/code]: unchanged).
+			Saturation around the Rec. 709 luminance after the CDL ([code]0[/code]: gray, [code]1[/code]: unchanged).
 		</member>
 		<member name="color_grading_shadows" type="Color" setter="set_color_grading_shadows" getter="get_color_grading_shadows" default="Color(1, 1, 1, 1)">
 			Multiplier of the dark tones (by luminance, see [member color_grading_tonal_ranges]). Picked in sRGB, applied in linear light; values above 1 brighten.
@@ -177,7 +177,7 @@
 			Distance between probes in meters. Smaller spacing gives more detailed indirect light over a smaller area.
 		</member>
 		<member name="ddgi_probes_per_frame" type="int" setter="set_ddgi_probes_per_frame" getter="get_ddgi_probes_per_frame" default="0">
-			Probes updated per frame (0: all). Probes of cells that just entered the grid (it follows the camera) are always updated in their first frame; the others take turns round robin. With a budget, the indirect light reacts more slowly to changes ([code]ddgi_probe_count[/code] probes / budget frames per round), at a lower and steady cost.
+			Probes updated per frame (0: all). Probes of cells that just entered the grid (it follows the camera) are always updated in their first frame; the others take turns round robin. With a budget, the indirect light reacts more slowly to changes ([member ddgi_probe_count] probes / budget frames per round), at a lower and steady cost.
 		</member>
 		<member name="ddgi_rays_per_probe" type="int" setter="set_ddgi_rays_per_probe" getter="get_ddgi_rays_per_probe" default="128">
 			Rays traced per probe and frame (a multiple of 32, 32 to 256). More rays give less noise at a higher cost.
@@ -395,12 +395,12 @@
 			If [code]true[/code], the ReSTIR light is denoised: accumulated over frames on the same surface, then filtered spatially, stopped at edges of depth, normals and brightness (after SVGF). Without it the light is noisy, one sample per pixel.
 		</member>
 		<member name="restir_enabled" type="bool" setter="set_restir_enabled" getter="is_restir_enabled" default="false">
-			If [code]true[/code], the direct light of the omni and spot lights with [member Light3D.light_restir] comes from ReSTIR DI (spatiotemporal reservoir resampling): every pixel of the opaque pass takes one light sample, chosen among many candidates and reused from neighbouring pixels and previous frames, with a ray traced shadow, then the result is denoised. This lets hundreds of lights cast shadows at a fixed cost per pixel, without shadow maps.
+			If [code]true[/code], the direct light of the omni and spot lights with [member Light3D.light_restir] comes from ReSTIR DI (spatiotemporal reservoir resampling): every pixel of the opaque pass takes one light sample, chosen among many candidates and reused from neighboring pixels and previous frames, with a ray traced shadow, then the result is denoised. This lets hundreds of lights cast shadows at a fixed cost per pixel, without shadow maps.
 			The light matches the rasterizer's lights (Burley diffuse, GGX specular, distance and spot attenuation) where nothing is in the way. Transparent surfaces and [code]render_mode opaque_late[/code] surfaces still get these lights from the rasterizer, without shadows.
 			[b]Note:[/b] Needs the Forward+ renderer on Vulkan or Direct3D 12 with ray query support, [member ProjectSettings.rendering/raytracing/scene_acceleration_structures] and [member Viewport.raytracing_scene_enabled] on the viewport, a single view and 3D MSAA disabled; otherwise the lights are rasterized as usual.
 		</member>
 		<member name="restir_spatial_samples" type="int" setter="set_restir_spatial_samples" getter="get_restir_spatial_samples" default="3">
-			Neighbouring pixels whose chosen samples are reused per pixel. [code]0[/code] disables the spatial reuse.
+			Neighboring pixels whose chosen samples are reused per pixel. [code]0[/code] disables the spatial reuse.
 		</member>
 		<member name="restir_temporal" type="bool" setter="set_restir_temporal" getter="is_restir_temporal" default="true">
 			If [code]true[/code], the chosen samples of the same surface point in the previous frames are reused (reprojected with the camera motion).
@@ -662,7 +662,7 @@
 			Uses an adjustable film-like tonemapping curve and desaturates bright values for a more realistic appearance. Better than other tonemappers at maintaining the hue of colors as they become brighter. The slowest tonemapping option.
 		</constant>
 		<constant name="TONE_MAPPER_GT7" value="5" enum="ToneMapper">
-			The Gran Turismo 7 tonemapper by Polyphony Digital (SIGGRAPH 2025). The darks and mid tones stay close to the input (mid grey [code]0.18[/code] maps to [code]0.179[/code]), the highlights roll off smoothly to the display peak; the saturation and the hue of bright colours are balanced in the ICtCp color space, so very bright colours fade towards white without shifting hue. With HDR output the curve uses the available peak brightness. [member tonemap_white] is not used.
+			The Gran Turismo 7 tonemapper by Polyphony Digital (SIGGRAPH 2025). The darks and mid tones stay close to the input (mid gray [code]0.18[/code] maps to [code]0.179[/code]), the highlights roll off smoothly to the display peak; the saturation and the hue of bright colors are balanced in the ICtCp color space, so very bright colors fade towards white without shifting hue. With HDR output the curve uses the available peak brightness. [member tonemap_white] is not used.
 		</constant>
 		<constant name="GLOW_BLEND_MODE_ADDITIVE" value="0" enum="GlowBlendMode">
 			Adds the glow effect to the scene.

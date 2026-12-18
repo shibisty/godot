@@ -3105,6 +3105,9 @@
 		<member name="rendering/global_illumination/ddgi/screen_probes_jitter" type="bool" setter="" getter="" default="false">
 			If [code]true[/code], each screen space probe of the DDGI (see [member Environment.ddgi_screen_probes_enabled]) is placed on a random pixel of its tile every frame, else on the center of the tile. The jitter covers the tile over the frames, but on surfaces smaller than a few tiles the light of a still view flickers.
 		</member>
+		<member name="rendering/global_illumination/ddgi/screen_probes_reuse_frame" type="bool" setter="" getter="" default="true">
+			Mariner L1d. If [code]true[/code], the rays of the DDGI screen probes that hit a surface visible in the previous frame take its lit color from that frame. If [code]false[/code], every hit is shaded as the rays of the probe grids shade it (a check of where the light of the screen probes comes from).
+		</member>
 		<member name="rendering/global_illumination/gi/use_half_resolution" type="bool" setter="" getter="" default="false" keywords="size">
 			If [code]true[/code], renders [VoxelGI] and SDFGI ([member Environment.sdfgi_enabled]) buffers at halved resolution (e.g. 960×540 when the viewport size is 1920×1080). This improves performance significantly when VoxelGI or SDFGI is enabled, at the cost of artifacts that may be visible on polygon edges. The loss in quality becomes less noticeable as the viewport resolution increases. [LightmapGI] rendering is not affected by this setting.
 			[b]Note:[/b] This property is only read when the project starts. To set half-resolution GI at run-time, call [method RenderingServer.gi_set_use_half_resolution] instead.
@@ -3567,9 +3570,6 @@
 		</member>
 		<member name="rendering/shading/overrides/micro_shadowing" type="bool" setter="" getter="" default="true">
 			Mariner M2. If [code]true[/code], a material's ambient occlusion also shadows direct light at grazing angles (micro-shadowing, Chan 2018): a cavity with occlusion [code]AO[/code] is taken as a cone of [code]cos = sqrt(1 - AO)[/code] around the normal, and light from outside the cone falls off. Only the material's own occlusion is used (not SSAO/GTAO); [member BaseMaterial3D.ao_light_affect] still applies on top. Read at start-up.
-		</member>
-		<member name="rendering/shading/overrides/multi_bounce_ao" type="bool" setter="" getter="" default="true">
-			Mariner M3. If [code]true[/code], ambient occlusion (the material's, SSAO and GTAO) is brightened for light albedos, as light bounces inside the cavity (Jimenez et al. 2016): snow, sand and light paint do not turn grey in their creases. GTAO ([member Environment.ssao_gtao]) does this always. Read at start-up.
 		</member>
 		<member name="rendering/shading/overrides/multiscatter_diffuse" type="bool" setter="" getter="" default="true">
 			Mariner M1. If [code]true[/code], materials with the default Burley diffuse use the multiple-scattering diffuse BRDF of Chan 2018 ([i]Material Advances in Call of Duty: WWII[/i]) instead: rough surfaces get flatter lighting and a retroreflective brightening at grazing angles (concrete, soil, rock, bark), smooth ones a Burley-like darkening towards the silhouette. Direct light only. Ignored when [member rendering/shading/overrides/force_lambert_over_burley] is on. Read at start-up.

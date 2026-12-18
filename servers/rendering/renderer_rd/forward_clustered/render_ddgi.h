@@ -36,11 +36,10 @@
 // Global Illumination with Ray-Traced Irradiance Fields"), written for Godot: see shaders/ddgi_data_inc.glsl for the
 // data layout and the grid scrolling.
 
-#include "render_pathtracer.h"
-
 #include "core/math/basis.h"
 #include "core/math/vector3i.h"
 #include "core/templates/local_vector.h"
+#include "servers/rendering/renderer_rd/forward_clustered/render_pathtracer.h"
 #include "servers/rendering/renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/raytracing/ddgi_update.glsl.gen.h"

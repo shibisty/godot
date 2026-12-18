@@ -145,7 +145,7 @@ TEST_SUITE("[Mariner][Shaders]") {
 		CHECK_FALSE(has_built_in(RSE::SHADER_PARTICLES, "start", "PREVIOUS_FRAME"));
 		CHECK_FALSE(has_built_in(RSE::SHADER_PARTICLES, "process", "PREVIOUS_FRAME"));
 
-		// Neighbouring upstream built-ins are untouched.
+		// Neighboring upstream built-ins are untouched.
 		CHECK(has_built_in(RSE::SHADER_SPATIAL, "vertex", "VERTEX_ID"));
 		CHECK(has_built_in(RSE::SHADER_SPATIAL, "vertex", "INSTANCE_ID"));
 		CHECK(has_built_in(RSE::SHADER_SPATIAL, "vertex", "ROUGHNESS"));

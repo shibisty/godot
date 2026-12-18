@@ -162,7 +162,7 @@ vec3 apply_color_grading(vec3 p_color, float p_exposure) {
 	v = v * grading.slope.rgb + grading.offset.rgb;
 	vec3 pv = pow(max(v, vec3(0.0)), grading.power.rgb);
 	v = mix(v, pv, greaterThan(v, vec3(0.0)));
-	// Mariner F3c: contrast in ACEScct around the middle grey (0.18 linear): the same in every stop, keeps hue.
+	// Mariner F3c: contrast in ACEScct around the middle gray (0.18 linear): the same in every stop, keeps hue.
 	const float ACESCCT_MID_GREY = 0.4135884; // (log2(0.18) + 9.72) / 17.52
 	v = (v - ACESCCT_MID_GREY) * grading.mixer_red.w + ACESCCT_MID_GREY;
 	c = acescct_to_linear(v);
@@ -189,7 +189,7 @@ vec3 apply_color_grading(vec3 p_color, float p_exposure) {
 }
 
 // Brings a color into 0..p_limit without changing its hue: negative channels (from the white balance or saturation) are
-// moved towards the grey of the same luminance, and a channel above the limit scales the whole color down. Clipping
+// moved towards the gray of the same luminance, and a channel above the limit scales the whole color down. Clipping
 // each channel instead shifts hues (an over-bright orange turns yellow).
 vec3 gamut_map(vec3 p_color, float p_limit) {
 	vec3 c = p_color;
@@ -1013,7 +1013,7 @@ vec3 apply_film_grain(vec3 p_color, vec2 frag_coord) {
 	vec2 p = frag_coord / size;
 	float n = grain_value_noise(p, seed) + grain_value_noise(p + vec2(17.3, 41.9), seed + 7.0) - 1.0; // -1..1, peak at 0.
 	float luma = clamp(dot(p_color, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-	float response = 0.25 + 3.0 * luma * (1.0 - luma); // 0.25 in black and white, 1.0 in mid grey.
+	float response = 0.25 + 3.0 * luma * (1.0 - luma); // 0.25 in black and white, 1.0 in mid gray.
 	return p_color + n * params.image_effects.z * 0.12 * response;
 }
 

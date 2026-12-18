@@ -87,7 +87,7 @@ void ClusterStreaming::_free(uint32_t p_offset, uint32_t p_size) {
 		at++;
 	}
 	free_ranges.insert(at, { p_offset, p_size });
-	// Merge with the neighbours.
+	// Merge with the neighbors.
 	if (at + 1 < free_ranges.size() && free_ranges[at].offset + free_ranges[at].size == free_ranges[at + 1].offset) {
 		free_ranges[at].size += free_ranges[at + 1].size;
 		free_ranges.remove_at(at + 1);

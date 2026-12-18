@@ -1382,8 +1382,8 @@ SurfaceTool::SurfaceTool() {
 
 // Mariner V1: cluster LOD (the DAG of Nanite, Karis 2021; as meshoptimizer's clusterlod demo and Nyx, MIT, build it).
 // Level 0: the triangles split into clusters of up to 128. Then, while more than one cluster is left: the clusters
-// of the level are partitioned into groups of ~8 neighbours, each group's triangles merged and simplified to half
-// with the group's border locked (so neighbouring groups still fit), and split into clusters again. A group whose
+// of the level are partitioned into groups of ~8 neighbors, each group's triangles merged and simplified to half
+// with the group's border locked (so neighboring groups still fit), and split into clusters again. A group whose
 // triangles don't simplify (less than 15 %) stops there: its clusters are roots.
 
 namespace {
@@ -1499,7 +1499,7 @@ Error SurfaceTool::build_cluster_lod(const Vector<Vector3> &p_positions, const V
 	LocalVector<uint32_t> cluster_counts;
 	LocalVector<uint32_t> partition;
 	while (pending.size() > 1 && levels < 32) {
-		// Groups of neighbouring clusters.
+		// Groups of neighboring clusters.
 		merged.clear();
 		cluster_counts.clear();
 		for (uint32_t ci : pending) {

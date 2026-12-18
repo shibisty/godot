@@ -98,8 +98,8 @@
 
 FFX3_LIBRARY_BEGIN
 namespace FFX3 {
-#include "thirdparty/amd-fsr3/ffx_interface.h"
-#include "thirdparty/amd-fsr3/ffx_util.h"
+#include <thirdparty/amd-fsr3/ffx_interface.h>
+#include <thirdparty/amd-fsr3/ffx_util.h>
 } // namespace FFX3
 FFX3_LIBRARY_END
 // clang-format on

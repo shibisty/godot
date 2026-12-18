@@ -1,5 +1,5 @@
 /**************************************************************************/
-/*  planar_reflection_3d_gizmo_plugin.cpp                              */
+/*  planar_reflection_3d_gizmo_plugin.cpp                                 */
 /**************************************************************************/
 /*                         This file is part of:                          */
 /*                             GODOT ENGINE                               */

@@ -36,9 +36,9 @@
 // The library files every FidelityFX component shares.
 FFX3_LIBRARY_BEGIN
 namespace FFX3 {
-#include "thirdparty/amd-fsr3/ffx_assert.cpp"
-#include "thirdparty/amd-fsr3/ffx_message.cpp"
-#include "thirdparty/amd-fsr3/ffx_object_management.cpp"
+#include <thirdparty/amd-fsr3/ffx_assert.cpp>
+#include <thirdparty/amd-fsr3/ffx_message.cpp>
+#include <thirdparty/amd-fsr3/ffx_object_management.cpp>
 } // namespace FFX3
 FFX3_LIBRARY_END
 // clang-format on

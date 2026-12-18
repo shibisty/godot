@@ -30,15 +30,14 @@
 
 #include "render_forward_clustered.h"
 
-#include "render_cluster_lod.h"
-#include "render_ddgi.h"
-#include "render_pathtracer.h"
-#include "render_raytracing.h"
-#include "render_restir.h"
-#include "render_sw_raster.h"
-
 #include "core/config/project_settings.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
+#include "servers/rendering/renderer_rd/forward_clustered/render_cluster_lod.h"
+#include "servers/rendering/renderer_rd/forward_clustered/render_ddgi.h"
+#include "servers/rendering/renderer_rd/forward_clustered/render_pathtracer.h"
+#include "servers/rendering/renderer_rd/forward_clustered/render_raytracing.h"
+#include "servers/rendering/renderer_rd/forward_clustered/render_restir.h"
+#include "servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"

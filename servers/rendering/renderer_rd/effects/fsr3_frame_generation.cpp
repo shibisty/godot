@@ -30,8 +30,7 @@
 
 #include "fsr3_frame_generation.h"
 
-#include "ffx3_backend.h"
-
+#include "servers/rendering/renderer_rd/effects/ffx3_backend.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/ffx3_fi_compute_game_vector_field_inpainting_pyramid_pass.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/ffx3_fi_compute_inpainting_pyramid_pass.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/ffx3_fi_debug_view_pass.glsl.gen.h"
@@ -55,8 +54,8 @@
 // The frame interpolation component; optical flow is compiled in ffx3_opticalflow_lib.cpp (same static names).
 FFX3_LIBRARY_BEGIN
 namespace FFX3 {
-#include "thirdparty/amd-fsr3/ffx_opticalflow.h"
-#include "thirdparty/amd-fsr3/ffx_frameinterpolation.cpp"
+#include <thirdparty/amd-fsr3/ffx_opticalflow.h>
+#include <thirdparty/amd-fsr3/ffx_frameinterpolation.cpp>
 } // namespace FFX3
 FFX3_LIBRARY_END
 // clang-format on

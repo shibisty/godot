@@ -21,7 +21,7 @@
 //                  light grid cell of the pixel, target = unshadowed luminance of the light (diffuse + specular);
 //                  the chosen sample is tested with a shadow ray (occluded: weight 0); then temporal reuse of the
 //                  reservoir of the reprojected pixel of the previous frame (same surface, M capped).
-//  PASS_SPATIAL  - reuse of the reservoirs of random neighbours on the same surface.
+//  PASS_SPATIAL  - reuse of the reservoirs of random neighbors on the same surface.
 //  PASS_SHADE    - the light of the final sample with a shadow ray: demodulated diffuse (the scene shader multiplies
 //                  the albedo) and specular without Fresnel (rgb) with the Fresnel weight in alpha: the scene shader
 //                  adds rgb * (f0 + (f90 - f0) * alpha), as its own lights do.
@@ -582,7 +582,7 @@ void main() {
 		Reservoir r = reservoir_empty();
 		reservoir_merge(r, s, light, u, W, M);
 		float scale = max(length(s.position - params.view_to_world[3].xyz), 1.0);
-		// Neighbours that took part (surface, M) for the normalization below.
+		// Neighbors that took part (surface, M) for the normalization below.
 		vec3 n_position[8];
 		vec3 n_normal[8];
 		float n_M[8];
@@ -609,7 +609,7 @@ void main() {
 			n_count++;
 		}
 		// Normalization over the reservoirs that could have produced the chosen sample (Bitterli et al. 2020, Z): a
-		// neighbour whose surface the sample does not reach (out of the light's range, behind the surface) does not
+		// neighbor whose surface the sample does not reach (out of the light's range, behind the surface) does not
 		// count. Plain 1/M darkens many short-range lights.
 		float Z = r.light != INVALID_LIGHT ? M : 0.0;
 		if (r.light != INVALID_LIGHT) {

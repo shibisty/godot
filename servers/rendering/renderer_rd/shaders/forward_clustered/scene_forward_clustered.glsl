@@ -1569,7 +1569,7 @@ void fragment_shader(in SceneData scene_data) {
 	}
 #ifdef USE_VISIBILITY_RESOLVE
 	if (vr_miss) {
-		discard; // Mariner V5-T2: a pixel of another surface (its quad's neighbours gave the derivatives).
+		discard; // Mariner V5-T2: a pixel of another surface (its quad's neighbors gave the derivatives).
 	}
 #endif
 
@@ -3793,7 +3793,7 @@ void fragment_shader(in SceneData scene_data) {
 // pass of a MultiMesh.software_raster) each pixel of the full screen triangle takes the surface of the software
 // raster where it is this object's: the depth (gl_FragDepth), VERTEX from it, NORMAL / TANGENT / BINORMAL from the
 // mesh's (instance and node transforms), UV, COLOR (vertex colour times the instance colour). A 2x2 quad with none of
-// the object's pixels is discarded at once; the other pixels of a quad copy a covered neighbour (sound derivatives)
+// the object's pixels is discarded at once; the other pixels of a quad copy a covered neighbor (sound derivatives)
 // and are discarded after the fragment function.
 
 // One view (the resolve is not drawn in multiview passes): the members themselves, not the per-view macros.

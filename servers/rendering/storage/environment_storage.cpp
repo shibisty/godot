@@ -354,7 +354,7 @@ void RendererEnvironmentStorage::gt7_tonemap_parameters(float p_output_max_value
 	const float paper_white = 2.5f;
 	r_peak = CLAMP(paper_white * MAX(p_output_max_value, 1.0f), paper_white, 100.0f);
 
-	// ICtCp intensity of grey at the peak: the PQ inverse EOTF of the peak (L = M = S for grey).
+	// ICtCp intensity of gray at the peak: the PQ inverse EOTF of the peak (L = M = S for gray).
 	const double m1 = 0.1593017578125;
 	const double m2 = 78.84375;
 	const double c1 = 0.8359375;

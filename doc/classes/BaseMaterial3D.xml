@@ -686,7 +686,7 @@
 			The water level for puddles on the height map ([code]0.0[/code]: none; [code]0.5[/code]: the lower half of the height map is under water when fully wet; rises with the wetness). Puddles are smooth (roughness [code]0.02[/code]), flatten the normal map, and are not metallic. Needs [member heightmap_enabled] (not triplanar).
 		</member>
 		<member name="wire_antialiasing" type="bool" setter="set_wire_antialiasing" getter="is_wire_antialiasing" default="false">
-			Antialiasing of thin tubes - wires, cables, rigging, thin branches - whose axis is the mesh's local Y axis (a [CylinderMesh], or a tube modelled along Y; the radius is each vertex's distance from the axis, so tapered tubes work). Needs [constant TRANSPARENCY_ALPHA]. The tube is widened in the vertex shader to at least a pixel (plus 0.75 pixel for the edge) and faded by its true width, and its edge is computed from the screen distance to the axis (Persson's wire antialiasing): a wire thinner than a pixel stays a continuous line of the right brightness instead of breaking into dashes, without MSAA or temporal history (TAA erases wires below half a pixel). Shadow passes keep the true tube. Uniform scale only. Not compatible with billboards or [member grow].
+			Antialiasing of thin tubes - wires, cables, rigging, thin branches - whose axis is the mesh's local Y axis (a [CylinderMesh], or a tube modeled along Y; the radius is each vertex's distance from the axis, so tapered tubes work). Needs [constant TRANSPARENCY_ALPHA]. The tube is widened in the vertex shader to at least a pixel (plus 0.75 pixel for the edge) and faded by its true width, and its edge is computed from the screen distance to the axis (Persson's wire antialiasing): a wire thinner than a pixel stays a continuous line of the right brightness instead of breaking into dashes, without MSAA or temporal history (TAA erases wires below half a pixel). Shadow passes keep the true tube. Uniform scale only. Not compatible with billboards or [member grow].
 		</member>
 		<member name="z_clip_scale" type="float" setter="set_z_clip_scale" getter="get_z_clip_scale" default="1.0">
 			Scales the object being rendered towards the camera to avoid clipping into things like walls. This is intended to be used for objects that are fixed with respect to the camera like player arms, tools, etc. Lighting and shadows will continue to work correctly when this setting is adjusted, but screen-space effects like SSAO and SSR may break with lower scales. Therefore, try to keep this setting as close to [code]1.0[/code] as possible.
@@ -873,29 +873,28 @@
 		<constant name="FEATURE_PARTICLES_ANIMATION" value="13" enum="Feature">
 			Constant for setting [member particles_anim_enabled].
 		</constant>
-		<constant name="FEATURE_MAX" value="14" enum="Feature">
-		<constant name="FEATURE_SHEEN" value="13" enum="Feature">
+		<constant name="FEATURE_SHEEN" value="14" enum="Feature">
 			Constant for setting [member sheen_enabled].
 		</constant>
-		<constant name="FEATURE_IRIDESCENCE" value="14" enum="Feature">
+		<constant name="FEATURE_IRIDESCENCE" value="15" enum="Feature">
 			Constant for setting [member iridescence_enabled].
 		</constant>
-		<constant name="FEATURE_WETNESS" value="15" enum="Feature">
+		<constant name="FEATURE_WETNESS" value="16" enum="Feature">
 			Constant for setting [member wetness_enabled] (Mariner G4).
 		</constant>
-		<constant name="FEATURE_INTERIOR" value="16" enum="Feature">
+		<constant name="FEATURE_INTERIOR" value="17" enum="Feature">
 			Constant for setting [member interior_enabled].
 		</constant>
-		<constant name="FEATURE_PLANAR_REFLECTION" value="17" enum="Feature">
+		<constant name="FEATURE_PLANAR_REFLECTION" value="18" enum="Feature">
 			Constant for setting [member planar_reflection_enabled].
 		</constant>
-		<constant name="FEATURE_DISPLACEMENT" value="18" enum="Feature">
+		<constant name="FEATURE_DISPLACEMENT" value="19" enum="Feature">
 			Constant for setting [member displacement_enabled].
 		</constant>
-		<constant name="FEATURE_SNOW" value="19" enum="Feature">
+		<constant name="FEATURE_SNOW" value="20" enum="Feature">
 			Constant for setting [member snow_enabled].
 		</constant>
-		<constant name="FEATURE_MAX" value="20" enum="Feature">
+		<constant name="FEATURE_MAX" value="21" enum="Feature">
 			Represents the size of the [enum Feature] enum.
 		</constant>
 		<constant name="METAL_ALUMINUM" value="0" enum="Metal">
