@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mariner <mariner@localhost>
+Date: Fri, 18 Dec 2026 05:47:04 +0200
+Subject: [PATCH] Mariner fixes: ddgi_screen_probes.glsl includes oct_inc.glsl
+ before ddgi_data_inc.glsl
+
+Patch 0122 let clang-format sort the includes of ddgi_screen_probes.glsl: ddgi_data_inc.glsl came before oct_inc.glsl, whose vec3_to_oct() it uses, and the screen probe shaders (L1, L2) did not compile. The order is kept with clang-format off, as in ddgi_trace.glsl and ddgi_update.glsl.
+---
+ .../renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl   | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl
+index 0e56a3226a..7bebde7f8b 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl
+@@ -15,9 +15,12 @@
+ 
+ #define MAX_VIEWS 2
+ 
+-#include "../ddgi_data_inc.glsl"
++// ddgi_data_inc.glsl uses vec3_to_oct() of oct_inc.glsl: keep the order.
++// clang-format off
+ #include "../oct_inc.glsl"
+ #include "../scene_data_inc.glsl"
++#include "../ddgi_data_inc.glsl"
++// clang-format on
+ 
+ layout(set = 0, binding = 0, std140) uniform SceneDataBlock {
+ 	SceneData data;

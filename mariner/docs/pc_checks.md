@@ -19,6 +19,10 @@
   CI`: патчи исключены из хуков (codespell/форматирование переписывали `.patch`), владельцы `/mariner/` в CODEOWNERS,
   кэши `tests/*/.godot/` и `vksync.txt` убраны из git, shebang-скрипты исполняемые, ruff/mypy/codespell в скриптах и
   сценах. Сервер: `prek run` по всем файлам `mariner/` — ok.
+* ПК 18.12 (`5cc1683550`): `-Only e12,e20` Vulkan и D3D12 — 13/15: `pt_divergent` ok на обоих (D4 на D3D12 работает
+  без waterfall); FAIL `screen_probes`, `reflections` — шейдер `ddgi_screen_probes.glsl` не компилировался: патч 0122
+  дал clang-format отсортировать `#include` (`ddgi_data_inc` раньше `oct_inc`). Исправлено патчем `0123` (порядок под
+  `clang-format off`, как в `ddgi_trace.glsl`); сервер: обе сцены ok, полный e2e на lavapipe.
 
 ## V5-B найдена и исправлена (18.12)
 
