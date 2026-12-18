@@ -801,6 +801,12 @@ void main() {
 		uint object = (instances.data[instance_index].flags >> INSTANCE_FLAGS_VISIBILITY_RESOLVE_OBJECT_SHIFT) & 0x7Fu;
 		uvec4 rect = uvec4(sw_raster_bounds.data[object * 4u], sw_raster_bounds.data[object * 4u + 1u], sw_raster_bounds.data[object * 4u + 2u], sw_raster_bounds.data[object * 4u + 3u]);
 		vertex_interp = vec3(0.0);
+#ifdef USE_CLIP_PLANE
+		// V5-B: gl_ClipDistance is declared whenever the GPU has clip distances (G6); left unwritten, it is undefined -
+		// on NVIDIA whatever the registers held, and the rectangle (or one of its triangles) was clipped at random. The
+		// resolve's own clip plane test is per pixel, in the fragment stage.
+		gl_ClipDistance[0] = 1.0;
+#endif
 		if (rect.z == 0u) {
 			gl_Position = vec4(2.0, 2.0, 0.5, 1.0); // Nothing drawn: degenerate.
 			return;
@@ -3823,6 +3829,11 @@ void visibility_resolve() {
 		vec2 screen_uv = (vec2(px) + 0.5) * sd.screen_pixel_size;
 		vec4 view = sd.inv_projection_matrix * vec4(screen_uv * 2.0 - 1.0, vr_depth, 1.0);
 		vertex_interp = view.xyz / view.w;
+#ifdef USE_CLIP_PLANE
+		if (dot(vec4(vertex_interp, 1.0), sd.clip_plane) < 0.0) {
+			discard; // Mariner G6: behind the camera's clip plane (as gl_ClipDistance does for the other draws).
+		}
+#endif
 
 		// The instance's transform after the multimesh layout of the vertex stage, then the node's.
 		uint stride = 3u + (sc_multimesh_has_color() ? 1u : 0u) + (sc_multimesh_has_custom_data() ? 1u : 0u) + (sc_multimesh_has_custom_data2() ? 1u : 0u);
