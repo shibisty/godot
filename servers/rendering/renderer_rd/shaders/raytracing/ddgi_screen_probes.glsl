@@ -15,9 +15,12 @@
 
 #define MAX_VIEWS 2
 
-#include "../ddgi_data_inc.glsl"
+// ddgi_data_inc.glsl uses vec3_to_oct() of oct_inc.glsl: keep the order.
+// clang-format off
 #include "../oct_inc.glsl"
 #include "../scene_data_inc.glsl"
+#include "../ddgi_data_inc.glsl"
+// clang-format on
 
 layout(set = 0, binding = 0, std140) uniform SceneDataBlock {
 	SceneData data;
