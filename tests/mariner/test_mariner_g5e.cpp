@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_g5e)
 
+#ifndef _3D_DISABLED
+
 #include "core/object/class_db.h"
 #include "scene/3d/octahedral_impostor_baker.h"
 #include "servers/rendering/shader_language.h"
@@ -110,3 +112,5 @@ TEST_CASE("[Mariner][G5e] OctahedralImpostorBaker shader and properties") {
 }
 
 } // namespace TestMarinerG5e
+
+#endif // _3D_DISABLED

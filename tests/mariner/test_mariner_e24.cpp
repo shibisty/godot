@@ -32,7 +32,7 @@
 
 TEST_FORCE_LINK(test_mariner_e24)
 
-#ifdef RD_ENABLED
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
 
 #include "core/object/class_db.h"
 #include "scene/main/viewport.h"
@@ -100,4 +100,4 @@ TEST_CASE("[Mariner][E24b] FSR 3 frame generation library") {
 
 } // namespace TestMarinerE24
 
-#endif // RD_ENABLED
+#endif // defined(RD_ENABLED) && !defined(_3D_DISABLED)

@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_gb1)
 
+#ifndef _3D_DISABLED
+
 #include "scene/resources/compositor.h"
 #include "scene/resources/material.h"
 #include "servers/rendering/rendering_server.h"
@@ -130,3 +132,5 @@ TEST_CASE("[Mariner][GB2] render_mode surface_decal and its built-ins") {
 }
 
 } // namespace TestMarinerGB1
+
+#endif // _3D_DISABLED

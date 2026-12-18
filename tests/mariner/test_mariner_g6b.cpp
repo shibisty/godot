@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_g6b)
 
+#ifndef _3D_DISABLED
+
 #include "core/object/class_db.h"
 #include "scene/3d/camera_3d.h"
 #include "scene/3d/planar_reflection_3d.h"
@@ -72,3 +74,5 @@ TEST_CASE("[Mariner][G6b][SceneTree] PlanarReflection3D is_in_view") {
 }
 
 } // namespace TestMarinerG6b
+
+#endif // _3D_DISABLED

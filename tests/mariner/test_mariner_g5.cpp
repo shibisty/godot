@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_g5)
 
+#ifndef _3D_DISABLED
+
 #include "core/object/class_db.h"
 #include "scene/3d/box_impostor_baker.h"
 #include "scene/resources/material.h"
@@ -234,3 +236,5 @@ TEST_CASE("[Mariner][G5c] BaseMaterial3D.heightmap_impostor_faces: the visual hu
 }
 
 } // namespace TestMarinerG5
+
+#endif // _3D_DISABLED

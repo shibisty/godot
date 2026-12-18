@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_g7)
 
+#ifndef _3D_DISABLED
+
 #include "core/io/image.h"
 #include "core/object/class_db.h"
 #include "core/templates/hash_map.h"
@@ -396,3 +398,5 @@ TEST_CASE("[Mariner][G7] MeshTessellator keeps blend shapes, skins and materials
 }
 
 } // namespace TestMarinerG7
+
+#endif // _3D_DISABLED

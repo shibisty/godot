@@ -32,7 +32,7 @@
 
 TEST_FORCE_LINK(test_mariner_e25)
 
-#ifdef RD_ENABLED
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
 
 #include "core/object/class_db.h"
 #include "scene/3d/mesh_instance_3d.h"
@@ -210,4 +210,4 @@ TEST_CASE("[Mariner][E25c] Section data for LOD and visibility range") {
 
 } // namespace TestMarinerE25
 
-#endif // RD_ENABLED
+#endif // defined(RD_ENABLED) && !defined(_3D_DISABLED)

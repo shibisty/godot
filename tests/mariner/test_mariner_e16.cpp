@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_e16)
 
+#ifndef _3D_DISABLED
+
 #include "core/object/class_db.h"
 #include "scene/resources/material.h"
 #include "servers/rendering/rendering_server.h"
@@ -115,3 +117,5 @@ TEST_CASE("[Mariner][E16] BaseMaterial3D height self-shadow and depth offset") {
 }
 
 } // namespace TestMarinerE16
+
+#endif // _3D_DISABLED

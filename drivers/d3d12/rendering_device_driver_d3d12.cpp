@@ -3413,10 +3413,10 @@ void RenderingDeviceDriverD3D12::_swap_chain_extra_copy(SwapChain *p_swap_chain,
 	if (fence->GetCompletedValue() < p_swap_chain->extra_allocator_values[index]) {
 		fence->SetEventOnCompletion(p_swap_chain->extra_allocator_values[index], nullptr); // Blocks.
 	}
-	ID3D12CommandAllocator *allocator = p_swap_chain->extra_allocators[index].Get();
-	allocator->Reset();
+	ID3D12CommandAllocator *command_allocator = p_swap_chain->extra_allocators[index].Get();
+	command_allocator->Reset();
 	ID3D12GraphicsCommandList *cmd_list = p_swap_chain->extra_cmd_list.Get();
-	cmd_list->Reset(allocator, nullptr);
+	cmd_list->Reset(command_allocator, nullptr);
 
 	ID3D12Resource *src = p_swap_chain->extra_resource;
 	ID3D12Resource *dst = p_swap_chain->render_targets[back_buffer];

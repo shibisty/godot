@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_g4b)
 
+#ifndef _3D_DISABLED
+
 #include "core/object/class_db.h"
 #include "scene/resources/environment.h"
 #include "scene/resources/material.h"
@@ -132,3 +134,5 @@ TEST_CASE("[Mariner][G4b] BaseMaterial3D snow") {
 }
 
 } // namespace TestMarinerG4b
+
+#endif // _3D_DISABLED

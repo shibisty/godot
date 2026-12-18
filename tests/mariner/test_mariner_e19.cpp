@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_e19)
 
+#ifndef _3D_DISABLED
+
 #include "core/config/project_settings.h"
 #include "core/object/class_db.h"
 #include "scene/main/viewport.h"
@@ -97,3 +99,5 @@ TEST_CASE("[Mariner][E19] Viewport dynamic resolution properties") {
 }
 
 } // namespace TestMarinerE19
+
+#endif // _3D_DISABLED

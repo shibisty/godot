@@ -1434,7 +1434,7 @@ Vector4 sphere_of_spheres(const LocalVector<Vector4> &p_spheres) {
 	return Vector4(c.x, c.y, c.z, r);
 }
 
-void clusterize(const LocalVector<uint32_t> &p_indices, const Vector3 *p_positions, uint32_t p_vertex_count, LocalVector<LocalVector<uint32_t>> &r_clusters) {
+void clusterize(const LocalVector<uint32_t> &p_indices, const float *p_positions, uint32_t p_vertex_count, LocalVector<LocalVector<uint32_t>> &r_clusters) {
 	const size_t max_meshlets = SurfaceTool::build_meshlets_bound_func(p_indices.size(), SurfaceTool::CLUSTER_VERTICES, SurfaceTool::CLUSTER_TRIANGLES);
 	LocalVector<SurfaceTool::Meshlet> meshlets;
 	meshlets.resize(max_meshlets);
@@ -1442,7 +1442,7 @@ void clusterize(const LocalVector<uint32_t> &p_indices, const Vector3 *p_positio
 	meshlet_vertices.resize(max_meshlets * SurfaceTool::CLUSTER_VERTICES);
 	LocalVector<uint8_t> meshlet_triangles;
 	meshlet_triangles.resize(max_meshlets * SurfaceTool::CLUSTER_TRIANGLES * 3);
-	const size_t count = SurfaceTool::build_meshlets_func(meshlets.ptr(), meshlet_vertices.ptr(), meshlet_triangles.ptr(), p_indices.ptr(), p_indices.size(), (const float *)p_positions, p_vertex_count, sizeof(Vector3), SurfaceTool::CLUSTER_VERTICES, SurfaceTool::CLUSTER_TRIANGLES, 0.0f);
+	const size_t count = SurfaceTool::build_meshlets_func(meshlets.ptr(), meshlet_vertices.ptr(), meshlet_triangles.ptr(), p_indices.ptr(), p_indices.size(), p_positions, p_vertex_count, sizeof(float) * 3, SurfaceTool::CLUSTER_VERTICES, SurfaceTool::CLUSTER_TRIANGLES, 0.0f);
 	for (size_t m = 0; m < count; m++) {
 		const SurfaceTool::Meshlet &ml = meshlets[m];
 		LocalVector<uint32_t> cluster;
@@ -1462,6 +1462,14 @@ Error SurfaceTool::build_cluster_lod(const Vector<Vector3> &p_positions, const V
 	const uint32_t vertex_count = p_positions.size();
 	ERR_FAIL_COND_V(vertex_count == 0, ERR_INVALID_PARAMETER);
 	const Vector3 *positions = p_positions.ptr();
+	// meshoptimizer reads floats: Vector3 is double with precision=double.
+	LocalVector<float> positions_xyz;
+	positions_xyz.resize(vertex_count * 3);
+	for (uint32_t v = 0; v < vertex_count; v++) {
+		positions_xyz[v * 3 + 0] = positions[v].x;
+		positions_xyz[v * 3 + 1] = positions[v].y;
+		positions_xyz[v * 3 + 2] = positions[v].z;
+	}
 	LocalVector<uint32_t> indices;
 	indices.resize(p_indices.size());
 	for (int i = 0; i < p_indices.size(); i++) {
@@ -1483,7 +1491,7 @@ Error SurfaceTool::build_cluster_lod(const Vector<Vector3> &p_positions, const V
 	LocalVector<uint32_t> pending;
 	{
 		LocalVector<LocalVector<uint32_t>> level0;
-		clusterize(indices, positions, vertex_count, level0);
+		clusterize(indices, positions_xyz.ptr(), vertex_count, level0);
 		for (LocalVector<uint32_t> &c : level0) {
 			BuildCluster bc;
 			bc.cull = sphere_of_points(positions, c);
@@ -1509,7 +1517,7 @@ Error SurfaceTool::build_cluster_lod(const Vector<Vector3> &p_positions, const V
 			cluster_counts.push_back(clusters[ci].indices.size());
 		}
 		partition.resize(pending.size());
-		const size_t group_count = partition_clusters_func(partition.ptr(), merged.ptr(), merged.size(), cluster_counts.ptr(), pending.size(), (const float *)positions, vertex_count, sizeof(Vector3), CLUSTER_GROUP_SIZE);
+		const size_t group_count = partition_clusters_func(partition.ptr(), merged.ptr(), merged.size(), cluster_counts.ptr(), pending.size(), positions_xyz.ptr(), vertex_count, sizeof(float) * 3, CLUSTER_GROUP_SIZE);
 		LocalVector<LocalVector<uint32_t>> groups;
 		groups.resize(group_count);
 		for (uint32_t k = 0; k < pending.size(); k++) {
@@ -1535,7 +1543,7 @@ Error SurfaceTool::build_cluster_lod(const Vector<Vector3> &p_positions, const V
 			const size_t target = (merged.size() / 6) * 3;
 			simplified.resize(merged.size());
 			float error = 0.0f;
-			const size_t count = target >= 3 ? simplify_with_attrib_func(simplified.ptr(), merged.ptr(), merged.size(), (const float *)positions, vertex_count, sizeof(Vector3), normals.ptr(), sizeof(float) * 3, normal_weights, 3, nullptr, target, FLT_MAX, SIMPLIFY_LOCK_BORDER | SIMPLIFY_SPARSE | SIMPLIFY_ERROR_ABSOLUTE, &error) : merged.size();
+			const size_t count = target >= 3 ? simplify_with_attrib_func(simplified.ptr(), merged.ptr(), merged.size(), positions_xyz.ptr(), vertex_count, sizeof(float) * 3, normals.ptr(), sizeof(float) * 3, normal_weights, 3, nullptr, target, FLT_MAX, SIMPLIFY_LOCK_BORDER | SIMPLIFY_SPARSE | SIMPLIFY_ERROR_ABSOLUTE, &error) : merged.size();
 			if (count == 0 || count > merged.size() * 85 / 100) {
 				continue; // No real simplification: these clusters stay roots.
 			}
@@ -1547,7 +1555,7 @@ Error SurfaceTool::build_cluster_lod(const Vector<Vector3> &p_positions, const V
 				clusters[ci].parent_error = group_error;
 			}
 			LocalVector<LocalVector<uint32_t>> parts;
-			clusterize(simplified, positions, vertex_count, parts);
+			clusterize(simplified, positions_xyz.ptr(), vertex_count, parts);
 			for (LocalVector<uint32_t> &c : parts) {
 				BuildCluster bc;
 				bc.cull = sphere_of_points(positions, c);

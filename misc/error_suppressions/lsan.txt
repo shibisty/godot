@@ -1,2 +1,5 @@
 # Supported suppression types are:
 # - leak
+
+# Mariner E8 tests create Vulkan instances: the Mesa driver of CI (lavapipe) leaks while enumerating physical devices.
+leak:vkEnumeratePhysicalDevices

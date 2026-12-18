@@ -52,6 +52,11 @@
 #include "servers/rendering/rendering_server_types.h"
 #include "servers/rendering/storage/ltc_lut.gen.h"
 
+#ifndef GL_CLIP_DISTANCE0
+// Mariner G6: clip distances are used over desktop OpenGL only; the GLES headers (Android, Web) name it GL_CLIP_DISTANCE0_EXT.
+#define GL_CLIP_DISTANCE0 0x3000
+#endif
+
 RasterizerSceneGLES3 *RasterizerSceneGLES3::singleton = nullptr;
 
 RenderGeometryInstance *RasterizerSceneGLES3::geometry_instance_create(RID p_base) {

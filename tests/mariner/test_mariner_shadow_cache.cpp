@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_shadow_cache)
 
+#ifndef _3D_DISABLED
+
 #include "core/config/project_settings.h"
 #include "core/object/class_db.h"
 #include "core/object/method_bind.h"
@@ -220,3 +222,5 @@ TEST_CASE("[Mariner][E10b] DirectionalLight3D object shadow: properties, default
 }
 
 } // namespace TestMarinerShadowCache
+
+#endif // _3D_DISABLED

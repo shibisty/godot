@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_au1b)
 
+#ifndef _3D_DISABLED
+
 #include "core/object/class_db.h"
 #include "scene/3d/audio_stream_player_3d.h"
 #include "servers/audio/audio_air.h"
@@ -84,3 +86,5 @@ TEST_CASE("[Mariner][AU1b] AudioStreamPlayer3D API") {
 }
 
 } // namespace TestMarinerAU1b
+
+#endif // _3D_DISABLED

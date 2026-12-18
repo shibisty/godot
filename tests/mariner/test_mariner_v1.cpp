@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_v1)
 
+#ifndef _3D_DISABLED
+
 #include "core/object/class_db.h"
 #include "scene/resources/3d/primitive_meshes.h"
 #include "scene/resources/mesh.h"
@@ -183,3 +185,5 @@ TEST_CASE("[Mariner][V1] ArrayMesh: build_cluster_lod, save and load") {
 }
 
 } // namespace TestMarinerV1
+
+#endif // _3D_DISABLED

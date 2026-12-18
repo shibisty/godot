@@ -32,7 +32,7 @@
 
 TEST_FORCE_LINK(test_mariner_aa1)
 
-#ifdef RD_ENABLED
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
 
 #include "scene/resources/alpha_mask_bake.h"
 #include "scene/resources/material.h"
@@ -284,4 +284,4 @@ TEST_CASE("[Mariner][AA4] Mobile: the alpha_fringe_pass specialization bit") {
 
 } // namespace TestMarinerAA1
 
-#endif // RD_ENABLED
+#endif // defined(RD_ENABLED) && !defined(_3D_DISABLED)

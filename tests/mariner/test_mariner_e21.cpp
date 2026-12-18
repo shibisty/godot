@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_e21)
 
+#ifndef _3D_DISABLED
+
 #include "core/config/project_settings.h"
 #include "core/object/class_db.h"
 #include "scene/3d/mesh_instance_3d.h"
@@ -61,3 +63,5 @@ TEST_CASE("[Mariner][E21] GeometryInstance3D.shadow_translucent") {
 }
 
 } // namespace TestMarinerE21
+
+#endif // _3D_DISABLED

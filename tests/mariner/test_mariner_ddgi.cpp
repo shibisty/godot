@@ -32,7 +32,7 @@
 
 TEST_FORCE_LINK(test_mariner_ddgi)
 
-#ifdef RD_ENABLED
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
 
 #include "core/config/project_settings.h"
 #include "core/object/class_db.h"
@@ -349,4 +349,4 @@ TEST_CASE("[Mariner][E12] GeometryInstance3D raytracing mode and opacity") {
 
 } // namespace TestMarinerDDGI
 
-#endif // RD_ENABLED
+#endif // defined(RD_ENABLED) && !defined(_3D_DISABLED)

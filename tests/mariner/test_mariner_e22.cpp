@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_e22)
 
+#ifndef _3D_DISABLED
+
 #include "core/object/class_db.h"
 #include "scene/3d/gpu_particles_3d.h"
 #include "servers/rendering/rendering_server.h"
@@ -55,3 +57,5 @@ TEST_CASE("[Mariner][E22] GPUParticles3D.collision_screen_space") {
 }
 
 } // namespace TestMarinerE22
+
+#endif // _3D_DISABLED

@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_framegen)
 
+#ifndef _3D_DISABLED
+
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/object/class_db.h"
@@ -292,3 +294,5 @@ TEST_SUITE("[Mariner][FrameGeneration]") {
 }
 
 } // namespace TestMarinerFrameGeneration
+
+#endif // _3D_DISABLED

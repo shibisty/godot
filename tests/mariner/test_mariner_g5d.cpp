@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_g5d)
 
+#ifndef _3D_DISABLED
+
 #include "core/object/class_db.h"
 #include "scene/resources/material.h"
 #include "servers/rendering/rendering_server.h"
@@ -75,3 +77,5 @@ TEST_CASE("[Mariner][G5d] BaseMaterial3D interior curtains and blinds") {
 }
 
 } // namespace TestMarinerG5d
+
+#endif // _3D_DISABLED

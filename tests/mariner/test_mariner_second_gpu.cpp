@@ -32,7 +32,7 @@
 
 TEST_FORCE_LINK(test_mariner_second_gpu)
 
-#ifdef RD_ENABLED
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
 
 #include "core/object/class_db.h"
 #include "core/object/method_bind.h"
@@ -80,7 +80,10 @@ TEST_CASE("[Mariner][E8] RenderingServer methods are bound") {
 		if (mi.name == "create_local_rendering_device_on") {
 			found = true;
 			REQUIRE(mi.arguments.size() == 1);
+			// Argument names are bound with debug methods only (not in template_release).
+#ifdef DEBUG_METHODS_ENABLED
 			CHECK(mi.arguments[0].name == "device_index");
+#endif // DEBUG_METHODS_ENABLED
 			CHECK(mi.return_val.class_name == StringName("RenderingDevice"));
 		}
 	}
@@ -607,4 +610,4 @@ TEST_CASE("[Mariner][E8] Vulkan: local devices bypass an interposer (Streamline)
 
 } // namespace TestMarinerSecondGPU
 
-#endif // RD_ENABLED
+#endif // defined(RD_ENABLED) && !defined(_3D_DISABLED)

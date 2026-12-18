@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_g6)
 
+#ifndef _3D_DISABLED
+
 #include "core/object/class_db.h"
 #include "scene/3d/planar_reflection_3d.h"
 #include "scene/resources/material.h"
@@ -134,3 +136,5 @@ TEST_CASE("[Mariner][G6] PlanarReflection3D") {
 }
 
 } // namespace TestMarinerG6
+
+#endif // _3D_DISABLED

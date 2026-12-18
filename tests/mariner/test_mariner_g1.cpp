@@ -32,7 +32,7 @@
 
 TEST_FORCE_LINK(test_mariner_g1)
 
-#ifdef RD_ENABLED
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
 
 #include "core/object/class_db.h"
 #include "scene/3d/gpu_particles_3d.h"
@@ -188,4 +188,4 @@ TEST_CASE("[Mariner][G1c] GPUParticles3D collision with the overhead map") {
 
 } // namespace TestMarinerG1
 
-#endif // RD_ENABLED
+#endif // defined(RD_ENABLED) && !defined(_3D_DISABLED)

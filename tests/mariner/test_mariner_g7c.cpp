@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_g7c)
 
+#ifndef _3D_DISABLED
+
 #include "core/io/image.h"
 #include "scene/resources/3d/mesh_tessellator.h"
 #include "scene/resources/3d/primitive_meshes.h"
@@ -62,3 +64,5 @@ TEST_CASE("[Mariner][G7c] MeshTessellator.get_displacement_texture_lod") {
 }
 
 } // namespace TestMarinerG7c
+
+#endif // _3D_DISABLED

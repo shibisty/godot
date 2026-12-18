@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_m)
 
+#ifndef _3D_DISABLED
+
 #include "core/io/image.h"
 #include "core/object/class_db.h"
 #include "scene/resources/material.h"
@@ -213,3 +215,5 @@ TEST_CASE("[Mariner][M5] Height and cavity from a normal map") {
 }
 
 } // namespace TestMarinerM
+
+#endif // _3D_DISABLED

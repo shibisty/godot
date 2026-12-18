@@ -32,7 +32,7 @@
 
 TEST_FORCE_LINK(test_mariner_g3)
 
-#ifdef RD_ENABLED
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
 
 #include "core/object/class_db.h"
 #include "scene/3d/light_3d.h"
@@ -108,4 +108,4 @@ TEST_CASE("[Mariner][G3] Clip box rows in view space") {
 
 } // namespace TestMarinerG3
 
-#endif // RD_ENABLED
+#endif // defined(RD_ENABLED) && !defined(_3D_DISABLED)

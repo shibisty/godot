@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_g4)
 
+#ifndef _3D_DISABLED
+
 #include "core/object/class_db.h"
 #include "scene/resources/environment.h"
 #include "scene/resources/material.h"
@@ -119,3 +121,5 @@ TEST_CASE("[Mariner][G4] BaseMaterial3D wetness") {
 }
 
 } // namespace TestMarinerG4
+
+#endif // _3D_DISABLED
