@@ -1,0 +1,938 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mariner <mariner@localhost>
+Date: Fri, 18 Dec 2026 04:35:35 +0200
+Subject: [PATCH] Mariner D4: the raytracing scene reads the mesh buffers
+ through buffer device addresses again
+
+Godot 4.8 has buffer device addresses on D3D12 (shader model 6.6: the descriptor heap index in the high 32 bits, Mesa
+reads ResourceDescriptorHeap[]), so the scene shaders read the meshes' vertex, attribute and index buffers and the
+MultiMesh data through addresses on Vulkan and D3D12 alike, as E5a did before E5d:
+
+- RT_InstanceData: four 64-bit addresses again (vertex, attribute, index, multimesh; the record stays 128 bytes with
+  the same layout after them); the shaders read them as uvec2 buffer references (GL_EXT_buffer_reference_uvec2,
+  pathtracer_scene_inc.glsl rt_load()).
+- Removed: the geometry buffer array of E5d (binding 30 of the scene sets, 4096 slots, the buffer registry and its
+  rebuilds, RenderSceneBuffersRD.get_raytracing_geometry_buffers()) and its waterfall loop on D3D12. The texture array
+  keeps its waterfall loop there (RT_NONUNIFORM_WATERFALL). Arrays of storage buffers stay in RenderingDevice (E5d).
+- MARINER_RT_BDA_WATERFALL=1 (D3D12): the addresses are read one buffer of the wave at a time (RT_BDA_WATERFALL), in
+  case a driver needs it.
+- tests/mariner/test_mariner_v1.cpp includes <cfloat> (FLT_MAX; it compiled only next to another test in its SCU).
+
+Tests: doctest [Mariner][D4] (the record's layout, the uvec2 references with and without the loop); e2e
+e12/pt_divergent: a 32 x 32 grid of separate meshes, each pixel of a wave hits another mesh, the traced picture
+matches the raster in each of 8 frames (a wrong buffer read fails it: checked by reading the neighbouring word).
+---
+ doc/classes/RenderSceneBuffersRD.xml          |   8 +-
+ .../forward_clustered/render_ddgi.cpp         |   1 -
+ .../forward_clustered/render_pathtracer.cpp   |   3 +-
+ .../forward_clustered/render_raytracing.cpp   | 113 ++------------
+ .../forward_clustered/render_raytracing.h     |  37 +----
+ .../forward_clustered/render_restir.cpp       |   3 +-
+ .../shaders/raytracing/ddgi_trace.glsl        |   6 +-
+ .../shaders/raytracing/pathtracer.glsl        |   6 +-
+ .../raytracing/pathtracer_scene_inc.glsl      | 112 +++++++------
+ .../shaders/raytracing/restir_di.glsl         |   6 +-
+ .../storage_rd/render_scene_buffers_rd.cpp    |  20 ---
+ .../storage_rd/render_scene_buffers_rd.h      |   7 -
+ tests/mariner/test_mariner_d4.cpp             | 147 ++++++++++++++++++
+ tests/mariner/test_mariner_e5d.cpp            |   8 +-
+ tests/mariner/test_mariner_v1.cpp             |   2 +
+ 15 files changed, 246 insertions(+), 233 deletions(-)
+ create mode 100644 tests/mariner/test_mariner_d4.cpp
+
+diff --git a/doc/classes/RenderSceneBuffersRD.xml b/doc/classes/RenderSceneBuffersRD.xml
+index cec75f71d1..da0559854a 100644
+--- a/doc/classes/RenderSceneBuffersRD.xml
++++ b/doc/classes/RenderSceneBuffersRD.xml
+@@ -135,16 +135,10 @@
+ 				Returns the slice [param layer] of the copy of the depth buffer made right before the late opaque pass ([code]R32_SFLOAT[/code], same values as [method get_depth_layer]), i.e. the depth of the scene without late opaque surfaces. Late opaque materials read the same texture through [code]hint_depth_texture[/code]. Compared with [method get_depth_layer] (which includes them), it gives the thickness of a late surface such as water over what lies behind it. Returns an invalid RID when no late opaque surface was drawn this frame (see [method has_opaque_late_textures]).
+ 			</description>
+ 		</method>
+-		<method name="get_raytracing_geometry_buffers" qualifiers="const" experimental="Part of the raytracing scene of a custom engine build.">
+-			<return type="RID[]" />
+-			<description>
+-				Returns the storage buffers the raytracing scene's instance records ([method get_raytracing_instance_buffer]) point at: mesh vertex, attribute and index buffers and MultiMesh instance data, indexed by the [code]*_buffer[/code] fields. Element 0 is a small dummy buffer (no buffer); the array is padded with it to 4096 elements. Bind it as an array of storage buffers, [code]layout(std430) readonly buffer B { uint v[]; } buffers[4096];[/code], index it with [code]nonuniformEXT()[/code] and read 4-byte words at the record's [code]*_offset[/code] fields (Mariner E5d: arrays of buffers instead of buffer device addresses, so that the same shaders run on Direct3D 12). Empty until the first raytracing scene is built; check [method has_raytracing_scene] first.
+-			</description>
+-		</method>
+ 		<method name="get_raytracing_instance_buffer" qualifiers="const" experimental="Part of the raytracing scene of a custom engine build.">
+ 			<return type="RID" />
+ 			<description>
+-				Returns the storage buffer with one 128-byte record per instance of the raytracing scene TLAS ([method get_raytracing_tlas]), indexed by the instance custom index ([code]rayQueryGetIntersectionInstanceCustomIndexEXT[/code]). Layout (std430): [code]uint vertex_buffer, vertex_offset, attribute_buffer, attribute_offset, index_buffer, index_offset, multimesh_buffer, multimesh_offset; uint vertex_count, position_stride, normal_byte_offset, normal_stride, tangent_byte_offset, tangent_stride, attribute_stride, uv_byte_offset, uv_scale_packed, index_format, primitive_count, flags; float aabb_size_x, aabb_size_y, aabb_size_z; uint color_byte_offset; float aabb_pos_x, aabb_pos_y, aabb_pos_z; uint layer_mask, mm_vertices_per_instance, mm_stride, mm_color_offset, mm_custom_offset;[/code]. The buffers are indices into [method get_raytracing_geometry_buffers] (0 = none), the offsets are in 4-byte words (Mariner E5d: no buffer device addresses, which D3D12 shaders cannot read); [code]0xFFFFFFFF[/code] byte offsets mean the attribute is missing. [code]index_format[/code]: 0 = uint16, 1 = uint32, 2 = not indexed. [code]flags[/code]: 1 = compressed positions (unorm16, the TLAS transform includes the AABB), 4 = skinned / blend shapes, 8 = merged MultiMesh (instance = vertex index / [code]mm_vertices_per_instance[/code]), 16 = one MultiMesh instance. [code]multimesh_buffer[/code] / [code]multimesh_offset[/code] point at the MultiMesh instance data (12 transform floats, then color and custom data at [code]mm_color_offset[/code] / [code]mm_custom_offset[/code] floats). Returns an invalid RID when there is no raytracing scene this frame.
++				Returns the storage buffer with one 128-byte record per instance of the raytracing scene TLAS ([method get_raytracing_tlas]), indexed by the instance custom index ([code]rayQueryGetIntersectionInstanceCustomIndexEXT[/code]). Layout (std430): [code]uint64_t vertex_address, attribute_address, index_address, multimesh_address; uint vertex_count, position_stride, normal_byte_offset, normal_stride, tangent_byte_offset, tangent_stride, attribute_stride, uv_byte_offset, uv_scale_packed, index_format, primitive_count, flags; float aabb_size_x, aabb_size_y, aabb_size_z; uint color_byte_offset; float aabb_pos_x, aabb_pos_y, aabb_pos_z; uint layer_mask, mm_vertices_per_instance, mm_stride, mm_color_offset, mm_custom_offset;[/code]. The addresses are buffer device addresses (0 = none; read them with [code]GL_EXT_buffer_reference[/code], as a [code]uvec2[/code] with [code]GL_EXT_buffer_reference_uvec2[/code]; on Direct3D 12 they need shader model 6.6 and are not real GPU addresses, only for buffer references); [code]0xFFFFFFFF[/code] byte offsets mean the attribute is missing. [code]index_format[/code]: 0 = uint16, 1 = uint32, 2 = not indexed. [code]flags[/code]: 1 = compressed positions (unorm16, the TLAS transform includes the AABB), 4 = skinned / blend shapes, 8 = merged MultiMesh (instance = vertex index / [code]mm_vertices_per_instance[/code]), 16 = one MultiMesh instance. [code]multimesh_address[/code] points at the MultiMesh instance data (12 transform floats, then color and custom data at [code]mm_color_offset[/code] / [code]mm_custom_offset[/code] floats). Returns an invalid RID when there is no raytracing scene this frame.
+ 			</description>
+ 		</method>
+ 		<method name="get_raytracing_instance_count" qualifiers="const" experimental="Part of the raytracing scene of a custom engine build.">
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
+index ba42bcd176..3d723e7b45 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
+@@ -521,7 +521,6 @@ LocalVector<RD::Uniform> RenderDDGI::_trace_uniforms(RenderSceneBuffersRD *p_rb,
+ 	if (p_set == TRACE_SET_REFLECTIONS) {
+ 		u.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 21, p_binding_21));
+ 	}
+-	u.push_back(p_rb->get_raytracing_geometry_buffers_uniform(30)); // Mariner E5d: RT_GEOMETRY_BUFFERS_BINDING.
+ 	return u;
+ }
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_pathtracer.cpp b/servers/rendering/renderer_rd/forward_clustered/render_pathtracer.cpp
+index 5538d1ad56..798bbb32dc 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_pathtracer.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_pathtracer.cpp
+@@ -424,8 +424,7 @@ bool RenderPathtracer::render(RendererSceneRenderRD *p_owner, const RenderDataRD
+ 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, pt.accum),
+ 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 11, rb->get_internal_texture()),
+ 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 12, pt.depth),
+-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, volumetric_fog),
+-			rb->get_raytracing_geometry_buffers_uniform(30)); // Mariner E5d: RT_GEOMETRY_BUFFERS_BINDING.
++			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, volumetric_fog));
+ 	RID set1 = rb->get_raytracing_texture_uniform_set(shader_rd_variant, 1);
+ 	if (set0.is_null() || set1.is_null()) {
+ 		RD::get_singleton()->draw_command_end_label();
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_raytracing.cpp b/servers/rendering/renderer_rd/forward_clustered/render_raytracing.cpp
+index 265159cf10..b5d62f5daf 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_raytracing.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_raytracing.cpp
+@@ -32,6 +32,7 @@
+ 
+ #include "core/config/project_settings.h"
+ #include "core/math/math_funcs.h"
++#include "core/os/os.h"
+ #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
+ #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+ #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
+@@ -98,75 +99,6 @@ uint32_t RenderRaytracing::TextureRegistry::add(RID p_texture) {
+ 	return index;
+ }
+ 
+-// ---------------------------------------------------------------------------
+-// Buffer registry (Mariner E5d: the geometry buffer array of the shaders)
+-// ---------------------------------------------------------------------------
+-
+-void RenderRaytracing::BufferRegistry::initialize() {
+-	RD *rd = RD::get_singleton();
+-	if (dummy.is_null()) {
+-		dummy = rd->storage_buffer_create(16);
+-		rd->set_resource_name(dummy, "Raytracing geometry buffer (none)");
+-	}
+-	buffers.clear();
+-	buffer_to_index.clear();
+-	free_indices.clear();
+-	buffers.push_back(dummy);
+-	version++;
+-}
+-
+-void RenderRaytracing::BufferRegistry::finalize() {
+-	if (dummy.is_valid()) {
+-		RD::get_singleton()->free_rid(dummy);
+-		dummy = RID();
+-	}
+-	buffers.clear();
+-	buffer_to_index.clear();
+-	free_indices.clear();
+-}
+-
+-void RenderRaytracing::BufferRegistry::scrub_invalid() {
+-	RD *rd = RD::get_singleton();
+-	bool changed = false;
+-	for (uint32_t i = 1; i < buffers.size(); i++) {
+-		if (buffers[i] != dummy && !rd->buffer_is_valid(buffers[i])) {
+-			buffer_to_index.erase(buffers[i]);
+-			buffers[i] = dummy;
+-			free_indices.push_back(i);
+-			changed = true;
+-		}
+-	}
+-	if (changed) {
+-		version++;
+-	}
+-}
+-
+-uint32_t RenderRaytracing::BufferRegistry::add(RID p_buffer) {
+-	if (p_buffer.is_null()) {
+-		return 0;
+-	}
+-	HashMap<RID, uint32_t>::Iterator it = buffer_to_index.find(p_buffer);
+-	if (it != buffer_to_index.end()) {
+-		return it->value;
+-	}
+-	uint32_t index;
+-	if (!free_indices.is_empty()) {
+-		index = free_indices[free_indices.size() - 1];
+-		free_indices.resize(free_indices.size() - 1);
+-		buffers[index] = p_buffer;
+-	} else {
+-		if (buffers.size() >= RT_MAX_GEOMETRY_BUFFERS) {
+-			ERR_PRINT_ONCE("Raytracing scene: too many geometry buffers (" + itos(RT_MAX_GEOMETRY_BUFFERS) + "), some meshes read as empty.");
+-			return 0;
+-		}
+-		index = buffers.size();
+-		buffers.push_back(p_buffer);
+-	}
+-	buffer_to_index[p_buffer] = index;
+-	version++;
+-	return index;
+-}
+-
+ // ---------------------------------------------------------------------------
+ // Lifecycle
+ // ---------------------------------------------------------------------------
+@@ -177,7 +109,11 @@ bool RenderRaytracing::is_supported() {
+ 
+ String RenderRaytracing::get_scene_shader_defines() {
+ 	if (String(RD::get_singleton()->get_device_api_name()).to_lower() == "d3d12") {
+-		return "\n#define RT_NONUNIFORM_WATERFALL\n";
++		String defines = "\n#define RT_NONUNIFORM_WATERFALL\n";
++		if (OS::get_singleton()->get_environment("MARINER_RT_BDA_WATERFALL") == "1") {
++			defines += "\n#define RT_BDA_WATERFALL\n"; // Mariner D4: the mesh buffers' addresses one at a time too.
++		}
++		return defines;
+ 	}
+ 	return String();
+ }
+@@ -199,7 +135,6 @@ void RenderRaytracing::initialize() {
+ 	}
+ 
+ 	texture_registry.initialize();
+-	buffer_registry.initialize();
+ }
+ 
+ RenderRaytracing::~RenderRaytracing() {
+@@ -207,7 +142,6 @@ RenderRaytracing::~RenderRaytracing() {
+ 	if (initialized) {
+ 		mm_merge_shader.shader.version_free(mm_merge_shader.version);
+ 	}
+-	buffer_registry.finalize();
+ }
+ 
+ void RenderRaytracing::_free_deformed_entry(DeformedCacheEntry *p_entry) {
+@@ -371,7 +305,6 @@ void RenderRaytracing::_prepare_frame() {
+ 	}
+ 
+ 	texture_registry.scrub_invalid();
+-	buffer_registry.scrub_invalid();
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -518,12 +451,12 @@ void RenderRaytracing::_populate_surface_blas(void *p_mesh_surface, RID p_vertex
+ 	if (geom.primitive_count == 0) {
+ 		return;
+ 	}
+-	geom.vertex_buffer = buffer_registry.add(vertex_buffer);
++	geom.vertex_address = rd->buffer_get_device_address(vertex_buffer);
+ 	if (attribute_buffer.is_valid()) {
+-		geom.attribute_buffer = buffer_registry.add(attribute_buffer);
++		geom.attribute_address = rd->buffer_get_device_address(attribute_buffer);
+ 	}
+ 	if (index_buffer.is_valid() && geom.index_format != RT_INDEX_FORMAT_NONE) {
+-		geom.index_buffer = buffer_registry.add(index_buffer);
++		geom.index_address = rd->buffer_get_device_address(index_buffer);
+ 	}
+ 
+ 	RD::AccelerationStructureGeometry as_geom;
+@@ -1132,8 +1065,7 @@ bool RenderRaytracing::_build_merged_mm_blas(RID p_mm_rid, RID p_mm_gpu_buffer,
+ 	r_surf_data->aabb_transform = Transform3D();
+ 
+ 	RT_InstanceData &geom = r_surf_data->geometry;
+-	geom.vertex_buffer = buffer_registry.add(entry->merged_vtx_buffer);
+-	geom.vertex_offset = 0;
++	geom.vertex_address = rd->buffer_get_device_address(entry->merged_vtx_buffer);
+ 	geom.vertex_count = p_mm_count * vertex_count;
+ 	geom.position_stride = 12;
+ 	geom.flags = (geom.flags & ~RT_GEOM_FLAG_COMPRESSED) | RT_GEOM_FLAG_MULTIMESH;
+@@ -1145,15 +1077,13 @@ bool RenderRaytracing::_build_merged_mm_blas(RID p_mm_rid, RID p_mm_gpu_buffer,
+ 		geom.tangent_stride = has_tangent ? tbn_stride : 0;
+ 	}
+ 	if (has_attr) {
+-		geom.attribute_buffer = buffer_registry.add(entry->merged_attr_buffer);
+-		geom.attribute_offset = 0;
++		geom.attribute_address = rd->buffer_get_device_address(entry->merged_attr_buffer);
+ 	}
+ 	if (indexed) {
+-		geom.index_buffer = buffer_registry.add(entry->replicated_idx_buffer);
+-		geom.index_offset = 0;
++		geom.index_address = rd->buffer_get_device_address(entry->replicated_idx_buffer);
+ 		geom.index_format = RT_INDEX_FORMAT_UINT32;
+ 	} else {
+-		geom.index_buffer = 0;
++		geom.index_address = 0;
+ 		geom.index_format = RT_INDEX_FORMAT_NONE;
+ 	}
+ 	geom.primitive_count = p_mm_count * prim_count;
+@@ -1355,15 +1285,14 @@ void RenderRaytracing::build_scene(const RenderDataRD *p_render_data) {
+ 	for (const PendingMMSurface &pending : pending_mm_surfaces) {
+ 		const uint32_t mm_stride = mesh_storage->multimesh_get_stride(pending.mm_rid);
+ 		const uint32_t mm_cur_offset = mesh_storage->multimesh_get_current_instance_offset(pending.mm_rid);
+-		const uint32_t mm_buffer = buffer_registry.add(pending.mm_gpu_buffer);
++		const uint64_t mm_address = rd->buffer_get_device_address(pending.mm_gpu_buffer);
+ 
+ 		SurfaceData merged_sd;
+ 		if (_build_merged_mm_blas(pending.mm_rid, pending.mm_gpu_buffer, pending.mesh_surface, pending.mm_count, pending.surf->surface_index, pending.surface_counter, compute_list, dirty_blas_list, dirty_blas_update_list, &merged_sd)) {
+ 			RT_InstanceData geom = merged_sd.geometry;
+ 			geom.layer_mask = pending.layer_mask;
+ 			geom.flags |= pending.geom_flags;
+-			geom.multimesh_buffer = mm_buffer;
+-			geom.multimesh_offset = mm_cur_offset * mm_stride;
++			geom.multimesh_address = mm_address + uint64_t(mm_cur_offset) * mm_stride * sizeof(float);
+ 			geom.mm_stride = mm_stride;
+ 			geom.mm_color_offset = mesh_storage->multimesh_get_color_offset(pending.mm_rid);
+ 			geom.mm_custom_offset = mesh_storage->multimesh_get_custom_data_offset(pending.mm_rid);
+@@ -1406,8 +1335,7 @@ void RenderRaytracing::build_scene(const RenderDataRD *p_render_data) {
+ 			if (surf_data->is_compressed) {
+ 				xform = xform * surf_data->aabb_transform;
+ 			}
+-			geom.multimesh_buffer = mm_buffer;
+-			geom.multimesh_offset = (mm_cur_offset + mi) * mm_stride;
++			geom.multimesh_address = mm_address + uint64_t(mm_cur_offset + mi) * mm_stride * sizeof(float);
+ 			push_instance(surf_data->blas, xform, geom, pending.material, pending.inst_flags, pending.mask);
+ 		}
+ 	}
+@@ -1496,15 +1424,6 @@ void RenderRaytracing::build_scene(const RenderDataRD *p_render_data) {
+ 		}
+ 		rts.textures_version = texture_registry.version;
+ 	}
+-	if (rts.geometry_buffers_version != buffer_registry.version) {
+-		// Mariner E5d: the whole array (the shaders declare RT_MAX_GEOMETRY_BUFFERS), unused slots - the dummy.
+-		rts.geometry_buffers.resize(RT_MAX_GEOMETRY_BUFFERS);
+-		RID *w = rts.geometry_buffers.ptrw();
+-		for (uint32_t i = 0; i < RT_MAX_GEOMETRY_BUFFERS; i++) {
+-			w[i] = i < buffer_registry.buffers.size() ? buffer_registry.buffers[i] : buffer_registry.dummy;
+-		}
+-		rts.geometry_buffers_version = buffer_registry.version;
+-	}
+ 
+ 	RD::get_singleton()->draw_command_end_label();
+ }
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_raytracing.h b/servers/rendering/renderer_rd/forward_clustered/render_raytracing.h
+index af39b1a480..90d307c121 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_raytracing.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_raytracing.h
+@@ -55,17 +55,11 @@ class RenderForwardClustered;
+ // Per TLAS instance geometry data. Must match the GLSL `RTInstanceData` (std430, 128 bytes) documented in
+ // RenderSceneBuffersRD.get_raytracing_instance_buffer().
+ struct alignas(16) RT_InstanceData {
+-	// Mariner E5d: buffers are indices into the geometry buffer array (RenderSceneBuffersRD::
+-	// get_raytracing_geometry_buffers_uniform(), 0 = none) and word offsets into them - not device addresses (D3D12 shaders
+-	// have no pointers).
+-	uint32_t vertex_buffer; // Positions (float3, or unorm16x4 when compressed), then normal/tangent block.
+-	uint32_t vertex_offset;
+-	uint32_t attribute_buffer; // Interleaved color / uv / uv2 / custom attributes.
+-	uint32_t attribute_offset;
+-	uint32_t index_buffer; // 0 when not indexed.
+-	uint32_t index_offset;
+-	uint32_t multimesh_buffer; // Per-instance data of a MultiMesh (transform 12 floats [+ color 4] [+ custom 4]), 0 if none.
+-	uint32_t multimesh_offset;
++	// Buffer device addresses (Mariner D4: Vulkan and D3D12; E5d had indices into an array of storage buffers).
++	uint64_t vertex_address; // Positions (float3, or unorm16x4 when compressed), then normal/tangent block.
++	uint64_t attribute_address; // Interleaved color / uv / uv2 / custom attributes.
++	uint64_t index_address; // 0 when not indexed.
++	uint64_t multimesh_address; // Per-instance data of a MultiMesh (transform 12 floats [+ color 4] [+ custom 4]), 0 if none.
+ 	uint32_t vertex_count;
+ 	uint32_t position_stride;
+ 	uint32_t normal_byte_offset; // Offset of the normal/tangent block in the vertex buffer, RT_OFFSET_NONE if none.
+@@ -121,7 +115,6 @@ enum {
+ 	RT_CACHE_CHUNK_SHIFT = 8,
+ 	RT_CACHE_CHUNK_MASK = 255,
+ 	RT_MAX_TEXTURES = 16384, // Runtime-sized arrays: MAX_UNBOUNDED_DESCRIPTOR_COUNT (Vulkan), UNBOUNDED_DESCRIPTOR_COUNT (D3D12).
+-	RT_MAX_GEOMETRY_BUFFERS = 4096, // Mariner E5d: pathtracer_scene_inc.glsl RT_MAX_GEOMETRY_BUFFERS (slot 0: none).
+ };
+ 
+ enum {
+@@ -268,21 +261,6 @@ class RenderRaytracing {
+ 		uint32_t add(RID p_texture);
+ 	} texture_registry;
+ 
+-	// Mariner E5d: the meshes' (and merged MultiMeshes') buffers the shaders read, in the geometry buffer array. Slot
+-	// 0 is a small dummy buffer (= none).
+-	struct BufferRegistry {
+-		LocalVector<RID> buffers;
+-		HashMap<RID, uint32_t> buffer_to_index;
+-		LocalVector<uint32_t> free_indices;
+-		uint64_t version = 1;
+-		RID dummy;
+-
+-		void initialize();
+-		void finalize();
+-		void scrub_invalid();
+-		uint32_t add(RID p_buffer);
+-	} buffer_registry;
+-
+ 	bool initialized = false;
+ 
+ 	Vector<SurfaceCacheEntry *> surface_chunks;
+@@ -321,8 +299,9 @@ public:
+ 	static bool is_supported();
+ 
+ 	// Mariner E5d: defines of the shaders that read the scene (pathtracer_scene_inc.glsl). On D3D12 a shader indexes
+-	// the arrays of buffers and textures in a loop over the wave's indices (RT_NONUNIFORM_WATERFALL): nir_to_dxil marks
+-	// no resource handle non-uniform, and a non-uniform index into an unmarked handle is undefined in DXIL.
++	// the arrays of textures in a loop over the wave's indices (RT_NONUNIFORM_WATERFALL): nir_to_dxil marks no resource
++	// handle non-uniform, and a non-uniform index into an unmarked handle is undefined in DXIL. Mariner D4: the mesh
++	// buffers are device addresses; MARINER_RT_BDA_WATERFALL=1 reads them in such a loop too (RT_BDA_WATERFALL).
+ 	static String get_scene_shader_defines();
+ 
+ 	// Mariner E5c: per-pixel detail of a dielectric material (RT_MAT_FLAG_WAVE_DETAIL / RT_MAT_FLAG_FOAM_PATTERN):
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_restir.cpp b/servers/rendering/renderer_rd/forward_clustered/render_restir.cpp
+index 482e785850..cadbbca293 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_restir.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_restir.cpp
+@@ -222,8 +222,7 @@ static RID _restir_scene_uniform_set(RID p_shader, const Ref<RenderSceneBuffersR
+ 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, rts.instance_buffer),
+ 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, rts.material_buffer),
+ 			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, linear_repeat),
+-			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, nearest_repeat),
+-			p_render_buffers->get_raytracing_geometry_buffers_uniform(30)); // Mariner E5d: RT_GEOMETRY_BUFFERS_BINDING.
++			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, nearest_repeat));
+ }
+ 
+ bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_render_data, RID p_normal_roughness) {
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl
+index 409b8ada15..b4ab36b6ce 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl
+@@ -12,7 +12,9 @@
+ 
+ #extension GL_EXT_ray_query : require
+ #extension GL_EXT_nonuniform_qualifier : require
+-#ifdef RT_NONUNIFORM_WATERFALL
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference_uvec2 : require
++#if defined(RT_NONUNIFORM_WATERFALL) || defined(RT_BDA_WATERFALL)
+ #extension GL_KHR_shader_subgroup_ballot : require
+ #endif
+ #extension GL_EXT_control_flow_attributes : enable
+@@ -196,7 +198,7 @@ vec3 offset_ray_origin(vec3 p, vec3 n) {
+ 
+ vec4 sample_material_texture(uint tex_idx, vec2 uv, uint mat_flags, float lod) {
+ #ifdef RT_NONUNIFORM_WATERFALL
+-	// Mariner E5d: one texture index of the wave at a time (rt_load(), pathtracer_scene_inc.glsl).
++	// Mariner E5d: one texture index of the wave at a time (nir_to_dxil marks no handle non-uniform).
+ 	vec4 value = vec4(0.0);
+ 	for (;;) {
+ 		uint idx = subgroupBroadcastFirst(tex_idx);
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/pathtracer.glsl b/servers/rendering/renderer_rd/shaders/raytracing/pathtracer.glsl
+index 6b2254d9e4..c779f5f99b 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/pathtracer.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/pathtracer.glsl
+@@ -22,7 +22,9 @@
+ 
+ #extension GL_EXT_ray_query : require
+ #extension GL_EXT_nonuniform_qualifier : require
+-#ifdef RT_NONUNIFORM_WATERFALL
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference_uvec2 : require
++#if defined(RT_NONUNIFORM_WATERFALL) || defined(RT_BDA_WATERFALL)
+ #extension GL_KHR_shader_subgroup_ballot : require
+ #endif
+ #extension GL_EXT_control_flow_attributes : enable
+@@ -130,7 +132,7 @@ vec3 offset_ray_origin(vec3 p, vec3 n) {
+ 
+ vec4 sample_material_texture(uint tex_idx, vec2 uv, uint mat_flags, float lod) {
+ #ifdef RT_NONUNIFORM_WATERFALL
+-	// Mariner E5d: one texture index of the wave at a time (rt_load(), pathtracer_scene_inc.glsl).
++	// Mariner E5d: one texture index of the wave at a time (nir_to_dxil marks no handle non-uniform).
+ 	vec4 value = vec4(0.0);
+ 	for (;;) {
+ 		uint idx = subgroupBroadcastFirst(tex_idx);
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/pathtracer_scene_inc.glsl b/servers/rendering/renderer_rd/shaders/raytracing/pathtracer_scene_inc.glsl
+index 6584ed464a..0a3fe00bf8 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/pathtracer_scene_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/pathtracer_scene_inc.glsl
+@@ -3,42 +3,42 @@
+ // Vertex fetch functions are ported from NVIDIA's Godot fork (raytracing_hit_inc.glsl), adapted to the E5a layout
+ // (MultiMesh instance colors, layer mask) and to inline ray queries.
+ //
+-// Requires: GL_EXT_nonuniform_qualifier, oct_inc.glsl, PT_SCENE_SET.
++// Requires: GL_EXT_buffer_reference, GL_EXT_buffer_reference_uvec2, GL_EXT_nonuniform_qualifier, oct_inc.glsl,
++// PT_SCENE_SET.
+ //
+-// Mariner E5d: the meshes' buffers are an array of storage buffers (binding RT_GEOMETRY_BUFFERS_BINDING of the scene
+-// set, RenderSceneBuffersRD::get_raytracing_geometry_buffers_uniform()), not buffer device addresses: shaders on D3D12
+-// (DXIL) have no pointers. A buffer is an index into the array and a word offset into it.
++// Mariner D4: the meshes' buffers are read through buffer device addresses (64 bits as uvec2, 0 = none) on Vulkan and
++// on D3D12 (Godot 4.8: the descriptor heap index in the high bits, Mesa reads ResourceDescriptorHeap[]). E5d had an
++// array of storage buffers instead, when D3D12 had no device addresses.
+ 
+-#define RT_MAX_GEOMETRY_BUFFERS 4096
+-const uint RT_NO_BUFFER = 0u; // Slot 0: a dummy buffer.
+-
+-#define RT_GEOMETRY_BUFFERS_BINDING 30
+-layout(set = PT_SCENE_SET, binding = RT_GEOMETRY_BUFFERS_BINDING, std430) restrict readonly buffer RTGeometryBuffer {
++layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RTWords {
+ 	uint v[];
++};
++
++bool rt_none(uvec2 p_address) {
++	return p_address.x == 0u && p_address.y == 0u;
+ }
+-rt_geometry_buffers[RT_MAX_GEOMETRY_BUFFERS];
+ 
+-// Mariner E5d: with RT_NONUNIFORM_WATERFALL (D3D12, RenderRaytracing::get_scene_shader_defines()) the threads of a
+-// wave read the buffer one index at a time: nir_to_dxil marks no handle non-uniform, so each handle must be
+-// wave-uniform. Requires GL_KHR_shader_subgroup_ballot then.
+-uint rt_load(uint p_buffer, uint p_word) {
+-#ifdef RT_NONUNIFORM_WATERFALL
++// With RT_BDA_WATERFALL (D3D12 with MARINER_RT_BDA_WATERFALL=1, RenderRaytracing::get_scene_shader_defines()) the
++// threads of a wave read one buffer at a time - in case the D3D12 path does not mark the descriptor of an address as
++// non-uniform. Requires GL_KHR_shader_subgroup_ballot then.
++uint rt_load(uvec2 p_address, uint p_word) {
++#ifdef RT_BDA_WATERFALL
+ 	uint value = 0u;
+ 	for (;;) {
+-		uint first = subgroupBroadcastFirst(p_buffer);
+-		if (first == p_buffer) {
+-			value = rt_geometry_buffers[first].v[p_word];
++		uvec2 first = subgroupBroadcastFirst(p_address);
++		if (first == p_address) {
++			value = RTWords(first).v[p_word];
+ 			break;
+ 		}
+ 	}
+ 	return value;
+ #else
+-	return rt_geometry_buffers[nonuniformEXT(p_buffer)].v[p_word];
++	return RTWords(p_address).v[p_word];
+ #endif
+ }
+ 
+-float rt_load_float(uint p_buffer, uint p_word) {
+-	return uintBitsToFloat(rt_load(p_buffer, p_word));
++float rt_load_float(uvec2 p_address, uint p_word) {
++	return uintBitsToFloat(rt_load(p_address, p_word));
+ }
+ 
+ const uint OFFSET_NONE = 0xFFFFFFFFu;
+@@ -70,15 +70,11 @@ const uint MAT_FLAG_FOAM_PATTERN = 256u;
+ const uint MAT_FLAG_ALPHA_MSDF = 512u; // Mariner AA2.
+ 
+ struct GeometryData {
+-	// Buffers (index into rt_geometry_buffers, RT_NO_BUFFER = 0 if none) and word offsets into them.
+-	uint vertex_buffer;
+-	uint vertex_offset;
+-	uint attribute_buffer;
+-	uint attribute_offset;
+-	uint index_buffer;
+-	uint index_offset;
+-	uint multimesh_buffer;
+-	uint multimesh_offset;
++	// Buffer device addresses (low, high 32 bits; 0 = none).
++	uvec2 vertex_address;
++	uvec2 attribute_address;
++	uvec2 index_address;
++	uvec2 multimesh_address;
+ 	uint vertex_count;
+ 	uint position_stride;
+ 	uint normal_byte_offset;
+@@ -169,15 +165,15 @@ struct TBNResult {
+ };
+ 
+ void get_triangle_indices_ex(GeometryData geom, uint primitive_id, out uint i0, out uint i1, out uint i2) {
+-	if (geom.index_format == 2u || geom.index_buffer == RT_NO_BUFFER) {
++	if (geom.index_format == 2u || rt_none(geom.index_address)) {
+ 		i0 = primitive_id * 3u;
+ 		i1 = primitive_id * 3u + 1u;
+ 		i2 = primitive_id * 3u + 2u;
+ 	} else {
+ 		if (geom.index_format == 0u) {
+ 			uint byte_off = primitive_id * 6u;
+-			uint word0 = rt_load(geom.index_buffer, geom.index_offset + (byte_off >> 2));
+-			uint word1 = rt_load(geom.index_buffer, geom.index_offset + (byte_off >> 2) + 1u);
++			uint word0 = rt_load(geom.index_address, (byte_off >> 2));
++			uint word1 = rt_load(geom.index_address, (byte_off >> 2) + 1u);
+ 			if ((byte_off & 3u) == 0u) {
+ 				i0 = word0 & 0xFFFFu;
+ 				i1 = word0 >> 16;
+@@ -188,24 +184,24 @@ void get_triangle_indices_ex(GeometryData geom, uint primitive_id, out uint i0,
+ 				i2 = word1 >> 16;
+ 			}
+ 		} else {
+-			i0 = rt_load(geom.index_buffer, geom.index_offset + primitive_id * 3u);
+-			i1 = rt_load(geom.index_buffer, geom.index_offset + primitive_id * 3u + 1u);
+-			i2 = rt_load(geom.index_buffer, geom.index_offset + primitive_id * 3u + 2u);
++			i0 = rt_load(geom.index_address, primitive_id * 3u);
++			i1 = rt_load(geom.index_address, primitive_id * 3u + 1u);
++			i2 = rt_load(geom.index_address, primitive_id * 3u + 2u);
+ 		}
+ 	}
+ }
+ 
+ vec2 fetch_uv(GeometryData geom, uint i0, uint i1, uint i2, vec3 bary) {
+-	if (geom.uv_byte_offset == OFFSET_NONE || geom.attribute_buffer == RT_NO_BUFFER) {
++	if (geom.uv_byte_offset == OFFSET_NONE || rt_none(geom.attribute_address)) {
+ 		return vec2(0.0);
+ 	}
+ 	uint stride_words = geom.attribute_stride >> 2;
+ 	uint uv_word_off = geom.uv_byte_offset >> 2;
+ 	vec2 uv0, uv1, uv2;
+ 	if ((geom.flags & GEOM_FLAG_COMPRESSED) != 0u) {
+-		uint p0 = rt_load(geom.attribute_buffer, geom.attribute_offset + i0 * stride_words + uv_word_off);
+-		uint p1 = rt_load(geom.attribute_buffer, geom.attribute_offset + i1 * stride_words + uv_word_off);
+-		uint p2 = rt_load(geom.attribute_buffer, geom.attribute_offset + i2 * stride_words + uv_word_off);
++		uint p0 = rt_load(geom.attribute_address, i0 * stride_words + uv_word_off);
++		uint p1 = rt_load(geom.attribute_address, i1 * stride_words + uv_word_off);
++		uint p2 = rt_load(geom.attribute_address, i2 * stride_words + uv_word_off);
+ 		uv0 = vec2(float(p0 & 0xFFFFu), float(p0 >> 16)) / 65535.0;
+ 		uv1 = vec2(float(p1 & 0xFFFFu), float(p1 >> 16)) / 65535.0;
+ 		uv2 = vec2(float(p2 & 0xFFFFu), float(p2 >> 16)) / 65535.0;
+@@ -216,8 +212,8 @@ vec2 fetch_uv(GeometryData geom, uint i0, uint i1, uint i2, vec3 bary) {
+ 			uv2 = (uv2 - 0.5) * scale;
+ 		}
+ 	} else {
+-		uint b = geom.attribute_buffer;
+-		uint o = geom.attribute_offset + uv_word_off;
++		uvec2 b = geom.attribute_address;
++		uint o = uv_word_off;
+ 		uv0 = vec2(rt_load_float(b, o + i0 * stride_words), rt_load_float(b, o + i0 * stride_words + 1u));
+ 		uv1 = vec2(rt_load_float(b, o + i1 * stride_words), rt_load_float(b, o + i1 * stride_words + 1u));
+ 		uv2 = vec2(rt_load_float(b, o + i2 * stride_words), rt_load_float(b, o + i2 * stride_words + 1u));
+@@ -227,16 +223,16 @@ vec2 fetch_uv(GeometryData geom, uint i0, uint i1, uint i2, vec3 bary) {
+ 
+ vec4 fetch_color(GeometryData geom, uint i0, uint i1, uint i2, vec3 bary) {
+ 	vec4 color = vec4(1.0);
+-	if (geom.color_byte_offset != OFFSET_NONE && geom.attribute_buffer != RT_NO_BUFFER) {
++	if (geom.color_byte_offset != OFFSET_NONE && !rt_none(geom.attribute_address)) {
+ 		uint stride_words = geom.attribute_stride >> 2;
+-		uint off = geom.attribute_offset + (geom.color_byte_offset >> 2);
+-		color = bary.x * unpackUnorm4x8(rt_load(geom.attribute_buffer, i0 * stride_words + off)) + bary.y * unpackUnorm4x8(rt_load(geom.attribute_buffer, i1 * stride_words + off)) + bary.z * unpackUnorm4x8(rt_load(geom.attribute_buffer, i2 * stride_words + off));
++		uint off = geom.color_byte_offset >> 2;
++		color = bary.x * unpackUnorm4x8(rt_load(geom.attribute_address, i0 * stride_words + off)) + bary.y * unpackUnorm4x8(rt_load(geom.attribute_address, i1 * stride_words + off)) + bary.z * unpackUnorm4x8(rt_load(geom.attribute_address, i2 * stride_words + off));
+ 	}
+ 	// MultiMesh instance color (Godot multiplies COLOR by it).
+-	if (geom.multimesh_buffer != RT_NO_BUFFER && geom.mm_color_offset != OFFSET_NONE) {
++	if (!rt_none(geom.multimesh_address) && geom.mm_color_offset != OFFSET_NONE) {
+ 		uint inst = geom.mm_vertices_per_instance == 0u ? 0u : i0 / geom.mm_vertices_per_instance;
+-		uint mb = geom.multimesh_buffer;
+-		uint o = geom.multimesh_offset + inst * geom.mm_stride + geom.mm_color_offset;
++		uvec2 mb = geom.multimesh_address;
++		uint o = inst * geom.mm_stride + geom.mm_color_offset;
+ 		color *= vec4(rt_load_float(mb, o), rt_load_float(mb, o + 1u), rt_load_float(mb, o + 2u), rt_load_float(mb, o + 3u));
+ 	}
+ 	return color;
+@@ -254,10 +250,10 @@ void axis_angle_to_tbn(vec3 axis, float angle, out vec3 tangent, out vec3 binorm
+ 
+ TBNResult fetch_tbn_compressed_vertex(GeometryData geom, uint idx) {
+ 	TBNResult result;
+-	uint n_packed = rt_load(geom.vertex_buffer, geom.vertex_offset + (geom.normal_byte_offset >> 2) + idx * (geom.normal_stride >> 2));
++	uint n_packed = rt_load(geom.vertex_address, (geom.normal_byte_offset >> 2) + idx * (geom.normal_stride >> 2));
+ 	vec2 axis_oct = vec2(float(n_packed & 0xFFFFu), float(n_packed >> 16)) / 65535.0 * 2.0 - 1.0;
+ 	vec3 axis = oct_to_vec3(axis_oct);
+-	uint pos_word1 = rt_load(geom.vertex_buffer, geom.vertex_offset + idx * 2u + 1u);
++	uint pos_word1 = rt_load(geom.vertex_address, idx * 2u + 1u);
+ 	float angle_raw = float(pos_word1 >> 16) / 65535.0;
+ 	result.bitangent_sign = angle_raw > 0.5 ? 1.0 : -1.0;
+ 	float angle = abs(angle_raw * 2.0 - 1.0) * PI;
+@@ -268,13 +264,13 @@ TBNResult fetch_tbn_compressed_vertex(GeometryData geom, uint idx) {
+ 
+ TBNResult fetch_tbn_uncompressed_vertex(GeometryData geom, uint idx) {
+ 	TBNResult result;
+-	uint norm_base = geom.vertex_offset + (geom.normal_byte_offset >> 2);
++	uint norm_base = geom.normal_byte_offset >> 2;
+ 	uint norm_stride = geom.normal_stride >> 2;
+-	uint n_packed = rt_load(geom.vertex_buffer, norm_base + idx * norm_stride);
++	uint n_packed = rt_load(geom.vertex_address, norm_base + idx * norm_stride);
+ 	vec2 n_oct = vec2(float(n_packed & 0xFFFFu), float(n_packed >> 16)) / 65535.0 * 2.0 - 1.0;
+ 	result.normal = oct_to_vec3(n_oct);
+ 	if (geom.normal_stride >= 8u) {
+-		uint t_packed = rt_load(geom.vertex_buffer, norm_base + idx * norm_stride + 1u);
++		uint t_packed = rt_load(geom.vertex_address, norm_base + idx * norm_stride + 1u);
+ 		vec2 t_raw = vec2(float(t_packed & 0xFFFFu), float(t_packed >> 16)) / 65535.0 * 2.0 - 1.0;
+ 		vec2 t_oct = vec2(t_raw.x, abs(t_raw.y) * 2.0 - 1.0);
+ 		result.tangent = oct_to_vec3(t_oct);
+@@ -294,7 +290,7 @@ TBNResult fetch_tbn(GeometryData geom, uint i0, uint i1, uint i2, vec3 bary) {
+ 	result.tangent = vec3(1.0, 0.0, 0.0);
+ 	result.binormal = vec3(0.0, 0.0, 1.0);
+ 	result.bitangent_sign = 1.0;
+-	if (geom.normal_byte_offset == OFFSET_NONE || geom.vertex_buffer == RT_NO_BUFFER) {
++	if (geom.normal_byte_offset == OFFSET_NONE || rt_none(geom.vertex_address)) {
+ 		return result;
+ 	}
+ 	TBNResult t0, t1, t2;
+@@ -317,13 +313,13 @@ TBNResult fetch_tbn(GeometryData geom, uint i0, uint i1, uint i2, vec3 bary) {
+ // Object space position of a vertex in BLAS space (compressed meshes: [0, 1] of the AABB, as in the TLAS).
+ vec3 fetch_position(GeometryData geom, uint i) {
+ 	if ((geom.flags & GEOM_FLAG_COMPRESSED) != 0u) {
+-		uint w0 = rt_load(geom.vertex_buffer, geom.vertex_offset + i * 2u);
+-		uint w1 = rt_load(geom.vertex_buffer, geom.vertex_offset + i * 2u + 1u);
++		uint w0 = rt_load(geom.vertex_address, i * 2u);
++		uint w1 = rt_load(geom.vertex_address, i * 2u + 1u);
+ 		return vec3(float(w0 & 0xFFFFu), float(w0 >> 16), float(w1 & 0xFFFFu)) / 65535.0;
+ 	}
+ 	uint s = geom.position_stride >> 2;
+-	uint o = geom.vertex_offset + i * s;
+-	return vec3(rt_load_float(geom.vertex_buffer, o), rt_load_float(geom.vertex_buffer, o + 1u), rt_load_float(geom.vertex_buffer, o + 2u));
++	uint o = i * s;
++	return vec3(rt_load_float(geom.vertex_address, o), rt_load_float(geom.vertex_address, o + 1u), rt_load_float(geom.vertex_address, o + 2u));
+ }
+ 
+ // ============================================================================
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl b/servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl
+index bfa6ce3622..a0320220ae 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl
+@@ -6,7 +6,9 @@
+ 
+ #extension GL_EXT_ray_query : require
+ #extension GL_EXT_nonuniform_qualifier : require
+-#ifdef RT_NONUNIFORM_WATERFALL
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference_uvec2 : require
++#if defined(RT_NONUNIFORM_WATERFALL) || defined(RT_BDA_WATERFALL)
+ #extension GL_KHR_shader_subgroup_ballot : require
+ #endif
+ 
+@@ -361,7 +363,7 @@ bool shadow_occludes(uint inst, uint prim, vec2 candidate_bary) {
+ 	if (alpha_tex != 0u) {
+ 		vec2 uv = fetch_uv(g, i0, i1, i2, bary) * mat.uv1_scale + mat.uv1_offset;
+ #ifdef RT_NONUNIFORM_WATERFALL
+-		// Mariner E5d: one texture index of the wave at a time (rt_load(), pathtracer_scene_inc.glsl).
++		// Mariner E5d: one texture index of the wave at a time (nir_to_dxil marks no handle non-uniform).
+ 		uint tex_idx = alpha_tex;
+ 		for (;;) {
+ 			uint idx = subgroupBroadcastFirst(tex_idx);
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+index 9aca4c0db5..3884aa6f03 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+@@ -94,7 +94,6 @@ void RenderSceneBuffersRD::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_raytracing_material_buffer"), &RenderSceneBuffersRD::get_raytracing_material_buffer);
+ 	ClassDB::bind_method(D_METHOD("get_raytracing_instance_count"), &RenderSceneBuffersRD::get_raytracing_instance_count);
+ 	ClassDB::bind_method(D_METHOD("get_raytracing_textures"), &RenderSceneBuffersRD::get_raytracing_textures);
+-	ClassDB::bind_method(D_METHOD("get_raytracing_geometry_buffers"), &RenderSceneBuffersRD::get_raytracing_geometry_buffers); // Mariner E5d.
+ 	ClassDB::bind_method(D_METHOD("get_raytracing_texture_uniform_set", "shader", "set"), &RenderSceneBuffersRD::get_raytracing_texture_uniform_set);
+ 
+ 	// Late opaque pass (render_mode opaque_late).
+@@ -313,25 +312,6 @@ TypedArray<RID> RenderSceneBuffersRD::get_raytracing_textures() const {
+ 	return ret;
+ }
+ 
+-TypedArray<RID> RenderSceneBuffersRD::get_raytracing_geometry_buffers() const {
+-	TypedArray<RID> ret;
+-	ret.resize(raytracing_scene.geometry_buffers.size());
+-	for (int i = 0; i < raytracing_scene.geometry_buffers.size(); i++) {
+-		ret[i] = raytracing_scene.geometry_buffers[i];
+-	}
+-	return ret;
+-}
+-
+-RD::Uniform RenderSceneBuffersRD::get_raytracing_geometry_buffers_uniform(uint32_t p_binding) const {
+-	RD::Uniform u;
+-	u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+-	u.binding = p_binding;
+-	for (const RID &rid : raytracing_scene.geometry_buffers) {
+-		u.append_id(rid);
+-	}
+-	return u;
+-}
+-
+ RID RenderSceneBuffersRD::get_raytracing_texture_uniform_set(RID p_shader, uint32_t p_set) {
+ 	ERR_FAIL_COND_V_MSG(!has_raytracing_scene(), RID(), "No raytracing scene this frame (enable Viewport.raytracing_scene_enabled and the rendering/raytracing/scene_acceleration_structures project setting; requires Vulkan or Direct3D 12 with ray query support).");
+ 	ERR_FAIL_COND_V(raytracing_scene.textures.is_empty(), RID());
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+index 0144f72309..5766d902f7 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+@@ -523,9 +523,6 @@ public:
+ 		// Bindless material textures (index 0 is white), copied from the renderer when they change.
+ 		Vector<RID> textures;
+ 		uint64_t textures_version = 0;
+-		// Mariner E5d: the geometry buffer array (RT_InstanceData buffer indices; index 0 is a dummy).
+-		Vector<RID> geometry_buffers;
+-		uint64_t geometry_buffers_version = 0;
+ 
+ 		struct TextureSet {
+ 			RID shader;
+@@ -545,10 +542,6 @@ public:
+ 	uint32_t get_raytracing_instance_count() const;
+ 	TypedArray<RID> get_raytracing_textures() const;
+ 	RID get_raytracing_texture_uniform_set(RID p_shader, uint32_t p_set);
+-	// Mariner E5d: the array of the meshes' buffers RT_InstanceData indexes (pathtracer_scene_inc.glsl,
+-	// RT_GEOMETRY_BUFFERS_BINDING), as a uniform of the given binding.
+-	RD::Uniform get_raytracing_geometry_buffers_uniform(uint32_t p_binding) const;
+-	TypedArray<RID> get_raytracing_geometry_buffers() const;
+ 
+ 	/* Late opaque pass (render_mode opaque_late): copy of the scene color and depth drawn before it, made by the
+ 	   Forward+ renderer in the frames where late opaque surfaces are visible. Exposed to compositor effects. */
+diff --git a/tests/mariner/test_mariner_d4.cpp b/tests/mariner/test_mariner_d4.cpp
+new file mode 100644
+index 0000000000..94c3c845fa
+--- /dev/null
++++ b/tests/mariner/test_mariner_d4.cpp
+@@ -0,0 +1,147 @@
++/**************************************************************************/
++/*  test_mariner_d4.cpp                                                   */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_d4)
++
++#include "servers/rendering/renderer_rd/forward_clustered/render_raytracing.h"
++#include "servers/rendering/rendering_device.h"
++
++#include "modules/modules_enabled.gen.h" // For glslang.
++
++#ifdef MODULE_GLSLANG_ENABLED
++#include "modules/glslang/shader_compile.h"
++#endif
++
++// Mariner engine patch D4: the raytracing scene's mesh buffers are buffer device addresses on Vulkan and on D3D12
++// (Godot 4.8 has them there: the descriptor heap index in the high bits), read as uvec2 buffer references
++// (pathtracer_scene_inc.glsl rt_load()); E5d had an array of storage buffers. The instance record keeps its layout:
++// four 64-bit addresses, then the rest at the same offsets.
++
++namespace TestMarinerD4 {
++
++using RD = RenderingDevice;
++
++TEST_CASE("[Mariner][D4] Instance record: four 64-bit addresses at the start, 128 bytes") {
++	using RT_InstanceData = RendererSceneRenderImplementation::RT_InstanceData;
++	CHECK(sizeof(RT_InstanceData) == 128);
++	CHECK(offsetof(RT_InstanceData, vertex_address) == 0);
++	CHECK(offsetof(RT_InstanceData, attribute_address) == 8);
++	CHECK(offsetof(RT_InstanceData, index_address) == 16);
++	CHECK(offsetof(RT_InstanceData, multimesh_address) == 24);
++	CHECK(offsetof(RT_InstanceData, vertex_count) == 32);
++}
++
++#ifdef MODULE_GLSLANG_ENABLED
++static const char *BDA_GLSL = R"(#version 450
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference_uvec2 : require
++#ifdef RT_BDA_WATERFALL
++#extension GL_KHR_shader_subgroup_ballot : require
++#endif
++layout(local_size_x = 64) in;
++layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RTWords {
++	uint v[];
++};
++struct GeometryData {
++	uvec2 vertex_address;
++	uvec2 attribute_address;
++	uvec2 index_address;
++	uvec2 multimesh_address;
++	uint vertex_count;
++};
++layout(set = 0, binding = 0, std430) restrict readonly buffer Instances {
++	GeometryData data[];
++} instances;
++layout(set = 0, binding = 1, std430) restrict writeonly buffer Result {
++	uint v[];
++} result;
++bool rt_none(uvec2 p_address) {
++	return p_address.x == 0u && p_address.y == 0u;
++}
++uint rt_load(uvec2 p_address, uint p_word) {
++#ifdef RT_BDA_WATERFALL
++	uint value = 0u;
++	for (;;) {
++		uvec2 first = subgroupBroadcastFirst(p_address);
++		if (first == p_address) {
++			value = RTWords(first).v[p_word];
++			break;
++		}
++	}
++	return value;
++#else
++	return RTWords(p_address).v[p_word];
++#endif
++}
++void main() {
++	uint i = gl_GlobalInvocationID.x;
++	GeometryData g = instances.data[i & 15u];
++	result.v[i] = rt_none(g.index_address) ? i : rt_load(g.index_address, i) + rt_load(g.vertex_address, i * 3u);
++}
++)";
++
++static Vector<uint8_t> compile_bda_shader(bool p_waterfall, String &r_error) {
++	String source = BDA_GLSL;
++	if (p_waterfall) {
++		source = source.replace("#version 450\n", "#version 450\n#define RT_BDA_WATERFALL\n");
++	}
++	return compile_glslang_shader(RD::SHADER_STAGE_COMPUTE, source, RD::SHADER_LANGUAGE_VULKAN_VERSION_1_1, RD::SHADER_SPIRV_VERSION_1_3, &r_error);
++}
++
++TEST_CASE("[Mariner][D4] uvec2 buffer references compile, with and without the waterfall loop") {
++	for (bool waterfall : { false, true }) {
++		String error;
++		const Vector<uint8_t> spirv = compile_bda_shader(waterfall, error);
++		INFO(error);
++		INFO(String(waterfall ? "with RT_BDA_WATERFALL" : "without RT_BDA_WATERFALL"));
++		CHECK(spirv.size() > 0);
++		// SpvCapabilityPhysicalStorageBufferAddresses (5347): the references are physical pointers, no descriptors.
++		bool has_capability = false;
++		const uint32_t *w = reinterpret_cast<const uint32_t *>(spirv.ptr());
++		const uint32_t count = spirv.size() / 4;
++		for (uint32_t i = 5; i < count;) {
++			const uint32_t op = w[i] & 0xFFFF;
++			const uint32_t len = w[i] >> 16;
++			if (op == 17 && len >= 2 && w[i + 1] == 5347) { // OpCapability.
++				has_capability = true;
++			}
++			if (len == 0) {
++				break;
++			}
++			i += len;
++		}
++		CHECK(has_capability);
++	}
++}
++#endif
++
++} // namespace TestMarinerD4
+diff --git a/tests/mariner/test_mariner_e5d.cpp b/tests/mariner/test_mariner_e5d.cpp
+index b6057eecce..ccaed31b07 100644
+--- a/tests/mariner/test_mariner_e5d.cpp
++++ b/tests/mariner/test_mariner_e5d.cpp
+@@ -44,10 +44,10 @@ TEST_FORCE_LINK(test_mariner_e5d)
+ #include "modules/glslang/shader_compile.h"
+ #endif
+ 
+-// Mariner engine patch E5d (ray tracing on D3D12): the scene's mesh buffers are an array of storage buffers instead of
+-// buffer device addresses. Shader reflection gives each storage buffer binding its array size (array_count), kept by
+-// the shader container's serialization, and the waterfall loop the D3D12 scene shaders index the arrays with
+-// (RT_NONUNIFORM_WATERFALL) compiles. Drawing on D3D12 is validated under Wine + vkd3d-proton and on the PC.
++// Mariner engine patch E5d (ray tracing on D3D12): arrays of storage buffers in RenderingDevice. Shader reflection gives
++// each storage buffer binding its array size (array_count), kept by the shader container's serialization, and the
++// waterfall loop the D3D12 scene shaders index arrays with (RT_NONUNIFORM_WATERFALL) compiles. The scene's mesh buffers
++// themselves are buffer device addresses again since D4 (Godot 4.8 has them on D3D12), see test_mariner_d4.cpp.
+ 
+ namespace TestMarinerE5d {
+ 
+diff --git a/tests/mariner/test_mariner_v1.cpp b/tests/mariner/test_mariner_v1.cpp
+index 56c51279dc..8a4d7dc29c 100644
+--- a/tests/mariner/test_mariner_v1.cpp
++++ b/tests/mariner/test_mariner_v1.cpp
+@@ -38,6 +38,8 @@ TEST_FORCE_LINK(test_mariner_v1)
+ #include "scene/resources/surface_tool.h"
+ #include "servers/rendering/rendering_server.h"
+ 
++#include <cfloat>
++
+ // Mariner engine patch V1: cluster LOD (the DAG of Nanite) built with meshoptimizer. Here: the structure of the DAG
+ // on a dense sphere (cluster sizes, levels, nested LOD spheres, monotonic errors), cuts at any error threshold that
+ // cover the surface once (area, triangle counts), and the data through ArrayMesh (build, save / load).

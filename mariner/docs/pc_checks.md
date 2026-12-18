@@ -3,6 +3,23 @@
 Прогоны пользователя на ПК (RTX 2070 Max-Q, Windows; Vulkan и D3D12) — что показали, что исправлено по ним.
 Свежие — сверху. Описание патчей и как их проверять — в `../README.md`; логи прогонов — `tests/_runs/<дата_время>/`.
 
+## D4: трассировка читает меши по адресам буферов (18.12) — проверить на ПК
+
+* Патч `0121-Mariner-D4-…` (`4e29c9bf02`, бандл `mariner-4.8-d4.bundle`): `RT_InstanceData` снова с 64-битными
+  адресами (Vulkan и D3D12: в 4.8 у D3D12 есть адреса буферов, SM 6.6); убраны массив буферов E5d (binding 30, 4096),
+  реестр и waterfall по буферам на D3D12; `MARINER_RT_BDA_WATERFALL=1` — запасной waterfall по адресам (D3D12).
+* Новая сцена `tests/e12/pt_divergent.gd`: сетка 32×32 отдельных мешей, соседние лучи волны — разные буферы; path
+  tracer = растр в каждом из 8 кадров. Порча чтения (соседнее слово) ловится: 8/8 кадров, 9504 пикселя.
+* Сервер: doctest Mariner 192/192 (+2 D4), lavapipe `e12`, `e20` — 15/15, `test_patches.sh` 121 — ok.
+* ПК: Vulkan и D3D12 `-Only e12,e20`. Если на D3D12 падает `pt_divergent` — повтор с `MARINER_RT_BDA_WATERFALL=1`.
+
+## CI форка: статические проверки (18.12)
+
+* Job «Static checks» (prek) упал на коммите `mariner/` (`a729eeeddc`). Исправлено в `mariner: pass the static checks of
+  CI`: патчи исключены из хуков (codespell/форматирование переписывали `.patch`), владельцы `/mariner/` в CODEOWNERS,
+  кэши `tests/*/.godot/` и `vksync.txt` убраны из git, shebang-скрипты исполняемые, ruff/mypy/codespell в скриптах и
+  сценах. Сервер: `prek run` по всем файлам `mariner/` — ok.
+
 ## V5-B найдена и исправлена (18.12)
 
 * Тесты `v5/sw_resolve`, `v5/sw_split` проверяют каждый из 24 кадров (раньше — один): на NVIDIA падали в каждом прогоне
