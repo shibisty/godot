@@ -1,8 +1,8 @@
 extends SceneTree
-# DIAGNOSTICS (V5-B, not an e2e scene): a copy of ../sw_resolve.gd counting the debug colours of mariner-4.8-diagB.
+# DIAGNOSTICS (V5-B, not an e2e scene): a copy of ../sw_resolve.gd counting the debug colors of mariner-4.8-diagB.
 # V5-T2: render_mode visibility_resolve - the software rasterized stones shaded by their ordinary material.
 #   godot --path . --rendering-driver vulkan -s sw_resolve.gd     -> "sw_resolve_check ok"
-# The same stones (low poly spheres with vertex colours, instance colours, partly sunk into a ground plane) drawn by
+# The same stones (low poly spheres with vertex colors, instance colors, partly sunk into a ground plane) drawn by
 # the GPU and by the software raster + resolve, with the same shader (the resolve one adds the render mode), in each
 # of FRAMES consecutive frames:
 #   attrs - unshaded, the attributes as colour (normal, tangent, UV, COLOR): the resolve gives what the vertex stage did;

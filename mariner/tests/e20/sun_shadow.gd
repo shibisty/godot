@@ -105,7 +105,7 @@ func _diff(a: Image, b: Image, lit: float) -> float:
 		x += 0.05
 	return d / maxf(n * lit, 1e-6)
 
-# Pixel noise: mean absolute difference of horizontal neighbours in the penumbra region, relative to lit.
+# Pixel noise: mean absolute difference of horizontal neighbors in the penumbra region, relative to lit.
 func _noise(img: Image, lit: float) -> float:
 	var d := 0.0
 	var n := 0

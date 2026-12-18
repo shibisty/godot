@@ -85,7 +85,7 @@ func _initialize() -> void:
 	vp.add_child(cam)
 	attrs = CameraAttributesPractical.new()
 	cam.attributes = attrs
-	# the wall at 30 m: vertical stripes 0.6 m (about 7 px), grey 0.2 / 0.8
+	# the wall at 30 m: vertical stripes 0.6 m (about 7 px), gray 0.2 / 0.8
 	var light := _unlit(Color(0.8, 0.8, 0.8))
 	var dark := _unlit(Color(0.2, 0.2, 0.2))
 	for i in range(-40, 40):

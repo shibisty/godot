@@ -12,7 +12,7 @@ var vp: SubViewport
 var cam: Camera3D
 var sun: DirectionalLight3D
 var dyn: MeshInstance3D
-var statics: Array[MeshInstance3D] = []
+var static_meshes: Array[MeshInstance3D] = []
 var rs := RenderingServer
 
 func _check(cond: bool, what: String) -> void:
@@ -58,7 +58,7 @@ func _initialize() -> void:
 		m.mesh = box
 		m.position = Vector3(rng.randf_range(-90, 90), 2.0, rng.randf_range(-140, 10))
 		vp.add_child(m)
-		statics.append(m)
+		static_meshes.append(m)
 	dyn = MeshInstance3D.new()
 	var sm := SphereMesh.new()
 	sm.radius = 1.5
@@ -187,7 +187,7 @@ func _run() -> void:
 		return
 
 	# 2. A static caster in view moves during the walk: the cascades with it are redrawn, not scrolled.
-	var moved := statics[0]
+	var moved := static_meshes[0]
 	moved.position = Vector3(2, 2, -6)
 	await _frames(45)
 	var path2 := []
@@ -223,7 +223,7 @@ func _run() -> void:
 	_check(worst < 0.0005, "moved static caster: same image as without scrolling (%.6f)" % worst)
 
 	# 3. A static caster hidden mid-walk.
-	var hidden := statics[3]
+	var hidden := static_meshes[3]
 	hidden.position = Vector3(-1, 2, -5)
 	hidden.shadow_cache_mode = GeometryInstance3D.SHADOW_CACHE_MODE_STATIC
 	var show := func(_s: bool) -> void:

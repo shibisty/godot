@@ -32,7 +32,7 @@ func _image(frames := 40) -> Image:
 	img.convert(Image.FORMAT_RGBAF)
 	return img
 
-# Mean light on the floor over a square of half size `h` metres at (x, z), and the share of lit pixels.
+# Mean light on the floor over a square of half size `h` meters at (x, z), and the share of lit pixels.
 func _floor(img: Image, x: float, z: float, h: float, lit: float) -> Vector2:
 	var a := cam.unproject_position(Vector3(x - h, 0, z - h))
 	var b := cam.unproject_position(Vector3(x + h, 0, z + h))

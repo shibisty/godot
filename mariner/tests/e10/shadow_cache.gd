@@ -9,7 +9,7 @@ var vp: SubViewport
 var cam: Camera3D
 var sun: DirectionalLight3D
 var dyn: MeshInstance3D
-var statics: Array[MeshInstance3D] = []
+var static_meshes: Array[MeshInstance3D] = []
 var rs := RenderingServer
 
 func _check(cond: bool, what: String) -> void:
@@ -55,7 +55,7 @@ func _initialize() -> void:
 		m.mesh = box
 		m.position = Vector3(rng.randf_range(-90, 90), 2.0, rng.randf_range(-140, 10))
 		vp.add_child(m)
-		statics.append(m)
+		static_meshes.append(m)
 	dyn = MeshInstance3D.new()
 	var sm := SphereMesh.new()
 	sm.radius = 1.5
@@ -165,7 +165,7 @@ func _run() -> void:
 
 	# A static box moves: refreshes, then hits again after settling.
 	await _frames(40)
-	statics[0].position = Vector3(1, 2, -6)
+	static_meshes[0].position = Vector3(1, 2, -6)
 	var c3 := await _count(3)
 	_check(c3.y >= 1, "moved static -> refresh: %s" % c3)
 	await _frames(40)
@@ -209,11 +209,11 @@ func _run() -> void:
 	# Modes: DYNAMIC box is drawn every frame; STATIC sphere is cached even while moving.
 	await _frames(5)
 	var d0 := int(_stats().get("dynamic_instances", 0))
-	statics[1].shadow_cache_mode = GeometryInstance3D.SHADOW_CACHE_MODE_DYNAMIC
+	static_meshes[1].shadow_cache_mode = GeometryInstance3D.SHADOW_CACHE_MODE_DYNAMIC
 	await _frames(3)
 	var d1 := int(_stats().get("dynamic_instances", 0))
 	_check(d1 > d0, "mode dynamic: box drawn every frame (%d -> %d)" % [d0, d1])
-	statics[1].shadow_cache_mode = GeometryInstance3D.SHADOW_CACHE_MODE_AUTO
+	static_meshes[1].shadow_cache_mode = GeometryInstance3D.SHADOW_CACHE_MODE_AUTO
 
 	# Turning the cache off frees it.
 	rs.directional_shadow_cache_set_enabled(false)

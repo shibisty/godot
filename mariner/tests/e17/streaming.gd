@@ -29,7 +29,7 @@ func _check(cond: bool, what: String) -> void:
 func _level_colour(level: int) -> Color:
 	return Color.from_hsv(float(level) / 12.0, 0.9, 0.9)
 
-# Writes a .ctex (GST2, DATA_FORMAT_IMAGE, RGBA8 with mips) whose levels are flat colours; returns the full image.
+# Writes a .ctex (GST2, DATA_FORMAT_IMAGE, RGBA8 with mips) whose levels are flat colors; returns the full image.
 func _write_ctex() -> Image:
 	var data := PackedByteArray()
 	var level := 0

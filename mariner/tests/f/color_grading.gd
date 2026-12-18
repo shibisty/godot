@@ -2,18 +2,18 @@ extends SceneTree
 # F3: color grading (Environment.color_grading_*), Forward+.
 #   godot --path . --rendering-driver vulkan -s color_grading.gd     -> "color_grading_check ok"
 # Unshaded patches of known linear colors fill the view (linear tone mapper, so the output is the graded input):
-# a dark grey, a mid grey, a light grey and an over-bright saturated orange.
+# a dark gray, a mid gray, a light gray and an over-bright saturated orange.
 # 1. Enabled with defaults: no change.
-# 2. White balance: 3200 K turns grey blue, 10000 K warm, a positive tint magenta; grey keeps its luminance.
+# 2. White balance: 3200 K turns gray blue, 10000 K warm, a positive tint magenta; gray keeps its luminance.
 # 3. Shadows / midtones / highlights: a shadow tint reaches the dark patch, hardly the light one; a highlight tint
 #    the reverse.
-# 4. ASC CDL: offset brightens, power darkens mid grey, saturation 0 makes the orange grey.
+# 4. ASC CDL: offset brightens, power darkens mid gray, saturation 0 makes the orange gray.
 # 6. F3b night vision: below color_grading_night_vision_start (scene luminance) colors fade toward a blue-tinted
-#    scotopic luminance; the light patch above it keeps its color, a grey keeps its luminance.
-# 7. F3c: the channel mixer swaps red and blue (the orange turns blue); contrast 1.5 keeps mid grey, darkens the dark
-#    patch, brightens the light one; vibrance 2 scales the chroma by 2 - saturation: the tinted grey (white balance 4500 K)
+#    scotopic luminance; the light patch above it keeps its color, a gray keeps its luminance.
+# 7. F3c: the channel mixer swaps red and blue (the orange turns blue); contrast 1.5 keeps mid gray, darkens the dark
+#    patch, brightens the light one; vibrance 2 scales the chroma by 2 - saturation: the tinted gray (white balance 4500 K)
 #    more than the vivid orange (saturation 2 doubles both); curves: shadow gamma 1.5 darkens the dark patch only,
-#    highlight scale 0.5 darkens the light patch only (mid grey, the pivot, stays), a red-only gamma tints dark grey cyan.
+#    highlight scale 0.5 darkens the light patch only (mid gray, the pivot, stays), a red-only gamma tints dark gray cyan.
 # 5. Gamut mapping: the over-bright orange keeps its hue in an 8-bit output (scaled down, not clipped to yellow).
 
 var fails := PackedStringArray()
@@ -95,7 +95,7 @@ func _run() -> void:
 	_check("color_grading_enabled" in env and not env.color_grading_enabled, "properties and defaults")
 	var base := await _shot()
 	_p("off", base)
-	_check(abs(base[1].r - 0.18) < 0.01, "test setup: mid grey reads 0.18 (%.3f)" % base[1].r)
+	_check(abs(base[1].r - 0.18) < 0.01, "test setup: mid gray reads 0.18 (%.3f)" % base[1].r)
 
 	env.color_grading_enabled = true
 	env.color_grading_gamut_mapping = false
@@ -115,9 +115,9 @@ func _run() -> void:
 	_p("3200 K", cold)
 	_p("10000 K", warm)
 	_p("tint +0.6", magenta)
-	_check(cold[1].b > cold[1].r * 1.3, "3200 K turns grey blue")
-	_check(warm[1].r > warm[1].b * 1.1, "10000 K turns grey warm")
-	_check(magenta[1].g < magenta[1].r and magenta[1].g < magenta[1].b, "positive tint turns grey magenta")
+	_check(cold[1].b > cold[1].r * 1.3, "3200 K turns gray blue")
+	_check(warm[1].r > warm[1].b * 1.1, "10000 K turns gray warm")
+	_check(magenta[1].g < magenta[1].r and magenta[1].g < magenta[1].b, "positive tint turns gray magenta")
 	_check(abs(_lum(cold[1]) - 0.18) < 0.02, "white balance keeps the luminance (%.3f)" % _lum(cold[1]))
 
 	env.color_grading_shadows = Color(0.6, 0.8, 1.4)
@@ -143,9 +143,9 @@ func _run() -> void:
 	_p("offset +0.05", off)
 	_p("power 1.2", pw)
 	_p("saturation 0", gray)
-	_check(off[1].r > 0.18 * 1.5, "CDL offset (in ACEScct) brightens mid grey (%.3f)" % off[1].r)
-	_check(pw[1].r < 0.18 * 0.8, "CDL power darkens mid grey (%.3f)" % pw[1].r)
-	_check(abs(gray[3].r - gray[3].b) < 0.02 * gray[3].r, "saturation 0 makes the orange grey")
+	_check(off[1].r > 0.18 * 1.5, "CDL offset (in ACEScct) brightens mid gray (%.3f)" % off[1].r)
+	_check(pw[1].r < 0.18 * 0.8, "CDL power darkens mid gray (%.3f)" % pw[1].r)
+	_check(abs(gray[3].r - gray[3].b) < 0.02 * gray[3].r, "saturation 0 makes the orange gray")
 
 	# F3b night vision (start 0.5, end 0.01: the dark patch mostly scotopic, the light one untouched).
 	_check("color_grading_night_vision" in env, "F3b properties")
@@ -161,9 +161,9 @@ func _run() -> void:
 	_p("night vision 1", nv)
 	_check(absf(nv_off[0].b - base[0].b) < 0.002, "night vision 0 changes nothing")
 	_check(nv[0].b > nv[0].r * 1.3, "night vision: the dark patch turns blue (%.4f / %.4f)" % [nv[0].b, nv[0].r])
-	_check(nv[1].b > nv[1].r * 1.03 and nv[1].b / nv[1].r < nv[0].b / nv[0].r, "night vision: mid grey less than the dark patch")
+	_check(nv[1].b > nv[1].r * 1.03 and nv[1].b / nv[1].r < nv[0].b / nv[0].r, "night vision: mid gray less than the dark patch")
 	_check(absf(nv[2].b - base[2].b) + absf(nv[2].r - base[2].r) < 0.01, "night vision: the light patch untouched")
-	_check(absf(_lum(nv[0]) - _lum(base[0])) < 0.15 * _lum(base[0]), "night vision keeps the luminance of grey (%.4f vs %.4f)" % [_lum(nv[0]), _lum(base[0])])
+	_check(absf(_lum(nv[0]) - _lum(base[0])) < 0.15 * _lum(base[0]), "night vision keeps the luminance of gray (%.4f vs %.4f)" % [_lum(nv[0]), _lum(base[0])])
 	var orange_sat_nv: float = (nv[3].r - nv[3].b) / max(nv[3].r, 1e-4)
 	print("  orange saturation with night vision %.3f" % orange_sat_nv)
 
@@ -185,7 +185,7 @@ func _run() -> void:
 	var con := await _shot()
 	env.color_grading_contrast = 1.0
 	_p("contrast 1.5", con)
-	_check(absf(con[1].r - base[1].r) < 0.006, "contrast keeps mid grey (%.4f vs %.4f)" % [con[1].r, base[1].r])
+	_check(absf(con[1].r - base[1].r) < 0.006, "contrast keeps mid gray (%.4f vs %.4f)" % [con[1].r, base[1].r])
 	_check(con[0].r < base[0].r * 0.8 and con[2].r > base[2].r * 1.2, "contrast: dark darker, light brighter")
 
 	env.color_grading_temperature = 4500.0
@@ -203,14 +203,14 @@ func _run() -> void:
 	var kv_orange: float = chroma.call(vib[3]) / maxf(chroma.call(tinted[3]), 1e-5)
 	var ks_grey: float = chroma.call(sat2[1]) / maxf(chroma.call(tinted[1]), 1e-5)
 	var ks_orange: float = chroma.call(sat2[3]) / maxf(chroma.call(tinted[3]), 1e-5)
-	print("  chroma x: vibrance 2 — tinted grey %.2f, orange %.2f; saturation 2 — %.2f, %.2f" % [kv_grey, kv_orange, ks_grey, ks_orange])
-	# vibrance v scales the chroma by 1 + (v - 1)(1 - saturation): tinted grey more, the vivid orange little
+	print("  chroma x: vibrance 2 — tinted gray %.2f, orange %.2f; saturation 2 — %.2f, %.2f" % [kv_grey, kv_orange, ks_grey, ks_orange])
+	# vibrance v scales the chroma by 1 + (v - 1)(1 - saturation): tinted gray more, the vivid orange little
 	var sat_of := func(c: Color) -> float:
 		var top := maxf(c.r, maxf(c.g, c.b))
 		return (top - minf(c.r, minf(c.g, c.b))) / maxf(top, 1e-5)
 	var want_grey: float = 2.0 - sat_of.call(tinted[1])
 	var want_orange: float = 2.0 - sat_of.call(tinted[3])
-	print("  vibrance expected: grey %.2f, orange %.2f" % [want_grey, want_orange])
+	print("  vibrance expected: gray %.2f, orange %.2f" % [want_grey, want_orange])
 	_check(absf(kv_grey - want_grey) < 0.05 and absf(kv_orange - want_orange) < 0.05 and kv_grey > kv_orange + 0.25,
 		"vibrance boosts the slight tint more than the vivid orange (%.2f / %.2f)" % [kv_grey, kv_orange])
 	_check(ks_grey > 1.7 and ks_orange > 1.3, "test: saturation 2 boosts both")
@@ -231,7 +231,7 @@ func _run() -> void:
 		"shadow gamma: only the dark patch, as m (x/m)^g (%.4f)" % cv_sh[0].r)
 	_check(absf(cv_hl[2].r - (0.18 + (base[2].r - 0.18) * 0.5)) < 0.01 and absf(cv_hl[1].r - base[1].r) < 0.004 and absf(cv_hl[0].r - base[0].r) < 0.003,
 		"highlight scale: only the light patch, as m + (x - m) s (%.4f)" % cv_hl[2].r)
-	_check(red_gamma[0].r < red_gamma[0].g * 0.8 and absf(red_gamma[0].g - base[0].g) < 0.003, "a red-only curve tints dark grey cyan")
+	_check(red_gamma[0].r < red_gamma[0].g * 0.8 and absf(red_gamma[0].g - base[0].g) < 0.003, "a red-only curve tints dark gray cyan")
 
 
 	vp.use_hdr_2d = false

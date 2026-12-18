@@ -61,7 +61,7 @@ func _mean_rect(img: Image, x0: float, x1: float, z0: float, z1: float) -> float
 			n += 1
 	return v / maxi(n, 1)
 
-# Mean absolute difference of horizontal neighbours relative to the mean (pixel noise) over a region.
+# Mean absolute difference of horizontal neighbors relative to the mean (pixel noise) over a region.
 func _noise(img: Image, x0: float, x1: float, z0: float, z1: float) -> float:
 	var a := cam.unproject_position(Vector3(x0, 0, z0))
 	var b := cam.unproject_position(Vector3(x1, 0, z1))

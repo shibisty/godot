@@ -6,8 +6,8 @@
 # 1. Fresh git worktree at 4.8-stable (the fork moved from 4.7.2 to 4.8 on 17.12.2026), `git am --3way` mariner/patches/0001..N in order.
 # 2. The resulting tree must be identical to the fork commit the patches were exported from (default: HEAD of the
 #    repo, i.e. the fork this mariner/ folder is in = github.com/shibisty/godot; --branch takes any ref). README.md,
-#    README.ru.md, README.ua.md, README.godot.md, the README's pictures docs/shots/ and mariner/ (build, tests, patches) are fork-only and not
-#    compared.
+#    README.ru.md, README.ua.md, README.godot.md, the README's pictures docs/shots/, mariner/ (build, tests, patches) and the fork's CI settings
+#    (.pre-commit-config.yaml, .github/CODEOWNERS) are fork-only and not compared.
 # 3. `git diff --check` (whitespace errors) over everything the patches touch, thirdparty/ excluded.
 # 4. No GLSL line "};" removed and every GLSL block / struct of the changed files ends with ";" (glsl_blocks_check.py;
 #    clang-format drops the semicolon of blocks without an instance name: do not run it on GLSL), then clang-format (Godot's .clang-format) on the C/C++ lines the patches change
@@ -99,11 +99,11 @@ done
 
 echo "== Tree vs $BRANCH (fork-only README*.md / docs/shots / mariner excluded)"
 if REF="$(git -C "$REPO" rev-parse -q --verify "$BRANCH^{commit}")"; then
-	if git -C "$WT" diff --quiet HEAD "$REF" -- . ':(exclude)README.md' ':(exclude)README.ru.md' ':(exclude)README.ua.md' ':(exclude)README.godot.md' ':(exclude)docs/shots' ':(exclude)mariner'; then
+	if git -C "$WT" diff --quiet HEAD "$REF" -- . ':(exclude)README.md' ':(exclude)README.ru.md' ':(exclude)README.ua.md' ':(exclude)README.godot.md' ':(exclude)docs/shots' ':(exclude)mariner' ':(exclude).pre-commit-config.yaml' ':(exclude).github/CODEOWNERS'; then
 		ok "tree identical to $BRANCH ($(git -C "$REPO" rev-parse --short "$REF"))"
 	else
 		fail "tree differs from $BRANCH (patches not re-exported from the fork?)"
-		git -C "$WT" diff --stat HEAD "$REF" -- . ':(exclude)README.md' ':(exclude)README.ru.md' ':(exclude)README.ua.md' ':(exclude)README.godot.md' ':(exclude)docs/shots' ':(exclude)mariner' | tail -20
+		git -C "$WT" diff --stat HEAD "$REF" -- . ':(exclude)README.md' ':(exclude)README.ru.md' ':(exclude)README.ua.md' ':(exclude)README.godot.md' ':(exclude)docs/shots' ':(exclude)mariner' ':(exclude).pre-commit-config.yaml' ':(exclude).github/CODEOWNERS' | tail -20
 	fi
 else
 	echo "skip: no $BRANCH in $REPO"

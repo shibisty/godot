@@ -1,13 +1,13 @@
 extends SceneTree
 # G2: auto exposure from a histogram of the log luminance (CameraAttributes.auto_exposure_mode = Histogram).
 #   godot --path . --rendering-driver vulkan -s auto_exposure.gd     -> "auto_exposure_check ok"
-# Unshaded scene, no lights: a grey wall filling the view; the output grey (linear) tells the exposure.
+# Unshaded scene, no lights: a gray wall filling the view; the output gray (linear) tells the exposure.
 # 1. A small very bright patch (a lamp, 1.4 % of the frame, 300x the wall): the average mode darkens the whole frame,
 #    the histogram mode (the brightest 2 % left out) keeps the wall as it was.
 # 2. Without the patch both modes expose the wall alike (the same 1x1 luminance the tone mapper reads).
 # 3. Separate speeds: toward a brighter scene fast (speed 8), toward a darker one slowly (speed_dark 0.5): after the
 #    same wall time the brightening has converged, the darkening has not.
-# 4. Center weight: bright corners around a grey center - with weight 1 the center is exposed brighter than with 0.
+# 4. Center weight: bright corners around a gray center - with weight 1 the center is exposed brighter than with 0.
 
 var fails := PackedStringArray()
 var vp: SubViewport
@@ -112,7 +112,7 @@ func _run() -> void:
 	lamp.visible = true
 	var avg_lamp := await _settle(false)
 	var hist_lamp := await _settle(true)
-	print("  wall grey: average %.3f -> %.3f with the lamp, histogram %.3f -> %.3f" % [avg_plain, avg_lamp, hist_plain, hist_lamp])
+	print("  wall gray: average %.3f -> %.3f with the lamp, histogram %.3f -> %.3f" % [avg_plain, avg_lamp, hist_plain, hist_lamp])
 	_check(absf(hist_plain - avg_plain) < 0.05 * avg_plain, "without the lamp both modes expose alike (%.3f vs %.3f)" % [hist_plain, avg_plain])
 	_check(avg_lamp < avg_plain * 0.5, "the average mode darkens the frame for the lamp (%.3f -> %.3f)" % [avg_plain, avg_lamp])
 	_check(absf(hist_lamp - hist_plain) < 0.1 * hist_plain, "the histogram mode leaves the lamp out (%.3f -> %.3f)" % [hist_plain, hist_lamp])
@@ -143,7 +143,7 @@ func _run() -> void:
 	var flat := await _settle(true)
 	attributes.auto_exposure_center_weight = 1.0
 	var centered := await _settle(true)
-	print("  bright corners: center grey %.3f with center weight 0, %.3f with 1" % [flat, centered])
+	print("  bright corners: center gray %.3f with center weight 0, %.3f with 1" % [flat, centered])
 	_check(centered > flat * 1.2, "center weight exposes for the center (%.3f > %.3f)" % [centered, flat])
 
 	if fails.is_empty():

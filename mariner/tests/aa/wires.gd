@@ -1,7 +1,7 @@
 extends SceneTree
 # Mariner AA3: BaseMaterial3D.wire_antialiasing (Persson) - thin tubes along the local Y axis, at least a pixel wide.
 # Unlit white wires on black, so a pixel is its coverage. Horizontal-ish wires 0.2 .. 3 px thick. Checks:
-#   energy  - the same light as the plain wire (rasterised at the pixel centre: right on average) per wire, 15 %;
+#   energy  - the same light as the plain wire (rasterized at the pixel center: right on average) per wire, 15 %;
 #   gaps    - a wire of 0.3 px has gaps (columns with nothing) without antialiasing, none with it;
 #   edge    - a 2 px wire has partial pixels along its edges with it.
 # Prints "wires_check ok".

@@ -1,13 +1,13 @@
 extends SceneTree
 # GB2 / GB3: surface decals (render_mode surface_decal, Forward+) - the decal buffer and the opaque pass.
 #   godot --path . --rendering-driver vulkan -s decals.gd [--rendering-method mobile] [-- msaa]   -> "decals_check ok"
-# A camera looks straight down at a floor of two halves: left surface_class 3 ("mud"), right 9 ("metal"), both grey.
+# A camera looks straight down at a floor of two halves: left surface_class 3 ("mud"), right 9 ("metal"), both gray.
 # A sun from +z, low (25 degrees). A decal box across both halves (x -3..3, z -1..1) makes a groove along x:
 #   on mud: DECAL_HEIGHT -0.15 * dip, DECAL_WETNESS dip, ALBEDO dark brown by ALPHA 0.6 * dip;
 #   on metal: DECAL_ROUGHNESS -0.6 * dip only.
 # A second, smaller decal adds a constant -0.02 m in the middle (overlapping heights add up).
 # Checks (a compositor effect reads the decal buffer after the opaque pass):
-# 1. the buffer: mud centre height -0.17 (both decals), wetness 1; metal centre height 0 and roughness -0.6; outside 0;
+# 1. the buffer: mud center height -0.17 (both decals), wetness 1; metal center height 0 and roughness -0.6; outside 0;
 # 2. the picture: the groove on mud is darker than the same place without decals (albedo, wetness);
 # 3. the slopes turn the light: the groove's side facing the sun is brighter than the side away from it (equal without);
 # 4. Mobile / Compatibility: the boxes are not drawn (the picture is the same as without them).
@@ -179,7 +179,7 @@ func _run() -> void:
 	# 2. Darker groove on mud.
 	var g_with := _px(with_img, mud_c.x, mud_c.y)
 	var g_without := _px(without_img, mud_c.x, mud_c.y)
-	print("decals: mud centre with %.3f without %.3f; metal centre with %.3f without %.3f" % [g_with, g_without, _px(with_img, metal_c.x, metal_c.y), _px(without_img, metal_c.x, metal_c.y)])
+	print("decals: mud center with %.3f without %.3f; metal center with %.3f without %.3f" % [g_with, g_without, _px(with_img, metal_c.x, metal_c.y), _px(without_img, metal_c.x, metal_c.y)])
 	_check(g_with < g_without * 0.75, "mud: the groove is darker (albedo, wetness; sRGB values)")
 	# 3. The slopes: the sun comes from +z; the groove's side at z < 0 rises towards +z... its normal tilts to +z (to the
 	# sun) - brighter; the side at z > 0 tilts to -z - darker. Without decals both are the same.

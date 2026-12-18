@@ -5,8 +5,8 @@ extends SceneTree
 #   run_shading.sh: godot -s shading.gd twice, first with the overrides off (override.cfg), then with the defaults (on)
 #   -> "shading_check ok" from the second run, which compares against the first.
 # Scene: three tiles under a sun 70 deg from the zenith, ambient from a uniform white color.
-#   A: rough (roughness 1) grey tile, no AO texture: M1 changes its direct light.
-#   B: smooth (roughness 0.15) grey tile: M1 changes it little (Burley-like there).
+#   A: rough (roughness 1) gray tile, no AO texture: M1 changes its direct light.
+#   B: smooth (roughness 0.15) gray tile: M1 changes it little (Burley-like there).
 #   C: rough tile with an AO texture of 0.5: M2 darkens its direct light, M3 brightens its ambient.
 # A second sun-less view checks M3 alone.
 

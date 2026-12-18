@@ -1,7 +1,7 @@
 extends SceneTree
 # Diagnostics of v5/sw_resolve on the PC (4.8 trial): drawn pixels of every view (hardware / software) and the pipeline
 #   compilations for 40 frames. From mariner\tests\v5:  ..\..\..\bin\godot.windows.editor.x86_64.console.exe --path . -s bench/sw_resolve_diag.gd
-# The same stones (low poly spheres with vertex colours, instance colours, partly sunk into a ground plane) drawn by
+# The same stones (low poly spheres with vertex colors, instance colors, partly sunk into a ground plane) drawn by
 # the GPU and by the software raster + resolve, with the same shader (the resolve one adds the render mode):
 #   attrs - unshaded, the attributes as colour (normal, tangent, UV, COLOR): the resolve gives what the vertex stage did;
 #   lit   - a sun with shadows, ambient light, fog, two multimeshes: the final picture matches (the ground plane is drawn by the GPU in

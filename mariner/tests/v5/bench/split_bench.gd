@@ -10,7 +10,7 @@ extends SceneTree
 var count := 100000
 var tris := 200 # About this many triangles per stone (a low poly sphere).
 var frames := 300
-var radius := 120.0 # Metres around the camera.
+var radius := 120.0 # Meters around the camera.
 var shadow_cull := 0
 
 func _arg(name: String, default: int) -> int:

@@ -3,7 +3,7 @@ extends SceneTree
 #   godot --path . --rendering-driver vulkan -s fg.gd     -> "fg_check ok"
 # A white box on a dark background moves by a fixed step every frame (the same positions in every run).
 # 1. Generated frames are presented: about one per rendered frame once running.
-# 2. The generated frame lies between the two rendered ones: the box's centre is half-way (the HUD-less image and
+# 2. The generated frame lies between the two rendered ones: the box's center is half-way (the HUD-less image and
 #    the motion vectors drive it), the box keeps its size and brightness.
 # 3. The UI (a Label drawn over the 3D view) is in the generated frame, where it is in the rendered one.
 # 4. Box stopped: the generated frame equals the rendered one.
@@ -131,7 +131,7 @@ func _run() -> void:
 		var blob := _blob(img, cy - 25, cy + 25)
 		var prev: float = xs[xs.size() - 2] * sx # Measured on the rendered images (window = viewport size here).
 		var cur: float = xs[xs.size() - 1] * sx
-		print("fg: box centre previous %.1f, current %.1f, generated %.1f (area %d px, brightness %.2f)" % [prev, cur, blob.x, blob.y, blob.z])
+		print("fg: box center previous %.1f, current %.1f, generated %.1f (area %d px, brightness %.2f)" % [prev, cur, blob.x, blob.y, blob.z])
 		_check(blob.y > 50, "the box is in the generated frame")
 		_check(absf(blob.x - (prev + cur) * 0.5) < 0.3 * absf(cur - prev) + 1.0, "the generated frame is half-way")
 		# 3. The UI.

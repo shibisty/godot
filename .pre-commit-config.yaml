@@ -6,7 +6,8 @@ exclude: |
   (?x)^(
     .*thirdparty/.*|
     .*-(dll|dylib|so)_wrap\.[ch]|
-    platform/android/java/editor/src/main/java/com/android/.*
+    platform/android/java/editor/src/main/java/com/android/.*|
+    mariner/patches(-4\.7\.2)?/.*
   )$
 
 repos:
@@ -77,6 +78,7 @@ repos:
     hooks:
       - id: codespell
         additional_dependencies: [tomli]
+        exclude: ^mariner/README\.md$ # Mariner: notes in Russian, English words in them are quoted as they are.
 
   - repo: https://github.com/python-jsonschema/check-jsonschema
     rev: 0.37.4

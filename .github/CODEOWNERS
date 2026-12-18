@@ -7,6 +7,10 @@
 /.github/                                     @godotengine/buildsystem
 /*                                            @godotengine/buildsystem
 
+# Mariner fork: build, e2e tests and the patch series
+
+/mariner/                                     @shibisty @godotengine/buildsystem @godotengine/documentation @godotengine/tests
+
 # Core
 
 /core/                                        @godotengine/core

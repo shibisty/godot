@@ -6,3 +6,5 @@ deps/
 venv/
 *.bundle
 _tmp_u6/
+tests/*/.godot/
+vksync.txt

@@ -16,8 +16,8 @@ import urllib.request
 import zipfile
 
 SL_VERSION = "2.10.0"
-SL_ZIP = "streamline-sdk-v%s.zip" % SL_VERSION
-SL_URL = "https://github.com/NVIDIA-RTX/Streamline/releases/download/v%s/%s" % (SL_VERSION, SL_ZIP)
+SL_ZIP = f"streamline-sdk-v{SL_VERSION}.zip"
+SL_URL = f"https://github.com/NVIDIA-RTX/Streamline/releases/download/v{SL_VERSION}/{SL_ZIP}"
 SL_SHA256 = "b0cc810c86b0335d4fd76a02d35fff53e528d2fb66c29860565130f76c9383b0"
 
 # Zip member -> file name in bin_dir. Production binaries only (bin/x64, not bin/x64/development).
@@ -48,7 +48,7 @@ def sha256_of(path):
 
 def download(url, dest):
     part = dest + ".part"
-    print("  downloading %s" % url)
+    print(f"  downloading {url}")
     with urllib.request.urlopen(url, timeout=120) as response, open(part, "wb") as out:
         total = int(response.headers.get("Content-Length") or 0)
         done = 0
@@ -60,7 +60,7 @@ def download(url, dest):
             out.write(chunk)
             done += len(chunk)
             if total and done >= next_report:
-                print("  %d / %d MB" % (done >> 20, total >> 20))
+                print(f"  {done >> 20} / {total >> 20} MB")
                 next_report += 20 << 20
     os.replace(part, dest)
 
@@ -75,14 +75,14 @@ def main():
 
     zip_path = os.path.join(cache_dir, SL_ZIP)
     if os.path.isfile(zip_path) and sha256_of(zip_path) != SL_SHA256:
-        print("  cached %s has a wrong checksum, downloading again" % SL_ZIP)
+        print(f"  cached {SL_ZIP} has a wrong checksum, downloading again")
         os.remove(zip_path)
     if not os.path.isfile(zip_path):
         download(SL_URL, zip_path)
         digest = sha256_of(zip_path)
         if digest != SL_SHA256:
             os.remove(zip_path)
-            print("ERROR: checksum mismatch for %s (got %s)" % (SL_ZIP, digest))
+            print(f"ERROR: checksum mismatch for {SL_ZIP} (got {digest})")
             return 1
 
     with zipfile.ZipFile(zip_path) as z:
@@ -91,16 +91,16 @@ def main():
             if os.path.isfile(target) and os.path.getsize(target) == z.getinfo(member).file_size:
                 with z.open(member) as src, open(target, "rb") as cur:
                     if hashlib.sha256(src.read()).digest() == hashlib.sha256(cur.read()).digest():
-                        print("  %s (up to date)" % name)
+                        print(f"  {name} (up to date)")
                         continue
             try:
                 with z.open(member) as src, open(target, "wb") as dst:
                     shutil.copyfileobj(src, dst)
             except PermissionError:
-                print("ERROR: cannot write %s - close Godot and run the build again" % target)
+                print(f"ERROR: cannot write {target} - close Godot and run the build again")
                 return 1
-            print("  %s" % name)
-    print("  Streamline %s runtime copied to %s" % (SL_VERSION, bin_dir))
+            print(f"  {name}")
+    print(f"  Streamline {SL_VERSION} runtime copied to {bin_dir}")
     return 0
 
 

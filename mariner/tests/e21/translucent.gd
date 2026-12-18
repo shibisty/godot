@@ -1,5 +1,5 @@
 extends SceneTree
-# E21: translucent (coloured) shadows of the sun - GeometryInstance3D.shadow_translucent.
+# E21: translucent (colored) shadows of the sun - GeometryInstance3D.shadow_translucent.
 #   godot --path . --rendering-driver vulkan -s translucent.gd     -> "ts_check ok"
 # A white floor under a high sun; above it a red glass pane (alpha 0.6), a sailcloth (opaque, backlight 0.3) and an
 # opaque box; a pillar reaching through a blue pane. Seen from above.

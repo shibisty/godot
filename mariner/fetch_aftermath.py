@@ -54,7 +54,7 @@ def main():
     mode, deps_dir, dest_root = sys.argv[1], sys.argv[2], sys.argv[3]
     kind, path = find_sdk(deps_dir)
     if kind is None:
-        print("  Aftermath SDK not found in %s (optional, see fetch_aftermath.py)" % deps_dir)
+        print(f"  Aftermath SDK not found in {deps_dir} (optional, see fetch_aftermath.py)")
         return 3
 
     copied = 0
@@ -68,9 +68,9 @@ def main():
                     shutil.copyfileobj(src, dst)
                 copied += 1
         if not os.path.isfile(os.path.join(dest, "GFSDK_Aftermath.h")):
-            print("  ERROR: no include/GFSDK_Aftermath.h in %s" % path)
+            print(f"  ERROR: no include/GFSDK_Aftermath.h in {path}")
             return 1
-        print("  %d Aftermath headers -> %s" % (copied, dest))
+        print(f"  {copied} Aftermath headers -> {dest}")
     else:
         os.makedirs(dest_root, exist_ok=True)
         for rel, opener in iter_files(kind, path):
@@ -80,9 +80,9 @@ def main():
                 copied += 1
                 break
         if not copied:
-            print("  ERROR: %s not found in %s" % (DLL_NAME, path))
+            print(f"  ERROR: {DLL_NAME} not found in {path}")
             return 1
-        print("  %s -> %s" % (DLL_NAME, dest_root))
+        print(f"  {DLL_NAME} -> {dest_root}")
     return 0
 
 

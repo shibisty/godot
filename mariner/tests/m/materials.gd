@@ -2,9 +2,9 @@ extends SceneTree
 # M6, F5, F6: sheen, thin-film iridescence and physical refraction of BaseMaterial3D (Forward+).
 #   godot --path . --rendering-driver vulkan -s materials.gd     -> "materials_check ok"
 # 1. Sheen: a dark rough sphere lit from behind the camera. With sheen the silhouette brightens (the Charlie lobe peaks
-#    at grazing angles) and the centre loses a little (energy taken from the base layer).
-# 2. Iridescence: a grey metal sphere under white light. Without it the reflection is grey; with a 400 nm film the
-#    centre and the rim get different hues; a thickness of 0 gives back the grey sphere.
+#    at grazing angles) and the center loses a little (energy taken from the base layer).
+# 2. Iridescence: a gray metal sphere under white light. Without it the reflection is gray; with a 400 nm film the
+#    center and the rim get different hues; a thickness of 0 gives back the gray sphere.
 # 3. Physical refraction: a glass slab in front of a black and white stripe wall. An index of 1.0 shows the wall where
 #    it is; 1.5 with a 0.3 m slab tilted 35 deg shifts the stripes; a red absorption colour tints the light through it.
 
@@ -79,19 +79,19 @@ func _sheen() -> void:
 	m.roughness = 1.0
 	var s := _sphere(m)
 	# SphereMesh: radius 0.5.
-	var centre := Vector3(0, 0, 0.5)
+	var center := Vector3(0, 0, 0.5)
 	var rim := Vector3(0.0, 0.485, 0.12) # Near the top silhouette, still lit.
 	var off := await _image()
 	m.set("sheen_enabled", true)
 	m.set("sheen_color", Color(0.9, 0.9, 0.9))
 	m.set("sheen_roughness", 0.3)
 	var on := await _image()
-	var lc := [_lum(_at(off, centre)), _lum(_at(on, centre))]
+	var lc := [_lum(_at(off, center)), _lum(_at(on, center))]
 	var lr := [_lum(_at(off, rim)), _lum(_at(on, rim))]
-	print("  sheen: centre %.4f -> %.4f, rim %.4f -> %.4f" % [lc[0], lc[1], lr[0], lr[1]])
+	print("  sheen: center %.4f -> %.4f, rim %.4f -> %.4f" % [lc[0], lc[1], lr[0], lr[1]])
 	_check(lr[1] > lr[0] * 1.5, "sheen brightens the silhouette")
-	_check(lr[1] / max(lc[1], 1e-4) > lr[0] / max(lc[0], 1e-4) * 1.3, "sheen weighs the silhouette more than the centre")
-	_check(lc[1] < lc[0] * 1.6, "sheen does not flood the centre")
+	_check(lr[1] / max(lc[1], 1e-4) > lr[0] / max(lc[0], 1e-4) * 1.3, "sheen weighs the silhouette more than the center")
+	_check(lc[1] < lc[0] * 1.6, "sheen does not flood the center")
 	s.queue_free()
 	sun.queue_free()
 
@@ -107,8 +107,8 @@ func _iridescence() -> void:
 	m.metallic = 1.0
 	m.roughness = 0.35
 	var s := _sphere(m)
-	# Away from the sun's highlight (centre): the sky reflection only.
-	var centre := Vector3(0.25, 0.25, 0.35)
+	# Away from the sun's highlight (center): the sky reflection only.
+	var center := Vector3(0.25, 0.25, 0.35)
 	var mid := Vector3(0.0, 0.45, 0.2)
 	var off := await _image(6)
 	m.set("iridescence_enabled", true)
@@ -120,13 +120,13 @@ func _iridescence() -> void:
 	var zero := await _image(6)
 	var hue := func(c: Color) -> float: return c.h
 	var sat := func(c: Color) -> float: return c.s
-	var oc: Color = _at(off, centre)
-	var nc: Color = _at(on, centre)
+	var oc: Color = _at(off, center)
+	var nc: Color = _at(on, center)
 	var nm: Color = _at(on, mid)
-	var zc: Color = _at(zero, centre)
-	print("  iridescence: off %s, on centre %s mid %s, thickness 0 %s" % [oc, nc, nm, zc])
-	_check(sat.call(oc) < 0.05, "metal without film is grey")
-	_check(sat.call(nc) > 0.1, "a 400 nm film colours the reflection")
+	var zc: Color = _at(zero, center)
+	print("  iridescence: off %s, on center %s mid %s, thickness 0 %s" % [oc, nc, nm, zc])
+	_check(sat.call(oc) < 0.05, "metal without film is gray")
+	_check(sat.call(nc) > 0.1, "a 400 nm film colors the reflection")
 	var dh: float = absf(hue.call(nc) - hue.call(nm))
 	dh = minf(dh, 1.0 - dh)
 	_check(dh > 0.05 or absf(sat.call(nc) - sat.call(nm)) > 0.1, "the colour changes with the angle (hue %.3f vs %.3f)" % [hue.call(nc), hue.call(nm)])
@@ -138,7 +138,7 @@ func _iridescence() -> void:
 
 func _refraction() -> void:
 	env.ambient_light_energy = 0.0
-	# Stripe wall: unshaded, 8 stripes per metre, at z = -2.
+	# Stripe wall: unshaded, 8 stripes per meter, at z = -2.
 	var wall := MeshInstance3D.new()
 	var q := QuadMesh.new()
 	q.size = Vector2(8, 8)
@@ -173,7 +173,7 @@ func _refraction() -> void:
 	m.set("refraction_absorption_color", Color(1.0, 0.3, 0.3))
 	m.set("refraction_absorption_distance", 0.3)
 	var red := await _image()
-	# Compare a row through the slab centre.
+	# Compare a row through the slab center.
 	var y := vp.size.y / 2
 	var diff_1 := 0.0
 	var diff_15 := 0.0

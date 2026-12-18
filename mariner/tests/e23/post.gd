@@ -4,13 +4,13 @@ extends SceneTree
 #   godot --path . --rendering-driver vulkan --rendering-method mobile -s post.gd -- gt7         -> GT7 only
 #   godot --path . --rendering-driver opengl3 --rendering-method gl_compatibility -s post.gd -- gt7
 # An orthographic camera looks at a quad filling the view; an unshaded shader draws known scene-linear values.
-# 1. GT7: grey bands 0.02 .. 16 and saturated colours, compared with a CPU port of the same curve (the shader is
+# 1. GT7: gray bands 0.02 .. 16 and saturated colors, compared with a CPU port of the same curve (the shader is
 #    shared by Forward+, Mobile and Compatibility); the curve rises, saturates at 1.0 (SDR peak), keeps hues.
 # 2. Lens distortion: barrel bends a straight line near the edge, the center stays; pincushion bends it the other way.
 # 3. Chromatic aberration: a white line near the right edge splits, blue outwards and red inwards, by the expected
 #    number of pixels.
-# 4. Film grain: a grey field gets noise of the expected strength, the mean stays, it changes every frame, larger
-#    grain is smoother between neighbouring pixels.
+# 4. Film grain: a gray field gets noise of the expected strength, the mean stays, it changes every frame, larger
+#    grain is smoother between neighboring pixels.
 # 5. CAS: a soft edge gets steeper, flat areas stay as they are.
 
 var fails := PackedStringArray()
@@ -27,14 +27,14 @@ render_mode unshaded, cull_disabled;
 uniform int mode = 0;
 uniform vec3 value = vec3(0.18);
 const float BANDS[6] = float[](0.02, 0.18, 0.5, 1.0, 4.0, 16.0);
-const vec3 COLOURS[3] = vec3[](vec3(4.0, 0.4, 0.1), vec3(0.2, 3.0, 0.3), vec3(0.6, 0.6, 8.0));
+const vec3 COLORS[3] = vec3[](vec3(4.0, 0.4, 0.1), vec3(0.2, 3.0, 0.3), vec3(0.6, 0.6, 8.0));
 void fragment() {
 	vec3 c = value;
 	if (mode == 1) {
 		if (UV.y < 0.5) {
 			c = vec3(BANDS[min(int(UV.x * 6.0), 5)]);
 		} else {
-			c = COLOURS[min(int(UV.x * 3.0), 2)];
+			c = COLORS[min(int(UV.x * 3.0), 2)];
 		}
 	} else if (mode == 2) {
 		c = vec3(0.02);
@@ -159,7 +159,7 @@ func _initialize() -> void:
 	vp.add_child(quad)
 	_run.call_deferred()
 
-# Compatibility (stock behaviour, the same for ACES and AgX): with a tone mapper other than Linear the unshaded ALBEDO
+# Compatibility (stock behavior, the same for ACES and AgX): with a tone mapper other than Linear the unshaded ALBEDO
 # is taken as sRGB and linearized before tone mapping.
 func _in(c: Vector3, renderer: String) -> Vector3:
 	if renderer != "gl_compatibility":
@@ -175,21 +175,21 @@ func _gt7_test(renderer: String) -> void:
 	# Mobile keeps scene values up to 2.0 (10-bit buffer).
 	var cap := 2.0 if renderer == "mobile" else 1e9
 	var prev := -1.0
-	var line := "  GT7 grey:"
+	var line := "  GT7 gray:"
 	for i in 6:
 		var got := _mean(img, int((i + 0.5) / 6.0 * W), int(0.25 * H))
 		var want := gt7(_in(Vector3.ONE * minf(bands[i], cap), renderer))
 		line += " %.2f->%.3f (cpu %.3f)" % [bands[i], got.g, want.y]
-		_check(absf(got.g - want.y) < 0.012 + 0.02 * want.y, "%s GT7 grey %.2f: %.3f, CPU %.3f" % [renderer, bands[i], got.g, want.y])
+		_check(absf(got.g - want.y) < 0.012 + 0.02 * want.y, "%s GT7 gray %.2f: %.3f, CPU %.3f" % [renderer, bands[i], got.g, want.y])
 		_check(got.g >= prev - 0.002, "%s GT7 rises at %.2f" % [renderer, bands[i]])
 		prev = got.g
 	print(line)
 	_check(prev > 0.97 and prev <= 1.0, "%s GT7 saturates at the SDR peak (%.3f)" % [renderer, prev])
-	var colours := [Vector3(4.0, 0.4, 0.1), Vector3(0.2, 3.0, 0.3), Vector3(0.6, 0.6, 8.0)]
+	var colors := [Vector3(4.0, 0.4, 0.1), Vector3(0.2, 3.0, 0.3), Vector3(0.6, 0.6, 8.0)]
 	line = "  GT7 colour:"
 	for i in 3:
 		var got := _mean(img, int((i + 0.5) / 3.0 * W), int(0.75 * H))
-		var c: Vector3 = colours[i]
+		var c: Vector3 = colors[i]
 		var want := gt7(_in(Vector3(minf(c.x, cap), minf(c.y, cap), minf(c.z, cap)), renderer))
 		line += " (%.2f %.2f %.2f / cpu %.2f %.2f %.2f)" % [got.r, got.g, got.b, want.x, want.y, want.z]
 		_check(Vector3(got.r, got.g, got.b).distance_to(want) < 0.03 + 0.03 * want.length(), "%s GT7 colour %d" % [renderer, i])
@@ -278,7 +278,7 @@ func _run() -> void:
 	_check(absf(g - mid0) < 0.6, "green stays")
 	attributes.image_chromatic_aberration = 0.0
 
-	# 4. Film grain on mid grey.
+	# 4. Film grain on mid gray.
 	mat.set_shader_parameter("mode", 0)
 	mat.set_shader_parameter("value", Vector3.ONE * 0.18)
 	img = await _image()
