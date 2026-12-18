@@ -1,0 +1,647 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mariner <mariner@localhost>
+Date: Fri, 18 Dec 2026 21:39:00 +0200
+Subject: [PATCH] Mariner fixes: the builds of CI (no RenderingDevice, double
+ precision, warnings as errors)
+
+- Tests that need a RenderingDevice compile only with RD_ENABLED (Web).
+- RenderingServer::get_physical_devices() and create_local_rendering_device_on() are defined with RD_ENABLED only, like their declarations; main.cpp drops the RenderingDevice data callbacks only with RD_ENABLED.
+- No #pragma once in .cpp files (test_mariner_e25.cpp, particles_screen_collision.cpp).
+- -Wshadow: renamed locals in render_forward_clustered.cpp, box_impostor_baker.cpp, mesh_instance_3d_editor_plugin.cpp.
+- clang -Wenum-float-conversion in audio_effect_convolution.cpp.
+- Tests: no discarded nodiscard result (gb1), real_t literals for precision=double (g1, g7).
+---
+ editor/scene/3d/mesh_instance_3d_editor_plugin.cpp     | 10 +++++-----
+ main/main.cpp                                          |  4 ++++
+ scene/3d/box_impostor_baker.cpp                        |  6 +++---
+ servers/audio/effects/audio_effect_convolution.cpp     |  2 +-
+ .../renderer_rd/effects/particles_screen_collision.cpp |  2 --
+ .../forward_clustered/render_forward_clustered.cpp     |  4 ++--
+ servers/rendering/rendering_server.cpp                 |  2 +-
+ tests/mariner/test_mariner_aa1.cpp                     |  4 ++++
+ tests/mariner/test_mariner_async_compute.cpp           |  4 ++++
+ tests/mariner/test_mariner_d4.cpp                      |  4 ++++
+ tests/mariner/test_mariner_ddgi.cpp                    |  4 ++++
+ tests/mariner/test_mariner_e14.cpp                     |  4 ++++
+ tests/mariner/test_mariner_e18.cpp                     |  4 ++++
+ tests/mariner/test_mariner_e20.cpp                     |  4 ++++
+ tests/mariner/test_mariner_e23.cpp                     |  4 ++++
+ tests/mariner/test_mariner_e24.cpp                     |  4 ++++
+ tests/mariner/test_mariner_e25.cpp                     |  6 ++++--
+ tests/mariner/test_mariner_f.cpp                       |  4 ++++
+ tests/mariner/test_mariner_f2.cpp                      |  4 ++++
+ tests/mariner/test_mariner_fixes.cpp                   |  4 ++++
+ tests/mariner/test_mariner_g1.cpp                      |  8 ++++++--
+ tests/mariner/test_mariner_g2.cpp                      |  4 ++++
+ tests/mariner/test_mariner_g3.cpp                      |  4 ++++
+ tests/mariner/test_mariner_g7.cpp                      | 10 +++++-----
+ tests/mariner/test_mariner_gb1.cpp                     |  2 +-
+ tests/mariner/test_mariner_l1.cpp                      |  4 ++++
+ tests/mariner/test_mariner_mesh_shaders.cpp            |  4 ++++
+ tests/mariner/test_mariner_pathtracing.cpp             |  4 ++++
+ tests/mariner/test_mariner_raytracing.cpp              |  4 ++++
+ tests/mariner/test_mariner_second_gpu.cpp              |  4 ++++
+ 30 files changed, 108 insertions(+), 24 deletions(-)
+
+diff --git a/editor/scene/3d/mesh_instance_3d_editor_plugin.cpp b/editor/scene/3d/mesh_instance_3d_editor_plugin.cpp
+index 083e4cb32a..408e6fb67e 100644
+--- a/editor/scene/3d/mesh_instance_3d_editor_plugin.cpp
++++ b/editor/scene/3d/mesh_instance_3d_editor_plugin.cpp
+@@ -756,11 +756,11 @@ void MeshInstance3DEditor::_tessellate_mesh() {
+ 	tessellator->set_phong_shape(tessellate_phong_shape->get_value());
+ 	tessellator->set_generate_lods(tessellate_lods->is_pressed());
+ 	// The LODs follow the displacement of the material the node draws the mesh with.
+-	Ref<Material> material = node->get_material_override();
+-	if (material.is_null() && mesh->get_surface_count() == 1) {
+-		material = node->get_surface_override_material(0);
++	Ref<Material> displacement_material = node->get_material_override();
++	if (displacement_material.is_null() && mesh->get_surface_count() == 1) {
++		displacement_material = node->get_surface_override_material(0);
+ 	}
+-	Ref<ArrayMesh> tessellated = tessellator->tessellate(mesh, material);
++	Ref<ArrayMesh> tessellated = tessellator->tessellate(mesh, displacement_material);
+ 	if (tessellated.is_null()) {
+ 		err_dialog->set_text(TTR("Could not tessellate the mesh."));
+ 		err_dialog->popup_centered();
+@@ -772,7 +772,7 @@ void MeshInstance3DEditor::_tessellate_mesh() {
+ 	ur->add_do_method(node, "set_mesh", tessellated);
+ 	ur->add_undo_method(node, "set_mesh", mesh);
+ 	// Mariner G7c: the displacement read at the mipmap of about one texel per edge (no aliasing).
+-	Ref<BaseMaterial3D> displaced = material.is_valid() ? material : mesh->surface_get_material(0);
++	Ref<BaseMaterial3D> displaced = displacement_material.is_valid() ? displacement_material : mesh->surface_get_material(0);
+ 	const float lod = MeshTessellator::get_displacement_texture_lod(tessellated, displaced, tessellator->get_target_edge_length());
+ 	if (lod >= 0.0f) {
+ 		ur->add_do_method(displaced.ptr(), "set_displacement_texture_lod", lod);
+diff --git a/main/main.cpp b/main/main.cpp
+index cfc944744b..d68e5fb22e 100644
+--- a/main/main.cpp
++++ b/main/main.cpp
+@@ -5316,11 +5316,13 @@ void Main::force_redraw() {
+  * so that the engine closes cleanly without leaking memory or crashing.
+  * The order matters as some of those steps are linked with each other.
+  */
++#ifdef RD_ENABLED
+ static void _discard_rendering_device_data_callbacks() {
+ 	if (RenderingDevice::get_singleton()) {
+ 		RenderingDevice::get_singleton()->discard_pending_data_callbacks();
+ 	}
+ }
++#endif // RD_ENABLED
+ 
+ void Main::cleanup(bool p_force) {
+ 	Thread::make_main_thread();
+@@ -5382,8 +5384,10 @@ void Main::cleanup(bool p_force) {
+ 	// Mariner fix: pending RenderingDevice readbacks hold their callbacks until the GPU frame completes, which on exit is
+ 	// in RenderingDevice::finalize() - after the script languages are gone. A GDScript lambda destroyed (or called) then
+ 	// corrupts the heap. Drop the callbacks while the languages are still alive.
++#ifdef RD_ENABLED
+ 	RenderingServer::get_singleton()->call_on_render_thread(callable_mp_static(&_discard_rendering_device_data_callbacks));
+ 	RenderingServer::get_singleton()->sync();
++#endif // RD_ENABLED
+ 
+ 	ScriptServer::finish_languages();
+ 
+diff --git a/scene/3d/box_impostor_baker.cpp b/scene/3d/box_impostor_baker.cpp
+index b890574809..29d7aba686 100644
+--- a/scene/3d/box_impostor_baker.cpp
++++ b/scene/3d/box_impostor_baker.cpp
+@@ -407,9 +407,9 @@ Ref<ArrayMesh> BoxImpostorBaker::bake(Node3D *p_source) {
+ 		if (bm.is_null()) {
+ 			return p_material;
+ 		}
+-		Ref<BaseMaterial3D> copy = bm->duplicate();
+-		copy->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
+-		return copy;
++		Ref<BaseMaterial3D> unshaded_material = bm->duplicate();
++		unshaded_material->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
++		return unshaded_material;
+ 	};
+ 	for (GeometryInstance3D *gi : geometry) {
+ 		if (gi->get_material_override().is_valid()) {
+diff --git a/servers/audio/effects/audio_effect_convolution.cpp b/servers/audio/effects/audio_effect_convolution.cpp
+index 59ed653ea2..574524e665 100644
+--- a/servers/audio/effects/audio_effect_convolution.cpp
++++ b/servers/audio/effects/audio_effect_convolution.cpp
+@@ -80,7 +80,7 @@ void AudioEffectConvolution::_prepare() {
+ 		// resample to the mix rate (linear)
+ 		const double ratio = (double)impulse_rate / (double)mix_rate;
+ 		int n = (int)Math::floor((src_n - 1) / ratio) + 1;
+-		n = MIN(n, (int)(mix_rate * MAX_SECONDS));
++		n = MIN(n, (int)(mix_rate * float(MAX_SECONDS)));
+ 		parts = (n + BLOCK - 1) / BLOCK;
+ 		for (int ch = 0; ch < 2; ch++) {
+ 			const PackedFloat32Array &src = (ch == 1 && impulse_right.size() == src_n) ? impulse_right : impulse_left;
+diff --git a/servers/rendering/renderer_rd/effects/particles_screen_collision.cpp b/servers/rendering/renderer_rd/effects/particles_screen_collision.cpp
+index b544531ab3..2808dc0c15 100644
+--- a/servers/rendering/renderer_rd/effects/particles_screen_collision.cpp
++++ b/servers/rendering/renderer_rd/effects/particles_screen_collision.cpp
+@@ -28,8 +28,6 @@
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+ /**************************************************************************/
+ 
+-#pragma once
+-
+ #include "particles_screen_collision.h"
+ 
+ #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index c30d8e4a3a..9e02698676 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -3891,10 +3891,10 @@ bool RenderForwardClustered::_directional_shadow_cache_scroll(DirectionalShadowC
+ 		rect_projection(strip, x0, x1, y0, y1);
+ 		strip_instances.clear();
+ 		for (uint32_t i = 0; i < p_cache_data->static_instances.size(); i++) {
+-			const RenderGeometryInstanceBase *gi = static_cast<const RenderGeometryInstanceBase *>(p_cache_data->static_instances[i]);
++			const RenderGeometryInstanceBase *instance = static_cast<const RenderGeometryInstanceBase *>(p_cache_data->static_instances[i]);
+ 			real_t mn_x = 1e30, mx_x = -1e30, mn_y = 1e30, mx_y = -1e30;
+ 			for (int k = 0; k < 8; k++) {
+-				const Vector3 v = gi->transformed_aabb.get_endpoint(k);
++				const Vector3 v = instance->transformed_aabb.get_endpoint(k);
+ 				const real_t lx = bx.dot(v) - o.x;
+ 				const real_t ly = by.dot(v) - o.y;
+ 				mn_x = MIN(mn_x, lx);
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index 5a05278e04..bb20f1bcc2 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -1895,7 +1895,6 @@ RenderingDevice *RenderingServer::create_local_rendering_device() const {
+ 	}
+ 	return device->create_local_device();
+ }
+-#endif // RD_ENABLED
+ 
+ TypedArray<Dictionary> RenderingServer::get_physical_devices() const {
+ 	RenderingDevice *device = RenderingDevice::get_singleton();
+@@ -1910,6 +1909,7 @@ RenderingDevice *RenderingServer::create_local_rendering_device_on(int p_device_
+ 	ERR_FAIL_NULL_V_MSG(device, nullptr, "No RenderingDevice: local devices need the Forward+ or Mobile renderer (not Compatibility or headless).");
+ 	return device->create_local_device_on(p_device_index);
+ }
++#endif // RD_ENABLED
+ 
+ static Vector<Ref<Image>> _get_imgvec(const TypedArray<Image> &p_layers) {
+ 	Vector<Ref<Image>> images;
+diff --git a/tests/mariner/test_mariner_aa1.cpp b/tests/mariner/test_mariner_aa1.cpp
+index 269144b9ae..0be690a8f3 100644
+--- a/tests/mariner/test_mariner_aa1.cpp
++++ b/tests/mariner/test_mariner_aa1.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_aa1)
+ 
++#ifdef RD_ENABLED
++
+ #include "scene/resources/alpha_mask_bake.h"
+ #include "scene/resources/material.h"
+ #include "servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h"
+@@ -281,3 +283,5 @@ TEST_CASE("[Mariner][AA4] Mobile: the alpha_fringe_pass specialization bit") {
+ }
+ 
+ } // namespace TestMarinerAA1
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_async_compute.cpp b/tests/mariner/test_mariner_async_compute.cpp
+index 429269f02c..381850e033 100644
+--- a/tests/mariner/test_mariner_async_compute.cpp
++++ b/tests/mariner/test_mariner_async_compute.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_async_compute)
+ 
++#ifdef RD_ENABLED
++
+ #include "core/config/project_settings.h"
+ #include "core/object/class_db.h"
+ #include "core/object/method_bind.h"
+@@ -347,3 +349,5 @@ TEST_CASE("[Mariner][E6] RenderingDevice without an async compute queue keeps ev
+ }
+ 
+ } // namespace TestMarinerAsyncCompute
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_d4.cpp b/tests/mariner/test_mariner_d4.cpp
+index 94c3c845fa..09036b9682 100644
+--- a/tests/mariner/test_mariner_d4.cpp
++++ b/tests/mariner/test_mariner_d4.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_d4)
+ 
++#ifdef RD_ENABLED
++
+ #include "servers/rendering/renderer_rd/forward_clustered/render_raytracing.h"
+ #include "servers/rendering/rendering_device.h"
+ 
+@@ -145,3 +147,5 @@ TEST_CASE("[Mariner][D4] uvec2 buffer references compile, with and without the w
+ #endif
+ 
+ } // namespace TestMarinerD4
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_ddgi.cpp b/tests/mariner/test_mariner_ddgi.cpp
+index 8ff5e792d7..c563d79694 100644
+--- a/tests/mariner/test_mariner_ddgi.cpp
++++ b/tests/mariner/test_mariner_ddgi.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_ddgi)
+ 
++#ifdef RD_ENABLED
++
+ #include "core/config/project_settings.h"
+ #include "core/object/class_db.h"
+ #include "core/object/method_bind.h"
+@@ -346,3 +348,5 @@ TEST_CASE("[Mariner][E12] GeometryInstance3D raytracing mode and opacity") {
+ }
+ 
+ } // namespace TestMarinerDDGI
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_e14.cpp b/tests/mariner/test_mariner_e14.cpp
+index fbbdbb9701..56e69b77d4 100644
+--- a/tests/mariner/test_mariner_e14.cpp
++++ b/tests/mariner/test_mariner_e14.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_e14)
+ 
++#ifdef RD_ENABLED
++
+ #include "core/object/class_db.h"
+ #include "core/object/method_bind.h"
+ #include "servers/rendering/dummy/storage/material_storage.h"
+@@ -219,3 +221,5 @@ TEST_CASE("[Mariner][E14b] Side planes of shadow passes") {
+ }
+ 
+ } // namespace TestMarinerE14
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_e18.cpp b/tests/mariner/test_mariner_e18.cpp
+index b151641760..203d32b4eb 100644
+--- a/tests/mariner/test_mariner_e18.cpp
++++ b/tests/mariner/test_mariner_e18.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_e18)
+ 
++#ifdef RD_ENABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/resources/environment.h"
+ #include "servers/rendering/renderer_rd/effects/gtao.h"
+@@ -81,3 +83,5 @@ TEST_CASE("[Mariner][E18] GTAO samples per quality level") {
+ }
+ 
+ } // namespace TestMarinerE18
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_e20.cpp b/tests/mariner/test_mariner_e20.cpp
+index 80deb39bc2..bcf8fc2bd9 100644
+--- a/tests/mariner/test_mariner_e20.cpp
++++ b/tests/mariner/test_mariner_e20.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_e20)
+ 
++#ifdef RD_ENABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/3d/light_3d.h"
+ #include "scene/resources/environment.h"
+@@ -200,3 +202,5 @@ TEST_CASE("[Mariner][E20d] Ray traced directional shadows beyond the shadow maps
+ }
+ 
+ } // namespace TestMarinerE20
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_e23.cpp b/tests/mariner/test_mariner_e23.cpp
+index 5ee1dff579..a157bdbffe 100644
+--- a/tests/mariner/test_mariner_e23.cpp
++++ b/tests/mariner/test_mariner_e23.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_e23)
+ 
++#ifdef RD_ENABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/resources/camera_attributes.h"
+ #include "scene/resources/environment.h"
+@@ -103,3 +105,5 @@ TEST_CASE("[Mariner][E23] CameraAttributes image effects") {
+ }
+ 
+ } // namespace TestMarinerE23
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_e24.cpp b/tests/mariner/test_mariner_e24.cpp
+index f612219a73..bc46f6329d 100644
+--- a/tests/mariner/test_mariner_e24.cpp
++++ b/tests/mariner/test_mariner_e24.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_e24)
+ 
++#ifdef RD_ENABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/main/viewport.h"
+ #include "servers/rendering/renderer_rd/effects/fsr3_frame_generation.h"
+@@ -97,3 +99,5 @@ TEST_CASE("[Mariner][E24b] FSR 3 frame generation library") {
+ }
+ 
+ } // namespace TestMarinerE24
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_e25.cpp b/tests/mariner/test_mariner_e25.cpp
+index 8d01512d79..ab7fc22423 100644
+--- a/tests/mariner/test_mariner_e25.cpp
++++ b/tests/mariner/test_mariner_e25.cpp
+@@ -28,12 +28,12 @@
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+ /**************************************************************************/
+ 
+-#pragma once
+-
+ #include "tests/test_macros.h"
+ 
+ TEST_FORCE_LINK(test_mariner_e25)
+ 
++#ifdef RD_ENABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/3d/mesh_instance_3d.h"
+ #include "servers/rendering/renderer_geometry_instance.h"
+@@ -209,3 +209,5 @@ TEST_CASE("[Mariner][E25c] Section data for LOD and visibility range") {
+ }
+ 
+ } // namespace TestMarinerE25
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_f.cpp b/tests/mariner/test_mariner_f.cpp
+index 8334ea6316..9b2763584f 100644
+--- a/tests/mariner/test_mariner_f.cpp
++++ b/tests/mariner/test_mariner_f.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_f)
+ 
++#ifdef RD_ENABLED
++
+ #include "core/config/project_settings.h"
+ #include "core/object/class_db.h"
+ #include "scene/resources/environment.h"
+@@ -104,3 +106,5 @@ TEST_CASE("[Mariner][M1-M2] Shading overrides") {
+ }
+ 
+ } // namespace TestMarinerF
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_f2.cpp b/tests/mariner/test_mariner_f2.cpp
+index fc15263f67..d2830a40e1 100644
+--- a/tests/mariner/test_mariner_f2.cpp
++++ b/tests/mariner/test_mariner_f2.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_f2)
+ 
++#ifdef RD_ENABLED
++
+ #include "core/config/project_settings.h"
+ #include "servers/rendering/renderer_rd/effects/gather_dof.h"
+ #include "servers/rendering/rendering_server.h"
+@@ -75,3 +77,5 @@ TEST_CASE("[Mariner][F2] Gather samples, aperture and push constant") {
+ }
+ 
+ } // namespace TestMarinerF2
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_fixes.cpp b/tests/mariner/test_mariner_fixes.cpp
+index 90c740c9fe..1ec444fe0a 100644
+--- a/tests/mariner/test_mariner_fixes.cpp
++++ b/tests/mariner/test_mariner_fixes.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_fixes)
+ 
++#ifdef RD_ENABLED
++
+ #include "core/object/callable_mp.h"
+ #include "core/os/os.h"
+ #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
+@@ -193,3 +195,5 @@ TEST_CASE("[Mariner][fixes] Directional soft shadows: penumbra radius from half
+ }
+ 
+ } // namespace TestMarinerFixes
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_g1.cpp b/tests/mariner/test_mariner_g1.cpp
+index f6f813ec76..296763fd69 100644
+--- a/tests/mariner/test_mariner_g1.cpp
++++ b/tests/mariner/test_mariner_g1.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_g1)
+ 
++#ifdef RD_ENABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/3d/gpu_particles_3d.h"
+ #include "scene/resources/environment.h"
+@@ -111,8 +113,8 @@ TEST_CASE("[Mariner][G1a] Overhead map region follows the camera in whole texels
+ 	CHECK(mx2.is_equal_approx(mx));
+ 	// The texel grid holds for any camera position.
+ 	RendererEnvironmentStorage::overhead_map_region(Vector3(-123.37, 0.0, 77.01), 512.0, 256.0, 1024, mn, mx);
+-	CHECK(Math::is_zero_approx(Math::fposmod(mn.x, 0.5f)));
+-	CHECK(Math::is_zero_approx(Math::fposmod(mn.z, 0.5f)));
++	CHECK(Math::is_zero_approx(Math::fposmod(mn.x, (real_t)0.5)));
++	CHECK(Math::is_zero_approx(Math::fposmod(mn.z, (real_t)0.5)));
+ 	CHECK((mx - mn).is_equal_approx(Vector3(512.0, 256.0, 512.0)));
+ }
+ 
+@@ -185,3 +187,5 @@ TEST_CASE("[Mariner][G1c] GPUParticles3D collision with the overhead map") {
+ }
+ 
+ } // namespace TestMarinerG1
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_g2.cpp b/tests/mariner/test_mariner_g2.cpp
+index 4cd43db224..5d1ff546a1 100644
+--- a/tests/mariner/test_mariner_g2.cpp
++++ b/tests/mariner/test_mariner_g2.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_g2)
+ 
++#ifdef RD_ENABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/resources/camera_attributes.h"
+ #include "servers/rendering/renderer_rd/effects/luminance.h"
+@@ -86,3 +88,5 @@ TEST_CASE("[Mariner][G2] Histogram range") {
+ }
+ 
+ } // namespace TestMarinerG2
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_g3.cpp b/tests/mariner/test_mariner_g3.cpp
+index 439d39f6f4..6fd5818036 100644
+--- a/tests/mariner/test_mariner_g3.cpp
++++ b/tests/mariner/test_mariner_g3.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_g3)
+ 
++#ifdef RD_ENABLED
++
+ #include "core/object/class_db.h"
+ #include "scene/3d/light_3d.h"
+ #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
+@@ -105,3 +107,5 @@ TEST_CASE("[Mariner][G3] Clip box rows in view space") {
+ }
+ 
+ } // namespace TestMarinerG3
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_g7.cpp b/tests/mariner/test_mariner_g7.cpp
+index b33f0a1366..9f31b53b26 100644
+--- a/tests/mariner/test_mariner_g7.cpp
++++ b/tests/mariner/test_mariner_g7.cpp
+@@ -182,7 +182,7 @@ TEST_CASE("[Mariner][G7] MeshTessellator splits to the target edge length") {
+ 		if (E.value == 1) {
+ 			const Vector3 &p = E.key.first;
+ 			const Vector3 &q = E.key.second;
+-			const bool on_border = (Math::is_equal_approx(Math::abs(p.x), 1.0f) && Math::is_equal_approx(p.x, q.x)) || (Math::is_equal_approx(Math::abs(p.z), 1.0f) && Math::is_equal_approx(p.z, q.z));
++			const bool on_border = (Math::is_equal_approx(Math::abs(p.x), (real_t)1.0) && Math::is_equal_approx(p.x, q.x)) || (Math::is_equal_approx(Math::abs(p.z), (real_t)1.0) && Math::is_equal_approx(p.z, q.z));
+ 			border += on_border ? 1 : 0;
+ 		}
+ 	}
+@@ -378,9 +378,9 @@ TEST_CASE("[Mariner][G7] MeshTessellator keeps blend shapes, skins and materials
+ 	int wrong = 0;
+ 	for (int i = 0; i < v.size(); i++) {
+ 		// The barycentric place of a vertex: (1 - x - z, x, z) - the lift moves it by the first corner's weight.
+-		const float w0 = 1.0f - v[i].x - v[i].z;
+-		wrong += Math::is_equal_approx(sv[i].y - v[i].y, w0, 1e-4f) ? 0 : 1;
+-		float bone_weight[3] = { 0, 0, 0 };
++		const real_t w0 = (real_t)1.0 - v[i].x - v[i].z;
++		wrong += Math::is_equal_approx(sv[i].y - v[i].y, w0, (real_t)1e-4) ? 0 : 1;
++		real_t bone_weight[3] = { 0, 0, 0 };
+ 		float sum = 0.0;
+ 		for (int k = 0; k < 4; k++) {
+ 			if (weights[i * 4 + k] > 0.0f) {
+@@ -389,7 +389,7 @@ TEST_CASE("[Mariner][G7] MeshTessellator keeps blend shapes, skins and materials
+ 			sum += weights[i * 4 + k];
+ 		}
+ 		wrong += Math::is_equal_approx(sum, 1.0f, 1e-4f) ? 0 : 1;
+-		wrong += Math::is_equal_approx(bone_weight[1], v[i].x, 1e-3f) && Math::is_equal_approx(bone_weight[2], v[i].z, 1e-3f) ? 0 : 1;
++		wrong += Math::is_equal_approx(bone_weight[1], v[i].x, (real_t)1e-3) && Math::is_equal_approx(bone_weight[2], v[i].z, (real_t)1e-3) ? 0 : 1;
+ 	}
+ 	CHECK(wrong == 0);
+ 	CHECK(ClassDB::class_exists("MeshTessellator"));
+diff --git a/tests/mariner/test_mariner_gb1.cpp b/tests/mariner/test_mariner_gb1.cpp
+index 3ad2633d4f..1639fb972f 100644
+--- a/tests/mariner/test_mariner_gb1.cpp
++++ b/tests/mariner/test_mariner_gb1.cpp
+@@ -89,7 +89,7 @@ TEST_CASE("[Mariner][GB1] BaseMaterial3D.surface_class") {
+ 	// Another class: the same shader, a new value of the uniform (checked on the GPU: gbuffer.gd).
+ 	const RID shader = material->get_shader_rid();
+ 	material->set_surface_class(42);
+-	material_code(material);
++	CHECK(material_code(material).contains("SURFACE_CLASS = surface_class_id;"));
+ 	CHECK(material->get_shader_rid() == shader);
+ 	material->set_surface_class(300);
+ 	CHECK(material->get_surface_class() == 255);
+diff --git a/tests/mariner/test_mariner_l1.cpp b/tests/mariner/test_mariner_l1.cpp
+index b6935f20a6..160cee13a3 100644
+--- a/tests/mariner/test_mariner_l1.cpp
++++ b/tests/mariner/test_mariner_l1.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_l1)
+ 
++#ifdef RD_ENABLED
++
+ #include "core/object/class_db.h"
+ #include "core/object/method_bind.h"
+ #include "scene/resources/environment.h"
+@@ -168,3 +170,5 @@ TEST_CASE("[Mariner][L2] Environment reflection properties, clamping and the Ren
+ }
+ 
+ } // namespace TestMarinerL1
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_mesh_shaders.cpp b/tests/mariner/test_mariner_mesh_shaders.cpp
+index b873d8b19c..5d53b1c82f 100644
+--- a/tests/mariner/test_mariner_mesh_shaders.cpp
++++ b/tests/mariner/test_mariner_mesh_shaders.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_mesh_shaders)
+ 
++#ifdef RD_ENABLED
++
+ #include "core/object/class_db.h"
+ #include "core/object/method_bind.h"
+ #include "servers/rendering/rendering_device.h"
+@@ -470,3 +472,5 @@ TEST_CASE("[Mariner][E7] Render graph: mesh stages are graphics stages for the a
+ }
+ 
+ } // namespace TestMarinerMeshShaders
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_pathtracing.cpp b/tests/mariner/test_mariner_pathtracing.cpp
+index 5921eeeab5..ed9d7196b8 100644
+--- a/tests/mariner/test_mariner_pathtracing.cpp
++++ b/tests/mariner/test_mariner_pathtracing.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_pathtracing)
+ 
++#ifdef RD_ENABLED
++
+ #include "core/object/class_db.h"
+ #include "core/object/method_bind.h"
+ #include "scene/main/scene_tree.h"
+@@ -365,3 +367,5 @@ TEST_SUITE("[Mariner][Pathtracing]") {
+ }
+ 
+ } // namespace TestMarinerPathtracing
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_raytracing.cpp b/tests/mariner/test_mariner_raytracing.cpp
+index 0604bb66bd..d594305ca1 100644
+--- a/tests/mariner/test_mariner_raytracing.cpp
++++ b/tests/mariner/test_mariner_raytracing.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_raytracing)
+ 
++#ifdef RD_ENABLED
++
+ #include "core/config/project_settings.h"
+ #include "core/object/class_db.h"
+ #include "core/object/method_bind.h"
+@@ -273,3 +275,5 @@ TEST_SUITE("[Mariner][Raytracing]") {
+ }
+ 
+ } // namespace TestMarinerRaytracing
++
++#endif // RD_ENABLED
+diff --git a/tests/mariner/test_mariner_second_gpu.cpp b/tests/mariner/test_mariner_second_gpu.cpp
+index 9b2145a66f..4b74b5a940 100644
+--- a/tests/mariner/test_mariner_second_gpu.cpp
++++ b/tests/mariner/test_mariner_second_gpu.cpp
+@@ -32,6 +32,8 @@
+ 
+ TEST_FORCE_LINK(test_mariner_second_gpu)
+ 
++#ifdef RD_ENABLED
++
+ #include "core/object/class_db.h"
+ #include "core/object/method_bind.h"
+ #include "core/os/os.h"
+@@ -604,3 +606,5 @@ TEST_CASE("[Mariner][E8] Vulkan: local devices bypass an interposer (Streamline)
+ #endif // VULKAN_ENABLED
+ 
+ } // namespace TestMarinerSecondGPU
++
++#endif // RD_ENABLED

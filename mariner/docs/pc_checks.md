@@ -3,6 +3,23 @@
 Прогоны пользователя на ПК (RTX 2070 Max-Q, Windows; Vulkan и D3D12) — что показали, что исправлено по ним.
 Свежие — сверху. Описание патчей и как их проверять — в `../README.md`; логи прогонов — `tests/_runs/<дата_время>/`.
 
+## CI форка: сборки (18.12) — проверить на ПК
+
+* Прогон GHA #3 (`43b99b6e4b`): static checks ok, все сборки Linux/Windows/Android/Web — FAIL; macOS и iOS не
+  стартовали (нет раннеров GitHub, не наша ошибка). Наши сборки не ловили это: без `dev_mode` предупреждения не ошибки,
+  SCU прячет `#pragma once` в `.cpp`, а Web, `precision=double` и минимальный шаблон мы не собирали.
+* Причины: `#pragma once` в `test_mariner_e25.cpp` и `particles_screen_collision.cpp`; отброшенный `[[nodiscard]]`
+  (`test_mariner_gb1.cpp`); на Web (нет RenderingDevice) тесты включали `renderer_rd/*.h` без `.glsl.gen.h`, а
+  `get_physical_devices()` / `create_local_rendering_device_on()` были определены вне `RD_ENABLED`; `-Wshadow` в трёх
+  файлах; `-Wenum-float-conversion` (clang) в `audio_effect_convolution.cpp`; неоднозначные `fposmod` /
+  `is_equal_approx` с `precision=double` (тесты g1, g7); ссылки на RenderingDevice в `main.cpp` и тестах без RD.
+* Исправление — `0124-Mariner-fixes-the-builds-of-CI-…`: 21 тест, которому нужен RD, — под `#ifdef RD_ENABLED`
+  (как `_3D_DISABLED` в тестах Godot), остальное — правки выше. Поведение движка не меняется.
+* Сервер, `dev_mode=yes` (как CI): все изменённые форком `.cpp` в 4 конфигурациях — gcc editor, clang editor
+  `dev_build`, gcc editor `precision=double`, gcc минимальный шаблон — ok; полный шаблон clang без RD (аналог Web) —
+  собирается и линкуется; doctest Mariner 192/192; `test_patches.sh` — 124 ok; полный e2e lavapipe.
+* ПК: сборка `build_windows.bat editor` и `-Only e12,e20` (MSVC с `dev_mode` на сервере не проверить — ждём CI).
+
 ## D4: трассировка читает меши по адресам буферов (18.12) — проверить на ПК
 
 * Патч `0121-Mariner-D4-…` (`4e29c9bf02`, бандл `mariner-4.8-d4.bundle`): `RT_InstanceData` снова с 64-битными
@@ -23,6 +40,7 @@
   без waterfall); FAIL `screen_probes`, `reflections` — шейдер `ddgi_screen_probes.glsl` не компилировался: патч 0122
   дал clang-format отсортировать `#include` (`ddgi_data_inc` раньше `oct_inc`). Исправлено патчем `0123` (порядок под
   `clang-format off`, как в `ddgi_trace.glsl`); сервер: обе сцены ok, полный e2e на lavapipe.
+* ПК 18.12 (`43b99b6e4b`): `-Only e12,e20` Vulkan (`20261218_184341`) и D3D12 (`_184630`) — 15 из 15 ok. **D4 закрыт.**
 
 ## V5-B найдена и исправлена (18.12)
 
