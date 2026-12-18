@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_l1)
 
+#ifdef RD_ENABLED
+
 #include "core/object/class_db.h"
 #include "core/object/method_bind.h"
 #include "scene/resources/environment.h"
@@ -168,3 +170,5 @@ TEST_CASE("[Mariner][L2] Environment reflection properties, clamping and the Ren
 }
 
 } // namespace TestMarinerL1
+
+#endif // RD_ENABLED

@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_e20)
 
+#ifdef RD_ENABLED
+
 #include "core/object/class_db.h"
 #include "scene/3d/light_3d.h"
 #include "scene/resources/environment.h"
@@ -200,3 +202,5 @@ TEST_CASE("[Mariner][E20d] Ray traced directional shadows beyond the shadow maps
 }
 
 } // namespace TestMarinerE20
+
+#endif // RD_ENABLED

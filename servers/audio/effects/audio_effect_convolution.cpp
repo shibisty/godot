@@ -80,7 +80,7 @@ void AudioEffectConvolution::_prepare() {
 		// resample to the mix rate (linear)
 		const double ratio = (double)impulse_rate / (double)mix_rate;
 		int n = (int)Math::floor((src_n - 1) / ratio) + 1;
-		n = MIN(n, (int)(mix_rate * MAX_SECONDS));
+		n = MIN(n, (int)(mix_rate * float(MAX_SECONDS)));
 		parts = (n + BLOCK - 1) / BLOCK;
 		for (int ch = 0; ch < 2; ch++) {
 			const PackedFloat32Array &src = (ch == 1 && impulse_right.size() == src_n) ? impulse_right : impulse_left;

@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_e14)
 
+#ifdef RD_ENABLED
+
 #include "core/object/class_db.h"
 #include "core/object/method_bind.h"
 #include "servers/rendering/dummy/storage/material_storage.h"
@@ -219,3 +221,5 @@ TEST_CASE("[Mariner][E14b] Side planes of shadow passes") {
 }
 
 } // namespace TestMarinerE14
+
+#endif // RD_ENABLED

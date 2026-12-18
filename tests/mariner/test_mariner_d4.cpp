@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_d4)
 
+#ifdef RD_ENABLED
+
 #include "servers/rendering/renderer_rd/forward_clustered/render_raytracing.h"
 #include "servers/rendering/rendering_device.h"
 
@@ -145,3 +147,5 @@ TEST_CASE("[Mariner][D4] uvec2 buffer references compile, with and without the w
 #endif
 
 } // namespace TestMarinerD4
+
+#endif // RD_ENABLED

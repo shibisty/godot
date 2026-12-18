@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_f2)
 
+#ifdef RD_ENABLED
+
 #include "core/config/project_settings.h"
 #include "servers/rendering/renderer_rd/effects/gather_dof.h"
 #include "servers/rendering/rendering_server.h"
@@ -75,3 +77,5 @@ TEST_CASE("[Mariner][F2] Gather samples, aperture and push constant") {
 }
 
 } // namespace TestMarinerF2
+
+#endif // RD_ENABLED

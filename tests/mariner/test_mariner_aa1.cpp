@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_aa1)
 
+#ifdef RD_ENABLED
+
 #include "scene/resources/alpha_mask_bake.h"
 #include "scene/resources/material.h"
 #include "servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h"
@@ -281,3 +283,5 @@ TEST_CASE("[Mariner][AA4] Mobile: the alpha_fringe_pass specialization bit") {
 }
 
 } // namespace TestMarinerAA1
+
+#endif // RD_ENABLED

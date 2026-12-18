@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_raytracing)
 
+#ifdef RD_ENABLED
+
 #include "core/config/project_settings.h"
 #include "core/object/class_db.h"
 #include "core/object/method_bind.h"
@@ -273,3 +275,5 @@ TEST_SUITE("[Mariner][Raytracing]") {
 }
 
 } // namespace TestMarinerRaytracing
+
+#endif // RD_ENABLED

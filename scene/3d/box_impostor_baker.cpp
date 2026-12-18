@@ -407,9 +407,9 @@ Ref<ArrayMesh> BoxImpostorBaker::bake(Node3D *p_source) {
 		if (bm.is_null()) {
 			return p_material;
 		}
-		Ref<BaseMaterial3D> copy = bm->duplicate();
-		copy->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
-		return copy;
+		Ref<BaseMaterial3D> unshaded_material = bm->duplicate();
+		unshaded_material->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
+		return unshaded_material;
 	};
 	for (GeometryInstance3D *gi : geometry) {
 		if (gi->get_material_override().is_valid()) {

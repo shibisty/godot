@@ -89,7 +89,7 @@ TEST_CASE("[Mariner][GB1] BaseMaterial3D.surface_class") {
 	// Another class: the same shader, a new value of the uniform (checked on the GPU: gbuffer.gd).
 	const RID shader = material->get_shader_rid();
 	material->set_surface_class(42);
-	material_code(material);
+	CHECK(material_code(material).contains("SURFACE_CLASS = surface_class_id;"));
 	CHECK(material->get_shader_rid() == shader);
 	material->set_surface_class(300);
 	CHECK(material->get_surface_class() == 255);

@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_e18)
 
+#ifdef RD_ENABLED
+
 #include "core/object/class_db.h"
 #include "scene/resources/environment.h"
 #include "servers/rendering/renderer_rd/effects/gtao.h"
@@ -81,3 +83,5 @@ TEST_CASE("[Mariner][E18] GTAO samples per quality level") {
 }
 
 } // namespace TestMarinerE18
+
+#endif // RD_ENABLED

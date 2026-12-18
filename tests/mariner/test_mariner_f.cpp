@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_f)
 
+#ifdef RD_ENABLED
+
 #include "core/config/project_settings.h"
 #include "core/object/class_db.h"
 #include "scene/resources/environment.h"
@@ -104,3 +106,5 @@ TEST_CASE("[Mariner][M1-M2] Shading overrides") {
 }
 
 } // namespace TestMarinerF
+
+#endif // RD_ENABLED

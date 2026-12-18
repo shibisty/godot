@@ -182,7 +182,7 @@ TEST_CASE("[Mariner][G7] MeshTessellator splits to the target edge length") {
 		if (E.value == 1) {
 			const Vector3 &p = E.key.first;
 			const Vector3 &q = E.key.second;
-			const bool on_border = (Math::is_equal_approx(Math::abs(p.x), 1.0f) && Math::is_equal_approx(p.x, q.x)) || (Math::is_equal_approx(Math::abs(p.z), 1.0f) && Math::is_equal_approx(p.z, q.z));
+			const bool on_border = (Math::is_equal_approx(Math::abs(p.x), (real_t)1.0) && Math::is_equal_approx(p.x, q.x)) || (Math::is_equal_approx(Math::abs(p.z), (real_t)1.0) && Math::is_equal_approx(p.z, q.z));
 			border += on_border ? 1 : 0;
 		}
 	}
@@ -378,9 +378,9 @@ TEST_CASE("[Mariner][G7] MeshTessellator keeps blend shapes, skins and materials
 	int wrong = 0;
 	for (int i = 0; i < v.size(); i++) {
 		// The barycentric place of a vertex: (1 - x - z, x, z) - the lift moves it by the first corner's weight.
-		const float w0 = 1.0f - v[i].x - v[i].z;
-		wrong += Math::is_equal_approx(sv[i].y - v[i].y, w0, 1e-4f) ? 0 : 1;
-		float bone_weight[3] = { 0, 0, 0 };
+		const real_t w0 = (real_t)1.0 - v[i].x - v[i].z;
+		wrong += Math::is_equal_approx(sv[i].y - v[i].y, w0, (real_t)1e-4) ? 0 : 1;
+		real_t bone_weight[3] = { 0, 0, 0 };
 		float sum = 0.0;
 		for (int k = 0; k < 4; k++) {
 			if (weights[i * 4 + k] > 0.0f) {
@@ -389,7 +389,7 @@ TEST_CASE("[Mariner][G7] MeshTessellator keeps blend shapes, skins and materials
 			sum += weights[i * 4 + k];
 		}
 		wrong += Math::is_equal_approx(sum, 1.0f, 1e-4f) ? 0 : 1;
-		wrong += Math::is_equal_approx(bone_weight[1], v[i].x, 1e-3f) && Math::is_equal_approx(bone_weight[2], v[i].z, 1e-3f) ? 0 : 1;
+		wrong += Math::is_equal_approx(bone_weight[1], v[i].x, (real_t)1e-3) && Math::is_equal_approx(bone_weight[2], v[i].z, (real_t)1e-3) ? 0 : 1;
 	}
 	CHECK(wrong == 0);
 	CHECK(ClassDB::class_exists("MeshTessellator"));

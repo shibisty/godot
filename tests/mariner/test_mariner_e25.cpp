@@ -28,11 +28,11 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#pragma once
-
 #include "tests/test_macros.h"
 
 TEST_FORCE_LINK(test_mariner_e25)
+
+#ifdef RD_ENABLED
 
 #include "core/object/class_db.h"
 #include "scene/3d/mesh_instance_3d.h"
@@ -209,3 +209,5 @@ TEST_CASE("[Mariner][E25c] Section data for LOD and visibility range") {
 }
 
 } // namespace TestMarinerE25
+
+#endif // RD_ENABLED

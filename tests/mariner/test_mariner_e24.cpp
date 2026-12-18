@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_e24)
 
+#ifdef RD_ENABLED
+
 #include "core/object/class_db.h"
 #include "scene/main/viewport.h"
 #include "servers/rendering/renderer_rd/effects/fsr3_frame_generation.h"
@@ -97,3 +99,5 @@ TEST_CASE("[Mariner][E24b] FSR 3 frame generation library") {
 }
 
 } // namespace TestMarinerE24
+
+#endif // RD_ENABLED

@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_e23)
 
+#ifdef RD_ENABLED
+
 #include "core/object/class_db.h"
 #include "scene/resources/camera_attributes.h"
 #include "scene/resources/environment.h"
@@ -103,3 +105,5 @@ TEST_CASE("[Mariner][E23] CameraAttributes image effects") {
 }
 
 } // namespace TestMarinerE23
+
+#endif // RD_ENABLED

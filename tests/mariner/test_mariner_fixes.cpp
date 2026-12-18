@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_fixes)
 
+#ifdef RD_ENABLED
+
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -193,3 +195,5 @@ TEST_CASE("[Mariner][fixes] Directional soft shadows: penumbra radius from half 
 }
 
 } // namespace TestMarinerFixes
+
+#endif // RD_ENABLED

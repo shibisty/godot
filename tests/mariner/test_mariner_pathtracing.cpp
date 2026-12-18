@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_pathtracing)
 
+#ifdef RD_ENABLED
+
 #include "core/object/class_db.h"
 #include "core/object/method_bind.h"
 #include "scene/main/scene_tree.h"
@@ -365,3 +367,5 @@ TEST_SUITE("[Mariner][Pathtracing]") {
 }
 
 } // namespace TestMarinerPathtracing
+
+#endif // RD_ENABLED

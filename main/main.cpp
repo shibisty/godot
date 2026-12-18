@@ -5316,11 +5316,13 @@ void Main::force_redraw() {
  * so that the engine closes cleanly without leaking memory or crashing.
  * The order matters as some of those steps are linked with each other.
  */
+#ifdef RD_ENABLED
 static void _discard_rendering_device_data_callbacks() {
 	if (RenderingDevice::get_singleton()) {
 		RenderingDevice::get_singleton()->discard_pending_data_callbacks();
 	}
 }
+#endif // RD_ENABLED
 
 void Main::cleanup(bool p_force) {
 	Thread::make_main_thread();
@@ -5382,8 +5384,10 @@ void Main::cleanup(bool p_force) {
 	// Mariner fix: pending RenderingDevice readbacks hold their callbacks until the GPU frame completes, which on exit is
 	// in RenderingDevice::finalize() - after the script languages are gone. A GDScript lambda destroyed (or called) then
 	// corrupts the heap. Drop the callbacks while the languages are still alive.
+#ifdef RD_ENABLED
 	RenderingServer::get_singleton()->call_on_render_thread(callable_mp_static(&_discard_rendering_device_data_callbacks));
 	RenderingServer::get_singleton()->sync();
+#endif // RD_ENABLED
 
 	ScriptServer::finish_languages();
 

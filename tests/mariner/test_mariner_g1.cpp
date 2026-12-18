@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_g1)
 
+#ifdef RD_ENABLED
+
 #include "core/object/class_db.h"
 #include "scene/3d/gpu_particles_3d.h"
 #include "scene/resources/environment.h"
@@ -111,8 +113,8 @@ TEST_CASE("[Mariner][G1a] Overhead map region follows the camera in whole texels
 	CHECK(mx2.is_equal_approx(mx));
 	// The texel grid holds for any camera position.
 	RendererEnvironmentStorage::overhead_map_region(Vector3(-123.37, 0.0, 77.01), 512.0, 256.0, 1024, mn, mx);
-	CHECK(Math::is_zero_approx(Math::fposmod(mn.x, 0.5f)));
-	CHECK(Math::is_zero_approx(Math::fposmod(mn.z, 0.5f)));
+	CHECK(Math::is_zero_approx(Math::fposmod(mn.x, (real_t)0.5)));
+	CHECK(Math::is_zero_approx(Math::fposmod(mn.z, (real_t)0.5)));
 	CHECK((mx - mn).is_equal_approx(Vector3(512.0, 256.0, 512.0)));
 }
 
@@ -185,3 +187,5 @@ TEST_CASE("[Mariner][G1c] GPUParticles3D collision with the overhead map") {
 }
 
 } // namespace TestMarinerG1
+
+#endif // RD_ENABLED

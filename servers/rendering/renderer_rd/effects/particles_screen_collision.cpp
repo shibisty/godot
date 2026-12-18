@@ -28,8 +28,6 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#pragma once
-
 #include "particles_screen_collision.h"
 
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"

@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_mesh_shaders)
 
+#ifdef RD_ENABLED
+
 #include "core/object/class_db.h"
 #include "core/object/method_bind.h"
 #include "servers/rendering/rendering_device.h"
@@ -470,3 +472,5 @@ TEST_CASE("[Mariner][E7] Render graph: mesh stages are graphics stages for the a
 }
 
 } // namespace TestMarinerMeshShaders
+
+#endif // RD_ENABLED

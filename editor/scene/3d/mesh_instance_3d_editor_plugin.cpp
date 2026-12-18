@@ -756,11 +756,11 @@ void MeshInstance3DEditor::_tessellate_mesh() {
 	tessellator->set_phong_shape(tessellate_phong_shape->get_value());
 	tessellator->set_generate_lods(tessellate_lods->is_pressed());
 	// The LODs follow the displacement of the material the node draws the mesh with.
-	Ref<Material> material = node->get_material_override();
-	if (material.is_null() && mesh->get_surface_count() == 1) {
-		material = node->get_surface_override_material(0);
+	Ref<Material> displacement_material = node->get_material_override();
+	if (displacement_material.is_null() && mesh->get_surface_count() == 1) {
+		displacement_material = node->get_surface_override_material(0);
 	}
-	Ref<ArrayMesh> tessellated = tessellator->tessellate(mesh, material);
+	Ref<ArrayMesh> tessellated = tessellator->tessellate(mesh, displacement_material);
 	if (tessellated.is_null()) {
 		err_dialog->set_text(TTR("Could not tessellate the mesh."));
 		err_dialog->popup_centered();
@@ -772,7 +772,7 @@ void MeshInstance3DEditor::_tessellate_mesh() {
 	ur->add_do_method(node, "set_mesh", tessellated);
 	ur->add_undo_method(node, "set_mesh", mesh);
 	// Mariner G7c: the displacement read at the mipmap of about one texel per edge (no aliasing).
-	Ref<BaseMaterial3D> displaced = material.is_valid() ? material : mesh->surface_get_material(0);
+	Ref<BaseMaterial3D> displaced = displacement_material.is_valid() ? displacement_material : mesh->surface_get_material(0);
 	const float lod = MeshTessellator::get_displacement_texture_lod(tessellated, displaced, tessellator->get_target_edge_length());
 	if (lod >= 0.0f) {
 		ur->add_do_method(displaced.ptr(), "set_displacement_texture_lod", lod);

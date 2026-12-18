@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_async_compute)
 
+#ifdef RD_ENABLED
+
 #include "core/config/project_settings.h"
 #include "core/object/class_db.h"
 #include "core/object/method_bind.h"
@@ -347,3 +349,5 @@ TEST_CASE("[Mariner][E6] RenderingDevice without an async compute queue keeps ev
 }
 
 } // namespace TestMarinerAsyncCompute
+
+#endif // RD_ENABLED

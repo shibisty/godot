@@ -3891,10 +3891,10 @@ bool RenderForwardClustered::_directional_shadow_cache_scroll(DirectionalShadowC
 		rect_projection(strip, x0, x1, y0, y1);
 		strip_instances.clear();
 		for (uint32_t i = 0; i < p_cache_data->static_instances.size(); i++) {
-			const RenderGeometryInstanceBase *gi = static_cast<const RenderGeometryInstanceBase *>(p_cache_data->static_instances[i]);
+			const RenderGeometryInstanceBase *instance = static_cast<const RenderGeometryInstanceBase *>(p_cache_data->static_instances[i]);
 			real_t mn_x = 1e30, mx_x = -1e30, mn_y = 1e30, mx_y = -1e30;
 			for (int k = 0; k < 8; k++) {
-				const Vector3 v = gi->transformed_aabb.get_endpoint(k);
+				const Vector3 v = instance->transformed_aabb.get_endpoint(k);
 				const real_t lx = bx.dot(v) - o.x;
 				const real_t ly = by.dot(v) - o.y;
 				mn_x = MIN(mn_x, lx);

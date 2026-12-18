@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_g2)
 
+#ifdef RD_ENABLED
+
 #include "core/object/class_db.h"
 #include "scene/resources/camera_attributes.h"
 #include "servers/rendering/renderer_rd/effects/luminance.h"
@@ -86,3 +88,5 @@ TEST_CASE("[Mariner][G2] Histogram range") {
 }
 
 } // namespace TestMarinerG2
+
+#endif // RD_ENABLED

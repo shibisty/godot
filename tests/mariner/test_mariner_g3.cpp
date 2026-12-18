@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_g3)
 
+#ifdef RD_ENABLED
+
 #include "core/object/class_db.h"
 #include "scene/3d/light_3d.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -105,3 +107,5 @@ TEST_CASE("[Mariner][G3] Clip box rows in view space") {
 }
 
 } // namespace TestMarinerG3
+
+#endif // RD_ENABLED

@@ -1895,7 +1895,6 @@ RenderingDevice *RenderingServer::create_local_rendering_device() const {
 	}
 	return device->create_local_device();
 }
-#endif // RD_ENABLED
 
 TypedArray<Dictionary> RenderingServer::get_physical_devices() const {
 	RenderingDevice *device = RenderingDevice::get_singleton();
@@ -1910,6 +1909,7 @@ RenderingDevice *RenderingServer::create_local_rendering_device_on(int p_device_
 	ERR_FAIL_NULL_V_MSG(device, nullptr, "No RenderingDevice: local devices need the Forward+ or Mobile renderer (not Compatibility or headless).");
 	return device->create_local_device_on(p_device_index);
 }
+#endif // RD_ENABLED
 
 static Vector<Ref<Image>> _get_imgvec(const TypedArray<Image> &p_layers) {
 	Vector<Ref<Image>> images;

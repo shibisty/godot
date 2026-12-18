@@ -32,6 +32,8 @@
 
 TEST_FORCE_LINK(test_mariner_second_gpu)
 
+#ifdef RD_ENABLED
+
 #include "core/object/class_db.h"
 #include "core/object/method_bind.h"
 #include "core/os/os.h"
@@ -604,3 +606,5 @@ TEST_CASE("[Mariner][E8] Vulkan: local devices bypass an interposer (Streamline)
 #endif // VULKAN_ENABLED
 
 } // namespace TestMarinerSecondGPU
+
+#endif // RD_ENABLED
