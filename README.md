@@ -39,13 +39,13 @@ The original Godot README is in [`README.godot.md`](README.godot.md). The licens
 **Compatibility.** A project written for stock Godot 4.8 opens and runs in this fork unchanged. New features only
 apply where they are enabled: shader render modes, project settings, node, viewport and environment properties, new
 methods. New enum values are appended at the end. Most features are Forward+ only; Mobile and Compatibility keep
-their stock behaviour, except for the items listed below.
+their stock behavior, except for the items listed below.
 
 Exceptions, where a stock project looks or behaves differently:
 - **M1 and M2 are on by default** (`rendering/shading/overrides/multiscatter_diffuse`, `micro_shadowing`):
   materials with the default Burley diffuse and materials with an AO map are lit a little differently, in Forward+
   and Mobile. Turn the two settings off for stock shading. Multi-bounce AO (our M3 on 4.7) is Godot 4.8's own.
-- **Fixes of stock bugs** (E9, E14a, E16, E25c, `0038`, `0048`, `0051`, `0097`) change behaviour where stock Godot was wrong: leaks, reads
+- **Fixes of stock bugs** (E9, E14a, E16, E25c, `0038`, `0048`, `0051`, `0097`) change behavior where stock Godot was wrong: leaks, reads
   past the end of buffers, lost uniform sets, missing depth passes.
 - **Audio fixes (AU2–AU4)**: `audio/driver/output_latency` is honored by WASAPI, a new 3D voice reaches the area
   reverb bus at once, and the dry sound stays on its bus when an area only adds reverb.
@@ -107,7 +107,7 @@ runs on stock Godot.
 | **F2** | **Gathered depth of field**: half resolution, CoC tiles with near dilation, rings in the aperture shape, background layer without bleeding over sharper nearer things (no halos), foreground layer blurring over what is behind it, bokeh discs from highlights<br><img src="docs/shots/0051.png" height="96"> | `rendering/camera/depth_of_field/depth_of_field_mode` (Gather by default) | Forward+, one view |
 | **F3** | **Color grading** in linear light: white balance (Kelvin, tint), shadows / midtones / highlights, ASC CDL in ACEScct, saturation; hue-preserving gamut mapping after the tone mapper | `Environment.color_grading_*`, `RS.environment_set_color_grading` | Forward+ |
 | **F3b** | **Night vision** (Purkinje shift) in the color grading: below a scene luminance colors fade toward a tinted scotopic luminance<br><img src="docs/shots/0049.png" height="96"> | `Environment.color_grading_night_vision*`, `RS.environment_set_color_grading_night_vision` | Forward+ |
-| **F3c** | **Color grading tools**: channel mixer, contrast around the middle grey (ACEScct), vibrance, per channel curves (shadow gamma, mid point, highlight scale)<br><img src="docs/shots/0052.png" height="96"> | `Environment.color_grading_mixer_*`, `_contrast`, `_vibrance`, `_curves_*`; `RS.environment_set_color_grading_channel_mixer` / `_curves` | Forward+ |
+| **F3c** | **Color grading tools**: channel mixer, contrast around the middle gray (ACEScct), vibrance, per channel curves (shadow gamma, mid point, highlight scale)<br><img src="docs/shots/0052.png" height="96"> | `Environment.color_grading_mixer_*`, `_contrast`, `_vibrance`, `_curves_*`; `RS.environment_set_color_grading_channel_mixer` / `_curves` | Forward+ |
 | **G1a** | **Overhead map and sky occlusion**: the depth of the scene from above around each camera (whole-texel steps), and the sky / color ambient light and sky reflection darkened from it under roofs, decks and bridges, between walls, in streets and valleys (as CryEngine's height map AO). Overhangs and walls told apart; not where SDFGI, VoxelGI, lightmaps or DDGI apply<br><img src="docs/shots/0054.png" height="96"> | `Environment.overhead_map_*`, `RS.environment_set_overhead_map` | Forward+ |
 | **G1b** | **Sky occlusion and cover in shaders**: fragment built-ins `SKY_OCCLUSION` (the sky visibility from the overhead map) and `OVERHEAD_COVER` (1 under a roof, a deck or a bridge: no rain, no snow), VisualShader inputs; 1 / 0 without a map<br><img src="docs/shots/0055.png" height="96"> | shading language, VisualShader | Forward+ (Mobile, Compatibility: defaults) |
 | **G1c** | **Particles collide with the overhead map** outside the view: rain and snow land on roofs, decks and the ground without collision nodes; particles under a cover are not moved onto it | `GPUParticles3D.collision_overhead_map`, `RS.particles_set_overhead_map_collision` | Forward+ |

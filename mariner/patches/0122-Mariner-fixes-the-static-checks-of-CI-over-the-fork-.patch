@@ -1,0 +1,1326 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mariner <mariner@localhost>
+Date: Fri, 18 Dec 2026 05:06:08 +0200
+Subject: [PATCH] Mariner fixes: the static checks of CI over the fork's files
+
+The "Static checks" job (prek) checks every file a push changes, whole; the files of the Mariner series had not been
+checked before. All of them now pass (prek run --from-ref 4.8-stable):
+
+- doc/classes/BaseMaterial3D.xml was not well formed since the move to 4.8 (FEATURE_MAX of 4.8 left open before the
+  fork's features, whose values were not shifted): FEATURE_SHEEN = 14 ... FEATURE_SNOW = 20, FEATURE_MAX = 21. The
+  class reference regenerated (--doctool): the E11 and M3 leftovers removed (DirectionalLight3D.contact_shadow_length,
+  RenderingServer.light_directional_set_contact_shadow, rendering/shading/overrides/multi_bounce_ao), RenderingDevice
+  SUPPORTS_MESH_SHADER* / SUPPORTS_CLIP_DISTANCE values of 4.8, descriptions of
+  rendering/global_illumination/ddgi/screen_probes_reuse_frame and the Streamline singleton; broken references fixed.
+- clang-format of whole files (C++ and GLSL), ruff format of SCsub / scu_builders.py, includes with full paths,
+  copyright headers, US spelling in comments and test messages (codespell).
+---
+ doc/classes/@GlobalScope.xml                  |  3 +++
+ doc/classes/ArrayMesh.xml                     |  2 +-
+ doc/classes/AudioEffectConvolution.xml        |  2 +-
+ doc/classes/BaseMaterial3D.xml                | 19 +++++++++----------
+ doc/classes/DirectionalLight3D.xml            |  4 ----
+ doc/classes/Environment.xml                   | 16 ++++++++--------
+ doc/classes/GeometryInstance3D.xml            |  4 ++--
+ doc/classes/ProjectSettings.xml               |  6 +++---
+ doc/classes/RenderingDevice.xml               |  6 +++---
+ doc/classes/RenderingServer.xml               |  9 ---------
+ doc/classes/Viewport.xml                      |  2 +-
+ .../rendering_shader_container_d3d12.cpp      |  2 +-
+ drivers/gles3/shaders/effects/SCsub           |  5 ++++-
+ drivers/streamline/streamline.cpp             |  1 +
+ .../scene/3d/box_impostor_editor_plugin.cpp   |  2 +-
+ editor/scene/3d/box_impostor_editor_plugin.h  |  2 +-
+ .../planar_reflection_3d_gizmo_plugin.cpp     |  2 +-
+ .../planar_reflection_3d_gizmo_plugin.h       |  2 +-
+ scene/resources/alpha_mask_bake.cpp           |  8 ++++----
+ scene/resources/material.cpp                  |  2 +-
+ scene/resources/surface_tool.cpp              |  6 +++---
+ scu_builders.py                               |  5 ++++-
+ servers/audio/audio_air.h                     |  6 +++---
+ servers/audio/audio_server.cpp                |  4 ++--
+ .../renderer_rd/effects/ffx3_backend.cpp      |  6 +++---
+ .../renderer_rd/effects/ffx3_backend.h        |  4 ++--
+ .../effects/ffx3_opticalflow_lib.cpp          |  4 ++--
+ .../effects/fsr3_frame_generation.cpp         |  7 +++----
+ .../effects/fsr3_frame_generation.h           |  2 +-
+ .../renderer_rd/effects/fsr3_upscaler.cpp     |  5 ++---
+ .../rendering/renderer_rd/effects/gtao.cpp    |  4 ++--
+ servers/rendering/renderer_rd/effects/gtao.h  |  1 +
+ .../effects/hiz_occlusion_depth.cpp           |  1 +
+ .../renderer_rd/effects/hiz_occlusion_depth.h |  1 +
+ .../renderer_rd/effects/hiz_pyramid.cpp       |  1 +
+ .../renderer_rd/effects/hiz_pyramid.h         |  1 +
+ .../renderer_rd/effects/lens_flare.cpp        |  1 +
+ .../renderer_rd/effects/lens_flare.h          |  1 +
+ .../renderer_rd/effects/motion_blur.cpp       |  1 +
+ .../renderer_rd/effects/motion_blur.h         |  1 +
+ .../effects/multimesh_shadow_cull.cpp         |  1 +
+ .../effects/multimesh_shadow_cull.h           |  1 +
+ .../effects/particles_screen_collision.cpp    |  1 +
+ .../effects/particles_screen_collision.h      |  1 +
+ .../forward_clustered/render_ddgi.cpp         |  3 +--
+ .../forward_clustered/render_ddgi.h           |  3 +--
+ .../render_forward_clustered.cpp              | 13 ++++++-------
+ .../forward_clustered/render_pathtracer.cpp   |  3 +--
+ .../forward_clustered/render_restir.cpp       |  5 ++---
+ .../renderer_rd/shaders/effects/cas.glsl      |  2 +-
+ .../effects/particles_screen_collision.glsl   |  2 +-
+ .../renderer_rd/shaders/effects/tonemap.glsl  |  6 +++---
+ .../scene_forward_clustered.glsl              |  4 ++--
+ .../raytracing/ddgi_screen_probes.glsl        |  6 +++---
+ .../shaders/raytracing/restir_di.glsl         |  6 +++---
+ .../storage_rd/cluster_streaming.cpp          |  2 +-
+ .../renderer_rd/storage_rd/mesh_storage.cpp   |  2 +-
+ .../storage_rd/render_scene_buffers_rd.h      |  2 +-
+ servers/rendering/rendering_device.h          |  6 +++---
+ .../rendering/storage/environment_storage.cpp |  2 +-
+ .../rendering/storage/environment_storage.h   |  2 +-
+ tests/mariner/test_mariner_aa1.cpp            |  2 +-
+ tests/mariner/test_mariner_e13b.cpp           |  2 +-
+ tests/mariner/test_mariner_e14c.cpp           |  2 +-
+ tests/mariner/test_mariner_e21.cpp            |  2 +-
+ tests/mariner/test_mariner_e25.cpp            |  1 +
+ tests/mariner/test_mariner_m.cpp              | 12 ++++++------
+ tests/mariner/test_mariner_mesh_shaders.cpp   |  4 ++--
+ tests/mariner/test_mariner_shaders.cpp        |  2 +-
+ 69 files changed, 132 insertions(+), 129 deletions(-)
+
+diff --git a/doc/classes/@GlobalScope.xml b/doc/classes/@GlobalScope.xml
+index 40ad0bdbab..1c8da8b3ce 100644
+--- a/doc/classes/@GlobalScope.xml
++++ b/doc/classes/@GlobalScope.xml
+@@ -1657,6 +1657,9 @@
+ 		<member name="ResourceUID" type="ResourceUID" setter="" getter="">
+ 			The [ResourceUID] singleton.
+ 		</member>
++		<member name="Streamline" type="Streamline" setter="" getter="">
++			The [Streamline] singleton (Mariner E2: NVIDIA Streamline, DLSS).
++		</member>
+ 		<member name="TextServerManager" type="TextServerManager" setter="" getter="">
+ 			The [TextServerManager] singleton.
+ 		</member>
+diff --git a/doc/classes/ArrayMesh.xml b/doc/classes/ArrayMesh.xml
+index cbf8b26a3a..43b69c432e 100644
+--- a/doc/classes/ArrayMesh.xml
++++ b/doc/classes/ArrayMesh.xml
+@@ -79,7 +79,7 @@
+ 		<method name="build_cluster_lod">
+ 			<return type="int" enum="Error" />
+ 			<description>
+-				Builds the cluster LOD of every indexed triangle surface: the triangles split into clusters of up to 128, then level by level groups of about 8 neighbouring clusters merged, simplified to half with their border locked and split again, until one cluster (or a group that doesn't simplify) is left. Every cluster keeps its own geometric error and LOD sphere and those of the group that replaces it, so any screen space error threshold selects one crack-free set of clusters over the surface (Nanite style). The clusters share the surface's vertices; the data is saved with the mesh. Needs the meshoptimizer module.
++				Builds the cluster LOD of every indexed triangle surface: the triangles split into clusters of up to 128, then level by level groups of about 8 neighboring clusters merged, simplified to half with their border locked and split again, until one cluster (or a group that doesn't simplify) is left. Every cluster keeps its own geometric error and LOD sphere and those of the group that replaces it, so any screen space error threshold selects one crack-free set of clusters over the surface (Nanite style). The clusters share the surface's vertices; the data is saved with the mesh. Needs the meshoptimizer module.
+ 				In Forward+, a single mesh (a [MeshInstance3D], not a multimesh, particles or a skinned mesh) with this data is drawn by its cut: each frame the GPU picks, per surface, the clusters whose error on screen is at most [member Viewport.mesh_lod_threshold] pixels (0: full detail) and draws them with the surface's material; clusters outside the camera's view are skipped. Each shadow pass draws its own cut, clusters with an error below a texel of its shadow map (directional: in world units, the same wherever the camera is, so cached cascades stay valid) inside the pass's view, also of meshes the camera does not see (dual paraboloid omni shadows draw the camera's cut, or the whole mesh). Mariner engine patches V1, V2, V3.
+ 			</description>
+ 		</method>
+diff --git a/doc/classes/AudioEffectConvolution.xml b/doc/classes/AudioEffectConvolution.xml
+index 004060ed6d..c781c9f940 100644
+--- a/doc/classes/AudioEffectConvolution.xml
++++ b/doc/classes/AudioEffectConvolution.xml
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8" ?>
+-<class name="AudioEffectConvolution" inherits="AudioEffect" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../class.xsd">
++<class name="AudioEffectConvolution" inherits="AudioEffect" api_type="core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../class.xsd">
+ 	<brief_description>
+ 		Mariner: convolution with a measured impulse response.
+ 	</brief_description>
+diff --git a/doc/classes/BaseMaterial3D.xml b/doc/classes/BaseMaterial3D.xml
+index f9ad0fb9bf..518ff911b7 100644
+--- a/doc/classes/BaseMaterial3D.xml
++++ b/doc/classes/BaseMaterial3D.xml
+@@ -686,7 +686,7 @@
+ 			The water level for puddles on the height map ([code]0.0[/code]: none; [code]0.5[/code]: the lower half of the height map is under water when fully wet; rises with the wetness). Puddles are smooth (roughness [code]0.02[/code]), flatten the normal map, and are not metallic. Needs [member heightmap_enabled] (not triplanar).
+ 		</member>
+ 		<member name="wire_antialiasing" type="bool" setter="set_wire_antialiasing" getter="is_wire_antialiasing" default="false">
+-			Antialiasing of thin tubes - wires, cables, rigging, thin branches - whose axis is the mesh's local Y axis (a [CylinderMesh], or a tube modelled along Y; the radius is each vertex's distance from the axis, so tapered tubes work). Needs [constant TRANSPARENCY_ALPHA]. The tube is widened in the vertex shader to at least a pixel (plus 0.75 pixel for the edge) and faded by its true width, and its edge is computed from the screen distance to the axis (Persson's wire antialiasing): a wire thinner than a pixel stays a continuous line of the right brightness instead of breaking into dashes, without MSAA or temporal history (TAA erases wires below half a pixel). Shadow passes keep the true tube. Uniform scale only. Not compatible with billboards or [member grow].
++			Antialiasing of thin tubes - wires, cables, rigging, thin branches - whose axis is the mesh's local Y axis (a [CylinderMesh], or a tube modeled along Y; the radius is each vertex's distance from the axis, so tapered tubes work). Needs [constant TRANSPARENCY_ALPHA]. The tube is widened in the vertex shader to at least a pixel (plus 0.75 pixel for the edge) and faded by its true width, and its edge is computed from the screen distance to the axis (Persson's wire antialiasing): a wire thinner than a pixel stays a continuous line of the right brightness instead of breaking into dashes, without MSAA or temporal history (TAA erases wires below half a pixel). Shadow passes keep the true tube. Uniform scale only. Not compatible with billboards or [member grow].
+ 		</member>
+ 		<member name="z_clip_scale" type="float" setter="set_z_clip_scale" getter="get_z_clip_scale" default="1.0">
+ 			Scales the object being rendered towards the camera to avoid clipping into things like walls. This is intended to be used for objects that are fixed with respect to the camera like player arms, tools, etc. Lighting and shadows will continue to work correctly when this setting is adjusted, but screen-space effects like SSAO and SSR may break with lower scales. Therefore, try to keep this setting as close to [code]1.0[/code] as possible.
+@@ -873,29 +873,28 @@
+ 		<constant name="FEATURE_PARTICLES_ANIMATION" value="13" enum="Feature">
+ 			Constant for setting [member particles_anim_enabled].
+ 		</constant>
+-		<constant name="FEATURE_MAX" value="14" enum="Feature">
+-		<constant name="FEATURE_SHEEN" value="13" enum="Feature">
++		<constant name="FEATURE_SHEEN" value="14" enum="Feature">
+ 			Constant for setting [member sheen_enabled].
+ 		</constant>
+-		<constant name="FEATURE_IRIDESCENCE" value="14" enum="Feature">
++		<constant name="FEATURE_IRIDESCENCE" value="15" enum="Feature">
+ 			Constant for setting [member iridescence_enabled].
+ 		</constant>
+-		<constant name="FEATURE_WETNESS" value="15" enum="Feature">
++		<constant name="FEATURE_WETNESS" value="16" enum="Feature">
+ 			Constant for setting [member wetness_enabled] (Mariner G4).
+ 		</constant>
+-		<constant name="FEATURE_INTERIOR" value="16" enum="Feature">
++		<constant name="FEATURE_INTERIOR" value="17" enum="Feature">
+ 			Constant for setting [member interior_enabled].
+ 		</constant>
+-		<constant name="FEATURE_PLANAR_REFLECTION" value="17" enum="Feature">
++		<constant name="FEATURE_PLANAR_REFLECTION" value="18" enum="Feature">
+ 			Constant for setting [member planar_reflection_enabled].
+ 		</constant>
+-		<constant name="FEATURE_DISPLACEMENT" value="18" enum="Feature">
++		<constant name="FEATURE_DISPLACEMENT" value="19" enum="Feature">
+ 			Constant for setting [member displacement_enabled].
+ 		</constant>
+-		<constant name="FEATURE_SNOW" value="19" enum="Feature">
++		<constant name="FEATURE_SNOW" value="20" enum="Feature">
+ 			Constant for setting [member snow_enabled].
+ 		</constant>
+-		<constant name="FEATURE_MAX" value="20" enum="Feature">
++		<constant name="FEATURE_MAX" value="21" enum="Feature">
+ 			Represents the size of the [enum Feature] enum.
+ 		</constant>
+ 		<constant name="METAL_ALUMINUM" value="0" enum="Metal">
+diff --git a/doc/classes/DirectionalLight3D.xml b/doc/classes/DirectionalLight3D.xml
+index b28faa7a06..5c8a4e7f8b 100644
+--- a/doc/classes/DirectionalLight3D.xml
++++ b/doc/classes/DirectionalLight3D.xml
+@@ -12,10 +12,6 @@
+ 		<link title="Faking global illumination">$DOCS_URL/tutorials/3d/global_illumination/faking_global_illumination.html</link>
+ 	</tutorials>
+ 	<members>
+-		<member name="contact_shadow_length" type="float" setter="set_contact_shadow_length" getter="get_contact_shadow_length" default="0.0">
+-			Length in meters of the screen space contact shadow rays of this light (0 disables them). A short ray towards the light per pixel of the depth pre-pass finds occluders the shadow map is too coarse for: gaps under objects, ropes, rivets, grass at the feet. Only for opaque surfaces, only within the screen, only for a light with shadows; the first such directional light uses them. Forward+ only; see also [member ProjectSettings.rendering/lights_and_shadows/contact_shadows/steps].
+-			[b]Note:[/b] Mariner fork (patch E11).
+-		</member>
+ 		<member name="directional_shadow_blend_splits" type="bool" setter="set_blend_splits" getter="is_blend_splits_enabled" default="false">
+ 			If [code]true[/code], shadow detail is sacrificed in exchange for smoother transitions between splits. Enabling shadow blend splitting also has a moderate performance cost. This is ignored when [member directional_shadow_mode] is [constant SHADOW_ORTHOGONAL].
+ 		</member>
+diff --git a/doc/classes/Environment.xml b/doc/classes/Environment.xml
+index 5b35222367..4566dc1fd2 100644
+--- a/doc/classes/Environment.xml
++++ b/doc/classes/Environment.xml
+@@ -83,13 +83,13 @@
+ 			The background mode.
+ 		</member>
+ 		<member name="color_grading_contrast" type="float" setter="set_color_grading_contrast" getter="get_color_grading_contrast" default="1.0">
+-			Contrast around the middle grey (0.18 linear), in ACEScct after the ASC CDL: the same in every stop above and below, the hue is kept. [code]1.0[/code] — no change. Mariner engine patch F3c.
++			Contrast around the middle gray (0.18 linear), in ACEScct after the ASC CDL: the same in every stop above and below, the hue is kept. [code]1.0[/code] — no change. Mariner engine patch F3c.
+ 		</member>
+ 		<member name="color_grading_curves_highlight_scale" type="Vector3" setter="set_color_grading_curves_highlight_scale" getter="get_color_grading_curves_highlight_scale" default="Vector3(1, 1, 1)">
+ 			Per channel curves: above [member color_grading_curves_mid_point] the value [code]x[/code] becomes [code]mid + (x - mid) * scale[/code] — below [code]1[/code] softer highlights. Continuous with the shadow part at the mid point. Mariner engine patch F3c.
+ 		</member>
+ 		<member name="color_grading_curves_mid_point" type="Vector3" setter="set_color_grading_curves_mid_point" getter="get_color_grading_curves_mid_point" default="Vector3(0.18, 0.18, 0.18)">
+-			Pivot of the per channel curves, scene-linear (middle grey [code]0.18[/code] by default); it stays unchanged. See [member color_grading_curves_shadow_gamma] and [member color_grading_curves_highlight_scale]. Mariner engine patch F3c.
++			Pivot of the per channel curves, scene-linear (middle gray [code]0.18[/code] by default); it stays unchanged. See [member color_grading_curves_shadow_gamma] and [member color_grading_curves_highlight_scale]. Mariner engine patch F3c.
+ 		</member>
+ 		<member name="color_grading_curves_shadow_gamma" type="Vector3" setter="set_color_grading_curves_shadow_gamma" getter="get_color_grading_curves_shadow_gamma" default="Vector3(1, 1, 1)">
+ 			Per channel curves in scene-linear light (after the saturation, before the tone mapper): below [member color_grading_curves_mid_point] the value [code]x[/code] becomes [code]mid * pow(x / mid, gamma)[/code] — above [code]1[/code] darker shadows, below lighter. Mariner engine patch F3c.
+@@ -98,7 +98,7 @@
+ 			Mariner F3. If [code]true[/code], the color grading below is applied to the scene in linear light, after the exposure and before the tone mapper (white balance, shadows / midtones / highlights, ASC CDL, saturation), with optional gamut mapping after the tone mapper. Forward+ only (Mobile and Compatibility ignore it). The [code]adjustment_*[/code] properties still apply after it.
+ 		</member>
+ 		<member name="color_grading_gamut_mapping" type="bool" setter="set_color_grading_gamut_mapping" getter="is_color_grading_gamut_mapping" default="true">
+-			If [code]true[/code], colors out of the output range after the tone mapper keep their hue: negative channels move towards the grey of the same luminance, and a color whose brightest channel exceeds the output's maximum is scaled down as a whole. Without it each channel is clipped, which shifts hues (an over-bright orange turns yellow).
++			If [code]true[/code], colors out of the output range after the tone mapper keep their hue: negative channels move towards the gray of the same luminance, and a color whose brightest channel exceeds the output's maximum is scaled down as a whole. Without it each channel is clipped, which shifts hues (an over-bright orange turns yellow).
+ 		</member>
+ 		<member name="color_grading_highlights" type="Color" setter="set_color_grading_highlights" getter="get_color_grading_highlights" default="Color(1, 1, 1, 1)">
+ 			Multiplier of the bright tones, see [member color_grading_shadows].
+@@ -134,7 +134,7 @@
+ 			ASC CDL power per channel (ACEScct); above 1 darkens the mid tones.
+ 		</member>
+ 		<member name="color_grading_saturation" type="float" setter="set_color_grading_saturation" getter="get_color_grading_saturation" default="1.0">
+-			Saturation around the Rec. 709 luminance after the CDL ([code]0[/code]: grey, [code]1[/code]: unchanged).
++			Saturation around the Rec. 709 luminance after the CDL ([code]0[/code]: gray, [code]1[/code]: unchanged).
+ 		</member>
+ 		<member name="color_grading_shadows" type="Color" setter="set_color_grading_shadows" getter="get_color_grading_shadows" default="Color(1, 1, 1, 1)">
+ 			Multiplier of the dark tones (by luminance, see [member color_grading_tonal_ranges]). Picked in sRGB, applied in linear light; values above 1 brighten.
+@@ -177,7 +177,7 @@
+ 			Distance between probes in meters. Smaller spacing gives more detailed indirect light over a smaller area.
+ 		</member>
+ 		<member name="ddgi_probes_per_frame" type="int" setter="set_ddgi_probes_per_frame" getter="get_ddgi_probes_per_frame" default="0">
+-			Probes updated per frame (0: all). Probes of cells that just entered the grid (it follows the camera) are always updated in their first frame; the others take turns round robin. With a budget, the indirect light reacts more slowly to changes ([code]ddgi_probe_count[/code] probes / budget frames per round), at a lower and steady cost.
++			Probes updated per frame (0: all). Probes of cells that just entered the grid (it follows the camera) are always updated in their first frame; the others take turns round robin. With a budget, the indirect light reacts more slowly to changes ([member ddgi_probe_count] probes / budget frames per round), at a lower and steady cost.
+ 		</member>
+ 		<member name="ddgi_rays_per_probe" type="int" setter="set_ddgi_rays_per_probe" getter="get_ddgi_rays_per_probe" default="128">
+ 			Rays traced per probe and frame (a multiple of 32, 32 to 256). More rays give less noise at a higher cost.
+@@ -395,12 +395,12 @@
+ 			If [code]true[/code], the ReSTIR light is denoised: accumulated over frames on the same surface, then filtered spatially, stopped at edges of depth, normals and brightness (after SVGF). Without it the light is noisy, one sample per pixel.
+ 		</member>
+ 		<member name="restir_enabled" type="bool" setter="set_restir_enabled" getter="is_restir_enabled" default="false">
+-			If [code]true[/code], the direct light of the omni and spot lights with [member Light3D.light_restir] comes from ReSTIR DI (spatiotemporal reservoir resampling): every pixel of the opaque pass takes one light sample, chosen among many candidates and reused from neighbouring pixels and previous frames, with a ray traced shadow, then the result is denoised. This lets hundreds of lights cast shadows at a fixed cost per pixel, without shadow maps.
++			If [code]true[/code], the direct light of the omni and spot lights with [member Light3D.light_restir] comes from ReSTIR DI (spatiotemporal reservoir resampling): every pixel of the opaque pass takes one light sample, chosen among many candidates and reused from neighboring pixels and previous frames, with a ray traced shadow, then the result is denoised. This lets hundreds of lights cast shadows at a fixed cost per pixel, without shadow maps.
+ 			The light matches the rasterizer's lights (Burley diffuse, GGX specular, distance and spot attenuation) where nothing is in the way. Transparent surfaces and [code]render_mode opaque_late[/code] surfaces still get these lights from the rasterizer, without shadows.
+ 			[b]Note:[/b] Needs the Forward+ renderer on Vulkan or Direct3D 12 with ray query support, [member ProjectSettings.rendering/raytracing/scene_acceleration_structures] and [member Viewport.raytracing_scene_enabled] on the viewport, a single view and 3D MSAA disabled; otherwise the lights are rasterized as usual.
+ 		</member>
+ 		<member name="restir_spatial_samples" type="int" setter="set_restir_spatial_samples" getter="get_restir_spatial_samples" default="3">
+-			Neighbouring pixels whose chosen samples are reused per pixel. [code]0[/code] disables the spatial reuse.
++			Neighboring pixels whose chosen samples are reused per pixel. [code]0[/code] disables the spatial reuse.
+ 		</member>
+ 		<member name="restir_temporal" type="bool" setter="set_restir_temporal" getter="is_restir_temporal" default="true">
+ 			If [code]true[/code], the chosen samples of the same surface point in the previous frames are reused (reprojected with the camera motion).
+@@ -662,7 +662,7 @@
+ 			Uses an adjustable film-like tonemapping curve and desaturates bright values for a more realistic appearance. Better than other tonemappers at maintaining the hue of colors as they become brighter. The slowest tonemapping option.
+ 		</constant>
+ 		<constant name="TONE_MAPPER_GT7" value="5" enum="ToneMapper">
+-			The Gran Turismo 7 tonemapper by Polyphony Digital (SIGGRAPH 2025). The darks and mid tones stay close to the input (mid grey [code]0.18[/code] maps to [code]0.179[/code]), the highlights roll off smoothly to the display peak; the saturation and the hue of bright colours are balanced in the ICtCp color space, so very bright colours fade towards white without shifting hue. With HDR output the curve uses the available peak brightness. [member tonemap_white] is not used.
++			The Gran Turismo 7 tonemapper by Polyphony Digital (SIGGRAPH 2025). The darks and mid tones stay close to the input (mid gray [code]0.18[/code] maps to [code]0.179[/code]), the highlights roll off smoothly to the display peak; the saturation and the hue of bright colors are balanced in the ICtCp color space, so very bright colors fade towards white without shifting hue. With HDR output the curve uses the available peak brightness. [member tonemap_white] is not used.
+ 		</constant>
+ 		<constant name="GLOW_BLEND_MODE_ADDITIVE" value="0" enum="GlowBlendMode">
+ 			Adds the glow effect to the scene.
+diff --git a/doc/classes/GeometryInstance3D.xml b/doc/classes/GeometryInstance3D.xml
+index b2a6159c04..93f9b8d111 100644
+--- a/doc/classes/GeometryInstance3D.xml
++++ b/doc/classes/GeometryInstance3D.xml
+@@ -59,7 +59,7 @@
+ 		</member>
+ 		<member name="gpu_static" type="bool" setter="set_gpu_static" getter="is_gpu_static" default="false">
+ 			If [code]true[/code], the instance is drawn by a GPU static batch: instances of the same scenario that share everything drawn per instance (mesh, material override and overlay, surface materials, layers, shadow casting, GI flags, LOD bias, sorting) go into one indirect [MultiMesh] that the renderer culls on the GPU for each camera and each shadow pass. The CPU no longer culls, sorts and uploads these instances one by one every frame: for maps with thousands of static objects (rocks, buildings, props). Picking and [method RenderingServer.instances_cull_ray] still find them.
+-			Only a [MeshInstance3D] without skeleton, blend shapes, instance shader parameters ([code]instance uniform[/code]), visibility range fade or dependencies ([member visibility_range_fade_mode] other than [constant VISIBILITY_RANGE_FADE_DISABLED], [member visibility_parent]), [member transparency], baked lightmap and mirroring (negative scale) is batched; others are drawn as usual ([method is_gpu_static_active] tells which). Moving or editing a batched instance rebuilds its batch's data: meant for instances that rarely change. With occlusion culling in use (occluders or [member Viewport.use_hiz_occlusion_culling]), the camera's batches also skip the instances the occlusion buffer hides, tested per instance on the GPU (patch E25b; [member ignore_occlusion_culling] puts instances into batches of their own that are not culled so). Mesh LOD and a visibility range (without fade, Forward+) apply per instance on the GPU, from the camera as for other instances, for the camera and the shadows (patch E25c). Batched instances are not in the raytracing scene (indirect multimeshes are not).
++			Only a [MeshInstance3D] without skeleton, blend shapes, instance shader parameters ([code]instance uniform[/code]), visibility range fade or dependencies ([member visibility_range_fade_mode] other than [constant VISIBILITY_RANGE_FADE_DISABLED], [member Node3D.visibility_parent]), [member transparency], baked lightmap and mirroring (negative scale) is batched; others are drawn as usual ([method is_gpu_static_active] tells which). Moving or editing a batched instance rebuilds its batch's data: meant for instances that rarely change. With occlusion culling in use (occluders or [member Viewport.use_hiz_occlusion_culling]), the camera's batches also skip the instances the occlusion buffer hides, tested per instance on the GPU (patch E25b; [member ignore_occlusion_culling] puts instances into batches of their own that are not culled so). Mesh LOD and a visibility range (without fade, Forward+) apply per instance on the GPU, from the camera as for other instances, for the camera and the shadows (patch E25c). Batched instances are not in the raytracing scene (indirect multimeshes are not).
+ 			[b]Note:[/b] Mariner fork (patch E25a). Forward+ only; on other renderers the instance is drawn whole as a multimesh.
+ 		</member>
+ 		<member name="ignore_occlusion_culling" type="bool" setter="set_ignore_occlusion_culling" getter="is_ignoring_occlusion_culling" default="false">
+@@ -92,7 +92,7 @@
+ 			[b]Note:[/b] Mariner fork (patch E10).
+ 		</member>
+ 		<member name="shadow_translucent" type="bool" setter="set_shadow_translucent" getter="is_shadow_translucent" default="false">
+-			If [code]true[/code], this instance lets the light of the first shadowed directional light through, tinted, instead of shadowing it: behind it (along the light), the light is multiplied by the colour the material transmits - its [member BaseMaterial3D.backlight] when backlight is used (sailcloth, leaves, paper), else white mixed towards the albedo by the alpha (coloured glass). Only the nearest translucent caster along the light counts. The instance must cast shadows ([member cast_shadow] not off); it casts no shadow from the other directional lights, and its omni / spot light shadows are unchanged. Forward+ only.
++			If [code]true[/code], this instance lets the light of the first shadowed directional light through, tinted, instead of shadowing it: behind it (along the light), the light is multiplied by the colour the material transmits - its [member BaseMaterial3D.backlight] when backlight is used (sailcloth, leaves, paper), else white mixed towards the albedo by the alpha (colored glass). Only the nearest translucent caster along the light counts. The instance must cast shadows ([member cast_shadow] not off); it casts no shadow from the other directional lights, and its omni / spot light shadows are unchanged. Forward+ only.
+ 		</member>
+ 		<member name="transparency" type="float" setter="set_transparency" getter="get_transparency" default="0.0" keywords="opacity">
+ 			The transparency applied to the whole geometry (as a multiplier of the materials' existing transparency). [code]0.0[/code] is fully opaque, while [code]1.0[/code] is fully transparent. Values greater than [code]0.0[/code] (exclusive) will force the geometry's materials to go through the transparent pipeline, which is slower to render and can exhibit rendering issues due to incorrect transparency sorting. However, unlike using a transparent material, setting [member transparency] to a value greater than [code]0.0[/code] (exclusive) will [i]not[/i] disable shadow rendering.
+diff --git a/doc/classes/ProjectSettings.xml b/doc/classes/ProjectSettings.xml
+index 4ff95ba9ec..d934dc72f2 100644
+--- a/doc/classes/ProjectSettings.xml
++++ b/doc/classes/ProjectSettings.xml
+@@ -3105,6 +3105,9 @@
+ 		<member name="rendering/global_illumination/ddgi/screen_probes_jitter" type="bool" setter="" getter="" default="false">
+ 			If [code]true[/code], each screen space probe of the DDGI (see [member Environment.ddgi_screen_probes_enabled]) is placed on a random pixel of its tile every frame, else on the center of the tile. The jitter covers the tile over the frames, but on surfaces smaller than a few tiles the light of a still view flickers.
+ 		</member>
++		<member name="rendering/global_illumination/ddgi/screen_probes_reuse_frame" type="bool" setter="" getter="" default="true">
++			Mariner L1d. If [code]true[/code], the rays of the DDGI screen probes that hit a surface visible in the previous frame take its lit color from that frame. If [code]false[/code], every hit is shaded as the rays of the probe grids shade it (a check of where the light of the screen probes comes from).
++		</member>
+ 		<member name="rendering/global_illumination/gi/use_half_resolution" type="bool" setter="" getter="" default="false" keywords="size">
+ 			If [code]true[/code], renders [VoxelGI] and SDFGI ([member Environment.sdfgi_enabled]) buffers at halved resolution (e.g. 960×540 when the viewport size is 1920×1080). This improves performance significantly when VoxelGI or SDFGI is enabled, at the cost of artifacts that may be visible on polygon edges. The loss in quality becomes less noticeable as the viewport resolution increases. [LightmapGI] rendering is not affected by this setting.
+ 			[b]Note:[/b] This property is only read when the project starts. To set half-resolution GI at run-time, call [method RenderingServer.gi_set_use_half_resolution] instead.
+@@ -3568,9 +3571,6 @@
+ 		<member name="rendering/shading/overrides/micro_shadowing" type="bool" setter="" getter="" default="true">
+ 			Mariner M2. If [code]true[/code], a material's ambient occlusion also shadows direct light at grazing angles (micro-shadowing, Chan 2018): a cavity with occlusion [code]AO[/code] is taken as a cone of [code]cos = sqrt(1 - AO)[/code] around the normal, and light from outside the cone falls off. Only the material's own occlusion is used (not SSAO/GTAO); [member BaseMaterial3D.ao_light_affect] still applies on top. Read at start-up.
+ 		</member>
+-		<member name="rendering/shading/overrides/multi_bounce_ao" type="bool" setter="" getter="" default="true">
+-			Mariner M3. If [code]true[/code], ambient occlusion (the material's, SSAO and GTAO) is brightened for light albedos, as light bounces inside the cavity (Jimenez et al. 2016): snow, sand and light paint do not turn grey in their creases. GTAO ([member Environment.ssao_gtao]) does this always. Read at start-up.
+-		</member>
+ 		<member name="rendering/shading/overrides/multiscatter_diffuse" type="bool" setter="" getter="" default="true">
+ 			Mariner M1. If [code]true[/code], materials with the default Burley diffuse use the multiple-scattering diffuse BRDF of Chan 2018 ([i]Material Advances in Call of Duty: WWII[/i]) instead: rough surfaces get flatter lighting and a retroreflective brightening at grazing angles (concrete, soil, rock, bark), smooth ones a Burley-like darkening towards the silhouette. Direct light only. Ignored when [member rendering/shading/overrides/force_lambert_over_burley] is on. Read at start-up.
+ 		</member>
+diff --git a/doc/classes/RenderingDevice.xml b/doc/classes/RenderingDevice.xml
+index 8bb9ef883b..9eb79ad34d 100644
+--- a/doc/classes/RenderingDevice.xml
++++ b/doc/classes/RenderingDevice.xml
+@@ -2975,13 +2975,13 @@
+ 		<constant name="SUPPORTS_RASTERIZATION_RATE_MAP" value="14" enum="Features">
+ 			Support for rasterization rate maps. The current implementation targets Metal on Apple platforms. This allows for foveated rendering, which is used by the visionOS XR module.
+ 		</constant>
+-		<constant name="SUPPORTS_MESH_SHADER" value="14" enum="Features">
++		<constant name="SUPPORTS_MESH_SHADER" value="16" enum="Features">
+ 			Support for task and mesh shaders ([constant SHADER_STAGE_TASK], [constant SHADER_STAGE_MESH], [method draw_list_draw_mesh_tasks]). Available on Vulkan devices with [code]VK_EXT_mesh_shader[/code] (NVIDIA Turing and newer, AMD RDNA2 and newer, Intel Arc). On Direct3D 12 with mesh shader tier 1 (shader model 6.5): the stages of mesh pipelines are translated to HLSL (SPIRV-Cross) and compiled by the DirectX Shader Compiler, [code]dxcompiler.dll[/code] next to the executable ([code]dxil.dll[/code] beside it validates the output); without it, this is [code]false[/code]. Specialization constants of mesh pipelines keep their default values on Direct3D 12. Not supported on Metal and OpenGL.
+ 		</constant>
+-		<constant name="SUPPORTS_MESH_SHADER_INDIRECT_COUNT" value="15" enum="Features">
++		<constant name="SUPPORTS_MESH_SHADER_INDIRECT_COUNT" value="17" enum="Features">
+ 			Support for [method draw_list_draw_mesh_tasks_indirect_count] (mesh shaders with a draw count read on the GPU).
+ 		</constant>
+-		<constant name="SUPPORTS_CLIP_DISTANCE" value="16" enum="Features">
++		<constant name="SUPPORTS_CLIP_DISTANCE" value="18" enum="Features">
+ 			Support for user clip distances in vertex shaders ([code]gl_ClipDistance[/code]). Mariner G6: the scene shaders use them for [method RenderingServer.camera_set_clip_plane]. Not on some mobile GPUs (Mali).
+ 		</constant>
+ 		<constant name="LIMIT_MAX_BOUND_UNIFORM_SETS" value="0" enum="Limit">
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index e0e5f268d3..319afa285b 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -2515,15 +2515,6 @@
+ 				If [code]true[/code], this directional light will blend between shadow map splits resulting in a smoother transition between them. Equivalent to [member DirectionalLight3D.directional_shadow_blend_splits].
+ 			</description>
+ 		</method>
+-		<method name="light_directional_set_contact_shadow">
+-			<return type="void" />
+-			<param index="0" name="light" type="RID" />
+-			<param index="1" name="length" type="float" />
+-			<description>
+-				Sets the length in meters of the screen space contact shadow rays of a directional light (0 disables them). Equivalent to [member DirectionalLight3D.contact_shadow_length].
+-				[b]Note:[/b] Mariner fork (patch E11).
+-			</description>
+-		</method>
+ 		<method name="light_directional_set_object_shadow">
+ 			<return type="void" />
+ 			<param index="0" name="light" type="RID" />
+diff --git a/doc/classes/Viewport.xml b/doc/classes/Viewport.xml
+index eed79dfb52..18655cb8dd 100644
+--- a/doc/classes/Viewport.xml
++++ b/doc/classes/Viewport.xml
+@@ -363,7 +363,7 @@
+ 			Disable 3D rendering (but keep 2D rendering).
+ 		</member>
+ 		<member name="dynamic_resolution_enabled" type="bool" setter="set_dynamic_resolution_enabled" getter="is_dynamic_resolution_enabled" default="false">
+-			If [code]true[/code], the 3D resolution scale follows the GPU time of this viewport: when the average time of at least eight frames is over [member dynamic_resolution_target_ms], the scale goes down (taking the pixel count as the cost, by as many 0.05 steps as needed); when it is under 85 % of the target, the scale goes up to the level predicted to stay under 90 % of it. The scale stays between [member dynamic_resolution_min_scale] and [member scaling_3d_scale] and changes at most every half second, since a change resizes the 3D buffers (and restarts the history of TAA and temporal upscalers). Works with every [member scaling_3d_mode]; [constant SCALING_3D_MODE_OFF] scales bilinearly when below 1. The GPU time is measured as with [method RenderingServer.viewport_set_measure_render_time].
++			If [code]true[/code], the 3D resolution scale follows the GPU time of this viewport: when the average time of at least eight frames is over [member dynamic_resolution_target_ms], the scale goes down (taking the pixel count as the cost, by as many 0.05 steps as needed); when it is under 85 % of the target, the scale goes up to the level predicted to stay under 90 % of it. The scale stays between [member dynamic_resolution_min_scale] and [member scaling_3d_scale] and changes at most every half second, since a change resizes the 3D buffers (and restarts the history of TAA and temporal upscalers). Works with every [member scaling_3d_mode]; [constant SCALING_3D_MODE_BILINEAR] scales bilinearly when below 1. The GPU time is measured as with [method RenderingServer.viewport_set_measure_render_time].
+ 		</member>
+ 		<member name="dynamic_resolution_min_scale" type="float" setter="set_dynamic_resolution_min_scale" getter="get_dynamic_resolution_min_scale" default="0.5">
+ 			The lowest 3D scale dynamic resolution goes down to. See [member dynamic_resolution_enabled].
+diff --git a/drivers/d3d12/rendering_shader_container_d3d12.cpp b/drivers/d3d12/rendering_shader_container_d3d12.cpp
+index e916c2c424..b214eb8291 100644
+--- a/drivers/d3d12/rendering_shader_container_d3d12.cpp
++++ b/drivers/d3d12/rendering_shader_container_d3d12.cpp
+@@ -1139,7 +1139,7 @@ void RenderingShaderContainerD3D12::_nir_report_resource(uint32_t p_register, ui
+ 				DEV_ASSERT(uniform_d3d12.resource_class == (uint32_t)RES_CLASS_INVALID || uniform_d3d12.resource_class == (uint32_t)resource_class);
+ 				uniform_d3d12.resource_class = resource_class;
+ 			} else if (p_dxil_type == DXIL_RES_SAMPLER) {
+-				uniform_d3d12.has_sampler = (uint32_t) true;
++				uniform_d3d12.has_sampler = (uint32_t)true;
+ 			} else {
+ 				DEV_ASSERT(false && "Unknown resource class.");
+ 			}
+diff --git a/drivers/gles3/shaders/effects/SCsub b/drivers/gles3/shaders/effects/SCsub
+index 7b8f1f091d..baa36580e6 100644
+--- a/drivers/gles3/shaders/effects/SCsub
++++ b/drivers/gles3/shaders/effects/SCsub
+@@ -7,7 +7,10 @@ if "GLES3_GLSL" in env["BUILDERS"]:
+     # find all include files
+     gl_include_files = [str(f) for f in Glob("*_inc.glsl")]
+     # Mariner E23: post.glsl includes ../tonemap_inc.glsl, which includes the GT7 tone mapper of the RD renderers.
+-    gl_include_files += ["#drivers/gles3/shaders/tonemap_inc.glsl", "#servers/rendering/renderer_rd/shaders/effects/tonemap_gt7_inc.glsl"]
++    gl_include_files += [
++        "#drivers/gles3/shaders/tonemap_inc.glsl",
++        "#servers/rendering/renderer_rd/shaders/effects/tonemap_gt7_inc.glsl",
++    ]
+ 
+     # find all shader code(all glsl files excluding our include files)
+     glsl_files = [str(f) for f in Glob("*.glsl") if str(f) not in gl_include_files]
+diff --git a/drivers/streamline/streamline.cpp b/drivers/streamline/streamline.cpp
+index 2a91ec0ca2..2f45e1b512 100644
+--- a/drivers/streamline/streamline.cpp
++++ b/drivers/streamline/streamline.cpp
+@@ -27,6 +27,7 @@
+ /* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+ /**************************************************************************/
++
+ #include "streamline.h"
+ 
+ #include "core/config/engine.h"
+diff --git a/editor/scene/3d/box_impostor_editor_plugin.cpp b/editor/scene/3d/box_impostor_editor_plugin.cpp
+index 04ccc00fa1..24e82b38e4 100644
+--- a/editor/scene/3d/box_impostor_editor_plugin.cpp
++++ b/editor/scene/3d/box_impostor_editor_plugin.cpp
+@@ -1,5 +1,5 @@
+ /**************************************************************************/
+-/*  box_impostor_editor_plugin.cpp                                       */
++/*  box_impostor_editor_plugin.cpp                                        */
+ /**************************************************************************/
+ /*                         This file is part of:                          */
+ /*                             GODOT ENGINE                               */
+diff --git a/editor/scene/3d/box_impostor_editor_plugin.h b/editor/scene/3d/box_impostor_editor_plugin.h
+index c60d95cb41..4e6f1ded85 100644
+--- a/editor/scene/3d/box_impostor_editor_plugin.h
++++ b/editor/scene/3d/box_impostor_editor_plugin.h
+@@ -1,5 +1,5 @@
+ /**************************************************************************/
+-/*  box_impostor_editor_plugin.h                                         */
++/*  box_impostor_editor_plugin.h                                          */
+ /**************************************************************************/
+ /*                         This file is part of:                          */
+ /*                             GODOT ENGINE                               */
+diff --git a/editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.cpp b/editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.cpp
+index a6dda41c6a..5a9a638c19 100644
+--- a/editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.cpp
++++ b/editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.cpp
+@@ -1,5 +1,5 @@
+ /**************************************************************************/
+-/*  planar_reflection_3d_gizmo_plugin.cpp                              */
++/*  planar_reflection_3d_gizmo_plugin.cpp                                 */
+ /**************************************************************************/
+ /*                         This file is part of:                          */
+ /*                             GODOT ENGINE                               */
+diff --git a/editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.h b/editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.h
+index 87858fe947..e655afb8ca 100644
+--- a/editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.h
++++ b/editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.h
+@@ -1,5 +1,5 @@
+ /**************************************************************************/
+-/*  planar_reflection_3d_gizmo_plugin.h                                */
++/*  planar_reflection_3d_gizmo_plugin.h                                   */
+ /**************************************************************************/
+ /*                         This file is part of:                          */
+ /*                             GODOT ENGINE                               */
+diff --git a/scene/resources/alpha_mask_bake.cpp b/scene/resources/alpha_mask_bake.cpp
+index f97642090e..85741ec5c0 100644
+--- a/scene/resources/alpha_mask_bake.cpp
++++ b/scene/resources/alpha_mask_bake.cpp
+@@ -40,7 +40,7 @@
+ GODOT_GCC_WARNING_PUSH_AND_IGNORE("-Wshadow")
+ GODOT_CLANG_WARNING_PUSH_AND_IGNORE("-Wshadow")
+ GODOT_MSVC_WARNING_PUSH_AND_IGNORE(4458) // Declaration hides a class member.
+-#include "thirdparty/msdfgen/msdfgen.h"
++#include <thirdparty/msdfgen/msdfgen.h>
+ GODOT_MSVC_WARNING_POP
+ GODOT_CLANG_WARNING_POP
+ GODOT_GCC_WARNING_POP
+@@ -97,7 +97,7 @@ Ref<Image> alpha_mask_bake(const Ref<Image> &p_source, const Size2i &p_size, boo
+ 	ERR_FAIL_COND_V(p_size.x < 1 || p_size.y < 1 || p_size.x > 8192 || p_size.y > 8192, Ref<Image>());
+ 	ERR_FAIL_COND_V(p_range <= 0.0f, Ref<Image>());
+ 
+-	// Coverage of the source: its alpha, or the red channel of an image without alpha (a grey mask).
++	// Coverage of the source: its alpha, or the red channel of an image without alpha (a gray mask).
+ 	Ref<Image> src = p_source->duplicate();
+ 	if (src->is_compressed()) {
+ 		ERR_FAIL_COND_V(src->decompress() != OK, Ref<Image>());
+@@ -120,7 +120,7 @@ Ref<Image> alpha_mask_bake(const Ref<Image> &p_source, const Size2i &p_size, boo
+ 	}
+ 	auto val = [&](int p_x, int p_y) -> float { return v[(p_y + 1) * (w + 2) + (p_x + 1)]; };
+ 
+-	// Marching squares over the pixel centres (x + 0.5, y + 0.5), padded with 0 so that every contour is closed.
++	// Marching squares over the pixel centers (x + 0.5, y + 0.5), padded with 0 so that every contour is closed.
+ 	// Edge keys: horizontal edge (x, y)-(x + 1, y) and vertical edge (x, y)-(x, y + 1).
+ 	const uint64_t stride = uint64_t(w + 2);
+ 	auto key_h = [&](int p_x, int p_y) -> uint64_t { return ((uint64_t(p_y + 1) * stride + uint64_t(p_x + 1)) << 1); };
+@@ -301,7 +301,7 @@ Ref<Image> alpha_mask_bake(const Ref<Image> &p_source, const Size2i &p_size, boo
+ 	}
+ 
+ 	// The bitmap's row order and the sign convention are msdfgen's: pick the orientation that agrees with the
+-	// source (inside above 0.5) at the texel centres.
++	// source (inside above 0.5) at the texel centers.
+ 	auto value = [&](int p_x, int p_y, bool p_flip) -> float {
+ 		const int y = p_flip ? oh - 1 - p_y : p_y;
+ 		if (channels == 1) {
+diff --git a/scene/resources/material.cpp b/scene/resources/material.cpp
+index fe6cbb2a75..9549eef2b5 100644
+--- a/scene/resources/material.cpp
++++ b/scene/resources/material.cpp
+@@ -2665,7 +2665,7 @@ void fragment() {)";
+ 		vec2 interior_c = interior_hit.xy - 0.5;
+ 		interior_c.x = (interior_h & 2147483648u) != 0u ? -interior_c.x : interior_c.x;
+ 		vec2 interior_room_uv = 0.5 + interior_c * interior_scale;
+-		// The room's tile in the atlas, kept half a texel away from its neighbours.
++		// The room's tile in the atlas, kept half a texel away from its neighbors.
+ 		ivec2 interior_atlas = max(interior_atlas_size, ivec2(1));
+ 		int interior_index = min(int(interior_r1 * float(interior_atlas.x * interior_atlas.y)), interior_atlas.x * interior_atlas.y - 1);
+ 		vec2 interior_tile = vec2(float(interior_index % interior_atlas.x), float(interior_index / interior_atlas.x));
+diff --git a/scene/resources/surface_tool.cpp b/scene/resources/surface_tool.cpp
+index 098a3191c8..ef62a5f13b 100644
+--- a/scene/resources/surface_tool.cpp
++++ b/scene/resources/surface_tool.cpp
+@@ -1382,8 +1382,8 @@ SurfaceTool::SurfaceTool() {
+ 
+ // Mariner V1: cluster LOD (the DAG of Nanite, Karis 2021; as meshoptimizer's clusterlod demo and Nyx, MIT, build it).
+ // Level 0: the triangles split into clusters of up to 128. Then, while more than one cluster is left: the clusters
+-// of the level are partitioned into groups of ~8 neighbours, each group's triangles merged and simplified to half
+-// with the group's border locked (so neighbouring groups still fit), and split into clusters again. A group whose
++// of the level are partitioned into groups of ~8 neighbors, each group's triangles merged and simplified to half
++// with the group's border locked (so neighboring groups still fit), and split into clusters again. A group whose
+ // triangles don't simplify (less than 15 %) stops there: its clusters are roots.
+ 
+ namespace {
+@@ -1499,7 +1499,7 @@ Error SurfaceTool::build_cluster_lod(const Vector<Vector3> &p_positions, const V
+ 	LocalVector<uint32_t> cluster_counts;
+ 	LocalVector<uint32_t> partition;
+ 	while (pending.size() > 1 && levels < 32) {
+-		// Groups of neighbouring clusters.
++		// Groups of neighboring clusters.
+ 		merged.clear();
+ 		cluster_counts.clear();
+ 		for (uint32_t ci : pending) {
+diff --git a/scu_builders.py b/scu_builders.py
+index 65a907234e..04778f93f1 100644
+--- a/scu_builders.py
++++ b/scu_builders.py
+@@ -410,7 +410,10 @@ def generate_scu_files(max_includes_per_scu):
+     process_folder(["servers/rendering/dummy/storage"])
+     process_folder(["servers/rendering/storage"])
+     process_folder(["servers/rendering/renderer_rd"])
+-    process_folder(["servers/rendering/renderer_rd/effects"], ["fsr3_upscaler", "ffx3_backend", "ffx3_opticalflow_lib", "fsr3_frame_generation"])
++    process_folder(
++        ["servers/rendering/renderer_rd/effects"],
++        ["fsr3_upscaler", "ffx3_backend", "ffx3_opticalflow_lib", "fsr3_frame_generation"],
++    )
+     process_folder(["servers/rendering/renderer_rd/environment"])
+     process_folder(["servers/rendering/renderer_rd/storage_rd"])
+     process_folder(["servers/rendering/renderer_rd/forward_clustered"])
+diff --git a/servers/audio/audio_air.h b/servers/audio/audio_air.h
+index b04d96453a..ce0a743071 100644
+--- a/servers/audio/audio_air.h
++++ b/servers/audio/audio_air.h
+@@ -35,7 +35,7 @@
+ // Mariner AU1: sound in open air.
+ //
+ // Air absorbs sound through viscosity, heat conduction and the relaxation of oxygen and nitrogen molecules; the loss
+-// in dB per metre grows roughly with the square of the frequency (ISO 9613-1). At 20 C and 50 % humidity: 1 kHz
++// in dB per meter grows roughly with the square of the frequency (ISO 9613-1). At 20 C and 50 % humidity: 1 kHz
+ // 4.7 dB/km, 4 kHz 30 dB/km, 8 kHz 105 dB/km - a far shot loses its crack and keeps its thump.
+ //
+ // A voice is filtered by AIR_STAGES equal one-pole low-pass stages. Their cutoff for a distance is fitted to the
+@@ -59,7 +59,7 @@ struct Conditions {
+ 	double pressure_kpa = 101.325;
+ };
+ 
+-// ISO 9613-1 pure-tone absorption coefficient, dB per metre.
++// ISO 9613-1 pure-tone absorption coefficient, dB per meter.
+ inline double absorption_db_per_m(double p_frequency_hz, const Conditions &p_c) {
+ 	const double pr = 101.325;
+ 	const double t0 = 293.15;
+@@ -107,7 +107,7 @@ inline double fit_distance(int p_i) {
+ 	return FIT_MIN_DISTANCE * std::pow(FIT_MAX_DISTANCE / FIT_MIN_DISTANCE, double(p_i) / double(FIT_DISTANCES - 1));
+ }
+ 
+-// RMS error in dB of the air filter at p_cutoff_hz against ISO 9613-1 over p_distance metres.
++// RMS error in dB of the air filter at p_cutoff_hz against ISO 9613-1 over p_distance meters.
+ inline double fit_error_db(double p_cutoff_hz, double p_distance, const Conditions &p_c, double p_mix_rate) {
+ 	static constexpr int N = 24;
+ 	double sum = 0.0;
+diff --git a/servers/audio/audio_server.cpp b/servers/audio/audio_server.cpp
+index e3f61da3ea..83273f2a2c 100644
+--- a/servers/audio/audio_server.cpp
++++ b/servers/audio/audio_server.cpp
+@@ -514,8 +514,8 @@ void AudioServer::_mix_voice_filter(AudioStreamPlaybackListNode *p_playback, Aud
+ 		}
+ 	}
+ 
+-	float(&as)[2][AudioAir::AIR_STAGES] = p_playback->air_state;
+-	float(&ls)[2][AudioAir::LOWPASS_STAGES] = p_playback->lowpass_state;
++	float (&as)[2][AudioAir::AIR_STAGES] = p_playback->air_state;
++	float (&ls)[2][AudioAir::LOWPASS_STAGES] = p_playback->lowpass_state;
+ 	const float inv = 1.0f / buffer_size;
+ 	for (unsigned int i = 0; i < buffer_size; i++) {
+ 		const float t = (i + 1) * inv; // The coefficient moves to the new cutoff over the mix: no zipper noise.
+diff --git a/servers/rendering/renderer_rd/effects/ffx3_backend.cpp b/servers/rendering/renderer_rd/effects/ffx3_backend.cpp
+index 0bd9fafa0b..2dd4fb07c1 100644
+--- a/servers/rendering/renderer_rd/effects/ffx3_backend.cpp
++++ b/servers/rendering/renderer_rd/effects/ffx3_backend.cpp
+@@ -36,9 +36,9 @@
+ // The library files every FidelityFX component shares.
+ FFX3_LIBRARY_BEGIN
+ namespace FFX3 {
+-#include "thirdparty/amd-fsr3/ffx_assert.cpp"
+-#include "thirdparty/amd-fsr3/ffx_message.cpp"
+-#include "thirdparty/amd-fsr3/ffx_object_management.cpp"
++#include <thirdparty/amd-fsr3/ffx_assert.cpp>
++#include <thirdparty/amd-fsr3/ffx_message.cpp>
++#include <thirdparty/amd-fsr3/ffx_object_management.cpp>
+ } // namespace FFX3
+ FFX3_LIBRARY_END
+ // clang-format on
+diff --git a/servers/rendering/renderer_rd/effects/ffx3_backend.h b/servers/rendering/renderer_rd/effects/ffx3_backend.h
+index e02cced244..6564e257c9 100644
+--- a/servers/rendering/renderer_rd/effects/ffx3_backend.h
++++ b/servers/rendering/renderer_rd/effects/ffx3_backend.h
+@@ -98,8 +98,8 @@
+ 
+ FFX3_LIBRARY_BEGIN
+ namespace FFX3 {
+-#include "thirdparty/amd-fsr3/ffx_interface.h"
+-#include "thirdparty/amd-fsr3/ffx_util.h"
++#include <thirdparty/amd-fsr3/ffx_interface.h>
++#include <thirdparty/amd-fsr3/ffx_util.h>
+ } // namespace FFX3
+ FFX3_LIBRARY_END
+ // clang-format on
+diff --git a/servers/rendering/renderer_rd/effects/ffx3_opticalflow_lib.cpp b/servers/rendering/renderer_rd/effects/ffx3_opticalflow_lib.cpp
+index 34d3a47f4f..8ca046a2e6 100644
+--- a/servers/rendering/renderer_rd/effects/ffx3_opticalflow_lib.cpp
++++ b/servers/rendering/renderer_rd/effects/ffx3_opticalflow_lib.cpp
+@@ -31,12 +31,12 @@
+ // Mariner E24b: the FidelityFX optical flow component (FSR 3 frame generation), in its own translation unit: its
+ // static helpers have the same names as the frame interpolation's.
+ 
+-#include "ffx3_backend.h"
++#include "servers/rendering/renderer_rd/effects/ffx3_backend.h"
+ 
+ // clang-format off
+ FFX3_LIBRARY_BEGIN
+ namespace FFX3 {
+-#include "thirdparty/amd-fsr3/ffx_opticalflow.cpp"
++#include <thirdparty/amd-fsr3/ffx_opticalflow.cpp>
+ } // namespace FFX3
+ FFX3_LIBRARY_END
+ // clang-format on
+diff --git a/servers/rendering/renderer_rd/effects/fsr3_frame_generation.cpp b/servers/rendering/renderer_rd/effects/fsr3_frame_generation.cpp
+index 3282376f9d..00c6467f0e 100644
+--- a/servers/rendering/renderer_rd/effects/fsr3_frame_generation.cpp
++++ b/servers/rendering/renderer_rd/effects/fsr3_frame_generation.cpp
+@@ -30,8 +30,7 @@
+ 
+ #include "fsr3_frame_generation.h"
+ 
+-#include "ffx3_backend.h"
+-
++#include "servers/rendering/renderer_rd/effects/ffx3_backend.h"
+ #include "servers/rendering/renderer_rd/shaders/effects/fsr3/ffx3_fi_compute_game_vector_field_inpainting_pyramid_pass.glsl.gen.h"
+ #include "servers/rendering/renderer_rd/shaders/effects/fsr3/ffx3_fi_compute_inpainting_pyramid_pass.glsl.gen.h"
+ #include "servers/rendering/renderer_rd/shaders/effects/fsr3/ffx3_fi_debug_view_pass.glsl.gen.h"
+@@ -55,8 +54,8 @@
+ // The frame interpolation component; optical flow is compiled in ffx3_opticalflow_lib.cpp (same static names).
+ FFX3_LIBRARY_BEGIN
+ namespace FFX3 {
+-#include "thirdparty/amd-fsr3/ffx_opticalflow.h"
+-#include "thirdparty/amd-fsr3/ffx_frameinterpolation.cpp"
++#include <thirdparty/amd-fsr3/ffx_opticalflow.h>
++#include <thirdparty/amd-fsr3/ffx_frameinterpolation.cpp>
+ } // namespace FFX3
+ FFX3_LIBRARY_END
+ // clang-format on
+diff --git a/servers/rendering/renderer_rd/effects/fsr3_frame_generation.h b/servers/rendering/renderer_rd/effects/fsr3_frame_generation.h
+index d1bc057944..a61f2e6315 100644
+--- a/servers/rendering/renderer_rd/effects/fsr3_frame_generation.h
++++ b/servers/rendering/renderer_rd/effects/fsr3_frame_generation.h
+@@ -30,7 +30,7 @@
+ 
+ #pragma once
+ 
+-#include "fsr3_upscaler.h"
++#include "servers/rendering/renderer_rd/effects/fsr3_upscaler.h"
+ 
+ // AMD FidelityFX Super Resolution 3 frame generation (FidelityFX SDK 1.1.4, MIT, see thirdparty/amd-fsr3): optical
+ // flow on the HUD-less image, then frame interpolation between the previous and the current frame, with the UI of the
+diff --git a/servers/rendering/renderer_rd/effects/fsr3_upscaler.cpp b/servers/rendering/renderer_rd/effects/fsr3_upscaler.cpp
+index ef561c1cd6..47d1843252 100644
+--- a/servers/rendering/renderer_rd/effects/fsr3_upscaler.cpp
++++ b/servers/rendering/renderer_rd/effects/fsr3_upscaler.cpp
+@@ -30,9 +30,8 @@
+ 
+ #include "fsr3_upscaler.h"
+ 
+-#include "ffx3_backend.h"
+-
+ #include "servers/rendering/renderer_compositor.h"
++#include "servers/rendering/renderer_rd/effects/ffx3_backend.h"
+ #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_upscaler_accumulate_pass.glsl.gen.h"
+ #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_upscaler_autogen_reactive_pass.glsl.gen.h"
+ #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_upscaler_debug_view_pass.glsl.gen.h"
+@@ -50,7 +49,7 @@
+ // The upscaler component (its static helpers stay in this translation unit).
+ FFX3_LIBRARY_BEGIN
+ namespace FFX3 {
+-#include "thirdparty/amd-fsr3/ffx_fsr3upscaler.cpp"
++#include <thirdparty/amd-fsr3/ffx_fsr3upscaler.cpp>
+ } // namespace FFX3
+ FFX3_LIBRARY_END
+ // clang-format on
+diff --git a/servers/rendering/renderer_rd/effects/gtao.cpp b/servers/rendering/renderer_rd/effects/gtao.cpp
+index ea16674aca..59dcb042a3 100644
+--- a/servers/rendering/renderer_rd/effects/gtao.cpp
++++ b/servers/rendering/renderer_rd/effects/gtao.cpp
+@@ -26,11 +26,11 @@
+ /* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+ /* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
+ 
+ #include "gtao.h"
+ 
+-#include "motion_blur.h"
+-
++#include "servers/rendering/renderer_rd/effects/motion_blur.h"
+ #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+ #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
+ #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+diff --git a/servers/rendering/renderer_rd/effects/gtao.h b/servers/rendering/renderer_rd/effects/gtao.h
+index 2a62f71e35..4842e55ba2 100644
+--- a/servers/rendering/renderer_rd/effects/gtao.h
++++ b/servers/rendering/renderer_rd/effects/gtao.h
+@@ -26,6 +26,7 @@
+ /* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+ /* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
+ 
+ #pragma once
+ 
+diff --git a/servers/rendering/renderer_rd/effects/hiz_occlusion_depth.cpp b/servers/rendering/renderer_rd/effects/hiz_occlusion_depth.cpp
+index 5414246019..7e652988f9 100644
+--- a/servers/rendering/renderer_rd/effects/hiz_occlusion_depth.cpp
++++ b/servers/rendering/renderer_rd/effects/hiz_occlusion_depth.cpp
+@@ -26,6 +26,7 @@
+ /* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+ /* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
+ 
+ #include "hiz_occlusion_depth.h"
+ 
+diff --git a/servers/rendering/renderer_rd/effects/hiz_occlusion_depth.h b/servers/rendering/renderer_rd/effects/hiz_occlusion_depth.h
+index 907b344f71..2b875a2cb7 100644
+--- a/servers/rendering/renderer_rd/effects/hiz_occlusion_depth.h
++++ b/servers/rendering/renderer_rd/effects/hiz_occlusion_depth.h
+@@ -26,6 +26,7 @@
+ /* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+ /* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
+ 
+ #pragma once
+ 
+diff --git a/servers/rendering/renderer_rd/effects/hiz_pyramid.cpp b/servers/rendering/renderer_rd/effects/hiz_pyramid.cpp
+index 52ebb639d1..1e8af787f7 100644
+--- a/servers/rendering/renderer_rd/effects/hiz_pyramid.cpp
++++ b/servers/rendering/renderer_rd/effects/hiz_pyramid.cpp
+@@ -26,6 +26,7 @@
+ /* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+ /* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
+ 
+ #include "hiz_pyramid.h"
+ 
+diff --git a/servers/rendering/renderer_rd/effects/hiz_pyramid.h b/servers/rendering/renderer_rd/effects/hiz_pyramid.h
+index c7d03a7185..78f4a66063 100644
+--- a/servers/rendering/renderer_rd/effects/hiz_pyramid.h
++++ b/servers/rendering/renderer_rd/effects/hiz_pyramid.h
+@@ -26,6 +26,7 @@
+ /* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+ /* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
+ 
+ #pragma once
+ 
+diff --git a/servers/rendering/renderer_rd/effects/lens_flare.cpp b/servers/rendering/renderer_rd/effects/lens_flare.cpp
+index 3559e8b5b4..e8c3007a1a 100644
+--- a/servers/rendering/renderer_rd/effects/lens_flare.cpp
++++ b/servers/rendering/renderer_rd/effects/lens_flare.cpp
+@@ -26,6 +26,7 @@
+ /* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+ /* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
+ 
+ #include "lens_flare.h"
+ 
+diff --git a/servers/rendering/renderer_rd/effects/lens_flare.h b/servers/rendering/renderer_rd/effects/lens_flare.h
+index 973aa3f901..0db1dac250 100644
+--- a/servers/rendering/renderer_rd/effects/lens_flare.h
++++ b/servers/rendering/renderer_rd/effects/lens_flare.h
+@@ -26,6 +26,7 @@
+ /* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+ /* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
+ 
+ #pragma once
+ 
+diff --git a/servers/rendering/renderer_rd/effects/motion_blur.cpp b/servers/rendering/renderer_rd/effects/motion_blur.cpp
+index 55d7572f7f..881566c826 100644
+--- a/servers/rendering/renderer_rd/effects/motion_blur.cpp
++++ b/servers/rendering/renderer_rd/effects/motion_blur.cpp
+@@ -26,6 +26,7 @@
+ /* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+ /* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
+ 
+ #include "motion_blur.h"
+ 
+diff --git a/servers/rendering/renderer_rd/effects/motion_blur.h b/servers/rendering/renderer_rd/effects/motion_blur.h
+index 96f8c869ab..e2687c8a04 100644
+--- a/servers/rendering/renderer_rd/effects/motion_blur.h
++++ b/servers/rendering/renderer_rd/effects/motion_blur.h
+@@ -26,6 +26,7 @@
+ /* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+ /* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
+ 
+ #pragma once
+ 
+diff --git a/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.cpp b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.cpp
+index e5afd3209c..4552fe0dbb 100644
+--- a/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.cpp
++++ b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.cpp
+@@ -26,6 +26,7 @@
+ /* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+ /* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
+ 
+ #include "multimesh_shadow_cull.h"
+ 
+diff --git a/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h
+index f4d767c442..a1639ce049 100644
+--- a/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h
++++ b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h
+@@ -26,6 +26,7 @@
+ /* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+ /* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
+ 
+ #pragma once
+ 
+diff --git a/servers/rendering/renderer_rd/effects/particles_screen_collision.cpp b/servers/rendering/renderer_rd/effects/particles_screen_collision.cpp
+index 98099914ee..b544531ab3 100644
+--- a/servers/rendering/renderer_rd/effects/particles_screen_collision.cpp
++++ b/servers/rendering/renderer_rd/effects/particles_screen_collision.cpp
+@@ -26,6 +26,7 @@
+ /* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+ /* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
+ 
+ #pragma once
+ 
+diff --git a/servers/rendering/renderer_rd/effects/particles_screen_collision.h b/servers/rendering/renderer_rd/effects/particles_screen_collision.h
+index 486c419638..68ae80aa87 100644
+--- a/servers/rendering/renderer_rd/effects/particles_screen_collision.h
++++ b/servers/rendering/renderer_rd/effects/particles_screen_collision.h
+@@ -26,6 +26,7 @@
+ /* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+ /* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
+ 
+ #pragma once
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
+index 3d723e7b45..eb4145ab06 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
+@@ -30,9 +30,8 @@
+ 
+ #include "render_ddgi.h"
+ 
+-#include "render_raytracing.h"
+-
+ #include "core/config/project_settings.h"
++#include "servers/rendering/renderer_rd/forward_clustered/render_raytracing.h"
+ #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+ #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+ #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h
+index d43bd05758..20ecbd9eba 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h
+@@ -36,11 +36,10 @@
+ // Global Illumination with Ray-Traced Irradiance Fields"), written for Godot: see shaders/ddgi_data_inc.glsl for the
+ // data layout and the grid scrolling.
+ 
+-#include "render_pathtracer.h"
+-
+ #include "core/math/basis.h"
+ #include "core/math/vector3i.h"
+ #include "core/templates/local_vector.h"
++#include "servers/rendering/renderer_rd/forward_clustered/render_pathtracer.h"
+ #include "servers/rendering/renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl.gen.h"
+ #include "servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl.gen.h"
+ #include "servers/rendering/renderer_rd/shaders/raytracing/ddgi_update.glsl.gen.h"
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 6343227112..c30d8e4a3a 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -30,15 +30,14 @@
+ 
+ #include "render_forward_clustered.h"
+ 
+-#include "render_cluster_lod.h"
+-#include "render_ddgi.h"
+-#include "render_pathtracer.h"
+-#include "render_raytracing.h"
+-#include "render_restir.h"
+-#include "render_sw_raster.h"
+-
+ #include "core/config/project_settings.h"
+ #include "servers/rendering/renderer_rd/environment/fog.h"
++#include "servers/rendering/renderer_rd/forward_clustered/render_cluster_lod.h"
++#include "servers/rendering/renderer_rd/forward_clustered/render_ddgi.h"
++#include "servers/rendering/renderer_rd/forward_clustered/render_pathtracer.h"
++#include "servers/rendering/renderer_rd/forward_clustered/render_raytracing.h"
++#include "servers/rendering/renderer_rd/forward_clustered/render_restir.h"
++#include "servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h"
+ #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
+ #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
+ #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_pathtracer.cpp b/servers/rendering/renderer_rd/forward_clustered/render_pathtracer.cpp
+index 798bbb32dc..fd03f7da99 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_pathtracer.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_pathtracer.cpp
+@@ -30,9 +30,8 @@
+ 
+ #include "render_pathtracer.h"
+ 
+-#include "render_raytracing.h"
+-
+ #include "servers/rendering/renderer_rd/effects/copy_effects.h"
++#include "servers/rendering/renderer_rd/forward_clustered/render_raytracing.h"
+ #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+ #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
+ #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_restir.cpp b/servers/rendering/renderer_rd/forward_clustered/render_restir.cpp
+index cadbbca293..bffd1088d4 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_restir.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_restir.cpp
+@@ -30,10 +30,9 @@
+ 
+ #include "render_restir.h"
+ 
+-#include "render_pathtracer.h"
+-#include "render_raytracing.h"
+-
+ #include "core/templates/hash_map.h"
++#include "servers/rendering/renderer_rd/forward_clustered/render_pathtracer.h"
++#include "servers/rendering/renderer_rd/forward_clustered/render_raytracing.h"
+ #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+ #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
+ #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+diff --git a/servers/rendering/renderer_rd/shaders/effects/cas.glsl b/servers/rendering/renderer_rd/shaders/effects/cas.glsl
+index 83fe30a836..e2b124270c 100644
+--- a/servers/rendering/renderer_rd/shaders/effects/cas.glsl
++++ b/servers/rendering/renderer_rd/shaders/effects/cas.glsl
+@@ -46,7 +46,7 @@ layout(set = 0, binding = 0) uniform sampler2D source_color;
+ 
+ layout(push_constant, std430) uniform Params {
+ 	ivec2 size;
+-	float peak; // -1 / mix(8, 5, sharpness) × amount: weight of the 4 neighbours at full contrast headroom.
++	float peak; // -1 / mix(8, 5, sharpness) × amount: weight of the 4 neighbors at full contrast headroom.
+ 	float inv_max_value;
+ }
+ params;
+diff --git a/servers/rendering/renderer_rd/shaders/effects/particles_screen_collision.glsl b/servers/rendering/renderer_rd/shaders/effects/particles_screen_collision.glsl
+index 0fb7af14f8..2e56151a6e 100644
+--- a/servers/rendering/renderer_rd/shaders/effects/particles_screen_collision.glsl
++++ b/servers/rendering/renderer_rd/shaders/effects/particles_screen_collision.glsl
+@@ -6,7 +6,7 @@
+ 
+ // Mariner E22: depth and normal of a view at half resolution for the screen space collision of GPU particles. Each
+ // texel keeps the nearest of its 2x2 source pixels (a thin rail is not lost); the normal comes from the depth
+-// differences towards the neighbours, the smaller side on each axis (no normals across silhouette edges).
++// differences towards the neighbors, the smaller side on each axis (no normals across silhouette edges).
+ 
+ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+ 
+diff --git a/servers/rendering/renderer_rd/shaders/effects/tonemap.glsl b/servers/rendering/renderer_rd/shaders/effects/tonemap.glsl
+index 0d1f4c3308..fd75b07b6c 100644
+--- a/servers/rendering/renderer_rd/shaders/effects/tonemap.glsl
++++ b/servers/rendering/renderer_rd/shaders/effects/tonemap.glsl
+@@ -162,7 +162,7 @@ vec3 apply_color_grading(vec3 p_color, float p_exposure) {
+ 	v = v * grading.slope.rgb + grading.offset.rgb;
+ 	vec3 pv = pow(max(v, vec3(0.0)), grading.power.rgb);
+ 	v = mix(v, pv, greaterThan(v, vec3(0.0)));
+-	// Mariner F3c: contrast in ACEScct around the middle grey (0.18 linear): the same in every stop, keeps hue.
++	// Mariner F3c: contrast in ACEScct around the middle gray (0.18 linear): the same in every stop, keeps hue.
+ 	const float ACESCCT_MID_GREY = 0.4135884; // (log2(0.18) + 9.72) / 17.52
+ 	v = (v - ACESCCT_MID_GREY) * grading.mixer_red.w + ACESCCT_MID_GREY;
+ 	c = acescct_to_linear(v);
+@@ -189,7 +189,7 @@ vec3 apply_color_grading(vec3 p_color, float p_exposure) {
+ }
+ 
+ // Brings a color into 0..p_limit without changing its hue: negative channels (from the white balance or saturation) are
+-// moved towards the grey of the same luminance, and a channel above the limit scales the whole color down. Clipping
++// moved towards the gray of the same luminance, and a channel above the limit scales the whole color down. Clipping
+ // each channel instead shifts hues (an over-bright orange turns yellow).
+ vec3 gamut_map(vec3 p_color, float p_limit) {
+ 	vec3 c = p_color;
+@@ -1013,7 +1013,7 @@ vec3 apply_film_grain(vec3 p_color, vec2 frag_coord) {
+ 	vec2 p = frag_coord / size;
+ 	float n = grain_value_noise(p, seed) + grain_value_noise(p + vec2(17.3, 41.9), seed + 7.0) - 1.0; // -1..1, peak at 0.
+ 	float luma = clamp(dot(p_color, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+-	float response = 0.25 + 3.0 * luma * (1.0 - luma); // 0.25 in black and white, 1.0 in mid grey.
++	float response = 0.25 + 3.0 * luma * (1.0 - luma); // 0.25 in black and white, 1.0 in mid gray.
+ 	return p_color + n * params.image_effects.z * 0.12 * response;
+ }
+ 
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index a3652df18f..03e1b19cec 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -1569,7 +1569,7 @@ void fragment_shader(in SceneData scene_data) {
+ 	}
+ #ifdef USE_VISIBILITY_RESOLVE
+ 	if (vr_miss) {
+-		discard; // Mariner V5-T2: a pixel of another surface (its quad's neighbours gave the derivatives).
++		discard; // Mariner V5-T2: a pixel of another surface (its quad's neighbors gave the derivatives).
+ 	}
+ #endif
+ 
+@@ -3793,7 +3793,7 @@ void fragment_shader(in SceneData scene_data) {
+ // pass of a MultiMesh.software_raster) each pixel of the full screen triangle takes the surface of the software
+ // raster where it is this object's: the depth (gl_FragDepth), VERTEX from it, NORMAL / TANGENT / BINORMAL from the
+ // mesh's (instance and node transforms), UV, COLOR (vertex colour times the instance colour). A 2x2 quad with none of
+-// the object's pixels is discarded at once; the other pixels of a quad copy a covered neighbour (sound derivatives)
++// the object's pixels is discarded at once; the other pixels of a quad copy a covered neighbor (sound derivatives)
+ // and are discarded after the fragment function.
+ 
+ // One view (the resolve is not drawn in multiview passes): the members themselves, not the per-view macros.
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl
+index 8b0b9aec07..0e56a3226a 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl
+@@ -10,14 +10,14 @@
+ //  (ddgi_trace.glsl MODE_SCREEN_PROBES traces 8x8 world octahedral directions per probe, the upper hemisphere)
+ //  MODE_INTEGRATE   one work group per probe: the probe of the previous frame at the same surface point (reprojected)
+ //                   gives the history of each texel; the blend is projected to L1 spherical harmonics (irradiance);
+-//  MODE_FILTER      the SH of each probe averaged with its neighbours on the same surface (plane distance, normal);
++//  MODE_FILTER      the SH of each probe averaged with its neighbors on the same surface (plane distance, normal);
+ //  MODE_STORE_COLOR the lit color of the frame and its linear depth, for the hits of the next frame's rays.
+ 
+ #define MAX_VIEWS 2
+ 
++#include "../ddgi_data_inc.glsl"
+ #include "../oct_inc.glsl"
+ #include "../scene_data_inc.glsl"
+-#include "../ddgi_data_inc.glsl"
+ 
+ layout(set = 0, binding = 0, std140) uniform SceneDataBlock {
+ 	SceneData data;
+@@ -527,7 +527,7 @@ void main() {
+ 
+ #ifdef MODE_FILTER_RADIANCE
+ 
+-// Mariner L2: the probes' radiance (below-horizon texels filled) averaged with the neighbours on the same surface
++// Mariner L2: the probes' radiance (below-horizon texels filled) averaged with the neighbors on the same surface
+ // (5x5 probes, tent weights; plane and normal weights as MODE_FILTER): the radiance rough reflections read in the scene shader. One work group per probe.
+ 
+ layout(local_size_x = DDGI_SCREEN_PROBE_TEXELS, local_size_y = DDGI_SCREEN_PROBE_TEXELS, local_size_z = 1) in;
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl b/servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl
+index a0320220ae..034e105da9 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl
+@@ -21,7 +21,7 @@
+ //                  light grid cell of the pixel, target = unshadowed luminance of the light (diffuse + specular);
+ //                  the chosen sample is tested with a shadow ray (occluded: weight 0); then temporal reuse of the
+ //                  reservoir of the reprojected pixel of the previous frame (same surface, M capped).
+-//  PASS_SPATIAL  - reuse of the reservoirs of random neighbours on the same surface.
++//  PASS_SPATIAL  - reuse of the reservoirs of random neighbors on the same surface.
+ //  PASS_SHADE    - the light of the final sample with a shadow ray: demodulated diffuse (the scene shader multiplies
+ //                  the albedo) and specular without Fresnel (rgb) with the Fresnel weight in alpha: the scene shader
+ //                  adds rgb * (f0 + (f90 - f0) * alpha), as its own lights do.
+@@ -582,7 +582,7 @@ void main() {
+ 		Reservoir r = reservoir_empty();
+ 		reservoir_merge(r, s, light, u, W, M);
+ 		float scale = max(length(s.position - params.view_to_world[3].xyz), 1.0);
+-		// Neighbours that took part (surface, M) for the normalization below.
++		// Neighbors that took part (surface, M) for the normalization below.
+ 		vec3 n_position[8];
+ 		vec3 n_normal[8];
+ 		float n_M[8];
+@@ -609,7 +609,7 @@ void main() {
+ 			n_count++;
+ 		}
+ 		// Normalization over the reservoirs that could have produced the chosen sample (Bitterli et al. 2020, Z): a
+-		// neighbour whose surface the sample does not reach (out of the light's range, behind the surface) does not
++		// neighbor whose surface the sample does not reach (out of the light's range, behind the surface) does not
+ 		// count. Plain 1/M darkens many short-range lights.
+ 		float Z = r.light != INVALID_LIGHT ? M : 0.0;
+ 		if (r.light != INVALID_LIGHT) {
+diff --git a/servers/rendering/renderer_rd/storage_rd/cluster_streaming.cpp b/servers/rendering/renderer_rd/storage_rd/cluster_streaming.cpp
+index 493ad49e87..171e3fe28d 100644
+--- a/servers/rendering/renderer_rd/storage_rd/cluster_streaming.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/cluster_streaming.cpp
+@@ -87,7 +87,7 @@ void ClusterStreaming::_free(uint32_t p_offset, uint32_t p_size) {
+ 		at++;
+ 	}
+ 	free_ranges.insert(at, { p_offset, p_size });
+-	// Merge with the neighbours.
++	// Merge with the neighbors.
+ 	if (at + 1 < free_ranges.size() && free_ranges[at].offset + free_ranges[at].size == free_ranges[at + 1].offset) {
+ 		free_ranges[at].size += free_ranges[at + 1].size;
+ 		free_ranges.remove_at(at + 1);
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+index e99f148083..03c3e5f7f3 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+@@ -422,7 +422,7 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
+ 	const BitField<RD::BufferCreationBits> as_storage_flag = (use_as_storage || requested_storage_buffer) ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
+ 	// Raytracing scene: vertex / attribute / index buffers are read by acceleration structure builds and by
+ 	// hit shaders through device addresses.
+-	// Mariner V5: always readable as storage buffers (the software rasterizer reads positions, normals, UV, colours
++	// Mariner V5: always readable as storage buffers (the software rasterizer reads positions, normals, UV, colors
+ 	// and indices) - this covers 4.8's ARRAY_FLAG_USE_STORAGE_BUFFER.
+ 	const BitField<RD::BufferCreationBits> vertex_flags = _raytracing_buffer_bits(true);
+ 	const BitField<RD::BufferCreationBits> attribute_flags = _raytracing_buffer_bits(true);
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+index 5766d902f7..cc2e17db54 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+@@ -620,7 +620,7 @@ public:
+ 		RID trace; // RGBA16F, 8x8 texels per probe: this frame's radiance (world octahedral directions).
+ 		RID radiance[2]; // RGBA16F, the same layout: temporally accumulated radiance (current, previous).
+ 		RID radiance_filled; // L2: this frame's, the texels below each probe's horizon filled (mirror direction).
+-		RID radiance_filtered; // L2: that, filtered over the neighbouring probes: rough reflections.
++		RID radiance_filtered; // L2: that, filtered over the neighboring probes: rough reflections.
+ 		RID probes[2]; // Storage buffer: ScreenProbe (position, linear depth; normal, valid) per probe (current, previous).
+ 		RID sh; // Storage buffer: header + irradiance SH (3 x vec4) per probe, before the spatial filter.
+ 		RID sh_filtered; // The same, filtered: what the scene shader reads.
+diff --git a/servers/rendering/rendering_device.h b/servers/rendering/rendering_device.h
+index 9d4a47779f..a744a96159 100644
+--- a/servers/rendering/rendering_device.h
++++ b/servers/rendering/rendering_device.h
+@@ -973,7 +973,7 @@ private:
+ 
+ #ifndef DISABLE_DEPRECATED
+ public:
+-	enum BarrierMask{
++	enum BarrierMask {
+ 		BARRIER_MASK_VERTEX = 1,
+ 		BARRIER_MASK_FRAGMENT = 8,
+ 		BARRIER_MASK_COMPUTE = 2,
+@@ -984,7 +984,7 @@ public:
+ 		BARRIER_MASK_NO_BARRIER = 0x8000,
+ 	};
+ 
+-	enum InitialAction{
++	enum InitialAction {
+ 		INITIAL_ACTION_LOAD,
+ 		INITIAL_ACTION_CLEAR,
+ 		INITIAL_ACTION_DISCARD,
+@@ -996,7 +996,7 @@ public:
+ 		INITIAL_ACTION_CONTINUE = INITIAL_ACTION_LOAD,
+ 	};
+ 
+-	enum FinalAction{
++	enum FinalAction {
+ 		FINAL_ACTION_STORE,
+ 		FINAL_ACTION_DISCARD,
+ 		FINAL_ACTION_MAX,
+diff --git a/servers/rendering/storage/environment_storage.cpp b/servers/rendering/storage/environment_storage.cpp
+index 63f95a9360..050a0db70a 100644
+--- a/servers/rendering/storage/environment_storage.cpp
++++ b/servers/rendering/storage/environment_storage.cpp
+@@ -354,7 +354,7 @@ void RendererEnvironmentStorage::gt7_tonemap_parameters(float p_output_max_value
+ 	const float paper_white = 2.5f;
+ 	r_peak = CLAMP(paper_white * MAX(p_output_max_value, 1.0f), paper_white, 100.0f);
+ 
+-	// ICtCp intensity of grey at the peak: the PQ inverse EOTF of the peak (L = M = S for grey).
++	// ICtCp intensity of gray at the peak: the PQ inverse EOTF of the peak (L = M = S for gray).
+ 	const double m1 = 0.1593017578125;
+ 	const double m2 = 78.84375;
+ 	const double c1 = 0.8359375;
+diff --git a/servers/rendering/storage/environment_storage.h b/servers/rendering/storage/environment_storage.h
+index 1a752867ed..73dc8d9bde 100644
+--- a/servers/rendering/storage/environment_storage.h
++++ b/servers/rendering/storage/environment_storage.h
+@@ -58,7 +58,7 @@ public:
+ 		float night_vision_start = 0.05;
+ 		float night_vision_end = 0.0005;
+ 		// Mariner F3c: channel mixer (rows: the input weights of the output red, green, blue), contrast around the
+-		// middle grey in ACEScct, vibrance (saturation weighted towards the less saturated colors), per channel curves
++		// middle gray in ACEScct, vibrance (saturation weighted towards the less saturated colors), per channel curves
+ 		// (power below the mid point, linear slope above it, continuous there).
+ 		Vector3 mixer_red = Vector3(1, 0, 0);
+ 		Vector3 mixer_green = Vector3(0, 1, 0);
+diff --git a/tests/mariner/test_mariner_aa1.cpp b/tests/mariner/test_mariner_aa1.cpp
+index 193cd0d4f7..269144b9ae 100644
+--- a/tests/mariner/test_mariner_aa1.cpp
++++ b/tests/mariner/test_mariner_aa1.cpp
+@@ -184,7 +184,7 @@ TEST_CASE("[Mariner][AA2] BaseMaterial3D.bake_alpha_mask: SDF and MSDF from an a
+ 	CHECK(sdf->get_pixel(32, 32).r > 0.9f); // Deep inside: clamped high.
+ 	CHECK(sdf->get_pixel(1, 1).r < 0.1f); // Far outside.
+ 	// Encoding: 0.5 + d / (2 * range); the contour (r = 19.2 texels) between texels 51 and 52 along the row 32.
+-	const float d51 = (sdf->get_pixel(51, 32).r - 0.5f) * 8.0f; // Texel centre at 19.5 from the centre: -0.3 texel.
++	const float d51 = (sdf->get_pixel(51, 32).r - 0.5f) * 8.0f; // Texel center at 19.5 from the center: -0.3 texel.
+ 	const float d50 = (sdf->get_pixel(50, 32).r - 0.5f) * 8.0f; // 18.5: +0.7 texel.
+ 	CHECK(Math::abs(d51 + 0.3f) < 0.15f);
+ 	CHECK(Math::abs(d50 - 0.7f) < 0.15f);
+diff --git a/tests/mariner/test_mariner_e13b.cpp b/tests/mariner/test_mariner_e13b.cpp
+index 6af45a80a9..dbb852aded 100644
+--- a/tests/mariner/test_mariner_e13b.cpp
++++ b/tests/mariner/test_mariner_e13b.cpp
+@@ -1,5 +1,5 @@
+ /**************************************************************************/
+-/*  test_mariner_e13b.cpp                                                  */
++/*  test_mariner_e13b.cpp                                                 */
+ /**************************************************************************/
+ /*                         This file is part of:                          */
+ /*                             GODOT ENGINE                               */
+diff --git a/tests/mariner/test_mariner_e14c.cpp b/tests/mariner/test_mariner_e14c.cpp
+index 3eba7d8cba..e170d8ab2e 100644
+--- a/tests/mariner/test_mariner_e14c.cpp
++++ b/tests/mariner/test_mariner_e14c.cpp
+@@ -1,5 +1,5 @@
+ /**************************************************************************/
+-/*  test_mariner_e14c.cpp                                                  */
++/*  test_mariner_e14c.cpp                                                 */
+ /**************************************************************************/
+ /*                         This file is part of:                          */
+ /*                             GODOT ENGINE                               */
+diff --git a/tests/mariner/test_mariner_e21.cpp b/tests/mariner/test_mariner_e21.cpp
+index 30124cef60..b03bc41fd4 100644
+--- a/tests/mariner/test_mariner_e21.cpp
++++ b/tests/mariner/test_mariner_e21.cpp
+@@ -37,7 +37,7 @@ TEST_FORCE_LINK(test_mariner_e21)
+ #include "scene/3d/mesh_instance_3d.h"
+ #include "servers/rendering/rendering_server.h"
+ 
+-// Mariner engine patch E21: translucent (coloured) shadows of the sun (GeometryInstance3D.shadow_translucent). Here:
++// Mariner engine patch E21: translucent (colored) shadows of the sun (GeometryInstance3D.shadow_translucent). Here:
+ // the property, the server call and the setting; the image (tinted light under glass and sailcloth, nothing above
+ // them, opaque shadow without the flag) on lavapipe by engine/tests/e21/translucent.gd.
+ 
+diff --git a/tests/mariner/test_mariner_e25.cpp b/tests/mariner/test_mariner_e25.cpp
+index 1caf776e76..8d01512d79 100644
+--- a/tests/mariner/test_mariner_e25.cpp
++++ b/tests/mariner/test_mariner_e25.cpp
+@@ -27,6 +27,7 @@
+ /* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+ /**************************************************************************/
++
+ #pragma once
+ 
+ #include "tests/test_macros.h"
+diff --git a/tests/mariner/test_mariner_m.cpp b/tests/mariner/test_mariner_m.cpp
+index 02d7bf48d6..0510d1571e 100644
+--- a/tests/mariner/test_mariner_m.cpp
++++ b/tests/mariner/test_mariner_m.cpp
+@@ -180,12 +180,12 @@ TEST_CASE("[Mariner][M5] Height and cavity from a normal map") {
+ 	const Ref<Image> height = normal_map->normal_map_to_height();
+ 	REQUIRE(height.is_valid());
+ 	CHECK(height->get_format() == Image::FORMAT_RF);
+-	const float centre = height->get_pixel(32, 32).r;
++	const float center = height->get_pixel(32, 32).r;
+ 	const float rim = height->get_pixel(32, 32 + 14).r;
+ 	const float far_value = height->get_pixel(4, 4).r;
+-	MESSAGE("height: centre ", centre, ", rim ", rim, ", far ", far_value);
+-	CHECK(rim - centre > 4.0); // About 6 texels deep.
+-	CHECK(rim - centre < 7.5);
++	MESSAGE("height: center ", center, ", rim ", rim, ", far ", far_value);
++	CHECK(rim - center > 4.0); // About 6 texels deep.
++	CHECK(rim - center < 7.5);
+ 	CHECK(Math::abs(far_value - rim) < 1.0); // Flat outside.
+ 
+ 	// Green down (DirectX convention) read as such gives the same height.
+@@ -198,13 +198,13 @@ TEST_CASE("[Mariner][M5] Height and cavity from a normal map") {
+ 		}
+ 	}
+ 	const Ref<Image> height_dx = dx->normal_map_to_height(1.0, true);
+-	CHECK(height_dx->get_pixel(32, 32).r == doctest::Approx(centre).epsilon(0.02));
++	CHECK(height_dx->get_pixel(32, 32).r == doctest::Approx(center).epsilon(0.02));
+ 
+ 	const Ref<Image> cavity = normal_map->normal_map_to_cavity(1.0, 16);
+ 	REQUIRE(cavity.is_valid());
+ 	const float ao_centre = cavity->get_pixel(32, 32).r;
+ 	const float ao_far = cavity->get_pixel(4, 4).r;
+-	MESSAGE("cavity: centre ", ao_centre, ", flat ", ao_far);
++	MESSAGE("cavity: center ", ao_centre, ", flat ", ao_far);
+ 	CHECK(ao_far > 0.97);
+ 	CHECK(ao_centre < 0.9); // Walls rise at about 0.46: cos^2 = 1 / (1 + 0.46^2) = 0.83.
+ 	CHECK(ao_centre > 0.75);
+diff --git a/tests/mariner/test_mariner_mesh_shaders.cpp b/tests/mariner/test_mariner_mesh_shaders.cpp
+index b9c0579569..b873d8b19c 100644
+--- a/tests/mariner/test_mariner_mesh_shaders.cpp
++++ b/tests/mariner/test_mariner_mesh_shaders.cpp
+@@ -41,9 +41,9 @@ TEST_FORCE_LINK(test_mariner_mesh_shaders)
+ #include "modules/modules_enabled.gen.h" // For glslang.
+ 
+ #ifdef VULKAN_ENABLED
+-#include "thirdparty/misc/smolv.h"
+-
+ #include "drivers/vulkan/rendering_shader_container_vulkan.h"
++
++#include <thirdparty/misc/smolv.h>
+ #endif
+ 
+ #ifdef MODULE_GLSLANG_ENABLED
+diff --git a/tests/mariner/test_mariner_shaders.cpp b/tests/mariner/test_mariner_shaders.cpp
+index a38dd4a2e1..312dfbe8a3 100644
+--- a/tests/mariner/test_mariner_shaders.cpp
++++ b/tests/mariner/test_mariner_shaders.cpp
+@@ -145,7 +145,7 @@ TEST_SUITE("[Mariner][Shaders]") {
+ 		CHECK_FALSE(has_built_in(RSE::SHADER_PARTICLES, "start", "PREVIOUS_FRAME"));
+ 		CHECK_FALSE(has_built_in(RSE::SHADER_PARTICLES, "process", "PREVIOUS_FRAME"));
+ 
+-		// Neighbouring upstream built-ins are untouched.
++		// Neighboring upstream built-ins are untouched.
+ 		CHECK(has_built_in(RSE::SHADER_SPATIAL, "vertex", "VERTEX_ID"));
+ 		CHECK(has_built_in(RSE::SHADER_SPATIAL, "vertex", "INSTANCE_ID"));
+ 		CHECK(has_built_in(RSE::SHADER_SPATIAL, "vertex", "ROUGHNESS"));

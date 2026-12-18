@@ -10,6 +10,9 @@
 # Mariner fork: build, e2e tests and the patch series
 
 /mariner/                                     @shibisty @godotengine/buildsystem @godotengine/documentation @godotengine/tests
+/docs/shots/                                  @shibisty @godotengine/documentation
+/drivers/aftermath/                           @shibisty @godotengine/buildsystem
+/drivers/streamline/                          @shibisty @godotengine/buildsystem
 
 # Core
 
