@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 18 Nov 2026 21:00:00 +0000
+Subject: [PATCH] Mariner L1b: screen probes of the DDGI stay on the centers of
+ their tiles
+
+A screen probe (L1) was placed on a random pixel of its tile every frame. On
+surfaces smaller than a few tiles (small stones on the ground) it lands on
+another surface each frame: the history of the probe is dropped (another plane
+or normal), and the probes that fit a pixel's surface change from frame to
+frame, so the pixel goes between the probes and the grids. The light on the
+stones of a still view flickers (measured on the Terra stand, RTX 2070, DLSS:
+0.27-0.45 % of the pixels change by more than 8 / 255 over 10 frames, 0.02 %
+without the screen probes).
+
+The probe is now on the center of its tile (the same surface point each frame
+of a still view). The jitter is left as a project setting,
+rendering/global_illumination/ddgi/screen_probes_jitter (off by default).
+
+Also: a texel of the previous probe that had no ray (below that probe's
+horizon) is no longer blended into a traced texel: it holds no light and
+darkened the texels near the horizon wherever the normals of the two probes
+differed (the more the higher the hysteresis).
+---
+ doc/classes/ProjectSettings.xml                    |  3 +++
+ .../renderer_rd/forward_clustered/render_ddgi.cpp  |  6 +++++-
+ .../shaders/raytracing/ddgi_screen_probes.glsl     | 23 +++++++++++++---------
+ servers/rendering/rendering_server.cpp             |  2 ++
+ 4 files changed, 24 insertions(+), 10 deletions(-)
+
+diff --git a/doc/classes/ProjectSettings.xml b/doc/classes/ProjectSettings.xml
+index fa80beafa5..cf15b9df70 100644
+--- a/doc/classes/ProjectSettings.xml
++++ b/doc/classes/ProjectSettings.xml
+@@ -3067,6 +3067,9 @@
+ 			If [code]true[/code], disables the threaded optimization feature from the NVIDIA drivers, which are known to cause stuttering in most OpenGL applications.
+ 			[b]Note:[/b] This setting only works on Windows, as threaded optimization is disabled by default on other platforms.
+ 		</member>
++		<member name="rendering/global_illumination/ddgi/screen_probes_jitter" type="bool" setter="" getter="" default="false">
++			If [code]true[/code], each screen space probe of the DDGI (see [member Environment.ddgi_screen_probes_enabled]) is placed on a random pixel of its tile every frame, else on the center of the tile. The jitter covers the tile over the frames, but on surfaces smaller than a few tiles the light of a still view flickers.
++		</member>
+ 		<member name="rendering/global_illumination/gi/use_half_resolution" type="bool" setter="" getter="" default="false" keywords="size">
+ 			If [code]true[/code], renders [VoxelGI] and SDFGI ([member Environment.sdfgi_enabled]) buffers at halved resolution (e.g. 960×540 when the viewport size is 1920×1080). This improves performance significantly when VoxelGI or SDFGI is enabled, at the cost of artifacts that may be visible on polygon edges. The loss in quality becomes less noticeable as the viewport resolution increases. [LightmapGI] rendering is not affected by this setting.
+ 			[b]Note:[/b] This property is only read when the project starts. To set half-resolution GI at run-time, call [method RenderingServer.gi_set_use_half_resolution] instead.
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
+index 99e4c3a4b8..9e49ea3e68 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
+@@ -32,6 +32,7 @@
+ 
+ #include "render_raytracing.h"
+ 
++#include "core/config/project_settings.h"
+ #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+ #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+ #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
+@@ -634,7 +635,10 @@ bool RenderDDGI::update_screen_probes(RendererSceneRenderRD *p_owner, const Rend
+ 	push.width = internal_size.width;
+ 	push.height = internal_size.height;
+ 	push.hysteresis = env_storage->environment_get_ddgi_screen_probes_hysteresis(env);
+-	push.has_history = history ? 1 : 0;
++	// Mariner L1b: bit 0 - history; bit 1 - the probe on a random pixel of its tile each frame. Off by default: on
++	// surfaces smaller than a few tiles (small stones) a jittered probe lands on another surface every frame, its
++	// history is dropped and the probes that fit a pixel change - the light of a still view flickers.
++	push.has_history = (history ? 1 : 0) | (GLOBAL_GET_CACHED(bool, "rendering/global_illumination/ddgi/screen_probes_jitter") ? 2 : 0);
+ 	const RID ubo = frame_trace.scene_uniform_buffer;
+ 
+ 	// Placement.
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl
+index 8f69b627ad..02a8f90ea4 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl
+@@ -33,7 +33,7 @@ layout(push_constant, std430) uniform Params {
+ 	uint width; // Internal size.
+ 	uint height;
+ 	float hysteresis;
+-	uint has_history;
++	uint has_history; // Bit 0: there is a history. L1 only, bit 1: the probes are jittered in their tiles (L1b).
+ }
+ params;
+ 
+@@ -74,14 +74,17 @@ void main() {
+ 	result.normal = vec4(0.0, 1.0, 0.0, 0.0);
+ 	ivec2 tile_origin = ivec2(probe * params.tile);
+ 	ivec2 size = ivec2(params.width, params.height);
+-	// A random pixel of the tile each frame (the probes cover the tile over the frames, as the rays cover the
+-	// texels); up to four tries for a pixel that is not sky.
+-	uint h = hash(probe.x * 1973u + probe.y * 9277u + params.frame_index * 26699u);
++	// L1b: the center of the tile, the same surface point each frame of a still view (the history holds, the
++	// probes a pixel reads stay the same); then pixels of the tile that are the same each frame, where the center
++	// is sky. With the jitter (bit 1): a random pixel of the tile each frame (the probes cover the tile over the
++	// frames, as the rays cover the texels), the center last. Up to four tries for a pixel that is not sky.
++	bool jitter = (params.has_history & 2u) != 0u;
++	uint h = hash(probe.x * 1973u + probe.y * 9277u + (jitter ? params.frame_index * 26699u : 0u));
+ 	for (int i = 0; i < 4; i++) {
+ 		h = hash(h + uint(i));
+ 		ivec2 px = tile_origin + ivec2(h % params.tile, (h >> 8u) % params.tile);
+-		if (i == 3) {
+-			px = tile_origin + ivec2(params.tile / 2u); // The center, last.
++		if (i == (jitter ? 3 : 0)) {
++			px = tile_origin + ivec2(params.tile / 2u);
+ 		}
+ 		px = min(px, size - 1);
+ 		float depth = texelFetch(sampler2D(depth_buffer, nearest_sampler), px, 0).r;
+@@ -147,7 +150,7 @@ void main() {
+ 		value = imageLoad(trace_image, texel);
+ 		// History: the probe of the previous frame closest to this probe's surface point, around where the point was
+ 		// on screen then. Accepted on the same plane and with a similar normal (else the probe starts over).
+-		if (params.has_history != 0u) {
++		if ((params.has_history & 1u) != 0u) {
+ 			vec4 clip = scene_data_block.prev_data.projection_matrix * (ddgi_affine_to_mat4(scene_data_block.prev_data.view_matrix) * vec4(sp.position.xyz, 1.0));
+ 			if (clip.w > 1e-5) {
+ 				vec2 px = ((clip.xy / clip.w) * 0.5 + 0.5) * vec2(params.width, params.height);
+@@ -180,8 +183,10 @@ void main() {
+ 				}
+ 				if (best_probe.x >= 0) {
+ 					vec4 history = imageLoad(history_image, best_probe * TEXELS + ivec2(local));
+-					// Texels below the horizon of the probe have no ray (a = 0): only the traced ones blend.
+-					value = value.a > 0.0 ? mix(value, history, params.hysteresis) : vec4(0.0);
++					// Texels below the horizon of the probe have no ray (a = 0): only the traced ones blend, and
++					// (L1b) only with a history that was traced - the previous probe's normal may differ, and a
++					// texel below its horizon holds no light: blended, it darkened the texels near the horizon.
++					value = value.a > 0.0 ? (history.a > 0.0 ? mix(value, history, params.hysteresis) : value) : vec4(0.0);
+ 				}
+ 			}
+ 		}
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index cd7fd0e0de..0c08b9eb63 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -3843,6 +3843,8 @@ void RenderingServer::init() {
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/contact_shadows/steps", PROPERTY_HINT_RANGE, "4,64,1"), 16);
+ 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/contact_shadows/thickness", PROPERTY_HINT_RANGE, "0.001,0.2,0.001"), 0.02);
+ 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/contact_shadows/max_distance", PROPERTY_HINT_RANGE, "1,1000,0.1,suffix:m"), 60.0);
++	// Mariner L1b: a screen probe of the DDGI on a random pixel of its tile each frame (true), or on the tile's center.
++	GLOBAL_DEF("rendering/global_illumination/ddgi/screen_probes_jitter", false);
+ 
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/positional_shadow/soft_shadow_filter_quality", PROPERTY_HINT_ENUM, "Hard (Fastest),Soft Very Low (Faster),Soft Low (Fast),Soft Medium (Average),Soft High (Slow),Soft Ultra (Slowest)"), 2);
+ 	GLOBAL_DEF("rendering/lights_and_shadows/positional_shadow/soft_shadow_filter_quality.mobile", 0);
+-- 
+2.43.0
+

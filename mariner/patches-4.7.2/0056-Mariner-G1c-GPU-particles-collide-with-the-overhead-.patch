@@ -1,0 +1,442 @@
+From 2cb6cdb0f8f0114a605ee0adc9f6ee0bf692156e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 11 Nov 2026 01:29:54 +0000
+Subject: [PATCH] Mariner G1c: GPU particles collide with the overhead map
+
+GPUParticles3D.collision_overhead_map (RS.particles_set_overhead_map_collision):
+the particles collide with the overhead map of G1a (Environment.overhead_map_*)
+outside the view too - rain and snow land on roofs, decks and the ground around
+the camera without GPUParticlesCollision3D nodes.
+
+* Forward+ hands the map of the largest view of a frame (its heights texture
+  and box) to ParticlesStorage, as E22 does with the screen depth; the
+  particles of the next frame read it (one more collider, COLLISION_TYPE_
+  OVERHEAD_MAP; the texture is checked for validity - it belongs to the view's
+  render buffers).
+* particles.glsl: a particle that went below the top of the map by less than
+  its own travel and a band is pushed back up along the surface normal (from
+  the height differences around it); a particle under a roof is far below the
+  top there and stays untouched. World space particles only.
+
+engine/tests/g/overhead_particles.gd (no collision nodes, no screen space
+collision): rain over a roof rests at 3.29 (top 3.3), over open ground at
+-0.01, rain under the roof is not moved onto it; without the flag, or with the
+map off, all falls through. E22's particles_depth.gd unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/GPUParticles3D.xml                |  3 ++
+ doc/classes/RenderingServer.xml               |  8 +++
+ scene/3d/gpu_particles_3d.cpp                 | 12 +++++
+ scene/3d/gpu_particles_3d.h                   |  3 ++
+ .../render_forward_clustered.cpp              |  3 ++
+ .../renderer_rd/shaders/particles.glsl        | 35 +++++++++++++
+ .../storage_rd/particles_storage.cpp          | 51 +++++++++++++++++++
+ .../storage_rd/particles_storage.h            | 18 +++++++
+ servers/rendering/rendering_server.cpp        |  1 +
+ servers/rendering/rendering_server.h          |  1 +
+ servers/rendering/rendering_server_default.h  |  1 +
+ servers/rendering/storage/particles_storage.h |  1 +
+ tests/mariner/test_mariner_g1.cpp             | 17 ++++++-
+ 13 files changed, 153 insertions(+), 1 deletion(-)
+
+diff --git a/doc/classes/GPUParticles3D.xml b/doc/classes/GPUParticles3D.xml
+index 868cda033..0ca733758 100644
+--- a/doc/classes/GPUParticles3D.xml
++++ b/doc/classes/GPUParticles3D.xml
+@@ -86,6 +86,9 @@
+ 			The base diameter for particle collision in meters. If particles appear to sink into the ground when colliding, increase this value. If particles appear to float when colliding, decrease this value. Only effective if [member ParticleProcessMaterial.collision_mode] is [constant ParticleProcessMaterial.COLLISION_RIGID] or [constant ParticleProcessMaterial.COLLISION_HIDE_ON_CONTACT].
+ 			[b]Note:[/b] Particles always have a spherical collision shape.
+ 		</member>
++		<member name="collision_overhead_map" type="bool" setter="set_overhead_map_collision" getter="is_overhead_map_collision" default="false">
++			If [code]true[/code], the particles also collide with the overhead map of the environment ([member Environment.overhead_map_enabled]), outside the view too: rain and snow land on roofs, decks and the ground around the camera without [GPUParticlesCollision3D] nodes. A particle that went below the top of the map by less than its own travel in a step is pushed back out along the surface normal, so particles under a roof, a deck or a bridge are not moved onto it (the map has nothing below a cover). The map of the largest view drawn in the previous frame is used. World space particles only ([member local_coords] off). Forward+ only. Mariner G1c.
++		</member>
+ 		<member name="collision_screen_space" type="bool" setter="set_screen_space_collision" getter="is_screen_space_collision" default="false">
+ 			If [code]true[/code], particles also collide with what the camera sees, using the depth buffer of the 3D view: rain lands on the deck, sparks bounce off a hull without any [GPUParticlesCollision3D] node. Works only with [member local_coords] disabled and with [member ParticleProcessMaterial.collision_mode] set to rigid or hide on contact. Surfaces outside the view or hidden behind nearer geometry are unknown, so particles there keep falling.
+ 			[b]Note:[/b] Draw such particles with a material that does not write depth (for example a transparent one), otherwise they collide with themselves. Only supported by the Forward+ renderer.
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index 059c2075a..c012848ba 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -3649,6 +3649,14 @@
+ 				If [code]true[/code], particles will emit once and then stop. Equivalent to [member GPUParticles3D.one_shot].
+ 			</description>
+ 		</method>
++		<method name="particles_set_overhead_map_collision">
++			<return type="void" />
++			<param index="0" name="particles" type="RID" />
++			<param index="1" name="enable" type="bool" />
++			<description>
++				If [param enable] is [code]true[/code], the particles collide with the overhead map of the environment. Equivalent to [member GPUParticles3D.collision_overhead_map].
++			</description>
++		</method>
+ 		<method name="particles_set_pre_process_time">
+ 			<return type="void" />
+ 			<param index="0" name="particles" type="RID" />
+diff --git a/scene/3d/gpu_particles_3d.cpp b/scene/3d/gpu_particles_3d.cpp
+index 158ae2d92..0457a6029 100644
+--- a/scene/3d/gpu_particles_3d.cpp
++++ b/scene/3d/gpu_particles_3d.cpp
+@@ -247,6 +247,15 @@ bool GPUParticles3D::is_screen_space_collision() const {
+ 	return screen_space_collision;
+ }
+ 
++void GPUParticles3D::set_overhead_map_collision(bool p_enable) {
++	overhead_map_collision = p_enable;
++	RS::get_singleton()->particles_set_overhead_map_collision(particles, p_enable);
++}
++
++bool GPUParticles3D::is_overhead_map_collision() const {
++	return overhead_map_collision;
++}
++
+ void GPUParticles3D::set_draw_order(DrawOrder p_order) {
+ 	draw_order = p_order;
+ 	RS::get_singleton()->particles_set_draw_order(particles, RSE::ParticlesDrawOrder(p_order));
+@@ -824,6 +833,8 @@ void GPUParticles3D::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_collision_base_size"), &GPUParticles3D::get_collision_base_size);
+ 	ClassDB::bind_method(D_METHOD("set_screen_space_collision", "enable"), &GPUParticles3D::set_screen_space_collision);
+ 	ClassDB::bind_method(D_METHOD("is_screen_space_collision"), &GPUParticles3D::is_screen_space_collision);
++	ClassDB::bind_method(D_METHOD("set_overhead_map_collision", "enable"), &GPUParticles3D::set_overhead_map_collision);
++	ClassDB::bind_method(D_METHOD("is_overhead_map_collision"), &GPUParticles3D::is_overhead_map_collision);
+ 	ClassDB::bind_method(D_METHOD("get_interp_to_end"), &GPUParticles3D::get_interp_to_end);
+ 
+ 	ClassDB::bind_method(D_METHOD("set_use_fixed_seed", "use_fixed_seed"), &GPUParticles3D::set_use_fixed_seed);
+@@ -899,6 +910,7 @@ void GPUParticles3D::_bind_methods() {
+ 	ADD_GROUP("Collision", "collision_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "collision_base_size", PROPERTY_HINT_RANGE, "0,128,0.01,or_greater,suffix:m"), "set_collision_base_size", "get_collision_base_size");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "collision_screen_space"), "set_screen_space_collision", "is_screen_space_collision");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "collision_overhead_map"), "set_overhead_map_collision", "is_overhead_map_collision");
+ 	ADD_GROUP("Drawing", "");
+ 	ADD_PROPERTY(PropertyInfo(Variant::AABB, "visibility_aabb", PROPERTY_HINT_NONE, "suffix:m"), "set_visibility_aabb", "get_visibility_aabb");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "local_coords"), "set_use_local_coordinates", "get_use_local_coordinates");
+diff --git a/scene/3d/gpu_particles_3d.h b/scene/3d/gpu_particles_3d.h
+index 2b4c4dd8a..d867896cc 100644
+--- a/scene/3d/gpu_particles_3d.h
++++ b/scene/3d/gpu_particles_3d.h
+@@ -81,6 +81,7 @@ private:
+ 	NodePath sub_emitter;
+ 	real_t collision_base_size = 0.01;
+ 	bool screen_space_collision = false; // Mariner E22.
++	bool overhead_map_collision = false; // Mariner G1c.
+ 	uint32_t seed = 0;
+ 	bool use_fixed_seed = false;
+ 
+@@ -137,6 +138,8 @@ public:
+ 	void set_speed_scale(double p_scale);
+ 	void set_collision_base_size(real_t p_ratio);
+ 	void set_screen_space_collision(bool p_enable);
++	void set_overhead_map_collision(bool p_enable); // Mariner G1c.
++	bool is_overhead_map_collision() const;
+ 	bool is_screen_space_collision() const;
+ 	void set_trail_enabled(bool p_enabled);
+ 	void set_trail_lifetime(double p_seconds);
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 5f56114cf..137f37ad2 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -2501,6 +2501,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 			RENDER_TIMESTAMP("Overhead Map");
+ 			_render_particle_collider_heightfield(om_buffers->framebuffer, om_xform, om_proj, om.instances);
+ 			overhead_map->update(om_buffers, om);
++			// Mariner G1c: for the particles of the next frame (GPUParticles3D.collision_overhead_map).
++			const Size2i om_view = rb->get_internal_size();
++			RendererRD::ParticlesStorage::get_singleton()->overhead_collision_set(RSG::rasterizer->get_frame_number(), uint64_t(om_view.width) * uint64_t(om_view.height), om_buffers->height, om.box_min, om.box_max);
+ 		} else {
+ 			overhead_map->deactivate(rb.ptr());
+ 		}
+diff --git a/servers/rendering/renderer_rd/shaders/particles.glsl b/servers/rendering/renderer_rd/shaders/particles.glsl
+index 0e35f3df4..ec3c652b7 100644
+--- a/servers/rendering/renderer_rd/shaders/particles.glsl
++++ b/servers/rendering/renderer_rd/shaders/particles.glsl
+@@ -45,6 +45,7 @@ struct Attractor {
+ #define COLLIDER_TYPE_HEIGHT_FIELD 3
+ #define COLLIDER_TYPE_2D_SDF 4
+ #define COLLIDER_TYPE_SCREEN_DEPTH 5 // Mariner E22: transform = world -> clip of the view, extents = camera position.
++#define COLLIDER_TYPE_OVERHEAD_MAP 6 // Mariner G1c: transform[0] = box minimum, size; transform[1].x = height.
+ 
+ struct Collider {
+ 	mat4 transform;
+@@ -166,6 +167,7 @@ dst_particles;
+ layout(set = 2, binding = 0) uniform texture3D sdf_vec_textures[MAX_3D_TEXTURES];
+ layout(set = 2, binding = 1) uniform texture2D height_field_texture;
+ layout(set = 2, binding = 2) uniform texture2D screen_collision_texture; // Mariner E22: xyz world normal, w view distance.
++layout(set = 2, binding = 3) uniform texture2D overhead_collision_texture; // Mariner G1c: normalized heights (r, at mipmap 0).
+ 
+ /* SET 3: MATERIAL */
+ 
+@@ -691,6 +693,39 @@ void main() {
+ 						normal = n;
+ 						depth = max(along_ray * abs(dot(ray / max(ray_length, 1e-6), n)), EPSILON);
+ 					} break;
++					case COLLIDER_TYPE_OVERHEAD_MAP: {
++						// Mariner G1c: the top of the scene from above around the camera (Environment.overhead_map_*):
++						// rain and snow land on roofs, decks and the ground outside the view too. A particle that went
++						// below the surface by less than its own travel and a band is pushed back up along the
++						// surface normal (a particle under a roof, a deck or a bridge is far below the top: untouched).
++						vec4 box = FRAME.colliders[i].transform[0]; // xyz minimum, w size.
++						float box_height = FRAME.colliders[i].transform[1].x;
++						vec3 pos = PARTICLE.xform[3].xyz;
++						vec2 uv = (pos.xz - box.xz) / box.w;
++						if (any(lessThanEqual(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) {
++							continue;
++						}
++						float texel = 1.0 / float(textureSize(sampler2D(overhead_collision_texture, SAMPLER_LINEAR_CLAMP), 0).x);
++						float h = box.y + textureLod(sampler2D(overhead_collision_texture, SAMPLER_LINEAR_CLAMP), uv, 0.0).r * box_height;
++						if (h <= box.y + texel * box.w * 0.01) {
++							continue; // Nothing drawn here.
++						}
++						float penetration = h - (pos.y - particle_size);
++						float band = max(particle_size * 0.75, 0.18);
++						float thickness = length(PARTICLE.velocity) * FRAME.delta + band + 0.35;
++						if (penetration <= 0.0 || penetration >= thickness) {
++							continue;
++						}
++						float hx0 = textureLod(sampler2D(overhead_collision_texture, SAMPLER_LINEAR_CLAMP), uv - vec2(texel, 0.0), 0.0).r;
++						float hx1 = textureLod(sampler2D(overhead_collision_texture, SAMPLER_LINEAR_CLAMP), uv + vec2(texel, 0.0), 0.0).r;
++						float hz0 = textureLod(sampler2D(overhead_collision_texture, SAMPLER_LINEAR_CLAMP), uv - vec2(0.0, texel), 0.0).r;
++						float hz1 = textureLod(sampler2D(overhead_collision_texture, SAMPLER_LINEAR_CLAMP), uv + vec2(0.0, texel), 0.0).r;
++						float run = 2.0 * texel * box.w;
++						vec3 n = normalize(vec3(-(hx1 - hx0) * box_height / run, 1.0, -(hz1 - hz0) * box_height / run));
++						col = true;
++						normal = n;
++						depth = max(penetration * n.y, EPSILON);
++					} break;
+ 				}
+ 
+ 				if (col) {
+diff --git a/servers/rendering/renderer_rd/storage_rd/particles_storage.cpp b/servers/rendering/renderer_rd/storage_rd/particles_storage.cpp
+index 5e84ea472..53a45a442 100644
+--- a/servers/rendering/renderer_rd/storage_rd/particles_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/particles_storage.cpp
+@@ -507,6 +507,24 @@ void ParticlesStorage::particles_set_screen_space_collision(RID p_particles, boo
+ 	}
+ }
+ 
++void ParticlesStorage::particles_set_overhead_map_collision(RID p_particles, bool p_enable) {
++	Particles *particles = particles_owner.get_or_null(p_particles);
++	ERR_FAIL_NULL(particles);
++	particles->overhead_map_collision = p_enable; // Mariner G1c.
++}
++
++void ParticlesStorage::overhead_collision_set(uint64_t p_frame, uint64_t p_area, RID p_texture, const Vector3 &p_box_min, const Vector3 &p_box_max) {
++	// Mariner G1c: within a frame, a larger view replaces a smaller one (the game view over a minimap).
++	if (overhead_collision.frame == p_frame && p_area <= overhead_collision.area) {
++		return;
++	}
++	overhead_collision.texture = p_texture;
++	overhead_collision.box_min = p_box_min;
++	overhead_collision.box_max = p_box_max;
++	overhead_collision.frame = p_frame;
++	overhead_collision.area = p_area;
++}
++
+ RID ParticlesStorage::screen_collision_begin(uint64_t p_frame, uint64_t p_area, const Size2i &p_size) {
+ 	// Mariner E22: within a frame, a larger view replaces a smaller one (the game view over a minimap).
+ 	if (screen_collision.frame == p_frame && p_area <= screen_collision.area) {
+@@ -1139,10 +1157,35 @@ void ParticlesStorage::_particles_process(Particles *p_particles, double p_delta
+ 			collision_screen_texture = screen_collision.texture;
+ 		}
+ 
++		// Mariner G1c: the overhead map of the last frame as one more collider (world space particles only). transform[0]:
++		// the box minimum and its size, transform[1].x: its height.
++		RID collision_overhead_texture;
++		if (p_particles->overhead_map_collision && overhead_collision.texture.is_valid() && RD::get_singleton()->texture_is_valid(overhead_collision.texture) && overhead_collision.frame + 2 >= RSG::rasterizer->get_frame_number() && !p_particles->use_local_coords && frame_params.collider_count < ParticlesFrameParams::MAX_COLLIDERS) {
++			ParticlesFrameParams::Collider &col = frame_params.colliders[frame_params.collider_count];
++			const Vector3 size = overhead_collision.box_max - overhead_collision.box_min;
++			memset(col.transform, 0, sizeof(col.transform));
++			col.transform[0] = overhead_collision.box_min.x;
++			col.transform[1] = overhead_collision.box_min.y;
++			col.transform[2] = overhead_collision.box_min.z;
++			col.transform[3] = size.x;
++			col.transform[4] = size.y;
++			col.type = ParticlesFrameParams::COLLISION_TYPE_OVERHEAD_MAP;
++			col.extents[0] = size.x;
++			col.extents[1] = size.y;
++			col.extents[2] = size.z;
++			col.texture_index = 0;
++			col.scale = 1.0;
++			frame_params.collider_count++;
++			collision_overhead_texture = overhead_collision.texture;
++		}
++
+ 		bool different = false;
+ 		if (collision_screen_texture != p_particles->collision_screen_texture) {
+ 			different = true;
+ 		}
++		if (collision_overhead_texture != p_particles->collision_overhead_texture) {
++			different = true;
++		}
+ 		if (collision_3d_textures_used == p_particles->collision_3d_textures_used) {
+ 			for (int i = 0; i < ParticlesFrameParams::MAX_3D_TEXTURES; i++) {
+ 				if (p_particles->collision_3d_textures[i] != collision_3d_textures[i]) {
+@@ -1203,9 +1246,17 @@ void ParticlesStorage::_particles_process(Particles *p_particles, double p_delta
+ 				u.append_id(collision_screen_texture.is_valid() ? collision_screen_texture : texture_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
+ 				uniforms.push_back(u);
+ 			}
++			{
++				RD::Uniform u;
++				u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
++				u.binding = 3; // Mariner G1c.
++				u.append_id(collision_overhead_texture.is_valid() ? collision_overhead_texture : texture_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
++				uniforms.push_back(u);
++			}
+ 			p_particles->collision_textures_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, particles_shader.default_shader_rd, 2);
+ 			p_particles->collision_heightmap_texture = collision_heightmap_texture;
+ 			p_particles->collision_screen_texture = collision_screen_texture;
++			p_particles->collision_overhead_texture = collision_overhead_texture;
+ 		}
+ 	}
+ 
+diff --git a/servers/rendering/renderer_rd/storage_rd/particles_storage.h b/servers/rendering/renderer_rd/storage_rd/particles_storage.h
+index eede78d39..82e4b0225 100644
+--- a/servers/rendering/renderer_rd/storage_rd/particles_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/particles_storage.h
+@@ -102,6 +102,7 @@ private:
+ 			COLLISION_TYPE_HEIGHT_FIELD,
+ 			COLLISION_TYPE_2D_SDF,
+ 			COLLISION_TYPE_SCREEN_DEPTH, // Mariner E22.
++			COLLISION_TYPE_OVERHEAD_MAP, // Mariner G1c.
+ 
+ 		};
+ 
+@@ -178,6 +179,7 @@ private:
+ 		bool use_local_coords = false;
+ 		bool has_collision_cache = false;
+ 		bool screen_space_collision = false; // Mariner E22.
++		bool overhead_map_collision = false; // Mariner G1c.
+ 
+ 		bool has_sdf_collision = false;
+ 		Transform2D sdf_collision_transform;
+@@ -214,6 +216,7 @@ private:
+ 		uint32_t collision_3d_textures_used = 0;
+ 		RID collision_heightmap_texture;
+ 		RID collision_screen_texture; // Mariner E22.
++		RID collision_overhead_texture; // Mariner G1c.
+ 
+ 		RID particles_sort_buffer;
+ 		RID particles_sort_uniform_set;
+@@ -473,6 +476,7 @@ public:
+ 	virtual void particles_set_fractional_delta(RID p_particles, bool p_enable) override;
+ 	virtual void particles_set_collision_base_size(RID p_particles, real_t p_size) override;
+ 	virtual void particles_set_screen_space_collision(RID p_particles, bool p_enable) override;
++	virtual void particles_set_overhead_map_collision(RID p_particles, bool p_enable) override; // Mariner G1c.
+ 
+ 	// Mariner E22: the depth and normal of the largest perspective camera view drawn in a frame, read by the
+ 	// particles of the next frame. The renderer asks whether a view should write it and gives what it wrote with.
+@@ -491,9 +495,23 @@ public:
+ 	void screen_collision_end(const Projection &p_view_projection, const Vector3 &p_camera_position);
+ 	const ScreenCollision &screen_collision_get() const { return screen_collision; }
+ 
++	// Mariner G1c: the overhead map (Environment.overhead_map_*) of the largest view drawn in a frame, read by the
++	// particles of the next frame (GPUParticles3D.collision_overhead_map). The texture belongs to the view's render
++	// buffers: checked for validity at use.
++	struct OverheadCollision {
++		RID texture; // RG16 UNORM heights with mipmaps (OverheadMap::Buffers::height).
++		Vector3 box_min;
++		Vector3 box_max;
++		uint64_t frame = 0;
++		uint64_t area = 0;
++	};
++	void overhead_collision_set(uint64_t p_frame, uint64_t p_area, RID p_texture, const Vector3 &p_box_min, const Vector3 &p_box_max);
++	const OverheadCollision &overhead_collision_get() const { return overhead_collision; }
++
+ private:
+ 	ScreenCollision screen_collision; // Mariner E22.
+ 	uint32_t screen_collision_users = 0;
++	OverheadCollision overhead_collision; // Mariner G1c.
+ 
+ public:
+ 	virtual void particles_set_transform_align(RID p_particles, RSE::ParticlesTransformAlign p_transform_align) override;
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index f0b76b3bd..8e261141a 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -2815,6 +2815,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("particles_set_fractional_delta", "particles", "enable"), &RenderingServer::particles_set_fractional_delta);
+ 	ClassDB::bind_method(D_METHOD("particles_set_collision_base_size", "particles", "size"), &RenderingServer::particles_set_collision_base_size);
+ 	ClassDB::bind_method(D_METHOD("particles_set_screen_space_collision", "particles", "enable"), &RenderingServer::particles_set_screen_space_collision);
++	ClassDB::bind_method(D_METHOD("particles_set_overhead_map_collision", "particles", "enable"), &RenderingServer::particles_set_overhead_map_collision); // Mariner G1c.
+ 	ClassDB::bind_method(D_METHOD("particles_set_transform_align", "particles", "align"), &RenderingServer::particles_set_transform_align);
+ 	ClassDB::bind_method(D_METHOD("particles_set_transform_align_channel_filter", "particles", "channel_filter"), &RenderingServer::particles_set_transform_align_channel_filter);
+ 	ClassDB::bind_method(D_METHOD("particles_set_transform_align_axis", "particles", "rotation_axis"), &RenderingServer::particles_set_transform_align_axis);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 2b53cf2fc..b3b9f8d95 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -470,6 +470,7 @@ public:
+ 	virtual void particles_set_fractional_delta(RID p_particles, bool p_enable) = 0;
+ 	virtual void particles_set_collision_base_size(RID p_particles, float p_size) = 0;
+ 	virtual void particles_set_screen_space_collision(RID p_particles, bool p_enable) = 0; // Mariner E22.
++	virtual void particles_set_overhead_map_collision(RID p_particles, bool p_enable) = 0; // Mariner G1c.
+ 	virtual void particles_set_seed(RID p_particles, uint32_t p_seed) = 0;
+ 
+ 	virtual void particles_set_transform_align(RID p_particles, RSE::ParticlesTransformAlign p_transform_align) = 0;
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 64875209f..d9e303895 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -667,6 +667,7 @@ public:
+ 	FUNC2(particles_set_subemitter, RID, RID)
+ 	FUNC2(particles_set_collision_base_size, RID, float)
+ 	FUNC2(particles_set_screen_space_collision, RID, bool)
++	FUNC2(particles_set_overhead_map_collision, RID, bool) // Mariner G1c.
+ 
+ 	FUNC2(particles_set_transform_align, RID, RSE::ParticlesTransformAlign)
+ 	FUNC2(particles_set_transform_align_channel_filter, RID, RSE::ParticlesTransformAlignCustomSrc)
+diff --git a/servers/rendering/storage/particles_storage.h b/servers/rendering/storage/particles_storage.h
+index ac8abff51..d5f00df3f 100644
+--- a/servers/rendering/storage/particles_storage.h
++++ b/servers/rendering/storage/particles_storage.h
+@@ -76,6 +76,7 @@ public:
+ 	virtual void particles_set_collision_base_size(RID p_particles, real_t p_size) = 0;
+ 	// Mariner E22: the particles also collide with the depth of the frame (the largest camera view of the previous frame).
+ 	virtual void particles_set_screen_space_collision(RID p_particles, bool p_enable) {}
++	virtual void particles_set_overhead_map_collision(RID p_particles, bool p_enable) {} // Mariner G1c.
+ 
+ 	virtual void particles_set_transform_align(RID p_particles, RSE::ParticlesTransformAlign p_transform_align) = 0;
+ 	virtual void particles_set_transform_align_channel_filter(RID p_particles, RSE::ParticlesTransformAlignCustomSrc p_channel_filter) = 0;
+diff --git a/tests/mariner/test_mariner_g1.cpp b/tests/mariner/test_mariner_g1.cpp
+index ba530a4ba..294ed634f 100644
+--- a/tests/mariner/test_mariner_g1.cpp
++++ b/tests/mariner/test_mariner_g1.cpp
+@@ -33,6 +33,7 @@
+ TEST_FORCE_LINK(test_mariner_g1)
+ 
+ #include "core/object/class_db.h"
++#include "scene/3d/gpu_particles_3d.h"
+ #include "scene/resources/environment.h"
+ #include "servers/rendering/renderer_rd/effects/overhead_map.h"
+ #include "servers/rendering/rendering_server.h"
+@@ -49,7 +50,8 @@ TEST_FORCE_LINK(test_mariner_g1)
+ // Mariner engine patch G1a: the overhead map (Environment.overhead_map_*) - the depth of the scene from above around
+ // the camera - and the sky occlusion of the ambient light and the sky reflection from it (Forward+; images on
+ // lavapipe: engine/tests/g/overhead_map.gd). G1b: the fragment built-ins SKY_OCCLUSION and OVERHEAD_COVER from the map
+-// (and their VisualShader inputs).
++// (and their VisualShader inputs). G1c: GPU particles collide with the map (GPUParticles3D.collision_overhead_map;
++// engine/tests/g/overhead_particles.gd).
+ 
+ namespace TestMarinerG1 {
+ 
+@@ -169,4 +171,17 @@ TEST_CASE("[Mariner][G1b] VisualShader inputs sky_occlusion and overhead_cover")
+ }
+ #endif
+ 
++TEST_CASE("[Mariner][G1c] GPUParticles3D collision with the overhead map") {
++	GPUParticles3D *particles = memnew(GPUParticles3D);
++	CHECK_FALSE(particles->is_overhead_map_collision());
++	particles->set_overhead_map_collision(true);
++	CHECK(particles->is_overhead_map_collision());
++	PropertyInfo pi;
++	CHECK(ClassDB::get_property_info("GPUParticles3D", "collision_overhead_map", &pi));
++	memdelete(particles);
++	MethodBind *m = ClassDB::get_method("RenderingServer", "particles_set_overhead_map_collision");
++	REQUIRE(m != nullptr);
++	CHECK(m->get_argument_count() == 2);
++}
++
+ } // namespace TestMarinerG1
+-- 
+2.43.0
+

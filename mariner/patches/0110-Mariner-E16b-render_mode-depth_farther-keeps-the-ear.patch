@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 19 Nov 2026 20:10:00 +0000
+Subject: [PATCH 110/119] Mariner E16b: render_mode depth_farther keeps the
+ early depth test of a shader that writes DEPTH
+
+A shader that writes DEPTH (E16: the depth of the parallax relief) has no early
+depth test: in the color pass every rasterized fragment, hidden ones included,
+runs the whole fragment function and only then fails the test against the
+pre-pass. On the Terra stand (terrain with the depth of its relief, 1.23 Mpx)
+that overdraw cost 8 ms of the color pass on flat ground and 16-18 ms on a slope
+and inside a crater.
+
+render_mode depth_farther declares that the fragment function only moves DEPTH
+away from the camera. The fragment shader then declares gl_FragDepth with
+layout(depth_less) (reverse Z: farther is smaller), and the color pass after the
+depth pre-pass tests such a shader with GREATER_OR_EQUAL instead of EQUAL - the
+same result, the pre-pass stored the nearest written depth - so the hardware
+rejects hidden fragments by the depth of the geometry before the shader runs.
+A shader that breaks the promise gets an undefined depth, as with any
+conservative depth layout.
+---
+ .../forward_clustered/scene_shader_forward_clustered.cpp  | 8 +++++++-
+ .../forward_clustered/scene_shader_forward_clustered.h    | 1 +
+ .../forward_clustered/scene_forward_clustered.glsl        | 6 ++++++
+ servers/rendering/shader_types.cpp                        | 1 +
+ 4 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+index dceb842d29..02ba0ba7ff 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+@@ -86,6 +86,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
+ 	uses_time = false;
+ 	writes_modelview_or_projection = false;
+ 	writes_depth = false;
++	depth_farther = false;
+ 	uses_world_coordinates = false;
+ 	uses_particle_trails = false;
+ 	uses_z_clip_scale = false;
+@@ -134,6 +135,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
+ 	actions.usage_flag_pointers["ALPHA_ANTIALIASING_EDGE"] = &uses_alpha_antialiasing;
+ 	actions.usage_flag_pointers["ALPHA_TEXTURE_COORDINATE"] = &uses_alpha_antialiasing;
+ 	actions.render_mode_flags["depth_prepass_alpha"] = &uses_depth_prepass_alpha;
++	actions.render_mode_flags["depth_farther"] = &depth_farther; // Mariner E16b.
+ 	actions.render_mode_flags["motion_vectors_transparent"] = &uses_transparent_motion_vectors;
+ 	actions.render_mode_flags["opaque_late"] = &uses_opaque_late;
+ 	actions.render_mode_flags["surface_decal"] = &uses_surface_decal; // Mariner GB2.
+@@ -493,7 +495,10 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
+ 				// We already have a depth from the depth pre-pass, there is no need to write it again.
+ 				// In addition we can use COMPARE_OP_EQUAL instead of COMPARE_OP_LESS_OR_EQUAL.
+ 				// This way we can use the early depth test to discard transparent fragments before the fragment shader even starts.
+-				depth_stencil_state.depth_compare_operator = RD::COMPARE_OP_EQUAL;
++				// Mariner E16b: a shader that declares its DEPTH as never nearer than the geometry (conservative depth)
++				// is tested with GREATER_OR_EQUAL: the result is the same (the pre-pass stored the nearest written depth),
++				// but the hardware can reject the hidden fragments by the depth of the geometry before the shader runs.
++				depth_stencil_state.depth_compare_operator = (writes_depth && depth_farther) ? RD::COMPARE_OP_GREATER_OR_EQUAL : RD::COMPARE_OP_EQUAL;
+ 				depth_stencil_state.enable_depth_write = false;
+ 			}
+ 		}
+@@ -989,6 +994,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
+ 		actions.render_mode_defines["cull_disabled"] = "#define DO_SIDE_CHECK\n";
+ 		actions.render_mode_defines["particle_trails"] = "#define USE_PARTICLE_TRAILS\n";
+ 		actions.render_mode_defines["depth_prepass_alpha"] = "#define USE_OPAQUE_PREPASS\n";
++		actions.render_mode_defines["depth_farther"] = "#define DEPTH_FARTHER_USED\n"; // Mariner E16b.
+ 		actions.render_mode_defines["visibility_resolve"] = "#define USE_VISIBILITY_RESOLVE\n"; // Mariner V5-T2.
+ 		actions.render_mode_defines["alpha_fringe"] = "#define ALPHA_FRINGE_USED\n";
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
+index 60ee3dc73c..68739b7301 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
+@@ -287,6 +287,7 @@ public:
+ 		bool uses_fragment_time = false;
+ 		bool writes_modelview_or_projection = false;
+ 		bool writes_depth = false; // Mariner E16: DEPTH written in fragment().
++		bool depth_farther = false; // Mariner E16b: DEPTH is never nearer than the geometry (conservative depth).
+ 		bool uses_world_coordinates = false;
+ 		bool uses_screen_texture_mipmaps = false;
+ 		bool uses_z_clip_scale = false;
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index a3b36f86e6..d09d955fbf 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -909,6 +909,12 @@ void main() {
+ 
+ #VERSION_DEFINES
+ 
++#ifdef DEPTH_FARTHER_USED
++// Mariner E16b: render_mode depth_farther - the fragment function only moves DEPTH away from the camera (reverse Z:
++// to a smaller value), so the early depth test by the depth of the geometry stays valid for rejection.
++layout(depth_less) out float gl_FragDepth;
++#endif
++
+ #define SHADER_IS_SRGB false
+ #define SHADER_SPACE_FAR 0.0
+ 
+diff --git a/servers/rendering/shader_types.cpp b/servers/rendering/shader_types.cpp
+index 689dad03ed..7035cfafae 100644
+--- a/servers/rendering/shader_types.cpp
++++ b/servers/rendering/shader_types.cpp
+@@ -284,6 +284,7 @@ ShaderTypes::ShaderTypes() {
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("blend"), "mix", "add", "sub", "mul", "premul_alpha" });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("depth_draw"), "opaque", "always", "never" });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("depth_prepass_alpha") });
++		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("depth_farther") }); // Mariner E16b: DEPTH is never nearer than the geometry
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("motion_vectors_transparent") }); // Mariner: transparent pass writes motion vectors
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("opaque_late") }); // Mariner: late opaque pass, screen/depth textures = scene before it
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("surface_decal") }); // Mariner GB2: a surface decal (Forward+), drawn into the decal buffer

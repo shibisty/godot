@@ -1,0 +1,34 @@
+From 59317509b4c8e26e99e401319f3d87667f0f32ae Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 13 Nov 2026 01:15:04 +0000
+Subject: [PATCH] Mariner fixes: shader cache file version 5 (container version
+ 3)
+
+E5d raised RenderingShaderContainer::CONTAINER_VERSION but not ShaderRD's
+cache_file_version, so every shader cached by an older build printed
+"Unsupported version in shader container" (three errors per shader) before
+being recompiled. Now an older cache file is a silent cache miss.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ servers/rendering/renderer_rd/shader_rd.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/servers/rendering/renderer_rd/shader_rd.cpp b/servers/rendering/renderer_rd/shader_rd.cpp
+index 37f376a50..030dfc8f8 100644
+--- a/servers/rendering/renderer_rd/shader_rd.cpp
++++ b/servers/rendering/renderer_rd/shader_rd.cpp
+@@ -598,7 +598,8 @@ String ShaderRD::_version_get_sha1(Version *p_version) const {
+ }
+ 
+ static const char *shader_file_header = "GDSC";
+-static const uint32_t cache_file_version = 4;
++// Mariner E5d: 5 - RenderingShaderContainer::CONTAINER_VERSION 3 (an older cache is a silent miss, not an error).
++static const uint32_t cache_file_version = 5;
+ 
+ String ShaderRD::_get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name) {
+ 	String sha1 = _version_get_sha1(p_version);
+-- 
+2.43.0
+

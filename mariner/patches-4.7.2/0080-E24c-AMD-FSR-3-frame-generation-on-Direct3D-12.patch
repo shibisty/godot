@@ -1,0 +1,444 @@
+From 1910f299b395283bd46f17c80cc32f4d439f4166 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 12 Nov 2026 23:33:11 +0000
+Subject: [PATCH] E24c: AMD FSR 3 frame generation on Direct3D 12
+
+The D3D12 driver implements swap_chain_acquire_extra_framebuffer(): DXGI
+presents the current back buffer, so the extra (generated) image is drawn
+into it and the frame RD already holds moves to the next back buffer (the
+two FramebufferInfo are swapped); command_queue_execute_and_present()
+presents twice, the extra image first, then undoes the swap. Needs three or
+more back buffers (RD adds one while the extra present is enabled).
+
+The compositor allows frame generation on "D3D12" besides "Vulkan".
+
+FSR 3 never compiled on D3D12: the driver encodes a register as
+set * 10^8 + binding * 10^5 (also compiled into Mesa), so the FidelityFX
+samplers at bindings 1000/1001 read back as set 1 and the container crashed
+in _nir_report_resource() (Vector index 1 of 1). The samplers are at 900/901
+now (thirdparty/amd-fsr3 patch 0003) and the container fails with a message
+for bindings >= 1000.
+
+Test: tests/mariner/test_mariner_e24c.cpp.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/Viewport.xml                      |   2 +-
+ .../d3d12/rendering_device_driver_d3d12.cpp   |  46 ++++++-
+ drivers/d3d12/rendering_device_driver_d3d12.h |   7 +
+ .../rendering_shader_container_d3d12.cpp      |   9 ++
+ .../effects/fsr3_frame_generation.cpp         |   2 +-
+ .../renderer_rd/effects/fsr3_upscaler.cpp     |   4 +-
+ .../renderer_rd/renderer_compositor_rd.cpp    |   7 +-
+ servers/rendering/rendering_device.h          |   2 +-
+ tests/mariner/test_mariner_e24c.cpp           | 120 ++++++++++++++++++
+ thirdparty/README.md                          |   2 +
+ .../0003-sampler-bindings-below-1000.patch    |  28 ++++
+ .../ffx_frameinterpolation_callbacks_glsl.h   |   2 +-
+ .../shaders/ffx_fsr3upscaler_callbacks_glsl.h |   4 +-
+ 13 files changed, 223 insertions(+), 12 deletions(-)
+ create mode 100644 tests/mariner/test_mariner_e24c.cpp
+ create mode 100644 thirdparty/amd-fsr3/patches/0003-sampler-bindings-below-1000.patch
+
+diff --git a/doc/classes/Viewport.xml b/doc/classes/Viewport.xml
+index 41f4eb5ad..c99e6af5e 100644
+--- a/doc/classes/Viewport.xml
++++ b/doc/classes/Viewport.xml
+@@ -374,7 +374,7 @@
+ 		<member name="frame_generation" type="bool" setter="set_frame_generation" getter="get_frame_generation" default="false">
+ 			If [code]true[/code], NVIDIA DLSS Frame Generation generates frames between the rendered frames of this viewport (Windows, NVIDIA RTX 40 series or newer, Streamline DLLs next to the executable; see [Streamline]). Only used together with [constant SCALING_3D_MODE_DLSS] (DLSS Super Resolution or DLAA), on the viewport that is drawn to a window, and only in the running project (never in the editor). Check [code]Streamline.get_capability(Streamline.STREAMLINE_CAPABILITY_DLSS_G)[/code] first.
+ 			The 3D image of the viewport is passed to DLSS Frame Generation as the HUD-less color before its 2D canvases (including [CanvasLayer] user interfaces) are drawn, so the user interface is not interpolated.
+-			With [constant SCALING_3D_MODE_FSR3], AMD FSR 3 frame generation is used instead (any GPU, Vulkan rendering driver, Forward+): optical flow on the HUD-less image and frame interpolation between the previous and the current frame, using the FSR 3.1 upscaler's motion vectors and depth; the user interface of the current frame is put back on top of the generated frame. The generated frame is presented right before each rendered frame, so it should be used with V-Sync enabled (each image is then shown for one refresh). See [method RenderingServer.get_frame_generation_presented_count].
++			With [constant SCALING_3D_MODE_FSR3], AMD FSR 3 frame generation is used instead (any GPU, Vulkan or Direct3D 12 rendering driver, Forward+): optical flow on the HUD-less image and frame interpolation between the previous and the current frame, using the FSR 3.1 upscaler's motion vectors and depth; the user interface of the current frame is put back on top of the generated frame. The generated frame is presented right before each rendered frame, so it should be used with V-Sync enabled (each image is then shown for one refresh). See [method RenderingServer.get_frame_generation_presented_count].
+ 			[b]Note:[/b] DLSS Frame Generation requires NVIDIA Reflex to be running. If [member ProjectSettings.rendering/streamline/reflex_mode] is [code]0[/code], Reflex is automatically enabled in low latency mode for as long as frame generation is active. The number of generated frames is set by [member ProjectSettings.rendering/streamline/frame_generation_frames].
+ 		</member>
+ 		<member name="fsr_sharpness" type="float" setter="set_fsr_sharpness" getter="get_fsr_sharpness" default="0.2">
+diff --git a/drivers/d3d12/rendering_device_driver_d3d12.cpp b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+index 4fec2ec75..d412b8b39 100644
+--- a/drivers/d3d12/rendering_device_driver_d3d12.cpp
++++ b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+@@ -2572,6 +2572,15 @@ Error RenderingDeviceDriverD3D12::command_queue_execute_and_present(CommandQueue
+ 	bool any_present_failed = false;
+ 	for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
+ 		SwapChain *swap_chain = (SwapChain *)(p_swap_chains[i].id);
++		if (swap_chain->extra_current != UINT32_MAX) {
++			// Mariner E24c: the extra image (current back buffer) first, then the frame's own (the next one).
++			DEV_ASSERT(swap_chain->d3d_swap_chain->GetCurrentBackBufferIndex() == swap_chain->extra_current);
++			res = swap_chain->d3d_swap_chain->Present(swap_chain->sync_interval, swap_chain->present_flags);
++			if (!SUCCEEDED(res)) {
++				print_verbose(vformat("D3D12: Presenting the extra image failed with error 0x%08ux.", (uint64_t)res));
++			}
++			_swap_chain_extra_restore(swap_chain);
++		}
+ 		res = swap_chain->d3d_swap_chain->Present(swap_chain->sync_interval, swap_chain->present_flags);
+ 		if (!SUCCEEDED(res)) {
+ 			print_verbose(vformat("D3D12: Presenting swapchain failed with error 0x%08ux.", (uint64_t)res));
+@@ -2810,6 +2819,7 @@ void RenderingDeviceDriverD3D12::_swap_chain_release(SwapChain *p_swap_chain) {
+ }
+ 
+ void RenderingDeviceDriverD3D12::_swap_chain_release_buffers(SwapChain *p_swap_chain) {
++	_swap_chain_extra_restore(p_swap_chain);
+ 	for (ID3D12Resource *render_target : p_swap_chain->render_targets) {
+ 		render_target->Release();
+ 	}
+@@ -3078,7 +3088,8 @@ Error RenderingDeviceDriverD3D12::swap_chain_resize(CommandQueueID p_cmd_queue,
+ RDD::FramebufferID RenderingDeviceDriverD3D12::swap_chain_acquire_framebuffer(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, bool &r_resize_required) {
+ 	DEV_ASSERT(p_swap_chain.id != 0);
+ 
+-	const SwapChain *swap_chain = (const SwapChain *)(p_swap_chain.id);
++	SwapChain *swap_chain = (SwapChain *)(p_swap_chain.id);
++	_swap_chain_extra_restore(swap_chain); // Mariner E24c: an extra image that wasn't presented.
+ 	if (context_driver->surface_get_needs_resize(swap_chain->surface)) {
+ 		r_resize_required = true;
+ 		return FramebufferID();
+@@ -3089,6 +3100,39 @@ RDD::FramebufferID RenderingDeviceDriverD3D12::swap_chain_acquire_framebuffer(Co
+ 	return swap_chain->framebuffers[buffer_index];
+ }
+ 
++RDD::FramebufferID RenderingDeviceDriverD3D12::swap_chain_acquire_extra_framebuffer(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain) {
++	DEV_ASSERT(p_swap_chain.id != 0);
++	SwapChain *swap_chain = (SwapChain *)(p_swap_chain.id);
++	if (swap_chain->d3d_swap_chain == nullptr || swap_chain->extra_current != UINT32_MAX || context_driver->surface_get_needs_resize(swap_chain->surface)) {
++		return FramebufferID(); // Only one extra image per frame.
++	}
++	const uint32_t count = swap_chain->framebuffers.size();
++	if (count < 3) {
++		return FramebufferID(); // The frame's image and the extra one, while another may still be shown.
++	}
++	// The frame's framebuffer (already given to RenderingDevice) now draws the next back buffer, the one presented
++	// after the extra image; the extra image is drawn into the current back buffer, presented first.
++	const uint32_t current = swap_chain->d3d_swap_chain->GetCurrentBackBufferIndex();
++	const uint32_t next = (current + 1) % count;
++	FramebufferInfo *frame_fb = (FramebufferInfo *)swap_chain->framebuffers[current].id;
++	FramebufferInfo *extra_fb = (FramebufferInfo *)swap_chain->framebuffers[next].id;
++	SWAP(*frame_fb, *extra_fb);
++	swap_chain->extra_current = current;
++	swap_chain->extra_next = next;
++	return swap_chain->framebuffers[next];
++}
++
++void RenderingDeviceDriverD3D12::_swap_chain_extra_restore(SwapChain *p_swap_chain) {
++	if (p_swap_chain->extra_current == UINT32_MAX) {
++		return;
++	}
++	FramebufferInfo *a = (FramebufferInfo *)p_swap_chain->framebuffers[p_swap_chain->extra_current].id;
++	FramebufferInfo *b = (FramebufferInfo *)p_swap_chain->framebuffers[p_swap_chain->extra_next].id;
++	SWAP(*a, *b);
++	p_swap_chain->extra_current = UINT32_MAX;
++	p_swap_chain->extra_next = UINT32_MAX;
++}
++
+ RDD::RenderPassID RenderingDeviceDriverD3D12::swap_chain_get_render_pass(SwapChainID p_swap_chain) {
+ 	const SwapChain *swap_chain = (const SwapChain *)(p_swap_chain.id);
+ 	return swap_chain->render_pass;
+diff --git a/drivers/d3d12/rendering_device_driver_d3d12.h b/drivers/d3d12/rendering_device_driver_d3d12.h
+index 8983491e7..b464349a2 100644
+--- a/drivers/d3d12/rendering_device_driver_d3d12.h
++++ b/drivers/d3d12/rendering_device_driver_d3d12.h
+@@ -576,8 +576,14 @@ private:
+ 		TightLocalVector<FramebufferID> framebuffers;
+ 		RDD::DataFormat data_format = DATA_FORMAT_MAX;
+ 		RDD::ColorSpace color_space = COLOR_SPACE_MAX;
++		// Mariner E24c: an extra image presented before the frame's own (FSR 3 frame generation). DXGI presents the
++		// current back buffer, so the extra image takes the current one and the frame's framebuffer is pointed at the
++		// next one until both are presented (the two framebuffers' contents are swapped meanwhile).
++		uint32_t extra_current = UINT32_MAX;
++		uint32_t extra_next = UINT32_MAX;
+ 	};
+ 
++	void _swap_chain_extra_restore(SwapChain *p_swap_chain);
+ 	void _swap_chain_release(SwapChain *p_swap_chain);
+ 	void _swap_chain_release_buffers(SwapChain *p_swap_chain);
+ 	RenderPassID _swap_chain_create_render_pass(RDD::DataFormat p_format);
+@@ -587,6 +593,7 @@ public:
+ 	virtual SwapChainID swap_chain_create(RenderingContextDriver::SurfaceID p_surface) override;
+ 	virtual Error swap_chain_resize(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, uint32_t p_desired_framebuffer_count) override;
+ 	virtual FramebufferID swap_chain_acquire_framebuffer(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, bool &r_resize_required) override;
++	virtual FramebufferID swap_chain_acquire_extra_framebuffer(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain) override;
+ 	virtual RenderPassID swap_chain_get_render_pass(SwapChainID p_swap_chain) override;
+ 	virtual DataFormat swap_chain_get_format(SwapChainID p_swap_chain) override;
+ 	virtual ColorSpace swap_chain_get_color_space(SwapChainID p_swap_chain) override;
+diff --git a/drivers/d3d12/rendering_shader_container_d3d12.cpp b/drivers/d3d12/rendering_shader_container_d3d12.cpp
+index cb1b4e93c..11e8de64f 100644
+--- a/drivers/d3d12/rendering_shader_container_d3d12.cpp
++++ b/drivers/d3d12/rendering_shader_container_d3d12.cpp
+@@ -1209,6 +1209,15 @@ bool RenderingShaderContainerD3D12::_set_code_from_spirv(const ReflectShader &p_
+ 	}
+ 	reflection_data_d3d12.nir_runtime_data_root_param_idx = UINT32_MAX;
+ 
++	// Mariner E24c: a register number holds set * GODOT_NIR_DESCRIPTOR_SET_MULTIPLIER + binding *
++	// GODOT_NIR_BINDING_MULTIPLIER (the multipliers are compiled into Mesa as well), so binding 1000 already reads
++	// back as the next set. Fail with a message instead of an out of bounds access in _nir_report_resource().
++	for (int64_t i = 0; i < reflection_binding_set_uniforms_data.size(); i++) {
++		const uint32_t binding = reflection_binding_set_uniforms_data[i].binding;
++		ERR_FAIL_COND_V_MSG(binding >= GODOT_NIR_DESCRIPTOR_SET_MULTIPLIER / GODOT_NIR_BINDING_MULTIPLIER, false,
++				vformat("Binding %d is not supported by the Direct3D 12 driver (the limit is %d).", binding, GODOT_NIR_DESCRIPTOR_SET_MULTIPLIER / GODOT_NIR_BINDING_MULTIPLIER - 1));
++	}
++
+ 	for (int64_t i = 0; i < reflection_specialization_data.size(); i++) {
+ 		DEV_ASSERT(reflection_specialization_data[i].constant_id < (sizeof(reflection_data_d3d12.spirv_specialization_constants_ids_mask) * 8) && "Constant IDs with values above 31 are not supported.");
+ 		reflection_data_d3d12.spirv_specialization_constants_ids_mask |= (1 << reflection_specialization_data[i].constant_id);
+diff --git a/servers/rendering/renderer_rd/effects/fsr3_frame_generation.cpp b/servers/rendering/renderer_rd/effects/fsr3_frame_generation.cpp
+index 61affe96c..3282376f9 100644
+--- a/servers/rendering/renderer_rd/effects/fsr3_frame_generation.cpp
++++ b/servers/rendering/renderer_rd/effects/fsr3_frame_generation.cpp
+@@ -293,7 +293,7 @@ FSR3FrameGenerationEffect::FSR3FrameGenerationEffect() {
+ 	FFX3Effect fi_effect;
+ 	fi_effect.passes = device->fi_passes;
+ 	fi_effect.pass_count = FFX_FRAMEINTERPOLATION_PASS_COUNT;
+-	fi_effect.samplers.push_back({ 1000, true }); // s_LinearClamp
++	fi_effect.samplers.push_back({ 900, true }); // s_LinearClamp (below 1000: the D3D12 register encoding).
+ 	device->base.effects[FFX_EFFECT_FRAMEINTERPOLATION] = fi_effect;
+ 
+ 	FFX3Effect of_effect;
+diff --git a/servers/rendering/renderer_rd/effects/fsr3_upscaler.cpp b/servers/rendering/renderer_rd/effects/fsr3_upscaler.cpp
+index 55c47dc48..ef561c1cd 100644
+--- a/servers/rendering/renderer_rd/effects/fsr3_upscaler.cpp
++++ b/servers/rendering/renderer_rd/effects/fsr3_upscaler.cpp
+@@ -284,8 +284,8 @@ FSR3UpscalerEffect::FSR3UpscalerEffect() {
+ 	FFX3Effect effect;
+ 	effect.passes = device->passes;
+ 	effect.pass_count = FFX_FSR3UPSCALER_PASS_COUNT;
+-	effect.samplers.push_back({ 1000, false }); // s_PointClamp
+-	effect.samplers.push_back({ 1001, true }); // s_LinearClamp
++	effect.samplers.push_back({ 900, false }); // s_PointClamp (below 1000: the D3D12 register encoding).
++	effect.samplers.push_back({ 901, true }); // s_LinearClamp
+ 	effect.select_variant = fsr3_select_variant;
+ 	device->base.effects[FFX_EFFECT_FSR3UPSCALER] = effect;
+ }
+diff --git a/servers/rendering/renderer_rd/renderer_compositor_rd.cpp b/servers/rendering/renderer_rd/renderer_compositor_rd.cpp
+index e12345951..9919027df 100644
+--- a/servers/rendering/renderer_rd/renderer_compositor_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_compositor_rd.cpp
+@@ -237,9 +237,10 @@ void RendererCompositorRD::fsr3_frame_generation_capture(DisplayServerEnums::Win
+ 	// Mariner E24b. Same moment as frame_generation_capture_hudless() (E3): the 3D image of the frame is final, its
+ 	// 2D canvases are not drawn yet. Keeps the HUD-less copy and the upscaler's surfaces of this frame.
+ 	RenderingDevice *rd = RD::get_singleton();
+-	if (rd->get_device_api_name() != "Vulkan") {
+-		// Presenting the extra image is implemented in the Vulkan driver only (for now).
+-		WARN_PRINT_ONCE("AMD FSR 3 frame generation needs the Vulkan rendering driver (rendering/rendering_device/driver). Frame generation is off.");
++	const String api = rd->get_device_api_name();
++	if (api != "Vulkan" && api != "D3D12") {
++		// Presenting the extra image is implemented in the Vulkan and Direct3D 12 drivers (Mariner E24c: D3D12).
++		WARN_PRINT_ONCE("AMD FSR 3 frame generation needs the Vulkan or Direct3D 12 rendering driver. Frame generation is off.");
+ 		return;
+ 	}
+ 	Ref<RenderSceneBuffersRD> rb = p_render_buffers;
+diff --git a/servers/rendering/rendering_device.h b/servers/rendering/rendering_device.h
+index 1e1a76e68..7f7087051 100644
+--- a/servers/rendering/rendering_device.h
++++ b/servers/rendering/rendering_device.h
+@@ -1336,7 +1336,7 @@ public:
+ 	// Mariner E24b (frame generation): a screen can show an extra image per frame, presented before the frame's own
+ 	// (pacing: the present mode; FIFO shows each for a vertical blank). Enabling it gives the swap chain one more
+ 	// image (recreated on the next acquisition). After screen_prepare_for_drawing(), screen_prepare_extra_for_drawing()
+-	// acquires the extra image and draw_list_begin_for_screen_extra() draws it. Vulkan only for now (ERR_UNAVAILABLE).
++	// acquires the extra image and draw_list_begin_for_screen_extra() draws it. Vulkan and Direct3D 12 (E24c); other drivers: ERR_UNAVAILABLE.
+ 	void screen_set_extra_present_enabled(DisplayServerEnums::WindowID p_screen, bool p_enabled);
+ 	bool screen_is_extra_present_enabled(DisplayServerEnums::WindowID p_screen) const;
+ 	Error screen_prepare_extra_for_drawing(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID);
+diff --git a/tests/mariner/test_mariner_e24c.cpp b/tests/mariner/test_mariner_e24c.cpp
+new file mode 100644
+index 000000000..953087a47
+--- /dev/null
++++ b/tests/mariner/test_mariner_e24c.cpp
+@@ -0,0 +1,120 @@
++/**************************************************************************/
++/*  test_mariner_e24c.cpp                                                 */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_e24c)
++
++#include "modules/modules_enabled.gen.h" // For glslang.
++
++#if defined(D3D12_ENABLED) && defined(MODULE_GLSLANG_ENABLED)
++
++#include "core/os/os.h"
++#include "drivers/d3d12/rendering_shader_container_d3d12.h"
++#include "servers/rendering/rendering_device.h"
++
++#include "modules/glslang/shader_compile.h"
++
++// Mariner engine patch E24c (FSR 3 frame generation on Direct3D 12): the D3D12 driver encodes a register as
++// set * 10^8 + binding * 10^5 (the multipliers are compiled into Mesa too), so binding 1000 read back as the next set
++// and the FidelityFX samplers (bindings 1000 and 1001 upstream) crashed the container (an out of bounds Vector access
++// in _nir_report_resource()). The samplers are at 900 and 901 now, and a binding over the limit is an error.
++// The extra present of the generated frame is validated by tests/e24/fg.gd with -Driver d3d12.
++
++namespace TestMarinerE24c {
++
++using RD = RenderingDevice;
++
++static String compute_source(int p_sampler_binding) {
++	return vformat(R"(#version 450
++layout(local_size_x = 8, local_size_y = 8) in;
++layout(set = 0, binding = 0) uniform texture2D src;
++layout(set = 0, binding = %d) uniform sampler smp;
++layout(set = 0, binding = 1, rgba16f) uniform restrict writeonly image2D dst;
++void main() {
++	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
++	imageStore(dst, p, textureLod(sampler2D(src, smp), (vec2(p) + 0.5) / 64.0, 0.0));
++}
++)",
++			p_sampler_binding);
++}
++
++static Vector<RD::ShaderStageSPIRVData> compute_stages(int p_sampler_binding) {
++	String error;
++	RD::ShaderStageSPIRVData stage;
++	stage.shader_stage = RD::SHADER_STAGE_COMPUTE;
++	stage.spirv = compile_glslang_shader(RD::SHADER_STAGE_COMPUTE, compute_source(p_sampler_binding), RD::SHADER_LANGUAGE_VULKAN_VERSION_1_1, RD::SHADER_SPIRV_VERSION_1_5, &error);
++	INFO(error);
++	Vector<RD::ShaderStageSPIRVData> stages;
++	if (stage.spirv.size() > 0) {
++		stages.push_back(stage);
++	}
++	return stages;
++}
++
++TEST_CASE("[Mariner][E24c] D3D12 shader container: sampler binding 999 compiles, 1000 is an error, not a crash") {
++	void *lib_d3d12 = nullptr;
++	const String system_d3d12 = OS::get_singleton()->get_environment("WINDIR").path_join("System32").path_join("d3d12.dll");
++	if (OS::get_singleton()->open_dynamic_library(system_d3d12, lib_d3d12) != OK) {
++		const String local_d3d12 = OS::get_singleton()->get_executable_path().get_base_dir().path_join("d3d12.dll");
++		REQUIRE(OS::get_singleton()->open_dynamic_library(local_d3d12, lib_d3d12) == OK);
++	}
++	REQUIRE(lib_d3d12 != nullptr);
++	RenderingShaderContainerFormatD3D12 format;
++	format.set_lib_d3d12(lib_d3d12);
++
++	const Vector<RD::ShaderStageSPIRVData> ok_stages = compute_stages(999);
++	REQUIRE(ok_stages.size() == 1);
++	Ref<RenderingShaderContainer> ok_container = format.create_container();
++	REQUIRE(ok_container->set_code_from_spirv("mariner_e24c_999", ok_stages));
++	const RenderingShaderContainerD3D12 *container_d3d12 = Object::cast_to<RenderingShaderContainerD3D12>(ok_container.ptr());
++	REQUIRE(container_d3d12 != nullptr);
++	const RenderingShaderContainerD3D12::ShaderReflectionD3D12 reflection = container_d3d12->get_shader_reflection_d3d12();
++	REQUIRE(reflection.reflection_binding_set_uniforms_d3d12.size() == 1);
++	REQUIRE(reflection.reflection_binding_set_uniforms_d3d12[0].size() == 3);
++	bool sampler_seen = false;
++	for (const RenderingShaderContainerD3D12::ReflectionBindingDataD3D12 &uniform : reflection.reflection_binding_set_uniforms_d3d12[0]) {
++		sampler_seen = sampler_seen || uniform.has_sampler;
++		CHECK(uniform.dxil_stages == uint32_t(RD::SHADER_STAGE_COMPUTE_BIT));
++	}
++	CHECK(sampler_seen);
++
++	const Vector<RD::ShaderStageSPIRVData> bad_stages = compute_stages(1000);
++	REQUIRE(bad_stages.size() == 1);
++	Ref<RenderingShaderContainer> bad_container = format.create_container();
++	ERR_PRINT_OFF;
++	const bool bad_ok = bad_container->set_code_from_spirv("mariner_e24c_1000", bad_stages);
++	ERR_PRINT_ON;
++	CHECK_FALSE(bad_ok);
++}
++
++} // namespace TestMarinerE24c
++
++#endif // D3D12_ENABLED && MODULE_GLSLANG_ENABLED
+diff --git a/thirdparty/README.md b/thirdparty/README.md
+index 59839d131..dd725ee14 100644
+--- a/thirdparty/README.md
++++ b/thirdparty/README.md
+@@ -74,6 +74,8 @@ Patches:
+   assert symbols, context sizes for 4-byte `wchar_t`, one FSR1 include in the RCAS pass)
+ - `0002-godot-fsr3-options.patch` (reprojection matrix for invalid motion vectors, reactive mask clamp, luma history
+   storage format)
++- `0003-sampler-bindings-below-1000.patch` (sampler bindings 900/901 instead of 1000/1001: the D3D12 driver
++  encodes `set * 10^8 + binding * 10^5` in one register number, so bindings must stay below 1000)
+ 
+ 
+ ## angle
+diff --git a/thirdparty/amd-fsr3/patches/0003-sampler-bindings-below-1000.patch b/thirdparty/amd-fsr3/patches/0003-sampler-bindings-below-1000.patch
+new file mode 100644
+index 000000000..7a956540f
+--- /dev/null
++++ b/thirdparty/amd-fsr3/patches/0003-sampler-bindings-below-1000.patch
+@@ -0,0 +1,28 @@
++diff --git a/thirdparty/amd-fsr3/shaders/ffx_frameinterpolation_callbacks_glsl.h b/thirdparty/amd-fsr3/shaders/ffx_frameinterpolation_callbacks_glsl.h
++index 20c5c2967..4cb7fd003 100644
++--- a/thirdparty/amd-fsr3/shaders/ffx_frameinterpolation_callbacks_glsl.h
+++++ b/thirdparty/amd-fsr3/shaders/ffx_frameinterpolation_callbacks_glsl.h
++@@ -215,7 +215,7 @@
++ ///////////////////////////////////////////////
++ 
++ 
++-layout (set = 0, binding = 1000) uniform sampler s_LinearClamp;
+++layout (set = 0, binding = 900) uniform sampler s_LinearClamp;
++ 
++   ///////////////////////////////////////////////
++  // declare SRVs and SRV accessors
++diff --git a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_callbacks_glsl.h b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_callbacks_glsl.h
++index 29f76c2f2..bcf8d3fd9 100644
++--- a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_callbacks_glsl.h
+++++ b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_callbacks_glsl.h
++@@ -282,8 +282,8 @@ FfxUInt32x2 SPD_RenderSize()
++ }
++ #endif // #if defined(FSR3UPSCALER_BIND_CB_SPD)
++ 
++-layout (set = 0, binding = 1000) uniform sampler s_PointClamp;
++-layout (set = 0, binding = 1001) uniform sampler s_LinearClamp;
+++layout (set = 0, binding = 900) uniform sampler s_PointClamp;
+++layout (set = 0, binding = 901) uniform sampler s_LinearClamp;
++ 
++ #if defined(FSR3UPSCALER_BIND_SRV_SPD_MIPS)
++ layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_SPD_MIPS) uniform texture2D  r_spd_mips;
+diff --git a/thirdparty/amd-fsr3/shaders/ffx_frameinterpolation_callbacks_glsl.h b/thirdparty/amd-fsr3/shaders/ffx_frameinterpolation_callbacks_glsl.h
+index 20c5c2967..4cb7fd003 100644
+--- a/thirdparty/amd-fsr3/shaders/ffx_frameinterpolation_callbacks_glsl.h
++++ b/thirdparty/amd-fsr3/shaders/ffx_frameinterpolation_callbacks_glsl.h
+@@ -215,7 +215,7 @@
+ ///////////////////////////////////////////////
+ 
+ 
+-layout (set = 0, binding = 1000) uniform sampler s_LinearClamp;
++layout (set = 0, binding = 900) uniform sampler s_LinearClamp;
+ 
+   ///////////////////////////////////////////////
+  // declare SRVs and SRV accessors
+diff --git a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_callbacks_glsl.h b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_callbacks_glsl.h
+index 29f76c2f2..bcf8d3fd9 100644
+--- a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_callbacks_glsl.h
++++ b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_callbacks_glsl.h
+@@ -282,8 +282,8 @@ FfxUInt32x2 SPD_RenderSize()
+ }
+ #endif // #if defined(FSR3UPSCALER_BIND_CB_SPD)
+ 
+-layout (set = 0, binding = 1000) uniform sampler s_PointClamp;
+-layout (set = 0, binding = 1001) uniform sampler s_LinearClamp;
++layout (set = 0, binding = 900) uniform sampler s_PointClamp;
++layout (set = 0, binding = 901) uniform sampler s_LinearClamp;
+ 
+ #if defined(FSR3UPSCALER_BIND_SRV_SPD_MIPS)
+ layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_SPD_MIPS) uniform texture2D  r_spd_mips;
+-- 
+2.43.0
+

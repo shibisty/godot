@@ -1,0 +1,11 @@
+; Engine configuration file.
+config_version=5
+
+[application]
+
+config/name="mariner_e20"
+config/features=PackedStringArray("4.7")
+
+[rendering]
+
+raytracing/scene_acceleration_structures=true

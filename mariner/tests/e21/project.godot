@@ -1,0 +1,8 @@
+; Mariner E21 test project (engine/tests/e21).
+
+config_version=5
+
+[application]
+
+config/name="mariner_e21"
+config/features=PackedStringArray("4.7")

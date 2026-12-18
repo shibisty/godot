@@ -1,0 +1,1284 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mariner <mariner@local>
+Date: Mon, 2 Nov 2026 19:09:22 +0000
+Subject: [PATCH 015/119] Mariner E10: directional shadow cache (Forward+)
+
+Static shadow casters of each directional cascade are drawn once into a second depth texture the size of the
+directional shadow atlas (at the cascade's own atlas rect) and copied into the atlas every frame; dynamic casters are
+drawn on top. Off by default (stock behavior).
+
+- RendererSceneCull: per instance the frame of its last version change and a dynamic class (skinning / blend shapes,
+  material_is_animated, indirect multimesh, particles); cascade culling splits casters into static (unchanged for
+  `cache_static_after_frames`, or SHADOW_CACHE_MODE_STATIC) and dynamic, with an order-independent hash of the static
+  set. With the cache, cascades are fitted on a fixed grid: radius quantized with hysteresis, near plane snapped like
+  x / y, constant depth range and size; the light orientation used for the shadow follows the light only beyond
+  `cache_light_angle_threshold` (0.1 degrees).
+- RenderForwardClustered: per light instance and cascade a cache entry (projection, transform, rect, static hash,
+  generation); hit = copy the rect from the cache (CopyEffects::copy_depth_rect_to_depth_fb) and draw the dynamic
+  casters; miss = draw the static casters into the cache first. Statistics per frame and totals.
+- API: RenderingServer.directional_shadow_cache_set_enabled(), directional_shadow_cache_get_stats(),
+  instance_geometry_set_shadow_cache_mode(), enum ShadowCacheMode; GeometryInstance3D.shadow_cache_mode; project
+  settings rendering/lights_and_shadows/directional_shadow/cache, cache_static_after_frames,
+  cache_light_angle_threshold.
+- Tests: [Mariner][E10] (API, settings, radius grid, static set hash).
+---
+ doc/classes/GeometryInstance3D.xml            |  13 ++
+ doc/classes/ProjectSettings.xml               |  10 +
+ doc/classes/RenderingServer.xml               |  33 ++++
+ scene/3d/visual_instance_3d.cpp               |  17 ++
+ scene/3d/visual_instance_3d.h                 |  12 ++
+ .../renderer_rd/effects/copy_effects.cpp      |  34 ++++
+ .../renderer_rd/effects/copy_effects.h        |   2 +
+ .../render_forward_clustered.cpp              | 148 ++++++++++++++-
+ .../render_forward_clustered.h                |  53 +++++-
+ servers/rendering/renderer_scene_cull.cpp     | 133 +++++++++++++
+ servers/rendering/renderer_scene_cull.h       |  51 +++++
+ servers/rendering/renderer_scene_render.h     |  14 ++
+ servers/rendering/rendering_method.h          |   5 +
+ servers/rendering/rendering_server.cpp        |  11 ++
+ servers/rendering/rendering_server.h          |   6 +
+ servers/rendering/rendering_server_default.h  |   3 +
+ servers/rendering/rendering_server_enums.h    |   7 +
+ tests/mariner/test_mariner_shadow_cache.cpp   | 174 ++++++++++++++++++
+ 18 files changed, 723 insertions(+), 3 deletions(-)
+ create mode 100644 tests/mariner/test_mariner_shadow_cache.cpp
+
+diff --git a/doc/classes/GeometryInstance3D.xml b/doc/classes/GeometryInstance3D.xml
+index abf87c8de4..30061387b5 100644
+--- a/doc/classes/GeometryInstance3D.xml
++++ b/doc/classes/GeometryInstance3D.xml
+@@ -66,6 +66,10 @@
+ 			The material override for the whole geometry.
+ 			If a material is assigned to this property, it will be used instead of any material set in any material slot of the mesh.
+ 		</member>
++		<member name="shadow_cache_mode" type="int" setter="set_shadow_cache_mode" getter="get_shadow_cache_mode" enum="GeometryInstance3D.ShadowCacheMode" default="0">
++			How this instance takes part in the directional shadow cache (Forward+, [member ProjectSettings.rendering/lights_and_shadows/directional_shadow/cache]). [constant SHADOW_CACHE_MODE_AUTO] fits most objects; use [constant SHADOW_CACHE_MODE_DYNAMIC] for an object that moves in jumps, and [constant SHADOW_CACHE_MODE_STATIC] for wind-animated vegetation whose swaying shadow is not needed.
++			[b]Note:[/b] Mariner fork (patch E10).
++		</member>
+ 		<member name="transparency" type="float" setter="set_transparency" getter="get_transparency" default="0.0" keywords="opacity">
+ 			The transparency applied to the whole geometry (as a multiplier of the materials' existing transparency). [code]0.0[/code] is fully opaque, while [code]1.0[/code] is fully transparent. Values greater than [code]0.0[/code] (exclusive) will force the geometry's materials to go through the transparent pipeline, which is slower to render and can exhibit rendering issues due to incorrect transparency sorting. However, unlike using a transparent material, setting [member transparency] to a value greater than [code]0.0[/code] (exclusive) will [i]not[/i] disable shadow rendering.
+ 			In spatial shaders, [code]1.0 - transparency[/code] is set as the default value of the [code]ALPHA[/code] built-in.
+@@ -106,6 +110,15 @@
+ 			Will only show the shadows casted from this object.
+ 			In other words, the actual mesh will not be visible, only the shadows casted from the mesh will be.
+ 		</constant>
++		<constant name="SHADOW_CACHE_MODE_AUTO" value="0" enum="ShadowCacheMode">
++			Cached once the instance stayed unchanged for a while, unless it animates its own depth (skinning, blend shapes, [code]TIME[/code] in the shader, indirect multimesh).
++		</constant>
++		<constant name="SHADOW_CACHE_MODE_STATIC" value="1" enum="ShadowCacheMode">
++			Always cached.
++		</constant>
++		<constant name="SHADOW_CACHE_MODE_DYNAMIC" value="2" enum="ShadowCacheMode">
++			Never cached: drawn into the directional shadow every frame.
++		</constant>
+ 		<constant name="GI_MODE_DISABLED" value="0" enum="GIMode">
+ 			Disabled global illumination mode. Use for dynamic objects that do not contribute to global illumination (such as characters). When using [VoxelGI] and SDFGI, the geometry will [i]receive[/i] indirect lighting and reflections but the geometry will not be considered in GI baking.
+ 		</constant>
+diff --git a/doc/classes/ProjectSettings.xml b/doc/classes/ProjectSettings.xml
+index 2c99315718..6da0040f3c 100644
+--- a/doc/classes/ProjectSettings.xml
++++ b/doc/classes/ProjectSettings.xml
+@@ -3190,6 +3190,16 @@
+ 		<member name="rendering/lights_and_shadows/directional_shadow/16_bits" type="bool" setter="" getter="" default="true">
+ 			Use 16 bits for the directional shadow depth map. Enabling this results in shadows having less precision and may result in shadow acne, but can lead to performance improvements on some devices.
+ 		</member>
++		<member name="rendering/lights_and_shadows/directional_shadow/cache" type="bool" setter="" getter="" default="false">
++			If [code]true[/code], directional shadows keep their static casters in a cache and redraw only the dynamic ones every frame (Forward+). Costs a second depth texture of [member rendering/lights_and_shadows/directional_shadow/size] (64 MiB at 4096 with 32-bit depth). Can be changed at run time with [method RenderingServer.directional_shadow_cache_set_enabled]. See also [member GeometryInstance3D.shadow_cache_mode].
++			[b]Note:[/b] Mariner fork (patch E10).
++		</member>
++		<member name="rendering/lights_and_shadows/directional_shadow/cache_light_angle_threshold" type="float" setter="" getter="" default="0.1">
++			With the directional shadow cache, the shadow follows the light direction only once it turned by more than this angle (degrees), so that a slowly moving sun does not redraw the cache every frame. The shadow direction lags the light by at most this angle.
++		</member>
++		<member name="rendering/lights_and_shadows/directional_shadow/cache_static_after_frames" type="int" setter="" getter="" default="30">
++			With the directional shadow cache, an instance in [constant GeometryInstance3D.SHADOW_CACHE_MODE_AUTO] is cached after its transform and base stayed unchanged for this many frames.
++		</member>
+ 		<member name="rendering/lights_and_shadows/directional_shadow/size" type="int" setter="" getter="" default="4096">
+ 			The directional shadow's size in pixels. Higher values will result in sharper shadows, at the cost of performance. The value is rounded up to the nearest power of 2.
+ 		</member>
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index b1b810259b..6b2c587e4b 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -1271,6 +1271,21 @@
+ 				Sets the [param size] of the directional light shadows in 3D. See also [member ProjectSettings.rendering/lights_and_shadows/directional_shadow/size]. This parameter is global and cannot be set on a per-viewport basis.
+ 			</description>
+ 		</method>
++		<method name="directional_shadow_cache_get_stats" qualifiers="const">
++			<return type="Dictionary" />
++			<description>
++				Returns statistics of the directional shadow cache (Forward+ only, see [method directional_shadow_cache_set_enabled]): [code]enabled[/code]; for the last complete frame [code]cascades[/code], [code]hits[/code] (static casters copied from the cache), [code]refreshes[/code] (static casters redrawn into the cache), [code]uncached[/code] (drawn without the cache), [code]static_instances[/code] (drawn into the cache), [code]dynamic_instances[/code] (drawn every frame), [code]memory[/code] (bytes of the cache texture); running totals [code]total_hits[/code] and [code]total_refreshes[/code] since the cache was enabled. Other renderers return an empty dictionary or [code]enabled[/code] only.
++				[b]Note:[/b] Mariner fork (patch E10).
++			</description>
++		</method>
++		<method name="directional_shadow_cache_set_enabled">
++			<return type="void" />
++			<param index="0" name="enabled" type="bool" />
++			<description>
++				Enables the directional shadow cache (Forward+): the static shadow casters of each cascade are drawn once into a second depth texture the size of the directional shadow atlas and copied into the atlas every frame; dynamic casters are drawn on top. A cascade is redrawn into the cache when its projection, the light orientation (see [member ProjectSettings.rendering/lights_and_shadows/directional_shadow/cache_light_angle_threshold]) or its set of static casters changes. Overrides [member ProjectSettings.rendering/lights_and_shadows/directional_shadow/cache]; takes effect at the next frame.
++				[b]Note:[/b] Mariner fork (patch E10).
++			</description>
++		</method>
+ 		<method name="directional_soft_shadow_filter_set_quality">
+ 			<return type="void" />
+ 			<param index="0" name="quality" type="int" enum="RenderingServer.ShadowQuality" />
+@@ -1998,6 +2013,15 @@
+ 				Sets the per-instance shader uniform on the specified 3D geometry instance. Equivalent to [method GeometryInstance3D.set_instance_shader_parameter].
+ 			</description>
+ 		</method>
++		<method name="instance_geometry_set_shadow_cache_mode">
++			<return type="void" />
++			<param index="0" name="instance" type="RID" />
++			<param index="1" name="mode" type="int" enum="RenderingServer.ShadowCacheMode" />
++			<description>
++				Sets how the instance takes part in the directional shadow cache. Equivalent to [member GeometryInstance3D.shadow_cache_mode].
++				[b]Note:[/b] Mariner fork (patch E10).
++			</description>
++		</method>
+ 		<method name="instance_geometry_set_transparency">
+ 			<return type="void" />
+ 			<param index="0" name="instance" type="RID" />
+@@ -6144,6 +6168,15 @@
+ 		<constant name="SHADOW_CASTING_SETTING_SHADOWS_ONLY" value="3" enum="ShadowCastingSetting">
+ 			Only render the shadows from the object. The object itself will not be drawn.
+ 		</constant>
++		<constant name="SHADOW_CACHE_MODE_AUTO" value="0" enum="ShadowCacheMode">
++			The instance is cached once its transform and base stayed unchanged for [member ProjectSettings.rendering/lights_and_shadows/directional_shadow/cache_static_after_frames] frames, unless it changes its own depth: skinning or blend shapes, [code]TIME[/code] in the vertex shader (or in the fragment shader with [code]discard[/code]), an indirect multimesh, particles.
++		</constant>
++		<constant name="SHADOW_CACHE_MODE_STATIC" value="1" enum="ShadowCacheMode">
++			The instance is always cached, also when it animates its own depth (its shadow then shows the state of the last cache refresh).
++		</constant>
++		<constant name="SHADOW_CACHE_MODE_DYNAMIC" value="2" enum="ShadowCacheMode">
++			The instance is never cached: it is drawn into the directional shadow every frame.
++		</constant>
+ 		<constant name="VISIBILITY_RANGE_FADE_DISABLED" value="0" enum="VisibilityRangeFadeMode" keywords="LOD_FADE_DISABLED">
+ 			Disable visibility range fading for the given instance.
+ 		</constant>
+diff --git a/scene/3d/visual_instance_3d.cpp b/scene/3d/visual_instance_3d.cpp
+index cce47f93de..bf1b2c048d 100644
+--- a/scene/3d/visual_instance_3d.cpp
++++ b/scene/3d/visual_instance_3d.cpp
+@@ -398,6 +398,15 @@ GeometryInstance3D::ShadowCastingSetting GeometryInstance3D::get_cast_shadows_se
+ 	return shadow_casting_setting;
+ }
+ 
++void GeometryInstance3D::set_shadow_cache_mode(ShadowCacheMode p_mode) {
++	shadow_cache_mode = p_mode;
++	RS::get_singleton()->instance_geometry_set_shadow_cache_mode(get_instance(), (RSE::ShadowCacheMode)p_mode);
++}
++
++GeometryInstance3D::ShadowCacheMode GeometryInstance3D::get_shadow_cache_mode() const {
++	return shadow_cache_mode;
++}
++
+ void GeometryInstance3D::set_extra_cull_margin(float p_margin) {
+ 	ERR_FAIL_COND(p_margin < 0);
+ 	extra_cull_margin = p_margin;
+@@ -573,6 +582,9 @@ void GeometryInstance3D::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("set_cast_shadows_setting", "shadow_casting_setting"), &GeometryInstance3D::set_cast_shadows_setting);
+ 	ClassDB::bind_method(D_METHOD("get_cast_shadows_setting"), &GeometryInstance3D::get_cast_shadows_setting);
+ 
++	ClassDB::bind_method(D_METHOD("set_shadow_cache_mode", "mode"), &GeometryInstance3D::set_shadow_cache_mode);
++	ClassDB::bind_method(D_METHOD("get_shadow_cache_mode"), &GeometryInstance3D::get_shadow_cache_mode);
++
+ 	ClassDB::bind_method(D_METHOD("set_lod_bias", "bias"), &GeometryInstance3D::set_lod_bias);
+ 	ClassDB::bind_method(D_METHOD("get_lod_bias"), &GeometryInstance3D::get_lod_bias);
+ 
+@@ -622,6 +634,7 @@ void GeometryInstance3D::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "material_overlay", PROPERTY_HINT_RESOURCE_TYPE, "BaseMaterial3D,ShaderMaterial", PROPERTY_USAGE_DEFAULT), "set_material_overlay", "get_material_overlay");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "transparency", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_transparency", "get_transparency");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "cast_shadow", PROPERTY_HINT_ENUM, "Off,On,Double-Sided,Shadows Only"), "set_cast_shadows_setting", "get_cast_shadows_setting");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "shadow_cache_mode", PROPERTY_HINT_ENUM, "Auto,Static,Dynamic"), "set_shadow_cache_mode", "get_shadow_cache_mode");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "extra_cull_margin", PROPERTY_HINT_RANGE, "0,16384,0.01,suffix:m"), "set_extra_cull_margin", "get_extra_cull_margin");
+ 	ADD_PROPERTY(PropertyInfo(Variant::AABB, "custom_aabb", PROPERTY_HINT_NONE, "suffix:m"), "set_custom_aabb", "get_custom_aabb");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lod_bias", PROPERTY_HINT_RANGE, "0.001,128,0.001"), "set_lod_bias", "get_lod_bias");
+@@ -646,6 +659,10 @@ void GeometryInstance3D::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(SHADOW_CASTING_SETTING_DOUBLE_SIDED);
+ 	BIND_ENUM_CONSTANT(SHADOW_CASTING_SETTING_SHADOWS_ONLY);
+ 
++	BIND_ENUM_CONSTANT(SHADOW_CACHE_MODE_AUTO);
++	BIND_ENUM_CONSTANT(SHADOW_CACHE_MODE_STATIC);
++	BIND_ENUM_CONSTANT(SHADOW_CACHE_MODE_DYNAMIC);
++
+ 	BIND_ENUM_CONSTANT(GI_MODE_DISABLED);
+ 	BIND_ENUM_CONSTANT(GI_MODE_STATIC);
+ 	BIND_ENUM_CONSTANT(GI_MODE_DYNAMIC);
+diff --git a/scene/3d/visual_instance_3d.h b/scene/3d/visual_instance_3d.h
+index 2cd5546c34..1c7cbe5c3f 100644
+--- a/scene/3d/visual_instance_3d.h
++++ b/scene/3d/visual_instance_3d.h
+@@ -120,8 +120,16 @@ public:
+ 		VISIBILITY_RANGE_FADE_DEPENDENCIES = RSE::VISIBILITY_RANGE_FADE_DEPENDENCIES,
+ 	};
+ 
++	// Mariner E10: directional shadow cache.
++	enum ShadowCacheMode {
++		SHADOW_CACHE_MODE_AUTO = RSE::SHADOW_CACHE_MODE_AUTO,
++		SHADOW_CACHE_MODE_STATIC = RSE::SHADOW_CACHE_MODE_STATIC,
++		SHADOW_CACHE_MODE_DYNAMIC = RSE::SHADOW_CACHE_MODE_DYNAMIC,
++	};
++
+ private:
+ 	ShadowCastingSetting shadow_casting_setting = SHADOW_CASTING_SETTING_ON;
++	ShadowCacheMode shadow_cache_mode = SHADOW_CACHE_MODE_AUTO;
+ 	Ref<Material> material_override;
+ 	Ref<Material> material_overlay;
+ 
+@@ -160,6 +168,9 @@ public:
+ 	void set_cast_shadows_setting(ShadowCastingSetting p_shadow_casting_setting);
+ 	ShadowCastingSetting get_cast_shadows_setting() const;
+ 
++	void set_shadow_cache_mode(ShadowCacheMode p_mode);
++	ShadowCacheMode get_shadow_cache_mode() const;
++
+ 	void set_transparency(float p_transparency);
+ 	float get_transparency() const;
+ 
+@@ -221,3 +232,4 @@ VARIANT_ENUM_CAST(GeometryInstance3D::ShadowCastingSetting);
+ VARIANT_ENUM_CAST(GeometryInstance3D::GIMode);
+ VARIANT_ENUM_CAST(GeometryInstance3D::LightmapScale);
+ VARIANT_ENUM_CAST(GeometryInstance3D::VisibilityRangeFadeMode);
++VARIANT_ENUM_CAST(GeometryInstance3D::ShadowCacheMode);
+diff --git a/servers/rendering/renderer_rd/effects/copy_effects.cpp b/servers/rendering/renderer_rd/effects/copy_effects.cpp
+index 794a12994c..0ac5b3ca85 100644
+--- a/servers/rendering/renderer_rd/effects/copy_effects.cpp
++++ b/servers/rendering/renderer_rd/effects/copy_effects.cpp
+@@ -561,6 +561,40 @@ void CopyEffects::copy_r32f_to_depth_fb(RID p_source_r32f, RID p_dest_depth_fram
+ 	RD::get_singleton()->draw_list_end();
+ }
+ 
++void CopyEffects::copy_depth_rect_to_depth_fb(RID p_source_depth, RID p_dest_depth_framebuffer, const Rect2i &p_rect) {
++	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
++	ERR_FAIL_NULL(uniform_set_cache);
++	MaterialStorage *material_storage = MaterialStorage::get_singleton();
++	ERR_FAIL_NULL(material_storage);
++
++	const RD::TextureFormat source_format = RD::get_singleton()->texture_get_format(p_source_depth);
++	ERR_FAIL_COND(source_format.width == 0 || source_format.height == 0);
++
++	memset(&copy_to_fb.push_constant, 0, sizeof(CopyToFbPushConstant));
++	copy_to_fb.push_constant.luminance_multiplier = 1.0;
++	// The source texels of the rect, one to one (the draw region is the same rect of the destination).
++	copy_to_fb.push_constant.flags |= COPY_TO_FB_FLAG_USE_SRC_SECTION;
++	copy_to_fb.push_constant.section[0] = float(p_rect.position.x) / float(source_format.width);
++	copy_to_fb.push_constant.section[1] = float(p_rect.position.y) / float(source_format.height);
++	copy_to_fb.push_constant.section[2] = float(p_rect.size.width) / float(source_format.width);
++	copy_to_fb.push_constant.section[3] = float(p_rect.size.height) / float(source_format.height);
++
++	RID sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
++	RD::Uniform u_source(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ sampler, p_source_depth }));
++
++	CopyToFBMode mode = COPY_TO_FB_COPY_DEPTH;
++	RID shader = copy_to_fb.shader.version_get_shader(copy_to_fb.shader_version, mode);
++	ERR_FAIL_COND(shader.is_null());
++
++	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_dest_depth_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, p_rect);
++	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, copy_to_fb.pipelines[mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(p_dest_depth_framebuffer)));
++	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source), 0);
++	RD::get_singleton()->draw_list_bind_index_array(draw_list, material_storage->get_quad_index_array());
++	RD::get_singleton()->draw_list_set_push_constant(draw_list, &copy_to_fb.push_constant, sizeof(CopyToFbPushConstant));
++	RD::get_singleton()->draw_list_draw(draw_list, true);
++	RD::get_singleton()->draw_list_end();
++}
++
+ void CopyEffects::copy_depth_to_rect_and_linearize(RID p_source_rd_texture, RID p_dest_texture, const Rect2i &p_rect, bool p_flip_y, float p_z_near, float p_z_far) {
+ 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+ 	ERR_FAIL_NULL(uniform_set_cache);
+diff --git a/servers/rendering/renderer_rd/effects/copy_effects.h b/servers/rendering/renderer_rd/effects/copy_effects.h
+index 8f257f6be3..ba46b02887 100644
+--- a/servers/rendering/renderer_rd/effects/copy_effects.h
++++ b/servers/rendering/renderer_rd/effects/copy_effects.h
+@@ -370,6 +370,8 @@ public:
+ 	void copy_octmap_to_panorama(RID p_source_octmap, RID p_dest_panorama, const Size2i &p_panorama_size, float p_lod, bool p_is_array, const Size2 &p_source_octmap_border_size);
+ 	void copy_depth_to_rect(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect, bool p_flip_y = false);
+ 	void copy_r32f_to_depth_fb(RID p_source_r32f, RID p_dest_depth_framebuffer, const Rect2i &p_rect);
++	// Mariner E10: copies p_rect of a depth texture into the same rect of a depth-only framebuffer of the same size.
++	void copy_depth_rect_to_depth_fb(RID p_source_depth, RID p_dest_depth_framebuffer, const Rect2i &p_rect);
+ 	void copy_depth_to_rect_and_linearize(RID p_source_rd_texture, RID p_dest_texture, const Rect2i &p_rect, bool p_flip_y, float p_z_near, float p_z_far);
+ 	void copy_to_fb_rect(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect, bool p_flip_y = false, bool p_force_luminance = false, bool p_alpha_to_zero = false, bool p_srgb = false, RID p_secondary = RID(), bool p_multiview = false, bool alpha_to_one = false, bool p_linear = false, bool p_normal = false, const Rect2 &p_src_rect = Rect2(), float p_linear_luminance_multiplier = 1.0, bool p_bilinear_filtering = true);
+ 	void copy_to_atlas_fb(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2 &p_uv_rect, RD::DrawListID p_draw_list, bool p_flip_y = false, bool p_panorama = false);
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 405ea7d80d..9eccbdef09 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -1699,7 +1699,8 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
+ 
+ 		//render directional shadows
+ 		for (uint32_t i = 0; i < p_render_data->directional_shadows.size(); i++) {
+-			_render_shadow_pass(p_render_data->render_shadows[p_render_data->directional_shadows[i]].light, p_render_data->shadow_atlas, p_render_data->render_shadows[p_render_data->directional_shadows[i]].pass, p_render_data->render_shadows[p_render_data->directional_shadows[i]].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, i == p_render_data->directional_shadows.size() - 1, false, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform);
++			const RenderShadowData &shadow_data = p_render_data->render_shadows[p_render_data->directional_shadows[i]];
++			_render_shadow_pass(shadow_data.light, p_render_data->shadow_atlas, shadow_data.pass, shadow_data.instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, i == p_render_data->directional_shadows.size() - 1, false, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform, &shadow_data);
+ 		}
+ 		//render positional shadows
+ 		for (uint32_t i = 0; i < p_render_data->shadows.size(); i++) {
+@@ -2939,7 +2940,7 @@ void RenderForwardClustered::_render_buffers_debug_draw(const RenderDataRD *p_re
+ 	}
+ }
+ 
+-void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, bool p_open_pass, bool p_close_pass, bool p_clear_region, RenderingServerTypes::RenderInfo *p_render_info, const Size2i &p_viewport_size, const Transform3D &p_main_cam_transform) {
++void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, bool p_open_pass, bool p_close_pass, bool p_clear_region, RenderingServerTypes::RenderInfo *p_render_info, const Size2i &p_viewport_size, const Transform3D &p_main_cam_transform, const RenderShadowData *p_cache_data) {
+ 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
+ 
+ 	ERR_FAIL_COND(!light_storage->owns_light_instance(p_light));
+@@ -3124,12 +3125,150 @@ void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas
+ 			light_storage->light_instance_set_shadow_transform(p_light, Projection(), light_storage->light_instance_get_base_transform(p_light), zfar, 0, 0, 0);
+ 		}
+ 
++	} else if (p_cache_data && p_cache_data->cache && light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL && directional_shadow_cache.enabled && _directional_shadow_cache_prepare()) {
++		// Mariner E10: directional shadow cache. Static casters come from the cache (redrawn there if anything about
++		// them changed), dynamic casters are drawn on top every frame.
++		_directional_shadow_cache_stats_frame();
++		DirectionalShadowCache::Entry &entry = directional_shadow_cache.entries[p_light].cascades[p_pass];
++		const bool hit = entry.valid && entry.generation == directional_shadow_cache.generation && entry.static_hash == p_cache_data->static_hash && entry.rect == atlas_rect && entry.projection == light_projection && entry.transform == light_transform && entry.zfar == zfar && entry.reverse_cull_face == reverse_cull_face && entry.use_pancake == use_pancake;
++		if (!hit) {
++			_render_shadow_append(directional_shadow_cache.framebuffer, p_cache_data->static_instances, light_projection, light_transform, zfar, 0, 0, reverse_cull_face, false, false, use_pancake, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, atlas_rect, flip_y, true, false, false, p_render_info, p_viewport_size, p_main_cam_transform);
++			entry.valid = true;
++			entry.generation = directional_shadow_cache.generation;
++			entry.static_hash = p_cache_data->static_hash;
++			entry.rect = atlas_rect;
++			entry.projection = light_projection;
++			entry.transform = light_transform;
++			entry.zfar = zfar;
++			entry.reverse_cull_face = reverse_cull_face;
++			entry.use_pancake = use_pancake;
++			directional_shadow_cache.refreshes++;
++			directional_shadow_cache.total_refreshes++;
++			directional_shadow_cache.static_instances += p_cache_data->static_instances.size();
++		} else {
++			directional_shadow_cache.hits++;
++			directional_shadow_cache.total_hits++;
++		}
++		entry.last_used_frame = RSG::rasterizer->get_frame_number();
++		directional_shadow_cache.dynamic_instances += p_cache_data->dynamic_instances.size();
++
++		_render_shadow_append(render_fb, p_cache_data->dynamic_instances, light_projection, light_transform, zfar, 0, 0, reverse_cull_face, false, false, use_pancake, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, atlas_rect, flip_y, false, p_open_pass, p_close_pass, p_render_info, p_viewport_size, p_main_cam_transform);
++		scene_state.shadow_passes[scene_state.shadow_passes.size() - 1].copy_depth_from = directional_shadow_cache.texture;
+ 	} else {
++		if (p_cache_data && p_cache_data->cache && light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL && directional_shadow_cache.enabled) {
++			_directional_shadow_cache_stats_frame();
++			directional_shadow_cache.uncached++;
++		}
+ 		//render shadow
+ 		_render_shadow_append(render_fb, p_instances, light_projection, light_transform, zfar, 0, 0, reverse_cull_face, using_dual_paraboloid, using_dual_paraboloid_flip, use_pancake, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, atlas_rect, flip_y, p_clear_region, p_open_pass, p_close_pass, p_render_info, p_viewport_size, p_main_cam_transform);
+ 	}
+ }
+ 
++bool RenderForwardClustered::_directional_shadow_cache_prepare() {
++	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
++	const RID atlas = light_storage->directional_shadow_get_texture();
++	if (atlas.is_null()) {
++		return false;
++	}
++	const RD::TextureFormat atlas_format = RD::get_singleton()->texture_get_format(atlas);
++	const Size2i size(atlas_format.width, atlas_format.height);
++	if (directional_shadow_cache.texture.is_valid() && directional_shadow_cache.size == size && directional_shadow_cache.format == atlas_format.format) {
++		return true;
++	}
++	_directional_shadow_cache_free();
++
++	RD::TextureFormat tf;
++	tf.format = atlas_format.format;
++	tf.width = size.width;
++	tf.height = size.height;
++	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
++	directional_shadow_cache.texture = RD::get_singleton()->texture_create(tf, RD::TextureView());
++	ERR_FAIL_COND_V(directional_shadow_cache.texture.is_null(), false);
++	RD::get_singleton()->set_resource_name(directional_shadow_cache.texture, "Directional shadow cache");
++	Vector<RID> fb_tex;
++	fb_tex.push_back(directional_shadow_cache.texture);
++	directional_shadow_cache.framebuffer = RD::get_singleton()->framebuffer_create(fb_tex);
++	directional_shadow_cache.size = size;
++	directional_shadow_cache.format = atlas_format.format;
++	directional_shadow_cache.generation++; // Every entry is stale.
++	return true;
++}
++
++void RenderForwardClustered::_directional_shadow_cache_free() {
++	if (directional_shadow_cache.framebuffer.is_valid() && RD::get_singleton()->framebuffer_is_valid(directional_shadow_cache.framebuffer)) {
++		RD::get_singleton()->free_rid(directional_shadow_cache.framebuffer);
++	}
++	directional_shadow_cache.framebuffer = RID();
++	if (directional_shadow_cache.texture.is_valid()) {
++		RD::get_singleton()->free_rid(directional_shadow_cache.texture);
++	}
++	directional_shadow_cache.texture = RID();
++	directional_shadow_cache.size = Size2i();
++	directional_shadow_cache.format = RD::DATA_FORMAT_MAX;
++	directional_shadow_cache.entries.clear();
++	directional_shadow_cache.generation++;
++}
++
++void RenderForwardClustered::_directional_shadow_cache_stats_frame() {
++	const uint64_t frame = RSG::rasterizer->get_frame_number();
++	if (directional_shadow_cache.stats_frame == frame) {
++		return;
++	}
++	Dictionary stats;
++	stats["enabled"] = directional_shadow_cache.enabled;
++	stats["cascades"] = directional_shadow_cache.hits + directional_shadow_cache.refreshes + directional_shadow_cache.uncached;
++	stats["hits"] = directional_shadow_cache.hits;
++	stats["refreshes"] = directional_shadow_cache.refreshes;
++	stats["uncached"] = directional_shadow_cache.uncached;
++	stats["static_instances"] = directional_shadow_cache.static_instances;
++	stats["dynamic_instances"] = directional_shadow_cache.dynamic_instances;
++	stats["memory"] = int64_t(directional_shadow_cache.size.width) * directional_shadow_cache.size.height * (directional_shadow_cache.format == RD::DATA_FORMAT_D16_UNORM ? 2 : 4); // Bytes.
++	directional_shadow_cache.last_stats = stats;
++	directional_shadow_cache.stats_frame = frame;
++	directional_shadow_cache.hits = 0;
++	directional_shadow_cache.refreshes = 0;
++	directional_shadow_cache.uncached = 0;
++	directional_shadow_cache.static_instances = 0;
++	directional_shadow_cache.dynamic_instances = 0;
++
++	// Forget lights that were not drawn for a while (freed or hidden).
++	LocalVector<RID> stale;
++	for (const KeyValue<RID, DirectionalShadowCache::LightEntries> &E : directional_shadow_cache.entries) {
++		uint64_t last = 0;
++		for (int i = 0; i < RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES; i++) {
++			last = MAX(last, E.value.cascades[i].last_used_frame);
++		}
++		if (frame > last + 600) {
++			stale.push_back(E.key);
++		}
++	}
++	for (const RID &rid : stale) {
++		directional_shadow_cache.entries.erase(rid);
++	}
++}
++
++void RenderForwardClustered::directional_shadow_cache_set_enabled(bool p_enabled) {
++	if (directional_shadow_cache.enabled == p_enabled) {
++		return;
++	}
++	directional_shadow_cache.enabled = p_enabled;
++	if (!p_enabled) {
++		_directional_shadow_cache_free();
++		directional_shadow_cache.last_stats = Dictionary();
++		directional_shadow_cache.total_hits = 0;
++		directional_shadow_cache.total_refreshes = 0;
++	}
++}
++
++Dictionary RenderForwardClustered::directional_shadow_cache_get_stats() const {
++	// Counts of the last complete frame, and running totals (they include the frame being drawn).
++	Dictionary stats = directional_shadow_cache.last_stats.duplicate();
++	stats["enabled"] = directional_shadow_cache.enabled;
++	stats["total_hits"] = int64_t(directional_shadow_cache.total_hits);
++	stats["total_refreshes"] = int64_t(directional_shadow_cache.total_refreshes);
++	return stats;
++}
++
+ void RenderForwardClustered::_render_shadow_begin() {
+ 	scene_state.shadow_passes.clear();
+ 	RD::get_singleton()->draw_command_begin_label("Shadow Setup");
+@@ -3236,6 +3375,10 @@ void RenderForwardClustered::_render_shadow_end() {
+ 	RD::get_singleton()->draw_command_begin_label("Shadow Render");
+ 
+ 	for (SceneState::ShadowPass &shadow_pass : scene_state.shadow_passes) {
++		if (shadow_pass.copy_depth_from.is_valid()) {
++			// Mariner E10: static casters of the cascade from the directional shadow cache.
++			copy_effects->copy_depth_rect_to_depth_fb(shadow_pass.copy_depth_from, shadow_pass.framebuffer, shadow_pass.rect);
++		}
+ 		RenderListParameters render_list_parameters(render_list[RENDER_LIST_SECONDARY].elements.ptr() + shadow_pass.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + shadow_pass.element_from, shadow_pass.element_count, shadow_pass.flip_cull, shadow_pass.pass_mode, 0, true, false, shadow_pass.rp_uniform_set, false, Vector2(), shadow_pass.lod_distance_multiplier, shadow_pass.screen_mesh_lod_threshold, 1, shadow_pass.element_from);
+ 		_render_list_with_draw_list(&render_list_parameters, shadow_pass.framebuffer, shadow_pass.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, shadow_pass.rect);
+ 	}
+@@ -5687,6 +5830,7 @@ bool RenderForwardClustered::pathtracing_is_supported() const {
+ }
+ 
+ RenderForwardClustered::~RenderForwardClustered() {
++	_directional_shadow_cache_free(); // Mariner E10.
+ 	if (pathtracer) {
+ 		memdelete(pathtracer);
+ 		pathtracer = nullptr;
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index 4234debf07..5d010a4e00 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -465,6 +465,9 @@ private:
+ 			bool flip_cull;
+ 
+ 			uint32_t uniform_buffer_index;
++
++			// Mariner E10: copy this depth texture (the directional shadow cache) into `rect` before drawing.
++			RID copy_depth_from;
+ 		};
+ 
+ 		LocalVector<ShadowPass> shadow_passes;
+@@ -803,7 +806,52 @@ private:
+ 
+ 	/* Render shadows */
+ 
+-	void _render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier = 0, float p_screen_mesh_lod_threshold = 0.0, bool p_open_pass = true, bool p_close_pass = true, bool p_clear_region = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Size2i &p_viewport_size = Size2i(1, 1), const Transform3D &p_main_cam_transform = Transform3D());
++	void _render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier = 0, float p_screen_mesh_lod_threshold = 0.0, bool p_open_pass = true, bool p_close_pass = true, bool p_clear_region = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Size2i &p_viewport_size = Size2i(1, 1), const Transform3D &p_main_cam_transform = Transform3D(), const RenderShadowData *p_cache_data = nullptr);
++
++	/* Mariner E10: directional shadow cache */
++
++	// The static casters of each cascade are drawn into a second depth texture the size of the directional shadow
++	// atlas, at the cascade's own atlas rect, and copied into the atlas every frame before the dynamic casters. A
++	// cascade is redrawn into the cache when its projection, light orientation, rect or static set changed.
++	struct DirectionalShadowCache {
++		bool enabled = false;
++		RID texture;
++		RID framebuffer;
++		Size2i size;
++		RD::DataFormat format = RD::DATA_FORMAT_MAX;
++		uint64_t generation = 0;
++
++		struct Entry {
++			bool valid = false;
++			uint64_t generation = 0;
++			uint64_t static_hash = 0;
++			Rect2i rect;
++			Projection projection;
++			Transform3D transform;
++			float zfar = 0.0;
++			bool reverse_cull_face = false;
++			bool use_pancake = false;
++			uint64_t last_used_frame = 0;
++		};
++		struct LightEntries {
++			Entry cascades[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES];
++		};
++		HashMap<RID, LightEntries> entries; // Per directional light instance.
++
++		uint64_t stats_frame = 0;
++		int hits = 0;
++		int refreshes = 0;
++		int uncached = 0;
++		int static_instances = 0;
++		int dynamic_instances = 0;
++		uint64_t total_hits = 0; // Since the cache was enabled.
++		uint64_t total_refreshes = 0;
++		Dictionary last_stats;
++	} directional_shadow_cache;
++
++	bool _directional_shadow_cache_prepare(); // Allocates the cache texture for the current atlas; false if unusable.
++	void _directional_shadow_cache_free();
++	void _directional_shadow_cache_stats_frame();
+ 	void _render_shadow_begin();
+ 	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_reverse_cull_face, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Size2i &p_viewport_size = Size2i(1, 1), const Transform3D &p_main_cam_transform = Transform3D());
+ 	void _render_shadow_process();
+@@ -843,6 +891,9 @@ public:
+ 	virtual bool raytracing_scene_is_supported() const override;
+ 	virtual bool pathtracing_is_supported() const override;
+ 
++	virtual void directional_shadow_cache_set_enabled(bool p_enabled) override;
++	virtual Dictionary directional_shadow_cache_get_stats() const override;
++
+ protected:
+ 	virtual void _render_buffers_debug_draw(const RenderDataRD *p_render_data) override;
+ 
+diff --git a/servers/rendering/renderer_scene_cull.cpp b/servers/rendering/renderer_scene_cull.cpp
+index f04f8d0c92..2fce875499 100644
+--- a/servers/rendering/renderer_scene_cull.cpp
++++ b/servers/rendering/renderer_scene_cull.cpp
+@@ -1349,6 +1349,63 @@ void RendererSceneCull::instance_geometry_set_flag(RID p_instance, RSE::Instance
+ 	}
+ }
+ 
++uint64_t RendererSceneCull::shadow_cache_mix(uint64_t p_value) {
++	// splitmix64 finalizer: a 64-bit mixer for the order-independent hash of a cascade's static set.
++	p_value += 0x9e3779b97f4a7c15ULL;
++	p_value = (p_value ^ (p_value >> 30)) * 0xbf58476d1ce4e5b9ULL;
++	p_value = (p_value ^ (p_value >> 27)) * 0x94d049bb133111ebULL;
++	return p_value ^ (p_value >> 31);
++}
++
++real_t RendererSceneCull::shadow_cache_quantize_radius(real_t p_radius, real_t p_previous) {
++	// The radius depends only on the camera projection and the splits, but its float value jitters with the camera
++	// orientation. Keep the previous value while it still covers the radius and is less than 1/64 larger (no flip at
++	// a grid line); otherwise round up to the next multiple of 1/256 of the radius' power of two (at most 1/128
++	// larger).
++	if (p_previous > 0.0 && p_radius <= p_previous && p_radius > p_previous * (1.0 - 1.0 / 64.0)) {
++		return p_previous;
++	}
++	const real_t step = Math::pow(real_t(2.0), Math::floor(Math::log2(MAX(p_radius, real_t(1e-4)))) - real_t(8.0));
++	return Math::ceil(p_radius / step) * step;
++}
++
++void RendererSceneCull::instance_geometry_set_shadow_cache_mode(RID p_instance, RSE::ShadowCacheMode p_mode) {
++	Instance *instance = instance_owner.get_or_null(p_instance);
++	ERR_FAIL_NULL(instance);
++	ERR_FAIL_INDEX(int(p_mode), int(RSE::SHADOW_CACHE_MODE_DYNAMIC) + 1);
++	if (instance->shadow_cache_mode == p_mode) {
++		return;
++	}
++	instance->shadow_cache_mode = p_mode;
++	// The static set of the cascades changes: count it as a change of the instance.
++	instance->version++;
++	instance->version_frame = RSG::rasterizer->get_frame_number();
++}
++
++void RendererSceneCull::_update_instance_shadow_cache_class(Instance *p_instance) const {
++	bool dynamic = false;
++	if (((1 << p_instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) && p_instance->base_data) {
++		if (p_instance->base_type != RSE::INSTANCE_MESH && p_instance->base_type != RSE::INSTANCE_MULTIMESH) {
++			dynamic = true; // Particles.
++		} else if (p_instance->mesh_instance.is_valid()) {
++			dynamic = true; // Skeleton or blend shapes.
++		} else if (static_cast<InstanceGeometryData *>(p_instance->base_data)->material_is_animated) {
++			dynamic = true; // TIME in the vertex shader, or in the fragment shader with discard.
++		} else if (p_instance->base_type == RSE::INSTANCE_MULTIMESH && RSG::mesh_storage->multimesh_get_command_buffer_rd_rid(p_instance->base).is_valid()) {
++			dynamic = true; // Indirect multimesh: instance data and count are written on the GPU.
++		}
++	}
++	p_instance->shadow_cache_dynamic = dynamic;
++}
++
++void RendererSceneCull::directional_shadow_cache_set_enabled(bool p_enabled) {
++	shadow_cache_enabled = p_enabled; // The renderer follows at the next frame (_render_scene).
++}
++
++Dictionary RendererSceneCull::directional_shadow_cache_get_stats() const {
++	return scene_render->directional_shadow_cache_get_stats();
++}
++
+ void RendererSceneCull::instance_geometry_set_cast_shadows_setting(RID p_instance, RSE::ShadowCastingSetting p_shadow_casting_setting) {
+ 	Instance *instance = instance_owner.get_or_null(p_instance);
+ 	ERR_FAIL_NULL(instance);
+@@ -1636,6 +1693,7 @@ void RendererSceneCull::instance_geometry_get_shader_parameter_list(RID p_instan
+ 
+ void RendererSceneCull::_update_instance(Instance *p_instance) const {
+ 	p_instance->version++;
++	p_instance->version_frame = RSG::rasterizer->get_frame_number(); // Mariner E10.
+ 
+ 	// When not using interpolation the transform is used straight.
+ 	const Transform3D *instance_xform = &p_instance->transform;
+@@ -2184,6 +2242,20 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
+ 	Transform3D light_transform = p_instance->transform;
+ 	light_transform.orthonormalize(); //scale does not count on lights
+ 
++	// Mariner E10: with the shadow cache the cascades are drawn with an orientation that follows the light only
++	// once it turned by more than the threshold, and with positions, sizes and depth ranges on a fixed grid, so that
++	// the same static casters give the same depth from frame to frame.
++	const bool stable = cull.shadow_cache;
++	if (stable) {
++		if (!light->shadow_cache_basis_valid || light->shadow_cache_basis.get_column(Vector3::AXIS_Z).angle_to(light_transform.basis.get_column(Vector3::AXIS_Z)) > shadow_cache_light_angle || light->shadow_cache_basis.get_column(Vector3::AXIS_X).angle_to(light_transform.basis.get_column(Vector3::AXIS_X)) > shadow_cache_light_angle) {
++			light->shadow_cache_basis = light_transform.basis;
++			light->shadow_cache_basis_valid = true;
++		}
++		light_transform.basis = light->shadow_cache_basis;
++	} else {
++		light->shadow_cache_basis_valid = false;
++	}
++
+ 	real_t max_distance = p_cam_projection.get_z_far();
+ 	real_t shadow_max = RSG::light_storage->light_get_param(p_instance->base, RSE::LIGHT_PARAM_SHADOW_MAX_DISTANCE);
+ 	if (shadow_max > 0 && !p_cam_orthogonal) { //its impractical (and leads to unwanted behaviors) to set max distance in orthogonal camera
+@@ -2328,6 +2400,13 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
+ 
+ 			radius *= texture_size / (texture_size - 2.0); //add a texel by each side
+ 
++			if (stable) {
++				// Mariner E10: the radius depends only on the camera projection and the splits, but its float value
++				// jitters with the camera orientation. Round it up on a grid of 1/256 of its power of two.
++				radius = shadow_cache_quantize_radius(radius, light->shadow_cache_radius[i]);
++				light->shadow_cache_radius[i] = radius;
++			}
++
+ 			z_min_cam = z_vec.dot(center) - radius;
+ 
+ 			{
+@@ -2352,6 +2431,11 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
+ 			x_min_cam = Math::snapped(x_vec.dot(center) - radius - soft_shadow_expand, unit);
+ 			y_max_cam = Math::snapped(y_vec.dot(center) + radius + soft_shadow_expand, unit);
+ 			y_min_cam = Math::snapped(y_vec.dot(center) - radius - soft_shadow_expand, unit);
++			if (stable) {
++				// Mariner E10: the same size every frame (snapping both ends separately can differ by a step).
++				x_max_cam = x_min_cam + 2.0 * (radius + soft_shadow_expand);
++				y_max_cam = y_min_cam + 2.0 * (radius + soft_shadow_expand);
++			}
+ 		}
+ 
+ 		//now that we know all ranges, we can proceed to make the light frustum planes, for culling octree
+@@ -2373,6 +2457,14 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
+ 
+ 		z_max = z_vec.dot(center) + radius + pancake_size;
+ 
++		if (stable) {
++			// Mariner E10: the near plane on the same grid as x / y (4 texels) and a constant depth range, one grid
++			// step longer, so that it still covers [z_min_cam, z_max] (depth values of static casters stay the same).
++			const real_t unit = (radius + soft_shadow_expand) * 4.0 / texture_size;
++			z_max = Math::ceil(z_max / unit) * unit;
++			z_min_cam = z_max - (2.0 * radius + pancake_size + unit);
++		}
++
+ 		{
+ 			Projection ortho_camera;
+ 			real_t half_x = (x_max_cam - x_min_cam) * 0.5;
+@@ -3278,6 +3370,19 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
+ 						if (((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK) && idata.flags & InstanceData::FLAG_CAST_SHADOWS && (LAYER_CHECK & cull_data.cull->shadows[j].caster_mask) && !is_inactive_particle) {
+ 							cull_result.directional_shadows[j].cascade_geometry_instances[k].push_back(idata.instance_geometry);
+ 							mesh_visible = true;
++							if (cull_data.cull->shadow_cache) {
++								// Mariner E10: split into the cached (static) and the per-frame (dynamic) part.
++								const Instance *inst = idata.instance;
++								const bool is_static = inst->shadow_cache_mode == RSE::SHADOW_CACHE_MODE_STATIC || (inst->shadow_cache_mode == RSE::SHADOW_CACHE_MODE_AUTO && !inst->shadow_cache_dynamic && cull_data.cull->shadow_cache_frame >= inst->version_frame + shadow_cache_settle_frames);
++								if (is_static) {
++									cull_result.directional_shadows[j].cascade_static_instances[k].push_back(idata.instance_geometry);
++									const uint64_t h = shadow_cache_mix(uint64_t(uintptr_t(idata.instance_geometry)) ^ shadow_cache_mix(inst->version));
++									cull_result.directional_shadows[j].cascade_static_hash_sum[k] += h;
++									cull_result.directional_shadows[j].cascade_static_hash_xor[k] ^= shadow_cache_mix(h);
++								} else {
++									cull_result.directional_shadows[j].cascade_dynamic_instances[k].push_back(idata.instance_geometry);
++								}
++							}
+ 						}
+ 					}
+ 				}
+@@ -3418,6 +3523,13 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
+ 	// directional lights
+ 	{
+ 		cull.shadow_count = 0;
++		// Mariner E10: the cache is only for shadows drawn by a renderer that keeps it (Forward+).
++		if (shadow_cache_render_enabled != shadow_cache_enabled) {
++			shadow_cache_render_enabled = shadow_cache_enabled;
++			scene_render->directional_shadow_cache_set_enabled(shadow_cache_enabled);
++		}
++		cull.shadow_cache = shadow_cache_enabled && p_using_shadows;
++		cull.shadow_cache_frame = RSG::rasterizer->get_frame_number();
+ 
+ 		Vector<Instance *> lights_with_shadow;
+ 
+@@ -3550,6 +3662,14 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
+ 				render_shadow_data[max_shadows_used].light = cull.shadows[i].light_instance;
+ 				render_shadow_data[max_shadows_used].pass = j;
+ 				render_shadow_data[max_shadows_used].instances.merge_unordered(scene_cull_result.directional_shadows[i].cascade_geometry_instances[j]);
++				render_shadow_data[max_shadows_used].cache = cull.shadow_cache;
++				if (cull.shadow_cache) {
++					render_shadow_data[max_shadows_used].static_instances.merge_unordered(scene_cull_result.directional_shadows[i].cascade_static_instances[j]);
++					render_shadow_data[max_shadows_used].dynamic_instances.merge_unordered(scene_cull_result.directional_shadows[i].cascade_dynamic_instances[j]);
++					const uint64_t sum = scene_cull_result.directional_shadows[i].cascade_static_hash_sum[j];
++					const uint64_t x = scene_cull_result.directional_shadows[i].cascade_static_hash_xor[j];
++					render_shadow_data[max_shadows_used].static_hash = shadow_cache_mix(sum ^ shadow_cache_mix(x ^ shadow_cache_mix(render_shadow_data[max_shadows_used].static_instances.size())));
++				}
+ 				max_shadows_used++;
+ 			}
+ 		}
+@@ -3775,6 +3895,9 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
+ 
+ 	for (uint32_t i = 0; i < max_shadows_used; i++) {
+ 		render_shadow_data[i].instances.clear();
++		render_shadow_data[i].static_instances.clear();
++		render_shadow_data[i].dynamic_instances.clear();
++		render_shadow_data[i].cache = false;
+ 	}
+ 	max_shadows_used = 0;
+ 
+@@ -4411,6 +4534,7 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
+ 
+ 	_instance_update_list.remove(&p_instance->update_item);
+ 
++	_update_instance_shadow_cache_class(p_instance); // Mariner E10 (materials, mesh instance, indirect multimesh).
+ 	_update_instance(p_instance);
+ 
+ 	p_instance->teleported = false;
+@@ -4565,6 +4689,8 @@ RendererSceneCull::RendererSceneCull() {
+ 
+ 	for (uint32_t i = 0; i < MAX_UPDATE_SHADOWS; i++) {
+ 		render_shadow_data[i].instances.set_page_pool(&geometry_instance_cull_page_pool);
++		render_shadow_data[i].static_instances.set_page_pool(&geometry_instance_cull_page_pool);
++		render_shadow_data[i].dynamic_instances.set_page_pool(&geometry_instance_cull_page_pool);
+ 	}
+ 	for (uint32_t i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
+ 		render_sdfgi_data[i].instances.set_page_pool(&geometry_instance_cull_page_pool);
+@@ -4581,6 +4707,11 @@ RendererSceneCull::RendererSceneCull() {
+ 	thread_cull_threshold = MAX(thread_cull_threshold, (uint32_t)WorkerThreadPool::get_singleton()->get_thread_count()); //make sure there is at least one thread per CPU
+ 	RendererSceneOcclusionCull::HZBuffer::occlusion_jitter_enabled = GLOBAL_GET("rendering/occlusion_culling/jitter_projection");
+ 
++	// Mariner E10: directional shadow cache.
++	shadow_cache_enabled = GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/cache");
++	shadow_cache_settle_frames = MAX(1, int(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/cache_static_after_frames")));
++	shadow_cache_light_angle = Math::deg_to_rad(MAX(0.0, double(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/cache_light_angle_threshold"))));
++
+ 	dummy_occlusion_culling = memnew(RendererSceneOcclusionCull);
+ 
+ 	light_culler = memnew(RenderingLightCuller);
+@@ -4596,6 +4727,8 @@ RendererSceneCull::~RendererSceneCull() {
+ 
+ 	for (uint32_t i = 0; i < MAX_UPDATE_SHADOWS; i++) {
+ 		render_shadow_data[i].instances.reset();
++		render_shadow_data[i].static_instances.reset();
++		render_shadow_data[i].dynamic_instances.reset();
+ 	}
+ 	for (uint32_t i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
+ 		render_sdfgi_data[i].instances.reset();
+diff --git a/servers/rendering/renderer_scene_cull.h b/servers/rendering/renderer_scene_cull.h
+index 9b3ed96499..0c0ad42284 100644
+--- a/servers/rendering/renderer_scene_cull.h
++++ b/servers/rendering/renderer_scene_cull.h
+@@ -488,6 +488,13 @@ public:
+ 
+ 		uint64_t version; // changes to this, and changes to base increase version
+ 
++		// Mariner E10 (directional shadow cache): frame of the last version change, the mode, and whether the
++		// instance changes its own depth without a version change (skinning, blend shapes, TIME in the vertex
++		// shader or with discard, GPU-written multimesh, particles).
++		uint64_t version_frame = 0;
++		RSE::ShadowCacheMode shadow_cache_mode = RSE::SHADOW_CACHE_MODE_AUTO;
++		bool shadow_cache_dynamic = false;
++
+ 		InstanceBaseData *base_data = nullptr;
+ 
+ 		SelfList<InstancePair>::List pairs;
+@@ -708,6 +715,12 @@ public:
+ 		uint32_t max_sdfgi_cascade = 2;
+ 		uint32_t cull_mask = 0xFFFFFFFF;
+ 
++		// Mariner E10: directional shadow cache - the light orientation the shadow cascades are drawn with. It follows
++		// the light only when it turned by more than the cache threshold (a slowly moving sun keeps the cache).
++		Basis shadow_cache_basis;
++		bool shadow_cache_basis_valid = false;
++		real_t shadow_cache_radius[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES] = {}; // Last radius per cascade.
++
+ 	private:
+ 		// Instead of a single dirty flag, we maintain a count
+ 		// so that we can detect lights that are being made dirty
+@@ -901,6 +914,12 @@ public:
+ 
+ 		struct DirectionalShadow {
+ 			PagedArray<RenderGeometryInstance *> cascade_geometry_instances[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES];
++			// Mariner E10: with the shadow cache, the same instances split into static and dynamic, and an
++			// order-independent hash of the static set (sum and xor of mixed instance/version values).
++			PagedArray<RenderGeometryInstance *> cascade_static_instances[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES];
++			PagedArray<RenderGeometryInstance *> cascade_dynamic_instances[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES];
++			uint64_t cascade_static_hash_sum[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES] = {};
++			uint64_t cascade_static_hash_xor[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES] = {};
+ 		} directional_shadows[RendererSceneRender::MAX_DIRECTIONAL_LIGHTS];
+ 
+ 		PagedArray<RenderGeometryInstance *> sdfgi_region_geometry_instances[SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE];
+@@ -920,6 +939,10 @@ public:
+ 			for (int i = 0; i < RendererSceneRender::MAX_DIRECTIONAL_LIGHTS; i++) {
+ 				for (int j = 0; j < RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES; j++) {
+ 					directional_shadows[i].cascade_geometry_instances[j].clear();
++					directional_shadows[i].cascade_static_instances[j].clear();
++					directional_shadows[i].cascade_dynamic_instances[j].clear();
++					directional_shadows[i].cascade_static_hash_sum[j] = 0;
++					directional_shadows[i].cascade_static_hash_xor[j] = 0;
+ 				}
+ 			}
+ 
+@@ -946,6 +969,8 @@ public:
+ 			for (int i = 0; i < RendererSceneRender::MAX_DIRECTIONAL_LIGHTS; i++) {
+ 				for (int j = 0; j < RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES; j++) {
+ 					directional_shadows[i].cascade_geometry_instances[j].reset();
++					directional_shadows[i].cascade_static_instances[j].reset();
++					directional_shadows[i].cascade_dynamic_instances[j].reset();
+ 				}
+ 			}
+ 
+@@ -973,6 +998,10 @@ public:
+ 			for (int i = 0; i < RendererSceneRender::MAX_DIRECTIONAL_LIGHTS; i++) {
+ 				for (int j = 0; j < RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES; j++) {
+ 					directional_shadows[i].cascade_geometry_instances[j].merge_unordered(p_cull_result.directional_shadows[i].cascade_geometry_instances[j]);
++					directional_shadows[i].cascade_static_instances[j].merge_unordered(p_cull_result.directional_shadows[i].cascade_static_instances[j]);
++					directional_shadows[i].cascade_dynamic_instances[j].merge_unordered(p_cull_result.directional_shadows[i].cascade_dynamic_instances[j]);
++					directional_shadows[i].cascade_static_hash_sum[j] += p_cull_result.directional_shadows[i].cascade_static_hash_sum[j];
++					directional_shadows[i].cascade_static_hash_xor[j] ^= p_cull_result.directional_shadows[i].cascade_static_hash_xor[j];
+ 				}
+ 			}
+ 
+@@ -999,6 +1028,8 @@ public:
+ 			for (int i = 0; i < RendererSceneRender::MAX_DIRECTIONAL_LIGHTS; i++) {
+ 				for (int j = 0; j < RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES; j++) {
+ 					directional_shadows[i].cascade_geometry_instances[j].set_page_pool(p_geometry_instance_pool);
++					directional_shadows[i].cascade_static_instances[j].set_page_pool(p_geometry_instance_pool);
++					directional_shadows[i].cascade_dynamic_instances[j].set_page_pool(p_geometry_instance_pool);
+ 				}
+ 			}
+ 
+@@ -1066,6 +1097,11 @@ public:
+ 
+ 	virtual void instance_geometry_set_flag(RID p_instance, RSE::InstanceFlags p_flags, bool p_enabled);
+ 	virtual void instance_geometry_set_cast_shadows_setting(RID p_instance, RSE::ShadowCastingSetting p_shadow_casting_setting);
++	virtual void instance_geometry_set_shadow_cache_mode(RID p_instance, RSE::ShadowCacheMode p_mode); // Mariner E10.
++
++	// Mariner E10 helpers (public for tests).
++	static uint64_t shadow_cache_mix(uint64_t p_value);
++	static real_t shadow_cache_quantize_radius(real_t p_radius, real_t p_previous = 0.0);
+ 	virtual void instance_geometry_set_material_override(RID p_instance, RID p_material);
+ 	virtual void instance_geometry_set_material_overlay(RID p_instance, RID p_material);
+ 
+@@ -1090,6 +1126,13 @@ public:
+ 
+ 	void _light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect);
+ 
++	// Mariner E10: directional shadow cache.
++	bool shadow_cache_enabled = false;
++	bool shadow_cache_render_enabled = false; // What the scene renderer was told last.
++	uint32_t shadow_cache_settle_frames = 30;
++	real_t shadow_cache_light_angle = Math::deg_to_rad(0.1);
++	void _update_instance_shadow_cache_class(Instance *p_instance) const;
++
+ 	_FORCE_INLINE_ bool _light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers = 0xFFFFFF);
+ 
+ 	RID _render_get_environment(RID p_camera, RID p_scenario);
+@@ -1118,6 +1161,10 @@ public:
+ 
+ 		uint32_t shadow_count;
+ 
++		// Mariner E10: directional shadow cache for this frame.
++		bool shadow_cache = false;
++		uint64_t shadow_cache_frame = 0;
++
+ 		struct SDFGI {
+ 			//have arrays here because SDFGI functions expects this, plus regions can have areas
+ 			AABB region_aabb[SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE]; //max 3 regions per cascade
+@@ -1395,6 +1442,10 @@ public:
+ 	PASS1RC(bool, environment_get_pathtracing_enabled, RID)
+ 	PASS0RC(bool, pathtracing_is_supported)
+ 
++	// Mariner E10.
++	virtual void directional_shadow_cache_set_enabled(bool p_enabled);
++	virtual Dictionary directional_shadow_cache_get_stats() const;
++
+ 	PASS3R(Ref<Image>, environment_bake_panorama, RID, bool, const Size2i &)
+ 
+ 	PASS3(screen_space_roughness_limiter_set_active, bool, float, float)
+diff --git a/servers/rendering/renderer_scene_render.h b/servers/rendering/renderer_scene_render.h
+index cf303b7f6d..4fea0d6cd1 100644
+--- a/servers/rendering/renderer_scene_render.h
++++ b/servers/rendering/renderer_scene_render.h
+@@ -276,6 +276,12 @@ public:
+ 	// Whether the renderer has a path tracer for this device (Forward+, ray query, raytracing scene buffers).
+ 	virtual bool pathtracing_is_supported() const { return false; }
+ 
++	// Mariner E10: directional shadow cache (Forward+). Statistics of the last frame: "enabled", "cascades",
++	// "hits" (static depth copied from the cache), "refreshes" (static depth drawn into the cache), "uncached"
++	// (drawn as without the cache), "static_instances" / "dynamic_instances" (draws of the last frame).
++	virtual void directional_shadow_cache_set_enabled(bool p_enabled) {}
++	virtual Dictionary directional_shadow_cache_get_stats() const { return Dictionary(); }
++
+ 	virtual Ref<Image> environment_bake_panorama(RID p_env, bool p_bake_irradiance, const Size2i &p_size) = 0;
+ 
+ 	virtual void positional_soft_shadow_filter_set_quality(RSE::ShadowQuality p_quality) = 0;
+@@ -298,6 +304,14 @@ public:
+ 		RID light;
+ 		int pass = 0;
+ 		PagedArray<RenderGeometryInstance *> instances;
++		// Mariner E10 (directional shadow cache, Forward+). With `cache` set, `instances` is split into the instances
++		// whose depth can be kept between frames (`static_instances`) and the rest (`dynamic_instances`);
++		// `static_hash` identifies the static set (instances and their versions). Renderers without a cache use
++		// `instances` as before.
++		bool cache = false;
++		uint64_t static_hash = 0;
++		PagedArray<RenderGeometryInstance *> static_instances;
++		PagedArray<RenderGeometryInstance *> dynamic_instances;
+ 	};
+ 
+ 	struct RenderSDFGIData {
+diff --git a/servers/rendering/rendering_method.h b/servers/rendering/rendering_method.h
+index 66c66ec963..ac0e4879bf 100644
+--- a/servers/rendering/rendering_method.h
++++ b/servers/rendering/rendering_method.h
+@@ -115,6 +115,7 @@ public:
+ 
+ 	virtual void instance_geometry_set_flag(RID p_instance, RSE::InstanceFlags p_flags, bool p_enabled) = 0;
+ 	virtual void instance_geometry_set_cast_shadows_setting(RID p_instance, RSE::ShadowCastingSetting p_shadow_casting_setting) = 0;
++	virtual void instance_geometry_set_shadow_cache_mode(RID p_instance, RSE::ShadowCacheMode p_mode) = 0; // Mariner E10.
+ 	virtual void instance_geometry_set_material_override(RID p_instance, RID p_material) = 0;
+ 	virtual void instance_geometry_set_material_overlay(RID p_instance, RID p_material) = 0;
+ 
+@@ -333,6 +334,10 @@ public:
+ 	virtual bool environment_get_pathtracing_enabled(RID p_env) const = 0;
+ 	virtual bool pathtracing_is_supported() const = 0;
+ 
++	// Mariner E10.
++	virtual void directional_shadow_cache_set_enabled(bool p_enabled) = 0;
++	virtual Dictionary directional_shadow_cache_get_stats() const = 0;
++
+ 	virtual Ref<Image> environment_bake_panorama(RID p_env, bool p_bake_irradiance, const Size2i &p_size) = 0;
+ 
+ 	virtual bool is_environment(RID p_environment) const = 0;
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index d837580888..69e88bbf84 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -3109,6 +3109,8 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("environment_set_pathtracing", "env", "enable", "debug_mode", "samples_per_pixel", "max_bounces", "denoiser"), &RenderingServer::environment_set_pathtracing);
+ 	ClassDB::bind_method(D_METHOD("environment_set_pathtracing_accumulation", "env", "accumulate", "max_samples", "firefly_clamp"), &RenderingServer::environment_set_pathtracing_accumulation);
+ 	ClassDB::bind_method(D_METHOD("pathtracing_is_supported"), &RenderingServer::pathtracing_is_supported);
++	ClassDB::bind_method(D_METHOD("directional_shadow_cache_set_enabled", "enabled"), &RenderingServer::directional_shadow_cache_set_enabled);
++	ClassDB::bind_method(D_METHOD("directional_shadow_cache_get_stats"), &RenderingServer::directional_shadow_cache_get_stats);
+ 	ClassDB::bind_method(D_METHOD("environment_set_ssr", "env", "enable", "max_steps", "fade_in", "fade_out", "depth_tolerance"), &RenderingServer::environment_set_ssr);
+ 	ClassDB::bind_method(D_METHOD("environment_set_ssao", "env", "enable", "radius", "intensity", "power", "detail", "horizon", "sharpness", "light_affect", "ao_channel_affect"), &RenderingServer::environment_set_ssao);
+ 	ClassDB::bind_method(D_METHOD("environment_set_fog", "env", "enable", "light_color", "light_energy", "sun_scatter", "density", "height", "height_density", "aerial_perspective", "sky_affect", "fog_mode"), &RenderingServer::environment_set_fog, DEFVAL(RSE::ENV_FOG_MODE_EXPONENTIAL));
+@@ -3272,6 +3274,7 @@ void RenderingServer::_bind_methods() {
+ 
+ 	ClassDB::bind_method(D_METHOD("instance_geometry_set_flag", "instance", "flag", "enabled"), &RenderingServer::instance_geometry_set_flag);
+ 	ClassDB::bind_method(D_METHOD("instance_geometry_set_cast_shadows_setting", "instance", "shadow_casting_setting"), &RenderingServer::instance_geometry_set_cast_shadows_setting);
++	ClassDB::bind_method(D_METHOD("instance_geometry_set_shadow_cache_mode", "instance", "mode"), &RenderingServer::instance_geometry_set_shadow_cache_mode);
+ 	ClassDB::bind_method(D_METHOD("instance_geometry_set_material_override", "instance", "material"), &RenderingServer::instance_geometry_set_material_override);
+ 	ClassDB::bind_method(D_METHOD("instance_geometry_set_material_overlay", "instance", "material"), &RenderingServer::instance_geometry_set_material_overlay);
+ 	ClassDB::bind_method(D_METHOD("instance_geometry_set_visibility_range", "instance", "min", "max", "min_margin", "max_margin", "fade_mode"), &RenderingServer::instance_geometry_set_visibility_range);
+@@ -3315,6 +3318,10 @@ void RenderingServer::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(RSE::SHADOW_CASTING_SETTING_DOUBLE_SIDED);
+ 	BIND_ENUM_CONSTANT(RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY);
+ 
++	BIND_ENUM_CONSTANT(RSE::SHADOW_CACHE_MODE_AUTO);
++	BIND_ENUM_CONSTANT(RSE::SHADOW_CACHE_MODE_STATIC);
++	BIND_ENUM_CONSTANT(RSE::SHADOW_CACHE_MODE_DYNAMIC);
++
+ 	BIND_ENUM_CONSTANT(RSE::VISIBILITY_RANGE_FADE_DISABLED);
+ 	BIND_ENUM_CONSTANT(RSE::VISIBILITY_RANGE_FADE_SELF);
+ 	BIND_ENUM_CONSTANT(RSE::VISIBILITY_RANGE_FADE_DEPENDENCIES);
+@@ -3721,6 +3728,10 @@ void RenderingServer::init() {
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality", PROPERTY_HINT_ENUM, "Hard (Fastest),Soft Very Low (Faster),Soft Low (Fast),Soft Medium (Average),Soft High (Slow),Soft Ultra (Slowest)"), 2);
+ 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality.mobile", 0);
+ 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/16_bits", true);
++	// Mariner E10: directional shadow cache (Forward+).
++	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/cache", false);
++	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/cache_static_after_frames", PROPERTY_HINT_RANGE, "1,600,1"), 30);
++	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/directional_shadow/cache_light_angle_threshold", PROPERTY_HINT_RANGE, "0,5,0.01,degrees"), 0.1);
+ 
+ 	GLOBAL_DEF_RST(PropertyInfo(Variant::BOOL, "rendering/lights_and_shadows/multi_bounce_occlusion/enabled"), false);
+ 
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 19d80a8319..2fdc3e8dcf 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -620,6 +620,10 @@ public:
+ 	virtual int viewport_get_pathtracing_sample_count(RID p_viewport) = 0;
+ 	virtual void viewport_reset_pathtracing(RID p_viewport) = 0;
+ 	virtual bool pathtracing_is_supported() const = 0;
++
++	// Mariner E10: directional shadow cache (Forward+).
++	virtual void directional_shadow_cache_set_enabled(bool p_enabled) = 0;
++	virtual Dictionary directional_shadow_cache_get_stats() const = 0;
+ 	virtual void viewport_set_occlusion_rays_per_thread(int p_rays_per_thread) = 0;
+ 
+ 	virtual void viewport_set_occlusion_culling_build_quality(RSE::ViewportOcclusionCullingBuildQuality p_quality) = 0;
+@@ -780,6 +784,7 @@ public:
+ 
+ 	virtual void instance_geometry_set_flag(RID p_instance, RSE::InstanceFlags p_flags, bool p_enabled) = 0;
+ 	virtual void instance_geometry_set_cast_shadows_setting(RID p_instance, RSE::ShadowCastingSetting p_shadow_casting_setting) = 0;
++	virtual void instance_geometry_set_shadow_cache_mode(RID p_instance, RSE::ShadowCacheMode p_mode) = 0; // Mariner E10.
+ 	virtual void instance_geometry_set_material_override(RID p_instance, RID p_material) = 0;
+ 	virtual void instance_geometry_set_material_overlay(RID p_instance, RID p_material) = 0;
+ 	virtual void instance_geometry_set_visibility_range(RID p_instance, float p_min, float p_max, float p_min_margin, float p_max_margin, RSE::VisibilityRangeFadeMode p_fade_mode) = 0;
+@@ -1180,6 +1185,7 @@ VARIANT_ENUM_CAST_EXT(RSE::ShadowQuality, RenderingServer::ShadowQuality);
+ VARIANT_ENUM_CAST_EXT(RSE::InstanceType, RenderingServer::InstanceType);
+ VARIANT_ENUM_CAST_EXT(RSE::InstanceFlags, RenderingServer::InstanceFlags);
+ VARIANT_ENUM_CAST_EXT(RSE::ShadowCastingSetting, RenderingServer::ShadowCastingSetting);
++VARIANT_ENUM_CAST_EXT(RSE::ShadowCacheMode, RenderingServer::ShadowCacheMode);
+ VARIANT_ENUM_CAST_EXT(RSE::VisibilityRangeFadeMode, RenderingServer::VisibilityRangeFadeMode);
+ VARIANT_ENUM_CAST_EXT(RSE::NinePatchAxisMode, RenderingServer::NinePatchAxisMode);
+ VARIANT_ENUM_CAST_EXT(RSE::CanvasItemTextureFilter, RenderingServer::CanvasItemTextureFilter);
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 601e24f76a..0543a41660 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -892,6 +892,8 @@ public:
+ 	FUNC6(environment_set_pathtracing, RID, bool, int, int, int, RSE::PathtracingDenoiser)
+ 	FUNC4(environment_set_pathtracing_accumulation, RID, bool, int, float)
+ 	FUNC0RC(bool, pathtracing_is_supported)
++	FUNC1(directional_shadow_cache_set_enabled, bool)
++	FUNC0RC(Dictionary, directional_shadow_cache_get_stats)
+ 
+ 	FUNC11(environment_set_fog, RID, bool, const Color &, float, float, float, float, float, float, float, RSE::EnvironmentFogMode)
+ 
+@@ -982,6 +984,7 @@ public:
+ 
+ 	FUNC3(instance_geometry_set_flag, RID, RSE::InstanceFlags, bool)
+ 	FUNC2(instance_geometry_set_cast_shadows_setting, RID, RSE::ShadowCastingSetting)
++	FUNC2(instance_geometry_set_shadow_cache_mode, RID, RSE::ShadowCacheMode)
+ 	FUNC2(instance_geometry_set_material_override, RID, RID)
+ 	FUNC2(instance_geometry_set_material_overlay, RID, RID)
+ 
+diff --git a/servers/rendering/rendering_server_enums.h b/servers/rendering/rendering_server_enums.h
+index 279a5729b7..f25e85f964 100644
+--- a/servers/rendering/rendering_server_enums.h
++++ b/servers/rendering/rendering_server_enums.h
+@@ -819,6 +819,13 @@ enum ShadowCastingSetting {
+ 	SHADOW_CASTING_SETTING_SHADOWS_ONLY,
+ };
+ 
++// Mariner E10: how an instance takes part in the directional shadow cache.
++enum ShadowCacheMode {
++	SHADOW_CACHE_MODE_AUTO, // Static once its transform and base stayed unchanged for a while, unless it animates its own depth.
++	SHADOW_CACHE_MODE_STATIC, // Always cached (also with TIME in the shader or GPU-written multimesh data).
++	SHADOW_CACHE_MODE_DYNAMIC, // Never cached: drawn every frame.
++};
++
+ enum VisibilityRangeFadeMode {
+ 	VISIBILITY_RANGE_FADE_DISABLED,
+ 	VISIBILITY_RANGE_FADE_SELF,
+diff --git a/tests/mariner/test_mariner_shadow_cache.cpp b/tests/mariner/test_mariner_shadow_cache.cpp
+new file mode 100644
+index 0000000000..7e916c8cf7
+--- /dev/null
++++ b/tests/mariner/test_mariner_shadow_cache.cpp
+@@ -0,0 +1,174 @@
++/**************************************************************************/
++/*  test_mariner_shadow_cache.cpp                                         */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_shadow_cache)
++
++#include "core/config/project_settings.h"
++#include "core/object/class_db.h"
++#include "core/object/method_bind.h"
++#include "scene/3d/mesh_instance_3d.h"
++#include "servers/rendering/renderer_scene_cull.h"
++#include "servers/rendering/rendering_server.h"
++
++// Mariner engine patch E10: directional shadow cache (Forward+). Static casters of each cascade are kept in a second
++// depth texture and copied into the shadow atlas every frame; dynamic casters are drawn on top. Here: the API, the
++// settings and the math that keeps the cascades on a fixed grid. The rendering itself (cached = uncached image, hits
++// and refreshes, moving objects, sun threshold) is checked with a real renderer by engine/tests/e10/shadow_cache.gd.
++
++namespace TestMarinerShadowCache {
++
++TEST_CASE("[Mariner][E10] RenderingServer API and enum") {
++	MethodBind *set_enabled = ClassDB::get_method("RenderingServer", "directional_shadow_cache_set_enabled");
++	REQUIRE(set_enabled != nullptr);
++	CHECK(set_enabled->get_argument_count() == 1);
++	CHECK(set_enabled->get_argument_type(0) == Variant::BOOL);
++
++	MethodBind *stats = ClassDB::get_method("RenderingServer", "directional_shadow_cache_get_stats");
++	REQUIRE(stats != nullptr);
++	CHECK(stats->get_argument_count() == 0);
++	CHECK(stats->get_argument_type(-1) == Variant::DICTIONARY);
++	CHECK(stats->is_const());
++
++	MethodBind *mode = ClassDB::get_method("RenderingServer", "instance_geometry_set_shadow_cache_mode");
++	REQUIRE(mode != nullptr);
++	CHECK(mode->get_argument_count() == 2);
++	CHECK(mode->get_argument_type(0) == Variant::RID);
++	CHECK(mode->get_argument_type(1) == Variant::INT);
++
++	bool ok = false;
++	CHECK(ClassDB::get_integer_constant("RenderingServer", "SHADOW_CACHE_MODE_AUTO", &ok) == 0);
++	CHECK(ok);
++	CHECK(ClassDB::get_integer_constant("RenderingServer", "SHADOW_CACHE_MODE_STATIC", &ok) == 1);
++	CHECK(ClassDB::get_integer_constant("RenderingServer", "SHADOW_CACHE_MODE_DYNAMIC", &ok) == 2);
++	CHECK(ClassDB::get_integer_constant_enum("RenderingServer", "SHADOW_CACHE_MODE_STATIC") == StringName("ShadowCacheMode"));
++}
++
++TEST_CASE("[Mariner][E10] GeometryInstance3D.shadow_cache_mode") {
++	PropertyInfo pi;
++	REQUIRE(ClassDB::get_property_info("GeometryInstance3D", "shadow_cache_mode", &pi));
++	CHECK(pi.type == Variant::INT);
++	CHECK(pi.hint == PROPERTY_HINT_ENUM);
++	CHECK(pi.hint_string == "Auto,Static,Dynamic");
++	bool valid = false;
++	CHECK(int(ClassDB::class_get_default_property_value("MeshInstance3D", "shadow_cache_mode", &valid)) == 0);
++	CHECK(valid);
++	CHECK(int(GeometryInstance3D::SHADOW_CACHE_MODE_DYNAMIC) == int(RSE::SHADOW_CACHE_MODE_DYNAMIC));
++
++	MeshInstance3D *mi = memnew(MeshInstance3D);
++	mi->set_shadow_cache_mode(GeometryInstance3D::SHADOW_CACHE_MODE_STATIC);
++	CHECK(mi->get_shadow_cache_mode() == GeometryInstance3D::SHADOW_CACHE_MODE_STATIC);
++	mi->set_shadow_cache_mode(GeometryInstance3D::SHADOW_CACHE_MODE_AUTO);
++	memdelete(mi);
++}
++
++TEST_CASE("[Mariner][E10] Project settings and defaults (off: stock behavior)") {
++	struct Setting {
++		const char *name;
++		Variant value;
++	};
++	const Setting settings[] = {
++		{ "rendering/lights_and_shadows/directional_shadow/cache", false },
++		{ "rendering/lights_and_shadows/directional_shadow/cache_static_after_frames", 30 },
++		{ "rendering/lights_and_shadows/directional_shadow/cache_light_angle_threshold", 0.1 },
++	};
++	for (const Setting &setting : settings) {
++		INFO(setting.name);
++		REQUIRE(ProjectSettings::get_singleton()->has_setting(setting.name));
++		CHECK(ProjectSettings::get_singleton()->property_get_revert(setting.name) == setting.value);
++	}
++}
++
++TEST_CASE("[Mariner][E10] Without a scene renderer cache: stats say disabled, calls are harmless") {
++	RenderingServer *rs = RenderingServer::get_singleton();
++	REQUIRE(rs != nullptr);
++	rs->directional_shadow_cache_set_enabled(false);
++	const Dictionary stats = rs->directional_shadow_cache_get_stats();
++	CHECK_FALSE(bool(stats.get("enabled", false)));
++	CHECK(int(stats.get("hits", 0)) == 0);
++}
++
++TEST_CASE("[Mariner][E10] Cascade radius on a grid: never smaller, at most 1/128 larger, stable under jitter") {
++	const real_t radii[] = { 0.7, 3.2, 10.0, 47.5, 128.0, 333.3, 1000.0 }; // On and off grid lines.
++	for (real_t r : radii) {
++		INFO(r);
++		const real_t q = RendererSceneCull::shadow_cache_quantize_radius(r);
++		CHECK(q >= r);
++		CHECK(q <= r * (1.0 + 1.0 / 128.0) + 1e-6);
++		CHECK(RendererSceneCull::shadow_cache_quantize_radius(q) == q); // Idempotent.
++		// Frame to frame (with the previous value) the float jitter of the frustum fit never changes the radius,
++		// also on a grid line; the result always covers the radius.
++		real_t previous = q;
++		for (int i = -50; i <= 50; i++) {
++			const real_t jittered = r * (1.0 + i * 1e-7);
++			const real_t now = RendererSceneCull::shadow_cache_quantize_radius(jittered, previous);
++			CHECK(now >= jittered);
++			if (i > 0 && now != previous) {
++				// Only allowed when the previous value did not cover the radius any more.
++				CHECK(jittered > previous);
++			}
++			previous = now;
++		}
++		CHECK(previous <= q * (1.0 + 1.0 / 128.0) + 1e-6);
++		// A real change (another field of view) is followed.
++		CHECK(RendererSceneCull::shadow_cache_quantize_radius(r * 0.5, q) < q * 0.6);
++		CHECK(RendererSceneCull::shadow_cache_quantize_radius(r * 2.0, q) >= r * 2.0);
++	}
++}
++
++TEST_CASE("[Mariner][E10] Static set hash: order-independent, sensitive to members and versions") {
++	struct Item {
++		uint64_t ptr;
++		uint64_t version;
++	};
++	auto set_hash = [](const LocalVector<Item> &p_items) {
++		uint64_t sum = 0;
++		uint64_t x = 0;
++		for (const Item &it : p_items) {
++			const uint64_t h = RendererSceneCull::shadow_cache_mix(it.ptr ^ RendererSceneCull::shadow_cache_mix(it.version));
++			sum += h;
++			x ^= RendererSceneCull::shadow_cache_mix(h);
++		}
++		return RendererSceneCull::shadow_cache_mix(sum ^ RendererSceneCull::shadow_cache_mix(x ^ RendererSceneCull::shadow_cache_mix(p_items.size())));
++	};
++	LocalVector<Item> a = { { 0x1000, 1 }, { 0x2000, 7 }, { 0x3000, 3 } };
++	LocalVector<Item> b = { { 0x3000, 3 }, { 0x1000, 1 }, { 0x2000, 7 } };
++	CHECK(set_hash(a) == set_hash(b)); // Threads push in any order.
++	LocalVector<Item> c = { { 0x1000, 1 }, { 0x2000, 8 }, { 0x3000, 3 } };
++	CHECK(set_hash(a) != set_hash(c)); // A version changed.
++	LocalVector<Item> d = { { 0x1000, 1 }, { 0x2000, 7 } };
++	CHECK(set_hash(a) != set_hash(d)); // A member left.
++	LocalVector<Item> e = { { 0x1000, 1 }, { 0x2000, 7 }, { 0x3000, 3 }, { 0x3000, 3 } };
++	CHECK(set_hash(a) != set_hash(e));
++	CHECK(set_hash(LocalVector<Item>()) != set_hash(a));
++}
++
++} // namespace TestMarinerShadowCache

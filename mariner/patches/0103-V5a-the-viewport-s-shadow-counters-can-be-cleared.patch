@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 23:50:34 +0000
+Subject: [PATCH 103/119] V5a: the viewport's shadow counters can be cleared
+
+The texture was cleared at creation without TEXTURE_USAGE_CAN_COPY_TO_BIT
+(two errors per run of sw_shadow).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ .../renderer_rd/forward_clustered/render_forward_clustered.cpp  | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index adf2ab5725..daacaedd36 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -4575,7 +4575,7 @@ void RenderForwardClustered::_render_shadow_software(const SceneState::ShadowPas
+ 		const StringName scope = SNAME("mariner_swraster");
+ 		const StringName name = SNAME("shadow_stats");
+ 		if (!sw_shadow_rb->has_texture(scope, name)) {
+-			sw_shadow_rb->create_texture(scope, name, RD::DATA_FORMAT_R32_UINT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT, RD::TEXTURE_SAMPLES_1, Size2i(4, 1));
++			sw_shadow_rb->create_texture(scope, name, RD::DATA_FORMAT_R32_UINT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT, RD::TEXTURE_SAMPLES_1, Size2i(4, 1));
+ 			RD::get_singleton()->texture_clear(sw_shadow_rb->get_texture(scope, name), Color(0, 0, 0, 0), 0, 1, 0, 1); // First use.
+ 		}
+ 		stats = sw_shadow_rb->get_texture(scope, name);

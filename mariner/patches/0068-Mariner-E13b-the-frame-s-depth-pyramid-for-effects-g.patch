@@ -1,0 +1,488 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 12 Nov 2026 11:33:55 +0000
+Subject: [PATCH 068/119] Mariner E13b: the frame's depth pyramid for effects
+ (get_hiz)
+
+The E13 tail: Terra and the effects built their own Hi-Z from the depth.
+
+* RenderSceneBuffersRD.get_hiz(update = false): an RG32F texture of the
+  internal size with all its mipmaps (a layer per view) - r the farthest raw
+  depth each texel covers (reverse Z: 0 is the sky), g the nearest. Levels of
+  odd size give their last row and column to the last texel of the next, so
+  every level covers the whole depth. Built from the depth buffer by compute
+  (RendererRD::HiZPyramid: a copy, then a reduction per level) at the first
+  call of the frame, again with update after more depth was drawn.
+  get_hiz_mipmap_count(). Forward+ and Mobile (from a pre-transparent effect
+  there: Mobile has no post-opaque callback).
+
+engine/tests/g/hiz.gd (Forward+, Mobile; Compatibility has no compute): a box
+on the left, the sky on the right, read back after a compositor effect asked
+for it - the first level is the depth, every texel of every level the exact
+range of the ones below, the last 1 x 1 holds 0 (the sky) and the box's
+nearest depth.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/RenderSceneBuffersRD.xml          | 13 +++
+ .../renderer_rd/effects/hiz_pyramid.cpp       | 91 +++++++++++++++++++
+ .../renderer_rd/effects/hiz_pyramid.h         | 67 ++++++++++++++
+ .../renderer_rd/renderer_scene_render_rd.cpp  |  5 +
+ .../renderer_rd/renderer_scene_render_rd.h    |  2 +
+ .../shaders/effects/hiz_pyramid.glsl          | 49 ++++++++++
+ .../storage_rd/render_scene_buffers_rd.cpp    | 40 ++++++++
+ .../storage_rd/render_scene_buffers_rd.h      |  6 ++
+ tests/mariner/test_mariner_e13b.cpp           | 52 +++++++++++
+ 9 files changed, 325 insertions(+)
+ create mode 100644 servers/rendering/renderer_rd/effects/hiz_pyramid.cpp
+ create mode 100644 servers/rendering/renderer_rd/effects/hiz_pyramid.h
+ create mode 100644 servers/rendering/renderer_rd/shaders/effects/hiz_pyramid.glsl
+ create mode 100644 tests/mariner/test_mariner_e13b.cpp
+
+diff --git a/doc/classes/RenderSceneBuffersRD.xml b/doc/classes/RenderSceneBuffersRD.xml
+index 6e9bf685b2..36b7d96f65 100644
+--- a/doc/classes/RenderSceneBuffersRD.xml
++++ b/doc/classes/RenderSceneBuffersRD.xml
+@@ -96,6 +96,19 @@
+ 				Returns the FSR sharpness value used while rendering the 3D content (if [method get_scaling_3d_mode] is an FSR mode).
+ 			</description>
+ 		</method>
++		<method name="get_hiz">
++			<return type="RID" />
++			<param index="0" name="update" type="bool" default="false" />
++			<description>
++				Returns the depth pyramid (Hi-Z) of the frame (Mariner E13b): an [code]RG32F[/code] texture of the internal size with all its mipmaps (and a layer per view), [code]r[/code] the farthest raw depth each texel covers (the smallest, the depth is reverse Z: [code]0.0[/code] is the far plane, the sky), [code]g[/code] the nearest. Odd-sized levels give their last row and column to the last texel of the next, so every level covers the whole depth. For occlusion culling and effects on the GPU (compute shaders of a [CompositorEffect], Terra's culling). Built from the depth buffer at the first call of the frame - call it from an effect after the opaque pass ([constant CompositorEffect.EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT] also works with the Mobile renderer) - or again with [param update] [code]true[/code] after more depth was drawn. Forward+ and Mobile.
++			</description>
++		</method>
++		<method name="get_hiz_mipmap_count" qualifiers="const">
++			<return type="int" />
++			<description>
++				Returns the number of mipmaps of [method get_hiz]'s texture (down to 1 x 1).
++			</description>
++		</method>
+ 		<method name="get_internal_size" qualifiers="const">
+ 			<return type="Vector2i" />
+ 			<description>
+diff --git a/servers/rendering/renderer_rd/effects/hiz_pyramid.cpp b/servers/rendering/renderer_rd/effects/hiz_pyramid.cpp
+new file mode 100644
+index 0000000000..52ebb639d1
+--- /dev/null
++++ b/servers/rendering/renderer_rd/effects/hiz_pyramid.cpp
+@@ -0,0 +1,91 @@
++/**************************************************************************/
++/*  hiz_pyramid.cpp                                                       */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++
++#include "hiz_pyramid.h"
++
++#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
++#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
++
++using namespace RendererRD;
++
++HiZPyramid *HiZPyramid::singleton = nullptr;
++
++HiZPyramid::HiZPyramid() {
++	singleton = this;
++	Vector<String> modes;
++	modes.push_back("\n#define MODE_FROM_DEPTH\n");
++	modes.push_back("\n");
++	shader.initialize(modes);
++	shader_version = shader.version_create();
++	for (int i = 0; i < MODE_MAX; i++) {
++		pipelines[i] = RD::get_singleton()->compute_pipeline_create(shader.version_get_shader(shader_version, i));
++	}
++}
++
++HiZPyramid::~HiZPyramid() {
++	shader.version_free(shader_version);
++	singleton = nullptr;
++}
++
++void HiZPyramid::process(RID p_depth, const Vector<RID> &p_levels, const Vector<Size2i> &p_sizes) {
++	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
++	ERR_FAIL_NULL(uniform_set_cache);
++	MaterialStorage *material_storage = MaterialStorage::get_singleton();
++	ERR_FAIL_NULL(material_storage);
++	ERR_FAIL_COND(p_levels.is_empty() || p_levels.size() != p_sizes.size());
++
++	const RID sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
++	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
++	for (int i = 0; i < p_levels.size(); i++) {
++		const Mode mode = i == 0 ? MODE_FROM_DEPTH : MODE_REDUCE;
++		const RID shader_rd = shader.version_get_shader(shader_version, mode);
++		ERR_BREAK(shader_rd.is_null());
++		PushConstant push_constant = {};
++		const Size2i source = i == 0 ? p_sizes[0] : p_sizes[i - 1];
++		push_constant.source_size[0] = source.width;
++		push_constant.source_size[1] = source.height;
++		push_constant.dest_size[0] = p_sizes[i].width;
++		push_constant.dest_size[1] = p_sizes[i].height;
++
++		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, pipelines[mode]);
++		if (i == 0) {
++			RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ sampler, p_depth }));
++			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rd, 0, u_depth), 0);
++		} else {
++			RD::Uniform u_source(RD::UNIFORM_TYPE_IMAGE, 0, p_levels[i - 1]);
++			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rd, 0, u_source), 0);
++		}
++		RD::Uniform u_dest(RD::UNIFORM_TYPE_IMAGE, 0, p_levels[i]);
++		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rd, 1, u_dest), 1);
++		RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(PushConstant));
++		RD::get_singleton()->compute_list_dispatch_threads(compute_list, p_sizes[i].width, p_sizes[i].height, 1);
++		RD::get_singleton()->compute_list_add_barrier(compute_list);
++	}
++	RD::get_singleton()->compute_list_end();
++}
+diff --git a/servers/rendering/renderer_rd/effects/hiz_pyramid.h b/servers/rendering/renderer_rd/effects/hiz_pyramid.h
+new file mode 100644
+index 0000000000..c7d03a7185
+--- /dev/null
++++ b/servers/rendering/renderer_rd/effects/hiz_pyramid.h
+@@ -0,0 +1,67 @@
++/**************************************************************************/
++/*  hiz_pyramid.h                                                         */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++
++#pragma once
++
++#include "servers/rendering/renderer_rd/shaders/effects/hiz_pyramid.glsl.gen.h"
++#include "servers/rendering/rendering_device.h"
++
++namespace RendererRD {
++
++// Mariner E13b: builds the depth pyramid of a frame (RenderSceneBuffersRD::get_hiz()).
++class HiZPyramid {
++	struct PushConstant {
++		int32_t source_size[2];
++		int32_t dest_size[2];
++	};
++
++	enum Mode {
++		MODE_FROM_DEPTH,
++		MODE_REDUCE,
++		MODE_MAX,
++	};
++
++	static HiZPyramid *singleton;
++
++	HizPyramidShaderRD shader;
++	RID shader_version;
++	RID pipelines[MODE_MAX];
++
++public:
++	static HiZPyramid *get_singleton() { return singleton; }
++
++	HiZPyramid();
++	~HiZPyramid();
++
++	// p_depth: the depth (sampled) of one view; p_levels: the views of each mipmap of that view's layer (RG32F
++	// storage), the first of the depth's size, each next half of the previous (rounded down, at least 1).
++	void process(RID p_depth, const Vector<RID> &p_levels, const Vector<Size2i> &p_sizes);
++};
++
++} // namespace RendererRD
+diff --git a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+index aefdd5b006..4c0011c319 100644
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+@@ -2013,6 +2013,7 @@ void RendererSceneRenderRD::init() {
+ 		cas = memnew(RendererRD::CAS); // Mariner E23.
+ 	}
+ 	copy_effects = memnew(RendererRD::CopyEffects(raster_effects));
++	hiz_pyramid = memnew(RendererRD::HiZPyramid); // Mariner E13b (compute, also with the Mobile renderer).
+ 	debug_effects = memnew(RendererRD::DebugEffects);
+ 	luminance = memnew(RendererRD::Luminance(!can_use_storage));
+ 	smaa = memnew(RendererRD::SMAA);
+@@ -2056,6 +2057,10 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
+ 	if (copy_effects) {
+ 		memdelete(copy_effects);
+ 	}
++	if (hiz_pyramid) {
++		memdelete(hiz_pyramid); // Mariner E13b.
++		hiz_pyramid = nullptr;
++	}
+ 	if (debug_effects) {
+ 		memdelete(debug_effects);
+ 	}
+diff --git a/servers/rendering/renderer_rd/renderer_scene_render_rd.h b/servers/rendering/renderer_rd/renderer_scene_render_rd.h
+index 86c17b0729..e3b1df8a82 100644
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.h
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.h
+@@ -38,6 +38,7 @@
+ #include "servers/rendering/renderer_rd/effects/fsr.h"
+ #include "servers/rendering/renderer_rd/effects/fsr3_upscaler.h"
+ #include "servers/rendering/renderer_rd/effects/gather_dof.h"
++#include "servers/rendering/renderer_rd/effects/hiz_pyramid.h" // Mariner E13b.
+ #include "servers/rendering/renderer_rd/effects/lens_flare.h"
+ #include "servers/rendering/renderer_rd/effects/luminance.h"
+ #include "servers/rendering/renderer_rd/effects/motion_blur.h"
+@@ -71,6 +72,7 @@ protected:
+ 	RendererRD::LensFlare *lens_flare = nullptr; // Mariner E15b.
+ 	RendererRD::CAS *cas = nullptr; // Mariner E23.
+ 	RendererRD::CopyEffects *copy_effects = nullptr;
++	RendererRD::HiZPyramid *hiz_pyramid = nullptr; // Mariner E13b.
+ 	RendererRD::DebugEffects *debug_effects = nullptr;
+ 	RendererRD::Luminance *luminance = nullptr;
+ 	RendererRD::SMAA *smaa = nullptr;
+diff --git a/servers/rendering/renderer_rd/shaders/effects/hiz_pyramid.glsl b/servers/rendering/renderer_rd/shaders/effects/hiz_pyramid.glsl
+new file mode 100644
+index 0000000000..b812a67e53
+--- /dev/null
++++ b/servers/rendering/renderer_rd/shaders/effects/hiz_pyramid.glsl
+@@ -0,0 +1,49 @@
++#[compute]
++
++#version 450
++
++#VERSION_DEFINES
++
++// Mariner E13b: the depth pyramid (Hi-Z) of the frame, for effects and GPU culling (RenderSceneBuffersRD.get_hiz()).
++// Each texel holds the range of the raw depths it covers: r the farthest (the smallest, reverse Z), g the nearest.
++// Mode 0 copies the depth buffer into the first level; mode 1 reduces a level into the next, every source texel
++// counted (a level of odd size gives its last row and column to the last texel of the next).
++
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++#ifdef MODE_FROM_DEPTH
++layout(set = 0, binding = 0) uniform sampler2D depth_buffer;
++#else
++layout(rg32f, set = 0, binding = 0) uniform restrict readonly image2D source;
++#endif
++
++layout(rg32f, set = 1, binding = 0) uniform restrict writeonly image2D dest;
++
++layout(push_constant, std430) uniform Params {
++	ivec2 source_size;
++	ivec2 dest_size;
++}
++params;
++
++void main() {
++	ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
++	if (any(greaterThanEqual(pos, params.dest_size))) {
++		return;
++	}
++#ifdef MODE_FROM_DEPTH
++	float depth = texelFetch(depth_buffer, pos, 0).r;
++	imageStore(dest, pos, vec4(depth, depth, 0.0, 0.0));
++#else
++	ivec2 from = pos * 2;
++	// The last texel of a level of odd size also takes the source's last row / column.
++	ivec2 to = min(from + 1 + ivec2(equal(pos, params.dest_size - 1)) * (params.source_size & 1), params.source_size - 1);
++	vec2 range = vec2(1e30, -1e30);
++	for (int y = from.y; y <= to.y; y++) {
++		for (int x = from.x; x <= to.x; x++) {
++			vec2 r = imageLoad(source, ivec2(x, y)).rg;
++			range = vec2(min(range.x, r.x), max(range.y, r.y));
++		}
++	}
++	imageStore(dest, pos, vec4(range, 0.0, 0.0));
++#endif
++}
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+index 7ea4a270b5..20ebff92c2 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+@@ -34,6 +34,7 @@
+ #include "core/object/callable_mp.h"
+ #include "core/object/class_db.h"
+ #include "servers/rendering/renderer_compositor.h"
++#include "servers/rendering/renderer_rd/effects/hiz_pyramid.h"
+ #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+ #include "servers/rendering/rendering_device_binds.h"
+ #include "servers/rendering/rendering_server.h" // IWYU pragma: keep // Needed to bind RSE enums.
+@@ -85,6 +86,8 @@ void RenderSceneBuffersRD::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_use_debanding"), &RenderSceneBuffersRD::get_use_debanding);
+ 
+ 	// Raytracing scene (Viewport.raytracing_scene_enabled).
++	ClassDB::bind_method(D_METHOD("get_hiz", "update"), &RenderSceneBuffersRD::get_hiz, DEFVAL(false)); // Mariner E13b.
++	ClassDB::bind_method(D_METHOD("get_hiz_mipmap_count"), &RenderSceneBuffersRD::get_hiz_mipmap_count);
+ 	ClassDB::bind_method(D_METHOD("has_raytracing_scene"), &RenderSceneBuffersRD::has_raytracing_scene);
+ 	ClassDB::bind_method(D_METHOD("get_raytracing_tlas"), &RenderSceneBuffersRD::get_raytracing_tlas);
+ 	ClassDB::bind_method(D_METHOD("get_raytracing_instance_buffer"), &RenderSceneBuffersRD::get_raytracing_instance_buffer);
+@@ -382,6 +385,42 @@ void RenderSceneBuffersRD::update_samplers() {
+ 	samplers = material_storage->samplers_rd_allocate(computed_mipmap_bias, anisotropic_filtering_level);
+ }
+ 
++// Mariner E13b: the depth pyramid.
++
++uint32_t RenderSceneBuffersRD::get_hiz_mipmap_count() const {
++	uint32_t count = 1;
++	for (Size2i s = internal_size; s.width > 1 || s.height > 1; s = Size2i(MAX(s.width / 2, 1), MAX(s.height / 2, 1))) {
++		count++;
++	}
++	return count;
++}
++
++RID RenderSceneBuffersRD::get_hiz(bool p_update) {
++	RendererRD::HiZPyramid *pyramid = RendererRD::HiZPyramid::get_singleton();
++	ERR_FAIL_NULL_V_MSG(pyramid, RID(), "The depth pyramid needs a renderer with compute shaders (Forward+ or Mobile).");
++	ERR_FAIL_COND_V(!has_depth_texture(), RID()); // (Its own texture is storage, also where the render buffers are not.)
++	const StringName name = SNAME("hiz");
++	const uint32_t mipmaps = get_hiz_mipmap_count();
++	if (!has_texture(RB_SCOPE_BUFFERS, name)) {
++		create_texture(RB_SCOPE_BUFFERS, name, RD::DATA_FORMAT_R32G32_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT, RD::TEXTURE_SAMPLES_1, internal_size, view_count, mipmaps);
++		hiz_frame = UINT64_MAX;
++	}
++	const uint64_t frame = RSG::rasterizer->get_frame_number();
++	if (p_update || hiz_frame != frame) {
++		hiz_frame = frame;
++		for (uint32_t v = 0; v < view_count; v++) {
++			Vector<RID> levels;
++			Vector<Size2i> sizes;
++			for (uint32_t m = 0; m < mipmaps; m++) {
++				levels.push_back(get_texture_slice(RB_SCOPE_BUFFERS, name, v, m));
++				sizes.push_back(get_texture_slice_size(RB_SCOPE_BUFFERS, name, m));
++			}
++			pyramid->process(get_depth_texture(v), levels, sizes);
++		}
++	}
++	return get_texture(RB_SCOPE_BUFFERS, name);
++}
++
+ void RenderSceneBuffersRD::cleanup() {
+ 	// Free our data buffers (but don't destroy them)
+ 	for (KeyValue<StringName, Ref<RenderBufferCustomDataRD>> &E : data_buffers) {
+@@ -393,6 +432,7 @@ void RenderSceneBuffersRD::cleanup() {
+ 		free_named_texture(E.value);
+ 	}
+ 	named_textures.clear();
++	hiz_frame = UINT64_MAX; // Mariner E13b.
+ 
+ 	free_raytracing_scene();
+ 	free_pathtracing();
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+index 1e3ea11f64..9029b85259 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+@@ -290,6 +290,11 @@ public:
+ 	}
+ 
+ 	bool has_depth_texture();
++	// Mariner E13b: the depth pyramid of the frame (RG32F, r the farthest raw depth, g the nearest; a layer per view,
++	// all mipmaps), built from the depth buffer at the first call of the frame (or when p_update).
++	RID get_hiz(bool p_update = false);
++	uint32_t get_hiz_mipmap_count() const;
++
+ 	RID get_depth_texture();
+ 	RID get_depth_texture(const uint32_t p_layer);
+ 
+@@ -542,6 +547,7 @@ public:
+ 	   Forward+ renderer in the frames where late opaque surfaces are visible. Exposed to compositor effects. */
+ 
+ 	uint64_t opaque_late_frame = UINT64_MAX; // Frame the copy was last made in.
++	uint64_t hiz_frame = UINT64_MAX; // Mariner E13b: the frame the depth pyramid was last built in.
+ 
+ 	void set_opaque_late_frame(uint64_t p_frame) { opaque_late_frame = p_frame; }
+ 	bool has_opaque_late_textures() const;
+diff --git a/tests/mariner/test_mariner_e13b.cpp b/tests/mariner/test_mariner_e13b.cpp
+new file mode 100644
+index 0000000000..4585c7bc6b
+--- /dev/null
++++ b/tests/mariner/test_mariner_e13b.cpp
+@@ -0,0 +1,52 @@
++/**************************************************************************/
++/*  test_mariner_e13b.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_e13b)
++
++#include "core/object/class_db.h"
++
++// Mariner engine patch E13b: the frame's depth pyramid for effects - RenderSceneBuffersRD.get_hiz() (RG32F, r the
++// farthest raw depth, g the nearest, every mipmap) and get_hiz_mipmap_count(). The pyramid itself needs a GPU:
++// engine/tests/g/hiz.gd.
++
++namespace TestMarinerE13b {
++
++TEST_CASE("[Mariner][E13b] RenderSceneBuffersRD.get_hiz") {
++	CHECK(ClassDB::has_method("RenderSceneBuffersRD", "get_hiz"));
++	CHECK(ClassDB::has_method("RenderSceneBuffersRD", "get_hiz_mipmap_count"));
++	MethodBind *m = ClassDB::get_method("RenderSceneBuffersRD", "get_hiz");
++	REQUIRE(m != nullptr);
++	CHECK(m->get_argument_count() == 1);
++	CHECK(m->get_default_argument_count() == 1);
++}
++
++} // namespace TestMarinerE13b

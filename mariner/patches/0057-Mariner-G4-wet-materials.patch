@@ -1,0 +1,766 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 11 Nov 2026 11:25:29 +0000
+Subject: [PATCH 057/119] Mariner G4: wet materials
+
+Environment.wetness (RS.environment_set_wetness): the wetness of the world,
+0 dry .. 1 soaked, set by the game's weather; read by spatial shaders as the
+fragment built-in WETNESS (the scene data's new weather vector; 0 in the
+Compatibility renderer).
+
+BaseMaterial3D.wetness_enabled / _amount / _porosity / _puddles (after the
+published model of porosity and puddles, e.g. Lagarde's "Water drop" articles;
+own implementation):
+* wet = WETNESS x amount x (1 - OVERHEAD_COVER): dry under cover (G1b);
+* porous surfaces soak water up: albedo down to 0.45 of the dry one;
+* a film of water: roughness toward 0.06, less on steep faces (it runs off)
+  and on porous ones;
+* with a height map, puddles on flat ground below a water level rising with
+  the wetness: roughness 0.02, the normal map flattened, not metallic,
+  slightly darker.
+
+engine/tests/g/wetness.gd (Forward+ and Mobile): ambient light, wet over dry -
+open 0.724 (expected 0.725), in a puddle 0.611 (0.616), under a canopy 1.000
+(Mobile, no overhead map: 0.724); the sun's highlight on the wet film x7.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/BaseMaterial3D.xml                |  17 ++-
+ doc/classes/Environment.xml                   |   3 +
+ doc/classes/RenderingServer.xml               |   8 ++
+ drivers/gles3/storage/material_storage.cpp    |   1 +
+ scene/resources/environment.cpp               |  17 +++
+ scene/resources/environment.h                 |   6 +
+ scene/resources/material.cpp                  | 113 +++++++++++-----
+ scene/resources/material.h                    |  15 +++
+ .../scene_shader_forward_clustered.cpp        |   1 +
+ .../scene_shader_forward_mobile.cpp           |   1 +
+ .../renderer_rd/shaders/scene_data_inc.glsl   |   2 +
+ .../storage_rd/render_scene_data_rd.cpp       |   6 +
+ .../storage_rd/render_scene_data_rd.h         |   2 +
+ servers/rendering/renderer_scene_cull.h       |   1 +
+ servers/rendering/renderer_scene_render.cpp   |   9 ++
+ servers/rendering/renderer_scene_render.h     |   2 +
+ servers/rendering/rendering_method.h          |   1 +
+ servers/rendering/rendering_server.cpp        |   1 +
+ servers/rendering/rendering_server.h          |   1 +
+ servers/rendering/rendering_server_default.h  |   1 +
+ servers/rendering/shader_types.cpp            |   2 +
+ .../rendering/storage/environment_storage.cpp |  14 ++
+ .../rendering/storage/environment_storage.h   |   6 +
+ tests/mariner/test_mariner_g4.cpp             | 121 ++++++++++++++++++
+ 24 files changed, 320 insertions(+), 31 deletions(-)
+ create mode 100644 tests/mariner/test_mariner_g4.cpp
+
+diff --git a/doc/classes/BaseMaterial3D.xml b/doc/classes/BaseMaterial3D.xml
+index e3963c7ba2..a084cf004f 100644
+--- a/doc/classes/BaseMaterial3D.xml
++++ b/doc/classes/BaseMaterial3D.xml
+@@ -557,6 +557,18 @@
+ 		<member name="vertex_color_use_as_albedo" type="bool" setter="set_flag" getter="get_flag" default="false">
+ 			If [code]true[/code], the vertex color is used as albedo color.
+ 		</member>
++		<member name="wetness_amount" type="float" setter="set_wetness_amount" getter="get_wetness_amount" default="1.0">
++			How wet the material gets with the world's wetness ([code]0.0[/code]: never, e.g. under a tarpaulin; [code]1.0[/code]: fully).
++		</member>
++		<member name="wetness_enabled" type="bool" setter="set_feature" getter="get_feature" default="false">
++			If [code]true[/code], the material gets wet with [member Environment.wetness] (Mariner G4): porous surfaces darken ([member wetness_porosity]), a film of water makes them smoother (less on steep faces, where it runs off), and with a height map ([member heightmap_enabled]) puddles stand on flat ground where it is low ([member wetness_puddles]). Under cover ([code]OVERHEAD_COVER[/code], the overhead map of [Environment]) the material stays dry.
++		</member>
++		<member name="wetness_porosity" type="float" setter="set_wetness_porosity" getter="get_wetness_porosity" default="0.5">
++			How much water the surface soaks up: [code]0.0[/code] for metal, glass and paint (only the film, no darkening), [code]1.0[/code] for concrete, wood, fabric (darker, less film). Wet porous albedo is down to [code]0.45[/code] of the dry one.
++		</member>
++		<member name="wetness_puddles" type="float" setter="set_wetness_puddles" getter="get_wetness_puddles" default="0.0">
++			The water level for puddles on the height map ([code]0.0[/code]: none; [code]0.5[/code]: the lower half of the height map is under water when fully wet; rises with the wetness). Puddles are smooth (roughness [code]0.02[/code]), flatten the normal map, and are not metallic. Needs [member heightmap_enabled] (not triplanar).
++		</member>
+ 		<member name="z_clip_scale" type="float" setter="set_z_clip_scale" getter="get_z_clip_scale" default="1.0">
+ 			Scales the object being rendered towards the camera to avoid clipping into things like walls. This is intended to be used for objects that are fixed with respect to the camera like player arms, tools, etc. Lighting and shadows will continue to work correctly when this setting is adjusted, but screen-space effects like SSAO and SSR may break with lower scales. Therefore, try to keep this setting as close to [code]1.0[/code] as possible.
+ 		</member>
+@@ -730,7 +742,10 @@
+ 		<constant name="FEATURE_IRIDESCENCE" value="14" enum="Feature">
+ 			Constant for setting [member iridescence_enabled].
+ 		</constant>
+-		<constant name="FEATURE_MAX" value="15" enum="Feature">
++		<constant name="FEATURE_WETNESS" value="15" enum="Feature">
++			Constant for setting [member wetness_enabled] (Mariner G4).
++		</constant>
++		<constant name="FEATURE_MAX" value="16" enum="Feature">
+ 			Represents the size of the [enum Feature] enum.
+ 		</constant>
+ 		<constant name="METAL_ALUMINUM" value="0" enum="Metal">
+diff --git a/doc/classes/Environment.xml b/doc/classes/Environment.xml
+index d93e143dd3..5be6695259 100644
+--- a/doc/classes/Environment.xml
++++ b/doc/classes/Environment.xml
+@@ -577,6 +577,9 @@
+ 		<member name="volumetric_fog_temporal_reprojection_enabled" type="bool" setter="set_volumetric_fog_temporal_reprojection_enabled" getter="is_volumetric_fog_temporal_reprojection_enabled" default="true">
+ 			Enables temporal reprojection in the volumetric fog. Temporal reprojection blends the current frame's volumetric fog with the last frame's volumetric fog to smooth out jagged edges. The performance cost is minimal; however, it leads to moving [FogVolume]s and [Light3D]s "ghosting" and leaving a trail behind them. When temporal reprojection is enabled, try to avoid moving [FogVolume]s or [Light3D]s too fast. Short-lived dynamic lighting effects should have [member Light3D.light_volumetric_fog_energy] set to [code]0.0[/code] to avoid ghosting.
+ 		</member>
++		<member name="wetness" type="float" setter="set_wetness" getter="get_wetness" default="0.0">
++			The wetness of the world, from [code]0.0[/code] (dry) to [code]1.0[/code] (soaked) - set by the game's weather (rain raises it, drying lowers it over time). Read by materials with [member BaseMaterial3D.wetness_enabled] and by spatial shaders through the fragment built-in [code]WETNESS[/code] (Mariner G4). Under cover from above (the overhead map, [member overhead_map_enabled]) materials stay dry. Forward+ and Mobile; [code]WETNESS[/code] is [code]0.0[/code] in the Compatibility renderer.
++		</member>
+ 	</members>
+ 	<constants>
+ 		<constant name="BG_CLEAR_COLOR" value="0" enum="BGMode">
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index 36ea585770..6e7576713f 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -1826,6 +1826,14 @@
+ 				Sets the resolution of the volumetric fog's froxel buffer. [param size] is modified by the screen's aspect ratio and then used to set the width and height of the buffer. While [param depth] is directly used to set the depth of the buffer.
+ 			</description>
+ 		</method>
++		<method name="environment_set_wetness">
++			<return type="void" />
++			<param index="0" name="env" type="RID" />
++			<param index="1" name="wetness" type="float" />
++			<description>
++				Sets the wetness of the world (Mariner G4), [code]0.0[/code] to [code]1.0[/code]. See [member Environment.wetness].
++			</description>
++		</method>
+ 		<method name="fog_volume_create">
+ 			<return type="RID" />
+ 			<description>
+diff --git a/drivers/gles3/storage/material_storage.cpp b/drivers/gles3/storage/material_storage.cpp
+index 5172cf75f0..dbe3d67b80 100644
+--- a/drivers/gles3/storage/material_storage.cpp
++++ b/drivers/gles3/storage/material_storage.cpp
+@@ -1341,6 +1341,7 @@ MaterialStorage::MaterialStorage() {
+ 		actions.renames["MAIN_LIGHT_SHADOW"] = "main_light_shadow";
+ 		actions.renames["SKY_OCCLUSION"] = "sky_occlusion_builtin"; // Mariner G1b.
+ 		actions.renames["OVERHEAD_COVER"] = "overhead_cover_builtin";
++		actions.renames["WETNESS"] = "0.0"; // Mariner G4.
+ 		actions.renames["AO"] = "ao";
+ 		actions.renames["AO_LIGHT_AFFECT"] = "ao_light_affect";
+ 		actions.renames["EMISSION"] = "emission";
+diff --git a/scene/resources/environment.cpp b/scene/resources/environment.cpp
+index 31734ed88e..1c298b93e6 100644
+--- a/scene/resources/environment.cpp
++++ b/scene/resources/environment.cpp
+@@ -1634,6 +1634,17 @@ void Environment::_update_ddgi() {
+ 	RS::get_singleton()->environment_set_ddgi_sea(environment, ddgi_sea_enabled, ddgi_sea_level, ddgi_sea_color);
+ }
+ 
++// Wetness of the world (Mariner G4).
++
++void Environment::set_wetness(float p_wetness) {
++	wetness = CLAMP(p_wetness, 0.0f, 1.0f);
++	RS::get_singleton()->environment_set_wetness(environment, wetness);
++}
++
++float Environment::get_wetness() const {
++	return wetness;
++}
++
+ // Overhead map (Mariner G1a).
+ 
+ void Environment::set_overhead_map_enabled(bool p_enabled) {
+@@ -2407,6 +2418,12 @@ void Environment::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("set_overhead_map_bias", "bias"), &Environment::set_overhead_map_bias);
+ 	ClassDB::bind_method(D_METHOD("get_overhead_map_bias"), &Environment::get_overhead_map_bias);
+ 
++	// Mariner G4.
++	ClassDB::bind_method(D_METHOD("set_wetness", "wetness"), &Environment::set_wetness);
++	ClassDB::bind_method(D_METHOD("get_wetness"), &Environment::get_wetness);
++	ADD_GROUP("Weather", "");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wetness", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_wetness", "get_wetness");
++
+ 	ADD_GROUP("Overhead Map", "overhead_map_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "overhead_map_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_overhead_map_enabled", "is_overhead_map_enabled");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "overhead_map_size", PROPERTY_HINT_RANGE, "16,8192,1,suffix:m"), "set_overhead_map_size", "get_overhead_map_size");
+diff --git a/scene/resources/environment.h b/scene/resources/environment.h
+index 7092b9c844..44a8a19766 100644
+--- a/scene/resources/environment.h
++++ b/scene/resources/environment.h
+@@ -333,6 +333,8 @@ private:
+ 	float overhead_map_bias = 0.3;
+ 	void _update_overhead_map();
+ 
++	float wetness = 0.0; // Mariner G4.
++
+ protected:
+ 	static void _bind_methods();
+ 	void _validate_property(PropertyInfo &p_property) const;
+@@ -677,6 +679,10 @@ public:
+ 	void set_ddgi_sea_color(const Color &p_color);
+ 	Color get_ddgi_sea_color() const;
+ 
++	// Wetness of the world (Mariner G4).
++	void set_wetness(float p_wetness);
++	float get_wetness() const;
++
+ 	// Overhead map (Mariner G1a).
+ 	void set_overhead_map_enabled(bool p_enabled);
+ 	bool is_overhead_map_enabled() const;
+diff --git a/scene/resources/material.cpp b/scene/resources/material.cpp
+index ab654e427b..32decda2f7 100644
+--- a/scene/resources/material.cpp
++++ b/scene/resources/material.cpp
+@@ -596,6 +596,9 @@ void BaseMaterial3D::init_shaders() {
+ 	shader_names->heightmap_self_shadow_strength = "heightmap_self_shadow_strength";
+ 	shader_names->sheen_color = "sheen_color";
+ 	shader_names->sheen_roughness = "sheen_roughness";
++	shader_names->wetness_amount = "wetness_amount"; // Mariner G4.
++	shader_names->wetness_porosity = "wetness_porosity";
++	shader_names->wetness_puddles = "wetness_puddles";
+ 	shader_names->iridescence = "iridescence";
+ 	shader_names->iridescence_ior = "iridescence_ior";
+ 	shader_names->iridescence_thickness_min = "iridescence_thickness_min";
+@@ -1115,6 +1118,13 @@ uniform sampler2D texture_clearcoat : hint_default_white, %s;
+ )",
+ 				texfilter_str);
+ 	}
++	if (features[FEATURE_WETNESS]) {
++		code += R"(
++uniform float wetness_amount : hint_range(0.0, 1.0, 0.01);
++uniform float wetness_porosity : hint_range(0.0, 1.0, 0.01);
++uniform float wetness_puddles : hint_range(0.0, 1.0, 0.01);
++)";
++	}
+ 	if (features[FEATURE_SHEEN]) {
+ 		code += vformat(R"(
+ uniform vec4 sheen_color : source_color;
+@@ -2211,37 +2221,35 @@ void fragment() {)";
+ )";
+ 	}
+ 
+-	bool streaming_enabled = false;
+-#ifdef MODULE_TEXTURE_STREAMING_ENABLED
+-	streaming_enabled = GLOBAL_GET_CACHED(bool, "rendering/textures/streaming/enabled");
+-#endif
+-	if (streaming_enabled && flags[FLAG_UV1_USE_TRIPLANAR]) {
++	if (features[FEATURE_WETNESS] && shading_mode != SHADING_MODE_UNSHADED) {
++		// Mariner G4: wet surfaces (after the published model of porosity and puddles, e.g. Lagarde's "Water drop"
++		// articles; own implementation).
+ 		code += R"(
+-	// Texture streaming feedback for triplanar.
+-	// Keep in sync with visual shader.
++	// Wetness: Enabled (Mariner G4)
+ 	{
+-		vec3 pos_ddx = dFdx(uv1_triplanar_pos);
+-		vec3 pos_ddy = dFdy(uv1_triplanar_pos);
+-		vec2 uv_ddx;
+-		vec2 uv_ddy;
+-		if (uv1_power_normal.x >= uv1_power_normal.y && uv1_power_normal.x >= uv1_power_normal.z) {
+-			uv_ddx = pos_ddx.zy;
+-			uv_ddy = pos_ddy.zy;
+-		} else if (uv1_power_normal.y >= uv1_power_normal.z) {
+-			uv_ddx = pos_ddx.xz;
+-			uv_ddy = pos_ddy.xz;
+-		} else {
+-			uv_ddx = pos_ddx.xy;
+-			uv_ddy = pos_ddy.xy;
+-		}
+-
+-		float uv_ddx_sq = dot(uv_ddx, uv_ddx);
+-		float uv_ddy_sq = dot(uv_ddy, uv_ddy);
+-		const float MAX_ANISOTROPY = 16.0;
+-		float footprint_sq = max(min(uv_ddx_sq, uv_ddy_sq), max(uv_ddx_sq, uv_ddy_sq) / (MAX_ANISOTROPY * MAX_ANISOTROPY));
+-		STREAMING_LOD = 0.5 * log2(max(footprint_sq, 1e-30)) + 12.0;
+-	}
++		// The world's wetness, not under cover (no rain there).
++		float wet = clamp(WETNESS * wetness_amount * (1.0 - OVERHEAD_COVER), 0.0, 1.0);
++		float facing_up = clamp((INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).y, 0.0, 1.0);
++		// Porous surfaces soak water up and darken; a film of water on top makes them smoother, less on steep faces (it
++		// runs off) and on porous ones (they drink it).
++		ALBEDO *= mix(1.0, 0.45, wet * wetness_porosity);
++		float wet_film = wet * mix(0.5, 1.0, facing_up) * (1.0 - 0.5 * wetness_porosity);
++		ROUGHNESS = mix(ROUGHNESS, 0.06, wet_film);
++)";
++		if (features[FEATURE_HEIGHT_MAPPING] && !flags[FLAG_UV1_USE_TRIPLANAR]) {
++			code += flags[FLAG_INVERT_HEIGHTMAP] ? "		float wet_height = 1.0 - texture(texture_heightmap, base_uv).r;\n" : "		float wet_height = texture(texture_heightmap, base_uv).r;\n";
++			code += R"(		// Puddles on flat ground where the height map is below the water level (rising with the wetness).
++		float wet_level = wetness_puddles * wet;
++		float puddle = (1.0 - smoothstep(wet_level - 0.05, wet_level, wet_height)) * smoothstep(0.85, 0.97, facing_up) * step(0.001, wet_level);
++		ALBEDO *= mix(1.0, 0.85, puddle);
++		ROUGHNESS = mix(ROUGHNESS, 0.02, puddle);
++		METALLIC = mix(METALLIC, 0.0, puddle);
+ )";
++			if (features[FEATURE_NORMAL_MAPPING]) {
++				code += "		NORMAL_MAP = mix(NORMAL_MAP, vec3(0.5, 0.5, 1.0), puddle);\n";
++			}
++		}
++		code += "	}\n";
+ 	}
+ 
+ 	code += "}\n";
+@@ -2934,8 +2942,8 @@ void BaseMaterial3D::_validate_property(PropertyInfo &p_property) const {
+ 			p_property.usage = PROPERTY_USAGE_NONE;
+ 		}
+ 
+-		if (p_property.name.begins_with("sheen") || p_property.name.begins_with("iridescence")) {
+-			p_property.usage = PROPERTY_USAGE_NONE; // Mariner M6, F5.
++		if (p_property.name.begins_with("sheen") || p_property.name.begins_with("iridescence") || p_property.name.begins_with("wetness")) {
++			p_property.usage = PROPERTY_USAGE_NONE; // Mariner M6, F5, G4.
+ 		}
+ 
+ 		if (p_property.name.begins_with("normal")) {
+@@ -3084,6 +3092,34 @@ void BaseMaterial3D::set_sheen_color(const Color &p_value) {
+ 	_material_set_param(shader_names->sheen_color, sheen_color);
+ }
+ 
++// Mariner G4.
++void BaseMaterial3D::set_wetness_amount(float p_value) {
++	wetness_amount = CLAMP(p_value, 0.0f, 1.0f);
++	_material_set_param(shader_names->wetness_amount, wetness_amount);
++}
++
++float BaseMaterial3D::get_wetness_amount() const {
++	return wetness_amount;
++}
++
++void BaseMaterial3D::set_wetness_porosity(float p_value) {
++	wetness_porosity = CLAMP(p_value, 0.0f, 1.0f);
++	_material_set_param(shader_names->wetness_porosity, wetness_porosity);
++}
++
++float BaseMaterial3D::get_wetness_porosity() const {
++	return wetness_porosity;
++}
++
++void BaseMaterial3D::set_wetness_puddles(float p_value) {
++	wetness_puddles = CLAMP(p_value, 0.0f, 1.0f);
++	_material_set_param(shader_names->wetness_puddles, wetness_puddles);
++}
++
++float BaseMaterial3D::get_wetness_puddles() const {
++	return wetness_puddles;
++}
++
+ Color BaseMaterial3D::get_sheen_color() const {
+ 	return sheen_color;
+ }
+@@ -3865,6 +3901,12 @@ void BaseMaterial3D::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_heightmap_self_shadow_strength"), &BaseMaterial3D::get_heightmap_self_shadow_strength);
+ 	ClassDB::bind_static_method("BaseMaterial3D", D_METHOD("get_metal_albedo", "metal"), &BaseMaterial3D::get_metal_albedo); // Mariner M8.
+ 	// Mariner M6, F5, F6, M4.
++	ClassDB::bind_method(D_METHOD("set_wetness_amount", "value"), &BaseMaterial3D::set_wetness_amount); // Mariner G4.
++	ClassDB::bind_method(D_METHOD("get_wetness_amount"), &BaseMaterial3D::get_wetness_amount);
++	ClassDB::bind_method(D_METHOD("set_wetness_porosity", "value"), &BaseMaterial3D::set_wetness_porosity);
++	ClassDB::bind_method(D_METHOD("get_wetness_porosity"), &BaseMaterial3D::get_wetness_porosity);
++	ClassDB::bind_method(D_METHOD("set_wetness_puddles", "value"), &BaseMaterial3D::set_wetness_puddles);
++	ClassDB::bind_method(D_METHOD("get_wetness_puddles"), &BaseMaterial3D::get_wetness_puddles);
+ 	ClassDB::bind_method(D_METHOD("set_sheen_color", "value"), &BaseMaterial3D::set_sheen_color);
+ 	ClassDB::bind_method(D_METHOD("get_sheen_color"), &BaseMaterial3D::get_sheen_color);
+ 	ClassDB::bind_method(D_METHOD("set_sheen_roughness", "value"), &BaseMaterial3D::set_sheen_roughness);
+@@ -4057,6 +4099,13 @@ void BaseMaterial3D::_bind_methods() {
+ 	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "clearcoat_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_CLEARCOAT);
+ 
+ 	// Mariner M6.
++	// Mariner G4.
++	ADD_GROUP("Wetness", "wetness_");
++	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "wetness_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_WETNESS);
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wetness_amount", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_wetness_amount", "get_wetness_amount");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wetness_porosity", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_wetness_porosity", "get_wetness_porosity");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wetness_puddles", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_wetness_puddles", "get_wetness_puddles");
++
+ 	ADD_GROUP("Sheen", "sheen_");
+ 	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "sheen_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_SHEEN);
+ 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "sheen_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_sheen_color", "get_sheen_color");
+@@ -4266,6 +4315,7 @@ void BaseMaterial3D::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(FEATURE_BENT_NORMAL_MAPPING);
+ 	BIND_ENUM_CONSTANT(FEATURE_SHEEN);
+ 	BIND_ENUM_CONSTANT(FEATURE_IRIDESCENCE);
++	BIND_ENUM_CONSTANT(FEATURE_WETNESS); // Mariner G4.
+ 	BIND_ENUM_CONSTANT(FEATURE_MAX);
+ 
+ 	BIND_ENUM_CONSTANT(METAL_ALUMINUM);
+@@ -4401,6 +4451,9 @@ BaseMaterial3D::BaseMaterial3D(bool p_orm) :
+ 	set_transmittance_boost(0.0);
+ 	set_refraction(0.05);
+ 	// Mariner M6, F5, F6.
++	set_wetness_amount(1.0); // Mariner G4.
++	set_wetness_porosity(0.5);
++	set_wetness_puddles(0.0);
+ 	set_sheen_color(Color(1, 1, 1));
+ 	set_sheen_roughness(0.5);
+ 	set_iridescence(1.0);
+diff --git a/scene/resources/material.h b/scene/resources/material.h
+index a411943e71..233b369edd 100644
+--- a/scene/resources/material.h
++++ b/scene/resources/material.h
+@@ -242,6 +242,7 @@ public:
+ 		FEATURE_BENT_NORMAL_MAPPING,
+ 		FEATURE_SHEEN, // Mariner M6.
+ 		FEATURE_IRIDESCENCE, // Mariner F5.
++		FEATURE_WETNESS, // Mariner G4.
+ 		FEATURE_MAX
+ 	};
+ 
+@@ -526,6 +527,9 @@ private:
+ 		// Mariner M6, F5, F6.
+ 		StringName sheen_color;
+ 		StringName sheen_roughness;
++		StringName wetness_amount; // Mariner G4.
++		StringName wetness_porosity;
++		StringName wetness_puddles;
+ 		StringName iridescence;
+ 		StringName iridescence_ior;
+ 		StringName iridescence_thickness_min;
+@@ -635,6 +639,9 @@ private:
+ 	// Mariner M6, F5, F6, M4.
+ 	Color sheen_color = Color(1, 1, 1);
+ 	float sheen_roughness = 0.5;
++	float wetness_amount = 1.0; // Mariner G4.
++	float wetness_porosity = 0.5;
++	float wetness_puddles = 0.0;
+ 	float iridescence = 1.0;
+ 	float iridescence_ior = 1.3;
+ 	float iridescence_thickness_min = 100.0;
+@@ -770,6 +777,14 @@ public:
+ 	Color get_sheen_color() const;
+ 	void set_sheen_roughness(float p_value);
+ 	float get_sheen_roughness() const;
++
++	// Mariner G4: how the material gets wet with Environment.wetness (WETNESS) outside cover (OVERHEAD_COVER).
++	void set_wetness_amount(float p_value);
++	float get_wetness_amount() const;
++	void set_wetness_porosity(float p_value);
++	float get_wetness_porosity() const;
++	void set_wetness_puddles(float p_value);
++	float get_wetness_puddles() const;
+ 	void set_iridescence(float p_value);
+ 	float get_iridescence() const;
+ 	void set_iridescence_ior(float p_value);
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+index 0d69ddfbf3..8e0a3a9e76 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+@@ -797,6 +797,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
+ 		actions.renames["MAIN_LIGHT_SHADOW"] = "main_light_shadow";
+ 		actions.renames["SKY_OCCLUSION"] = "sky_occlusion_builtin"; // Mariner G1b.
+ 		actions.renames["OVERHEAD_COVER"] = "overhead_cover_builtin";
++		actions.renames["WETNESS"] = "scene_data_block.data.weather.x"; // Mariner G4.
+ 		actions.renames["AO"] = "ao";
+ 		actions.renames["AO_LIGHT_AFFECT"] = "ao_light_affect";
+ 		actions.renames["EMISSION"] = "emission";
+diff --git a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+index 671b294000..71d446e739 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
++++ b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+@@ -719,6 +719,7 @@ void SceneShaderForwardMobile::init(const String p_defines) {
+ 		actions.renames["MAIN_LIGHT_SHADOW"] = "main_light_shadow";
+ 		actions.renames["SKY_OCCLUSION"] = "sky_occlusion_builtin"; // Mariner G1b.
+ 		actions.renames["OVERHEAD_COVER"] = "overhead_cover_builtin";
++		actions.renames["WETNESS"] = "scene_data_block.data.weather.x"; // Mariner G4.
+ 		actions.renames["AO"] = "ao_highp";
+ 		actions.renames["AO_LIGHT_AFFECT"] = "ao_light_affect_highp";
+ 		actions.renames["EMISSION"] = "emission_highp";
+diff --git a/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl b/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl
+index a135ab5689..6ab86a5152 100644
+--- a/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl
+@@ -85,4 +85,6 @@ struct SceneData {
+ 	float IBL_exposure_normalization;
+ 	uint camera_visible_layers;
+ 	float pass_alpha_multiplier;
++
++	vec4 weather; // Mariner G4: x the wetness of the world (Environment.wetness), yzw reserved.
+ };
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
+index 25a8f1bec0..131805f42c 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
+@@ -269,6 +269,12 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw
+ 		ubo.IBL_exposure_normalization = 1.0;
+ 	}
+ 
++	// Mariner G4: the wetness of the world (WETNESS in shaders).
++	ubo.weather[0] = render_scene_render->is_environment(p_env) ? render_scene_render->environment_get_wetness(p_env) : 0.0f;
++	ubo.weather[1] = 0.0f;
++	ubo.weather[2] = 0.0f;
++	ubo.weather[3] = 0.0f;
++
+ 	bool roughness_limiter_enabled = p_opaque_render_buffers && render_scene_render->screen_space_roughness_limiter_is_active();
+ 	ubo.flags |= roughness_limiter_enabled ? SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER : 0;
+ 	// Mariner F4: under a temporal upscaler the image is resolved at the output resolution, so the normal variance
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
+index 63ae9abdfa..8dce5707bd 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
+@@ -188,6 +188,8 @@ private:
+ 		float IBL_exposure_normalization; // Adjusts for baked exposure.
+ 		uint32_t camera_visible_layers;
+ 		float pass_alpha_multiplier;
++
++		float weather[4]; // Mariner G4: x the wetness of the world (Environment.wetness), yzw reserved.
+ 	};
+ 
+ 	struct UBODATA {
+diff --git a/servers/rendering/renderer_scene_cull.h b/servers/rendering/renderer_scene_cull.h
+index b0ae1bc455..5f470673db 100644
+--- a/servers/rendering/renderer_scene_cull.h
++++ b/servers/rendering/renderer_scene_cull.h
+@@ -1571,6 +1571,7 @@ public:
+ 	PASS3(environment_set_ddgi_channels, RID, float, float)
+ 	PASS4(environment_set_ddgi_sea, RID, bool, float, const Color &)
+ 	PASS9(environment_set_overhead_map, RID, bool, float, float, int, uint32_t, float, float, float) // Mariner G1a.
++	PASS2(environment_set_wetness, RID, float) // Mariner G4.
+ 	PASS4(environment_set_ssao_gtao, RID, bool, bool, float)
+ 	PASS13(environment_set_color_grading, RID, bool, float, float, const Color &, const Color &, const Color &, const Vector4 &, const Vector3 &, const Vector3 &, const Vector3 &, float, bool)
+ 	PASS5(environment_set_color_grading_night_vision, RID, float, const Color &, float, float)
+diff --git a/servers/rendering/renderer_scene_render.cpp b/servers/rendering/renderer_scene_render.cpp
+index f5e775adcc..c17ab3c86b 100644
+--- a/servers/rendering/renderer_scene_render.cpp
++++ b/servers/rendering/renderer_scene_render.cpp
+@@ -689,6 +689,15 @@ RendererEnvironmentStorage::OverheadMapSettings RendererSceneRender::environment
+ 	return environment_storage.environment_get_overhead_map(p_env);
+ }
+ 
++// Mariner G4.
++void RendererSceneRender::environment_set_wetness(RID p_env, float p_wetness) {
++	environment_storage.environment_set_wetness(p_env, p_wetness);
++}
++
++float RendererSceneRender::environment_get_wetness(RID p_env) const {
++	return environment_storage.environment_get_wetness(p_env);
++}
++
+ bool RendererSceneRender::environment_get_ddgi_enabled(RID p_env) const {
+ 	return environment_storage.environment_get_ddgi_enabled(p_env);
+ }
+diff --git a/servers/rendering/renderer_scene_render.h b/servers/rendering/renderer_scene_render.h
+index ebf9ce2be9..5b3953a9e2 100644
+--- a/servers/rendering/renderer_scene_render.h
++++ b/servers/rendering/renderer_scene_render.h
+@@ -272,6 +272,8 @@ public:
+ 	void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color);
+ 	void environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias); // Mariner G1a.
+ 	RendererEnvironmentStorage::OverheadMapSettings environment_get_overhead_map(RID p_env) const;
++	void environment_set_wetness(RID p_env, float p_wetness); // Mariner G4.
++	float environment_get_wetness(RID p_env) const;
+ 	void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness);
+ 	void environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise); // Mariner E20.
+ 	bool environment_get_ssao_gtao(RID p_env) const;
+diff --git a/servers/rendering/rendering_method.h b/servers/rendering/rendering_method.h
+index 25cf095b34..4e99aef2d9 100644
+--- a/servers/rendering/rendering_method.h
++++ b/servers/rendering/rendering_method.h
+@@ -343,6 +343,7 @@ public:
+ 	virtual void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy) = 0;
+ 	virtual void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) = 0;
+ 	virtual void environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias) = 0; // Mariner G1a.
++	virtual void environment_set_wetness(RID p_env, float p_wetness) = 0; // Mariner G4.
+ 	virtual void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness = 0.5) = 0;
+ 	virtual void environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping) = 0; // Mariner F3.
+ 	virtual void environment_set_color_grading_night_vision(RID p_env, float p_amount, const Color &p_tint, float p_start, float p_end) = 0; // Mariner F3b.
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index 8ba37d3c81..6a670a00d9 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -3130,6 +3130,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("environment_set_ddgi_channels", "env", "sky_energy", "lights_energy"), &RenderingServer::environment_set_ddgi_channels);
+ 	ClassDB::bind_method(D_METHOD("environment_set_ddgi_sea", "env", "enable", "level", "color"), &RenderingServer::environment_set_ddgi_sea);
+ 	ClassDB::bind_method(D_METHOD("environment_set_overhead_map", "env", "enable", "size", "height", "resolution", "cull_mask", "sky_occlusion", "sky_occlusion_radius", "bias"), &RenderingServer::environment_set_overhead_map); // Mariner G1a.
++	ClassDB::bind_method(D_METHOD("environment_set_wetness", "env", "wetness"), &RenderingServer::environment_set_wetness); // Mariner G4.
+ 	ClassDB::bind_method(D_METHOD("environment_set_ssao_gtao", "env", "enable", "bent_normals", "thickness"), &RenderingServer::environment_set_ssao_gtao, DEFVAL(0.5));
+ 	ClassDB::bind_method(D_METHOD("environment_set_color_grading", "env", "enable", "temperature", "tint", "shadows", "midtones", "highlights", "tonal_ranges", "slope", "offset", "power", "saturation", "gamut_mapping"), &RenderingServer::environment_set_color_grading);
+ 	ClassDB::bind_method(D_METHOD("environment_set_color_grading_night_vision", "env", "amount", "tint", "start", "end"), &RenderingServer::environment_set_color_grading_night_vision);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 7734272b00..6353b11000 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -708,6 +708,7 @@ public:
+ 	virtual void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy) = 0;
+ 	virtual void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) = 0;
+ 	virtual void environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias) = 0; // Mariner G1a.
++	virtual void environment_set_wetness(RID p_env, float p_wetness) = 0; // Mariner G4.
+ 	// Mariner E18: ground truth ambient occlusion with bent normals in place of the stock SSAO.
+ 	virtual void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness = 0.5) = 0;
+ 	virtual void environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping) = 0; // Mariner F3.
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index c18cd63fb1..d14078ff7a 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -911,6 +911,7 @@ public:
+ 	FUNC3(environment_set_ddgi_channels, RID, float, float)
+ 	FUNC4(environment_set_ddgi_sea, RID, bool, float, const Color &)
+ 	FUNC9(environment_set_overhead_map, RID, bool, float, float, int, uint32_t, float, float, float) // Mariner G1a.
++	FUNC2(environment_set_wetness, RID, float) // Mariner G4.
+ 	FUNC4(environment_set_ssao_gtao, RID, bool, bool, float)
+ 	FUNC13(environment_set_color_grading, RID, bool, float, float, const Color &, const Color &, const Color &, const Vector4 &, const Vector3 &, const Vector3 &, const Vector3 &, float, bool)
+ 	FUNC5(environment_set_color_grading_night_vision, RID, float, const Color &, float, float)
+diff --git a/servers/rendering/shader_types.cpp b/servers/rendering/shader_types.cpp
+index 16ebc9c9fc..bea0b3a1c1 100644
+--- a/servers/rendering/shader_types.cpp
++++ b/servers/rendering/shader_types.cpp
+@@ -181,6 +181,8 @@ ShaderTypes::ShaderTypes() {
+ 	// above (1 under a roof: no rain, no snow).
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["SKY_OCCLUSION"] = constt(ShaderLanguage::TYPE_FLOAT);
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["OVERHEAD_COVER"] = constt(ShaderLanguage::TYPE_FLOAT);
++	// Mariner G4: the wetness of the world (Environment.wetness, 0 dry .. 1 soaked).
++	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["WETNESS"] = constt(ShaderLanguage::TYPE_FLOAT);
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["AO"] = ShaderLanguage::TYPE_FLOAT;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["AO_LIGHT_AFFECT"] = ShaderLanguage::TYPE_FLOAT;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["EMISSION"] = ShaderLanguage::TYPE_VEC3;
+diff --git a/servers/rendering/storage/environment_storage.cpp b/servers/rendering/storage/environment_storage.cpp
+index 3c36503743..b49c0f47e4 100644
+--- a/servers/rendering/storage/environment_storage.cpp
++++ b/servers/rendering/storage/environment_storage.cpp
+@@ -1333,3 +1333,17 @@ RendererEnvironmentStorage::OverheadMapSettings RendererEnvironmentStorage::envi
+ 	ERR_FAIL_NULL_V(env, OverheadMapSettings());
+ 	return env->overhead_map;
+ }
++
++// Wetness of the world (Mariner G4).
++
++void RendererEnvironmentStorage::environment_set_wetness(RID p_env, float p_wetness) {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL(env);
++	env->wetness = CLAMP(p_wetness, 0.0f, 1.0f);
++}
++
++float RendererEnvironmentStorage::environment_get_wetness(RID p_env) const {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL_V(env, 0.0f);
++	return env->wetness;
++}
+diff --git a/servers/rendering/storage/environment_storage.h b/servers/rendering/storage/environment_storage.h
+index 59976109ae..c0826134e5 100644
+--- a/servers/rendering/storage/environment_storage.h
++++ b/servers/rendering/storage/environment_storage.h
+@@ -285,6 +285,8 @@ private:
+ 
+ 		// Overhead map (Mariner G1a).
+ 		OverheadMapSettings overhead_map;
++
++		float wetness = 0.0; // Mariner G4.
+ 	};
+ 
+ 	mutable RID_Owner<Environment, true> environment_owner;
+@@ -497,4 +499,8 @@ public:
+ 	// Overhead map (Mariner G1a).
+ 	void environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias);
+ 	OverheadMapSettings environment_get_overhead_map(RID p_env) const;
++
++	// Wetness of the world (Mariner G4).
++	void environment_set_wetness(RID p_env, float p_wetness);
++	float environment_get_wetness(RID p_env) const;
+ };
+diff --git a/tests/mariner/test_mariner_g4.cpp b/tests/mariner/test_mariner_g4.cpp
+new file mode 100644
+index 0000000000..738141250b
+--- /dev/null
++++ b/tests/mariner/test_mariner_g4.cpp
+@@ -0,0 +1,121 @@
++/**************************************************************************/
++/*  test_mariner_g4.cpp                                                   */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_g4)
++
++#include "core/object/class_db.h"
++#include "scene/resources/environment.h"
++#include "scene/resources/material.h"
++#include "servers/rendering/rendering_server.h"
++#include "servers/rendering/shader_language.h"
++#include "servers/rendering/shader_types.h"
++
++// Mariner engine patch G4: wet materials - the wetness of the world (Environment.wetness, the fragment built-in WETNESS)
++// and BaseMaterial3D.wetness_*: porous surfaces darken, a film of water smooths them, puddles stand where the height map
++// is low on flat ground; nothing under cover (OVERHEAD_COVER, G1b). Images on lavapipe: engine/tests/g/wetness.gd.
++
++namespace TestMarinerG4 {
++
++static Error compile_spatial(const String &p_code, String *r_error) {
++	ShaderLanguage sl;
++	ShaderLanguage::ShaderCompileInfo info;
++	info.functions = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL);
++	info.render_modes = ShaderTypes::get_singleton()->get_modes(RSE::SHADER_SPATIAL);
++	info.stencil_modes = ShaderTypes::get_singleton()->get_stencil_modes(RSE::SHADER_SPATIAL);
++	info.shader_types = ShaderTypes::get_singleton()->get_types();
++	ERR_PRINT_OFF;
++	const Error err = sl.compile(p_code, info);
++	ERR_PRINT_ON;
++	*r_error = sl.get_error_text();
++	return err;
++}
++
++static String material_code(const Ref<BaseMaterial3D> &p_material) {
++	BaseMaterial3D::flush_changes();
++	return RS::get_singleton()->shader_get_code(p_material->get_shader_rid());
++}
++
++TEST_CASE("[Mariner][G4] Environment.wetness and WETNESS") {
++	Ref<Environment> env;
++	env.instantiate();
++	CHECK(env->get_wetness() == doctest::Approx(0.0));
++	env->set_wetness(0.7);
++	CHECK(env->get_wetness() == doctest::Approx(0.7));
++	env->set_wetness(2.0);
++	CHECK(env->get_wetness() == doctest::Approx(1.0));
++	MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_wetness");
++	REQUIRE(m != nullptr);
++	CHECK(m->get_argument_count() == 2);
++
++	const ShaderLanguage::FunctionInfo &fragment = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL)["fragment"];
++	REQUIRE(fragment.built_ins.has("WETNESS"));
++	CHECK(fragment.built_ins["WETNESS"].type == ShaderLanguage::TYPE_FLOAT);
++	CHECK(fragment.built_ins["WETNESS"].constant);
++	String error;
++	CHECK_MESSAGE(compile_spatial("shader_type spatial;\nvoid fragment() { ROUGHNESS = mix(0.8, 0.1, WETNESS); }\n", &error) == OK, error);
++}
++
++TEST_CASE("[Mariner][G4] BaseMaterial3D wetness") {
++	Ref<StandardMaterial3D> material;
++	material.instantiate();
++	CHECK(material->get_wetness_amount() == doctest::Approx(1.0));
++	CHECK(material->get_wetness_porosity() == doctest::Approx(0.5));
++	CHECK(material->get_wetness_puddles() == doctest::Approx(0.0));
++	CHECK_FALSE(material_code(material).contains("WETNESS"));
++
++	material->set_feature(BaseMaterial3D::FEATURE_WETNESS, true);
++	String code = material_code(material);
++	CHECK(code.contains("WETNESS * wetness_amount * (1.0 - OVERHEAD_COVER)"));
++	CHECK_FALSE(code.contains("float puddle")); // No height map: no puddles.
++	String error;
++	CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
++
++	// With a height map (and a normal map): puddles flatten the normal.
++	material->set_feature(BaseMaterial3D::FEATURE_HEIGHT_MAPPING, true);
++	material->set_feature(BaseMaterial3D::FEATURE_NORMAL_MAPPING, true);
++	code = material_code(material);
++	CHECK(code.contains("float puddle"));
++	CHECK(code.contains("NORMAL_MAP = mix(NORMAL_MAP, vec3(0.5, 0.5, 1.0), puddle)"));
++	CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
++	material->set_flag(BaseMaterial3D::FLAG_INVERT_HEIGHTMAP, true);
++	CHECK(material_code(material).contains("1.0 - texture(texture_heightmap, base_uv).r"));
++
++	// Unshaded: nothing to wet.
++	material->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
++	CHECK_FALSE(material_code(material).contains("WETNESS"));
++
++	material->set_wetness_porosity(3.0);
++	CHECK(material->get_wetness_porosity() == doctest::Approx(1.0));
++	CHECK(bool(material->get("wetness_enabled")));
++}
++
++} // namespace TestMarinerG4

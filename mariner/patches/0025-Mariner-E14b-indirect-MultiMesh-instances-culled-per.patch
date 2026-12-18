@@ -1,0 +1,824 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 4 Nov 2026 01:09:32 +0000
+Subject: [PATCH 025/119] Mariner E14b: indirect MultiMesh instances culled per
+ shadow pass
+
+RenderingServer.multimesh_set_indirect_shadow_culling: before the shadow
+passes are drawn, a compute pass copies the instances of the indirect
+multimesh whose bounding sphere touches each pass (side planes of the
+cascade / spot / omni face) into a section of their own with draw commands
+of their own; the pass draws its section. The generator writes instances
+and count as for the camera. multimesh_get_shadow_command_buffer_rd_rid
+gives the per pass counts.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/RenderingServer.xml               |  15 +++
+ .../effects/multimesh_shadow_cull.cpp         | 112 ++++++++++++++++++
+ .../effects/multimesh_shadow_cull.h           |  75 ++++++++++++
+ .../render_forward_clustered.cpp              |  68 +++++++++++
+ .../render_forward_clustered.h                |  13 +-
+ .../effects/multimesh_shadow_cull.glsl        |  98 +++++++++++++++
+ .../renderer_rd/storage_rd/mesh_storage.cpp   |  73 ++++++++++++
+ .../renderer_rd/storage_rd/mesh_storage.h     |  29 +++++
+ servers/rendering/rendering_server.cpp        |   2 +
+ servers/rendering/rendering_server.h          |   2 +
+ servers/rendering/rendering_server_default.h  |   2 +
+ servers/rendering/storage/mesh_storage.h      |   4 +
+ tests/mariner/test_mariner_e14.cpp            |  54 +++++++++
+ 13 files changed, 546 insertions(+), 1 deletion(-)
+ create mode 100644 servers/rendering/renderer_rd/effects/multimesh_shadow_cull.cpp
+ create mode 100644 servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h
+ create mode 100644 servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl
+
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index 85cfa4e9cd..8473062728 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -2971,6 +2971,13 @@
+ 				Returns the RID of the mesh that will be used in drawing this multimesh.
+ 			</description>
+ 		</method>
++		<method name="multimesh_get_shadow_command_buffer_rd_rid" qualifiers="const">
++			<return type="RID" />
++			<param index="0" name="multimesh" type="RID" />
++			<description>
++				Returns the [RenderingDevice] buffer of the shadow pass draw commands of an indirect multimesh with [method multimesh_set_indirect_shadow_culling] enabled: one section per shadow pass of the last batch of shadow passes (the cascades of a directional light in order, ...), each with [code]5[/code] [code]uint32[/code] per surface; the second is the instance count drawn in that pass. For statistics; the buffer is replaced when it grows. Mariner engine patch E14b.
++			</description>
++		</method>
+ 		<method name="multimesh_get_visible_instances" qualifiers="const">
+ 			<return type="int" />
+ 			<param index="0" name="multimesh" type="RID" />
+@@ -3105,6 +3112,14 @@
+ 				Sets the custom AABB for this MultiMesh resource.
+ 			</description>
+ 		</method>
++		<method name="multimesh_set_indirect_shadow_culling">
++			<return type="void" />
++			<param index="0" name="multimesh" type="RID" />
++			<param index="1" name="enable" type="bool" />
++			<description>
++				If [code]true[/code], shadow passes (directional cascades, spot lights, faces of omni lights) draw only the instances of this indirect multimesh (allocated with [code]use_indirect[/code]) whose bounding sphere touches the pass, not all of them in every pass. Before the shadows are drawn, the renderer copies those instances into a section per pass, from the instances and the instance count (of the first surface's command) the generator wrote: a generator that culls for the camera needs no change, or it may write all casters within the shadow distance and let each cascade take its own. The bounding sphere is that of the mesh's AABB (its custom AABB if set: leave room for vertex animation such as wind) times the instance's largest scale. 3D transforms only. Mariner engine patch E14b.
++			</description>
++		</method>
+ 		<method name="multimesh_set_mesh">
+ 			<return type="void" />
+ 			<param index="0" name="multimesh" type="RID" />
+diff --git a/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.cpp b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.cpp
+new file mode 100644
+index 0000000000..0c6133911c
+--- /dev/null
++++ b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.cpp
+@@ -0,0 +1,112 @@
++/**************************************************************************/
++/*  multimesh_shadow_cull.cpp                                             */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++
++#include "multimesh_shadow_cull.h"
++
++#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
++
++using namespace RendererRD;
++
++MultiMeshShadowCull::MultiMeshShadowCull() {
++	Vector<String> modes;
++	modes.push_back("");
++	shader.initialize(modes);
++	shader_version = shader.version_create();
++	pipeline = RD::get_singleton()->compute_pipeline_create(shader.version_get_shader(shader_version, 0));
++}
++
++MultiMeshShadowCull::~MultiMeshShadowCull() {
++	shader.version_free(shader_version);
++}
++
++void MultiMeshShadowCull::get_side_planes(const Projection &p_clip, Vector4 r_planes[4]) {
++	// Rows of the matrix (Projection is column major): inside of the side planes is w +- x >= 0, w +- y >= 0.
++	Vector4 rows[4];
++	for (int r = 0; r < 4; r++) {
++		rows[r] = Vector4(p_clip.columns[0][r], p_clip.columns[1][r], p_clip.columns[2][r], p_clip.columns[3][r]);
++	}
++	const Vector4 sides[4] = { rows[3] + rows[0], rows[3] - rows[0], rows[3] + rows[1], rows[3] - rows[1] };
++	for (int i = 0; i < 4; i++) {
++		Vector3 n(sides[i].x, sides[i].y, sides[i].z);
++		const real_t len = n.length();
++		r_planes[i] = len > 0.0 ? sides[i] / len : Vector4(0.0, 0.0, 0.0, 1.0);
++	}
++}
++
++void MultiMeshShadowCull::process(const MeshStorage::MultiMeshShadowCull &p_cull, const Pass *p_passes, uint32_t p_pass_count, uint32_t p_sections) {
++	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
++	ERR_FAIL_NULL(uniform_set_cache);
++	RD *rd = RD::get_singleton();
++	const RID shader_rd = shader.version_get_shader(shader_version, 0);
++	ERR_FAIL_COND(shader_rd.is_null());
++
++	rd->buffer_clear(p_cull.counter_buffer, 0, sizeof(uint32_t) * p_sections);
++
++	RD::Uniform u_source(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, p_cull.source_buffer);
++	RD::Uniform u_dest(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, p_cull.data_buffer);
++	RD::Uniform u_source_commands(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, p_cull.source_command_buffer);
++	RD::Uniform u_counters(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, p_cull.counter_buffer);
++	RD::Uniform u_dest_commands(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_cull.command_buffer);
++	const RID uniform_set = uniform_set_cache->get_cache(shader_rd, 0, u_source, u_dest, u_source_commands, u_counters, u_dest_commands);
++
++	PushConstant push_constant = {};
++	const Vector3 center = p_cull.mesh_aabb.get_center();
++	push_constant.sphere[0] = center.x;
++	push_constant.sphere[1] = center.y;
++	push_constant.sphere[2] = center.z;
++	push_constant.sphere[3] = p_cull.mesh_aabb.size.length() * 0.5;
++	push_constant.stride = p_cull.stride;
++	push_constant.source_offset = p_cull.source_offset;
++	push_constant.capacity = p_cull.capacity;
++	push_constant.surface_count = p_cull.surface_count;
++	push_constant.sections = p_sections;
++
++	RD::ComputeListID compute_list = rd->compute_list_begin();
++	rd->compute_list_bind_compute_pipeline(compute_list, pipeline);
++	rd->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
++	push_constant.mode = 0;
++	for (uint32_t i = 0; i < p_pass_count; i++) {
++		const Pass &pass = p_passes[i];
++		for (int p = 0; p < 4; p++) {
++			push_constant.planes[p][0] = pass.planes[p].x;
++			push_constant.planes[p][1] = pass.planes[p].y;
++			push_constant.planes[p][2] = pass.planes[p].z;
++			push_constant.planes[p][3] = pass.planes[p].w;
++		}
++		push_constant.section = pass.section;
++		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(PushConstant));
++		// The instance count is on the GPU: dispatch for all and let the shader stop at the count.
++		rd->compute_list_dispatch_threads(compute_list, p_cull.capacity, 1, 1);
++	}
++	rd->compute_list_add_barrier(compute_list);
++	push_constant.mode = 1;
++	rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(PushConstant));
++	rd->compute_list_dispatch_threads(compute_list, p_sections * p_cull.surface_count, 1, 1);
++	rd->compute_list_end();
++}
+diff --git a/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h
+new file mode 100644
+index 0000000000..584713e399
+--- /dev/null
++++ b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h
+@@ -0,0 +1,75 @@
++/**************************************************************************/
++/*  multimesh_shadow_cull.h                                               */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++
++#pragma once
++
++#include "core/math/vector4.h"
++#include "servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl.gen.h"
++#include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
++#include "servers/rendering/rendering_device.h"
++
++namespace RendererRD {
++
++// Mariner E14b: per shadow pass instances of indirect multimeshes (MultiMesh.indirect_shadow_culling).
++class MultiMeshShadowCull {
++	struct PushConstant {
++		float planes[4][4];
++		float sphere[4];
++		uint32_t stride;
++		uint32_t source_offset;
++		uint32_t section;
++		uint32_t capacity;
++		uint32_t mode;
++		uint32_t surface_count;
++		uint32_t sections;
++		uint32_t pad;
++	};
++	static_assert(sizeof(PushConstant) == 112);
++
++	MultimeshShadowCullShaderRD shader;
++	RID shader_version;
++	RID pipeline;
++
++public:
++	struct Pass {
++		Vector4 planes[4]; // Side planes of the pass in the multimesh's space: inside where dot(xyz, p) + w >= 0.
++		uint32_t section = 0;
++	};
++
++	MultiMeshShadowCull();
++	~MultiMeshShadowCull();
++
++	// Side planes (left, right, bottom, top) of p_clip (clip from the multimesh's space), normalized, normals inside.
++	static void get_side_planes(const Projection &p_clip, Vector4 r_planes[4]);
++
++	// Fills p_sections sections of p_cull: one per pass.
++	void process(const MeshStorage::MultiMeshShadowCull &p_cull, const Pass *p_passes, uint32_t p_pass_count, uint32_t p_sections);
++};
++
++} // namespace RendererRD
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 088353969a..11952ba98c 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -441,6 +441,22 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
+ 
+ 		RID xforms_uniform_set = surf->owner->transforms_uniform_set;
+ 
++		// Mariner E14b: an indirect multimesh culled for this shadow pass draws its own section.
++		const RendererRD::MeshStorage::MultiMeshShadowCull *shadow_cull = nullptr;
++		uint32_t shadow_cull_section = 0;
++		if constexpr (p_pass_mode == PASS_MODE_SHADOW) {
++			if (p_params->shadow_cull_sections && (surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT)) {
++				const uint32_t *section = p_params->shadow_cull_sections->getptr(uint64_t(surf->owner));
++				if (section) {
++					shadow_cull = p_params->shadow_cull_data->getptr(surf->owner->data->base);
++					shadow_cull_section = *section;
++					if (shadow_cull) {
++						xforms_uniform_set = shadow_cull->uniform_set;
++					}
++				}
++			}
++		}
++
+ 		SceneShaderForwardClustered::ShaderSpecialization pipeline_specialization = p_params->base_specialization;
+ 		pipeline_specialization.multimesh = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH);
+ 		pipeline_specialization.multimesh_format_2d = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_FORMAT_2D);
+@@ -607,6 +623,11 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
+ 				push_constant.multimesh_motion_vectors_current_offset = 0;
+ 				push_constant.multimesh_motion_vectors_previous_offset = 0;
+ 			}
++			if (shadow_cull) {
++				// Mariner E14b: the section's instances.
++				push_constant.multimesh_motion_vectors_current_offset = shadow_cull_section * shadow_cull->capacity;
++				push_constant.multimesh_motion_vectors_previous_offset = push_constant.multimesh_motion_vectors_current_offset;
++			}
+ 
+ 			size_t push_constant_size = 0;
+ 			if (pipeline_key.ubershader) {
+@@ -632,6 +653,9 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
+ 					WARN_PRINT("Indirect draws are not supported when emulating point size.");
+ 				}
+ 				RD::get_singleton()->draw_list_draw(draw_list, false, mesh_storage->mesh_surface_get_vertex_count(mesh_surface), instance_count * 6);
++			} else if (indirect && shadow_cull) {
++				// Mariner E14b: the section's commands.
++				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), shadow_cull->command_buffer, (shadow_cull_section * shadow_cull->surface_count + surf->surface_index) * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
+ 			} else if (indirect) {
+ 				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), mesh_storage->_multimesh_get_command_buffer_rd_rid(surf->owner->data->base), surf->surface_index * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
+ 			} else {
+@@ -3328,6 +3352,8 @@ Dictionary RenderForwardClustered::directional_shadow_cache_get_stats() const {
+ 
+ void RenderForwardClustered::_render_shadow_begin() {
+ 	scene_state.shadow_passes.clear();
++	scene_state.shadow_cull_passes.clear();
++	scene_state.shadow_cull_data.clear();
+ 	RD::get_singleton()->draw_command_begin_label("Shadow Setup");
+ 	_update_render_base_uniform_set();
+ 
+@@ -3408,6 +3434,26 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
+ 
+ 		shadow_pass.uniform_buffer_index = uniform_buffer_index;
+ 
++		if (!p_use_dp && multimesh_shadow_cull) {
++			// Mariner E14b: indirect multimeshes that cull their instances per shadow pass get a section of this pass.
++			RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
++			const Projection light_clip = p_projection * Projection(p_transform.affine_inverse());
++			for (uint32_t i = 0; i < p_instances.size(); i++) {
++				const GeometryInstanceForwardClustered *inst = static_cast<const GeometryInstanceForwardClustered *>(p_instances[i]);
++				if (!(inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT) || !mesh_storage->multimesh_get_indirect_shadow_culling(inst->data->base)) {
++					continue;
++				}
++				// One section per pass and geometry instance (instances sharing the multimesh have their own transforms).
++				const RID multimesh = inst->data->base;
++				LocalVector<RendererRD::MultiMeshShadowCull::Pass> &passes = scene_state.shadow_cull_passes[multimesh];
++				RendererRD::MultiMeshShadowCull::Pass pass;
++				pass.section = passes.size();
++				RendererRD::MultiMeshShadowCull::get_side_planes(light_clip * Projection(inst->transform), pass.planes);
++				passes.push_back(pass);
++				shadow_pass.shadow_cull_sections[uint64_t(inst)] = pass.section;
++			}
++		}
++
+ 		scene_state.shadow_passes.push_back(shadow_pass);
+ 	}
+ }
+@@ -3426,6 +3472,19 @@ void RenderForwardClustered::_render_shadow_process() {
+ 		shadow_pass.rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_SECONDARY, nullptr, false, RID(), RendererRD::MaterialStorage::get_singleton()->samplers_rd_get_default(), shadow_pass.uniform_buffer_index, false);
+ 	}
+ 
++	// Mariner E14b: the instances of each culled indirect multimesh per pass, before the passes are drawn.
++	if (!scene_state.shadow_cull_passes.is_empty()) {
++		RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
++		for (const KeyValue<RID, LocalVector<RendererRD::MultiMeshShadowCull::Pass>> &E : scene_state.shadow_cull_passes) {
++			RendererRD::MeshStorage::MultiMeshShadowCull cull;
++			if (!mesh_storage->multimesh_shadow_cull_prepare(E.key, E.value.size(), scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET, cull)) {
++				continue; // Not drawn from sections (whole, as before).
++			}
++			multimesh_shadow_cull->process(cull, E.value.ptr(), E.value.size(), E.value.size());
++			scene_state.shadow_cull_data[E.key] = cull;
++		}
++	}
++
+ 	RD::get_singleton()->draw_command_end_label();
+ }
+ void RenderForwardClustered::_render_shadow_end() {
+@@ -3437,6 +3496,10 @@ void RenderForwardClustered::_render_shadow_end() {
+ 			copy_effects->copy_depth_rect_to_depth_fb(shadow_pass.copy_depth_from, shadow_pass.framebuffer, shadow_pass.rect);
+ 		}
+ 		RenderListParameters render_list_parameters(render_list[RENDER_LIST_SECONDARY].elements.ptr() + shadow_pass.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + shadow_pass.element_from, shadow_pass.element_count, shadow_pass.flip_cull, shadow_pass.pass_mode, 0, true, false, shadow_pass.rp_uniform_set, false, Vector2(), shadow_pass.lod_distance_multiplier, shadow_pass.screen_mesh_lod_threshold, 1, shadow_pass.element_from);
++		if (!shadow_pass.shadow_cull_sections.is_empty() && !scene_state.shadow_cull_data.is_empty()) {
++			render_list_parameters.shadow_cull_sections = &shadow_pass.shadow_cull_sections;
++			render_list_parameters.shadow_cull_data = &scene_state.shadow_cull_data;
++		}
+ 		_render_list_with_draw_list(&render_list_parameters, shadow_pass.framebuffer, shadow_pass.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, shadow_pass.rect);
+ 	}
+ 
+@@ -5903,6 +5966,7 @@ RenderForwardClustered::RenderForwardClustered() {
+ 	ss_effects = memnew(RendererRD::SSEffects);
+ 	contact_shadows = memnew(RendererRD::ContactShadows); // Mariner E11.
+ 	hiz_occlusion_depth = memnew(RendererRD::HiZOcclusionDepth); // Mariner E13.
++	multimesh_shadow_cull = memnew(RendererRD::MultiMeshShadowCull); // Mariner E14b.
+ 	ddgi = memnew(RenderDDGI); // Mariner E12 (shaders are created on first use).
+ #ifdef METAL_MFXTEMPORAL_ENABLED
+ 	motion_vectors_store = memnew(RendererRD::MotionVectorsStore);
+@@ -5924,6 +5988,10 @@ RenderForwardClustered::~RenderForwardClustered() {
+ 		memdelete(contact_shadows); // Mariner E11.
+ 		contact_shadows = nullptr;
+ 	}
++	if (multimesh_shadow_cull) {
++		memdelete(multimesh_shadow_cull); // Mariner E14b.
++		multimesh_shadow_cull = nullptr;
++	}
+ 	if (hiz_occlusion_depth) {
+ 		memdelete(hiz_occlusion_depth); // Mariner E13.
+ 		hiz_occlusion_depth = nullptr;
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index af9869963a..9d9df841fa 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -37,6 +37,7 @@
+ #include "servers/rendering/renderer_rd/effects/fsr2.h"
+ #include "servers/rendering/renderer_rd/effects/hiz_occlusion_depth.h"
+ #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
++#include "servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h"
+ #include "servers/rendering/renderer_rd/effects/ss_effects.h"
+ #include "servers/rendering/renderer_rd/effects/taa.h"
+ #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
+@@ -250,7 +251,9 @@ private:
+ 		uint32_t element_offset = 0;
+ 		bool use_directional_soft_shadow = false;
+ 		SceneShaderForwardClustered::ShaderSpecialization base_specialization = {};
+-		bool use_material_feedback = false;
++		// Mariner E14b: shadow pass sections of indirect multimeshes (geometry instance -> section), and their buffers.
++		const HashMap<uint64_t, uint32_t> *shadow_cull_sections = nullptr;
++		const HashMap<RID, RendererRD::MeshStorage::MultiMeshShadowCull> *shadow_cull_data = nullptr;
+ 
+ 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false) {
+ 			elements = p_elements;
+@@ -470,8 +473,15 @@ private:
+ 
+ 			// Mariner E10: copy this depth texture (the directional shadow cache) into `rect` before drawing.
+ 			RID copy_depth_from;
++
++			// Mariner E14b: indirect multimeshes culled for this pass: geometry instance (pointer) -> section of its multimesh.
++			HashMap<uint64_t, uint32_t> shadow_cull_sections;
+ 		};
+ 
++		// Mariner E14b: the passes of each culled indirect multimesh in this batch of shadow passes.
++		HashMap<RID, LocalVector<RendererRD::MultiMeshShadowCull::Pass>> shadow_cull_passes;
++		HashMap<RID, RendererRD::MeshStorage::MultiMeshShadowCull> shadow_cull_data;
++
+ 		LocalVector<ShadowPass> shadow_passes;
+ 
+ 		void grow_instance_buffer(RenderListType p_render_list, uint32_t p_req_element_count, bool p_append);
+@@ -790,6 +800,7 @@ private:
+ 	RendererRD::SSEffects *ss_effects = nullptr;
+ 	RendererRD::ContactShadows *contact_shadows = nullptr; // Mariner E11.
+ 	RendererRD::HiZOcclusionDepth *hiz_occlusion_depth = nullptr; // Mariner E13.
++	RendererRD::MultiMeshShadowCull *multimesh_shadow_cull = nullptr; // Mariner E14b.
+ 	RID contact_shadow_mask; // Mariner E11: the mask of the frame being drawn (for the opaque pass), else null.
+ 
+ #ifdef METAL_MFXTEMPORAL_ENABLED
+diff --git a/servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl b/servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl
+new file mode 100644
+index 0000000000..923d4c5c7c
+--- /dev/null
++++ b/servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl
+@@ -0,0 +1,98 @@
++#[compute]
++
++#version 450
++
++#VERSION_DEFINES
++
++// Mariner E14b: the instances of an indirect MultiMesh that a shadow pass needs. The generator (a compute shader of
++// the game) writes its instances and their count (instance count of the first surface's command) as for the camera;
++// for each shadow pass (a cascade, a spot light, a face of an omni light) the instances whose bounding sphere touches
++// the pass are copied into a section of their own, with draw commands of their own.
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++layout(set = 0, binding = 0, std430) restrict readonly buffer Source {
++	vec4 data[];
++}
++source;
++
++layout(set = 0, binding = 1, std430) restrict writeonly buffer Dest {
++	vec4 data[];
++}
++dest;
++
++layout(set = 0, binding = 2, std430) restrict readonly buffer SourceCommands {
++	uint data[];
++}
++source_commands;
++
++layout(set = 0, binding = 3, std430) restrict coherent buffer Counters {
++	uint data[];
++}
++counters;
++
++layout(set = 0, binding = 4, std430) restrict writeonly buffer DestCommands {
++	uint data[];
++}
++dest_commands;
++
++layout(push_constant, std430) uniform Params {
++	vec4 planes[4]; // Side planes of the pass in the multimesh's space (normalized), inside: dot >= 0.
++	vec4 sphere; // Bounding sphere of the mesh: center, radius.
++	uint stride; // Floats per instance.
++	uint source_offset; // Instances.
++	uint section;
++	uint capacity; // Instances per section.
++	uint mode;
++	uint surface_count;
++	uint sections;
++	uint pad;
++}
++params;
++
++#define MODE_CULL 0
++#define MODE_COMMANDS 1
++#define COMMAND_STRIDE 5
++
++void main() {
++	uint index = gl_GlobalInvocationID.x;
++
++	if (params.mode == MODE_COMMANDS) {
++		// One thread per section and surface: the source command with the section's instance count.
++		if (index >= params.sections * params.surface_count) {
++			return;
++		}
++		uint section = index / params.surface_count;
++		uint surface = index % params.surface_count;
++		for (uint k = 0; k < COMMAND_STRIDE; k++) {
++			dest_commands.data[index * COMMAND_STRIDE + k] = source_commands.data[surface * COMMAND_STRIDE + k];
++		}
++		dest_commands.data[index * COMMAND_STRIDE + 1] = counters.data[section];
++		return;
++	}
++
++	uint count = min(source_commands.data[1], params.capacity);
++	if (index >= count) {
++		return;
++	}
++	uint vec4s = params.stride / 4;
++	uint base = (params.source_offset + index) * vec4s;
++	// 3D transform: three rows.
++	vec4 r0 = source.data[base + 0];
++	vec4 r1 = source.data[base + 1];
++	vec4 r2 = source.data[base + 2];
++	vec4 c = vec4(params.sphere.xyz, 1.0);
++	vec3 center = vec3(dot(r0, c), dot(r1, c), dot(r2, c));
++	float scale = max(length(vec3(r0.x, r1.x, r2.x)), max(length(vec3(r0.y, r1.y, r2.y)), length(vec3(r0.z, r1.z, r2.z))));
++	float radius = params.sphere.w * scale;
++	for (uint p = 0; p < 4; p++) {
++		if (dot(params.planes[p].xyz, center) + params.planes[p].w < -radius) {
++			return;
++		}
++	}
++	uint slot = atomicAdd(counters.data[params.section], 1);
++	uint dst = (params.section * params.capacity + slot) * vec4s;
++	for (uint k = 0; k < vec4s; k++) {
++		dest.data[dst + k] = source.data[base + k];
++	}
++}
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+index 66c08f5275..5660f7f1f3 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+@@ -1612,10 +1612,81 @@ void MeshStorage::_multimesh_free(RID p_rid) {
+ 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_rid);
+ 	// Mariner fix: the indirect command buffer is owned by the multimesh (allocate_data() above may return early).
+ 	_multimesh_free_command_buffer(multimesh);
++	_multimesh_free_shadow_cull(multimesh); // Mariner E14b.
+ 	multimesh->dependency.deleted_notify(p_rid);
+ 	multimesh_owner.free(p_rid);
+ }
+ 
++void MeshStorage::multimesh_set_indirect_shadow_culling(RID p_multimesh, bool p_enable) {
++	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
++	ERR_FAIL_NULL(multimesh);
++	multimesh->indirect_shadow_culling = p_enable;
++	if (!p_enable) {
++		_multimesh_free_shadow_cull(multimesh);
++	}
++}
++
++bool MeshStorage::multimesh_get_indirect_shadow_culling(RID p_multimesh) const {
++	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
++	ERR_FAIL_NULL_V(multimesh, false);
++	return multimesh->indirect_shadow_culling && multimesh->indirect;
++}
++
++RID MeshStorage::multimesh_get_shadow_command_buffer_rd_rid(RID p_multimesh) const {
++	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
++	ERR_FAIL_NULL_V(multimesh, RID());
++	return multimesh->shadow_command_buffer;
++}
++
++void MeshStorage::_multimesh_free_shadow_cull(MultiMesh *multimesh) {
++	RD *rd = RD::get_singleton();
++	for (RID *rid : { &multimesh->shadow_data_buffer, &multimesh->shadow_command_buffer, &multimesh->shadow_counter_buffer }) {
++		if (rid->is_valid()) {
++			rd->free_rid(*rid);
++			*rid = RID();
++		}
++	}
++	multimesh->shadow_uniform_set = RID(); // Freed with its buffer.
++	multimesh->shadow_sections = 0;
++}
++
++bool MeshStorage::multimesh_shadow_cull_prepare(RID p_multimesh, uint32_t p_sections, RID p_shader, uint32_t p_set, MultiMeshShadowCull &r_cull) {
++	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
++	ERR_FAIL_NULL_V(multimesh, false);
++	if (!multimesh->indirect || multimesh->instances == 0 || multimesh->buffer.is_null() || multimesh->command_buffer.is_null() || multimesh->xform_format != RSE::MULTIMESH_TRANSFORM_3D) {
++		return false;
++	}
++	Mesh *mesh = mesh_owner.get_or_null(multimesh->mesh);
++	if (mesh == nullptr || mesh->surface_count == 0) {
++		return false;
++	}
++	RD *rd = RD::get_singleton();
++	if (multimesh->shadow_sections < p_sections || multimesh->shadow_data_buffer.is_null()) {
++		_multimesh_free_shadow_cull(multimesh);
++		const uint32_t sections = MAX(p_sections, 4u); // A directional light's cascades at least.
++		multimesh->shadow_sections = sections;
++		multimesh->shadow_data_buffer = rd->storage_buffer_create(sizeof(float) * multimesh->stride_cache * multimesh->instances * sections);
++		multimesh->shadow_command_buffer = rd->storage_buffer_create(sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE * mesh->surface_count * sections, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
++		multimesh->shadow_counter_buffer = rd->storage_buffer_create(sizeof(uint32_t) * sections);
++	}
++	if (multimesh->shadow_uniform_set.is_null() || !rd->uniform_set_is_valid(multimesh->shadow_uniform_set)) {
++		RD::Uniform u(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, multimesh->shadow_data_buffer);
++		multimesh->shadow_uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(&u, 1), p_shader, p_set);
++	}
++	r_cull.source_buffer = multimesh->buffer;
++	r_cull.source_command_buffer = multimesh->command_buffer;
++	r_cull.data_buffer = multimesh->shadow_data_buffer;
++	r_cull.command_buffer = multimesh->shadow_command_buffer;
++	r_cull.counter_buffer = multimesh->shadow_counter_buffer;
++	r_cull.uniform_set = multimesh->shadow_uniform_set;
++	r_cull.capacity = multimesh->instances;
++	r_cull.stride = multimesh->stride_cache;
++	r_cull.source_offset = multimesh->motion_vectors_current_offset;
++	r_cull.surface_count = mesh->surface_count;
++	r_cull.mesh_aabb = mesh->custom_aabb != AABB() ? mesh->custom_aabb : mesh->aabb; // Custom: room for wind sway etc.
++	return true;
++}
++
+ void MeshStorage::_multimesh_free_command_buffer(MultiMesh *multimesh) {
+ 	if (multimesh->command_buffer.is_valid()) {
+ 		// Scripts written for stock Godot free the buffer themselves (from multimesh_get_command_buffer_rd_rid()) to work
+@@ -1684,6 +1755,8 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
+ 		multimesh->previous_data_cache_dirty_region_count = 0;
+ 	}
+ 
++	_multimesh_free_shadow_cull(multimesh); // Mariner E14b: sized for the old instances / stride.
++
+ 	multimesh->instances = p_instances;
+ 	multimesh->xform_format = p_transform_format;
+ 	multimesh->uses_colors = p_use_colors;
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+index b2005c52d9..66cde503d5 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+@@ -265,6 +265,14 @@ private:
+ 		RID uniform_set_2d;
+ 		RID command_buffer; //used if indirect setting is used
+ 
++		// Mariner E14b: instances of an indirect multimesh culled per shadow pass (section), by the renderer.
++		bool indirect_shadow_culling = false;
++		uint32_t shadow_sections = 0; // Allocated sections.
++		RID shadow_data_buffer; // Sections x instances x stride floats.
++		RID shadow_command_buffer; // Sections x surfaces x INDIRECT_MULTIMESH_COMMAND_STRIDE.
++		RID shadow_counter_buffer; // One counter per section.
++		RID shadow_uniform_set; // Transforms set of the scene shader over shadow_data_buffer.
++
+ 		bool dirty = false;
+ 		MultiMesh *dirty_list = nullptr;
+ 
+@@ -753,6 +761,27 @@ public:
+ 	bool _multimesh_uses_motion_vectors_offsets(RID p_multimesh);
+ 	bool _multimesh_uses_motion_vectors(RID p_multimesh);
+ 
++	// Mariner E14b.
++	virtual void multimesh_set_indirect_shadow_culling(RID p_multimesh, bool p_enable) override;
++	virtual bool multimesh_get_indirect_shadow_culling(RID p_multimesh) const override;
++	virtual RID multimesh_get_shadow_command_buffer_rd_rid(RID p_multimesh) const override;
++	struct MultiMeshShadowCull {
++		RID source_buffer; // The multimesh's instance data.
++		RID source_command_buffer;
++		RID data_buffer;
++		RID command_buffer;
++		RID counter_buffer;
++		RID uniform_set;
++		uint32_t capacity = 0; // Instances per section.
++		uint32_t stride = 0; // Floats per instance.
++		uint32_t source_offset = 0; // Instances (motion vectors: the current half).
++		uint32_t surface_count = 0;
++		AABB mesh_aabb;
++	};
++	// Buffers for p_sections sections (grown as needed); false if the multimesh can't be culled (no data, no mesh).
++	bool multimesh_shadow_cull_prepare(RID p_multimesh, uint32_t p_sections, RID p_shader, uint32_t p_set, MultiMeshShadowCull &r_cull);
++	void _multimesh_free_shadow_cull(MultiMesh *multimesh);
++
+ 	_FORCE_INLINE_ bool multimesh_uses_indirect(RID p_multimesh) const {
+ 		MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+ 		ERR_FAIL_NULL_V(multimesh, false);
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index cb645dacaa..61b084cc5b 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -2512,6 +2512,8 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("multimesh_get_visible_instances", "multimesh"), &RenderingServer::multimesh_get_visible_instances);
+ 	ClassDB::bind_method(D_METHOD("multimesh_set_buffer", "multimesh", "buffer"), &RenderingServer::multimesh_set_buffer);
+ 	ClassDB::bind_method(D_METHOD("multimesh_get_command_buffer_rd_rid", "multimesh"), &RenderingServer::multimesh_get_command_buffer_rd_rid);
++	ClassDB::bind_method(D_METHOD("multimesh_set_indirect_shadow_culling", "multimesh", "enable"), &RenderingServer::multimesh_set_indirect_shadow_culling);
++	ClassDB::bind_method(D_METHOD("multimesh_get_shadow_command_buffer_rd_rid", "multimesh"), &RenderingServer::multimesh_get_shadow_command_buffer_rd_rid);
+ 	ClassDB::bind_method(D_METHOD("multimesh_get_buffer_rd_rid", "multimesh"), &RenderingServer::multimesh_get_buffer_rd_rid);
+ 	ClassDB::bind_method(D_METHOD("multimesh_get_buffer", "multimesh"), &RenderingServer::multimesh_get_buffer);
+ 
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index e74114ed76..fde3ff1c73 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -283,6 +283,8 @@ public:
+ 
+ 	virtual void multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_buffer) = 0;
+ 	virtual RID multimesh_get_command_buffer_rd_rid(RID p_multimesh) const = 0;
++	virtual void multimesh_set_indirect_shadow_culling(RID p_multimesh, bool p_enable) = 0;
++	virtual RID multimesh_get_shadow_command_buffer_rd_rid(RID p_multimesh) const = 0;
+ 	virtual RID multimesh_get_buffer_rd_rid(RID p_multimesh) const = 0;
+ 	virtual Vector<float> multimesh_get_buffer(RID p_multimesh) const = 0;
+ 
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 92dbedcc21..16f3f330d0 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -456,6 +456,8 @@ public:
+ 
+ 	FUNC2(multimesh_set_buffer, RID, const Vector<float> &)
+ 	FUNC1RC(RID, multimesh_get_command_buffer_rd_rid, RID)
++	FUNC2(multimesh_set_indirect_shadow_culling, RID, bool)
++	FUNC1RC(RID, multimesh_get_shadow_command_buffer_rd_rid, RID)
+ 	FUNC1RC(RID, multimesh_get_buffer_rd_rid, RID)
+ 	FUNC1RC(Vector<float>, multimesh_get_buffer, RID)
+ 
+diff --git a/servers/rendering/storage/mesh_storage.h b/servers/rendering/storage/mesh_storage.h
+index 586ba7acda..07d23b77ea 100644
+--- a/servers/rendering/storage/mesh_storage.h
++++ b/servers/rendering/storage/mesh_storage.h
+@@ -154,6 +154,10 @@ public:
+ 
+ 	virtual void multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_buffer);
+ 	virtual RID multimesh_get_command_buffer_rd_rid(RID p_multimesh) const;
++	// Mariner E14b: shadow passes draw only the instances of an indirect multimesh inside the pass (renderer side).
++	virtual void multimesh_set_indirect_shadow_culling(RID p_multimesh, bool p_enable) {}
++	virtual bool multimesh_get_indirect_shadow_culling(RID p_multimesh) const { return false; }
++	virtual RID multimesh_get_shadow_command_buffer_rd_rid(RID p_multimesh) const { return RID(); }
+ 	virtual RID multimesh_get_buffer_rd_rid(RID p_multimesh) const;
+ 	virtual Vector<float> multimesh_get_buffer(RID p_multimesh) const;
+ 
+diff --git a/tests/mariner/test_mariner_e14.cpp b/tests/mariner/test_mariner_e14.cpp
+index 88188d9620..ac1cd356da 100644
+--- a/tests/mariner/test_mariner_e14.cpp
++++ b/tests/mariner/test_mariner_e14.cpp
+@@ -32,11 +32,16 @@
+ 
+ TEST_FORCE_LINK(test_mariner_e14)
+ 
++#include "core/object/class_db.h"
++#include "core/object/method_bind.h"
+ #include "servers/rendering/dummy/storage/material_storage.h"
+ #include "servers/rendering/instance_uniforms.h"
++#include "servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h"
+ #include "servers/rendering/rendering_server_globals.h"
+ 
+ // Mariner engine patch E14a: instance uniforms take only the slots they use, a failed allocation is retried.
++// E14b: indirect multimeshes cull their instances per shadow pass; here the API and the pass planes, the culling and
++// the shadows themselves on lavapipe by engine/tests/e14/shadow_cull.gd.
+ // Here: InstanceUniforms against a recording material storage (the slot counts asked for, reallocation, failure). The
+ // allocator of the Forward+ renderer (12 000 instances, colors, reallocation, freeing and adding again) is checked
+ // on lavapipe by engine/tests/e14/instance_uniforms.gd.
+@@ -164,4 +169,53 @@ TEST_CASE("[Mariner][E14a] Instance uniforms allocate the slots they use") {
+ 	RSG::material_storage = saved;
+ }
+ 
++static float side(const Vector4 &p_plane, const Vector3 &p_point) {
++	return p_plane.x * p_point.x + p_plane.y * p_point.y + p_plane.z * p_point.z + p_plane.w;
++}
++
++static bool inside(const Vector4 p_planes[4], const Vector3 &p_point, float p_radius = 0.0) {
++	for (int i = 0; i < 4; i++) {
++		if (side(p_planes[i], p_point) < -p_radius) {
++			return false;
++		}
++	}
++	return true;
++}
++
++TEST_CASE("[Mariner][E14b] API") {
++	MethodBind *m = ClassDB::get_method("RenderingServer", "multimesh_set_indirect_shadow_culling");
++	REQUIRE(m != nullptr);
++	CHECK(m->get_argument_count() == 2);
++	CHECK(ClassDB::get_method("RenderingServer", "multimesh_get_shadow_command_buffer_rd_rid") != nullptr);
++}
++
++TEST_CASE("[Mariner][E14b] Side planes of shadow passes") {
++	Vector4 planes[4];
++	// A cascade: orthographic, 20 x 10 m.
++	Projection ortho;
++	ortho.set_orthogonal(-10, 10, -5, 5, 0.1, 100);
++	RendererRD::MultiMeshShadowCull::get_side_planes(ortho, planes);
++	CHECK(inside(planes, Vector3(0, 0, -50)));
++	CHECK(inside(planes, Vector3(9.9, 4.9, -500))); // Near / far are not tested (casters before the cascade).
++	CHECK_FALSE(inside(planes, Vector3(11, 0, -50)));
++	CHECK_FALSE(inside(planes, Vector3(-11, 0, -50)));
++	CHECK_FALSE(inside(planes, Vector3(0, 6, -50)));
++	CHECK(inside(planes, Vector3(11, 0, -50), 1.5)); // A sphere reaching in.
++	CHECK(side(planes[1], Vector3(12, 0, -1)) == doctest::Approx(-2.0)); // Normalized: meters.
++
++	// A spot light: perspective 90 degrees.
++	Projection persp;
++	persp.set_perspective(90, 1.0, 0.1, 100);
++	RendererRD::MultiMeshShadowCull::get_side_planes(persp, planes);
++	CHECK(inside(planes, Vector3(0, 0, -10)));
++	CHECK_FALSE(inside(planes, Vector3(12, 0, -10)));
++	CHECK(side(planes[1], Vector3(12, 0, -10)) == doctest::Approx(-Math::SQRT2).epsilon(0.001));
++	CHECK(inside(planes, Vector3(12, 0, -10), 1.5));
++
++	// In the space of a multimesh moved 30 m along X: its point (-25, 0, -50) is (5, 0, -50) in the cascade.
++	RendererRD::MultiMeshShadowCull::get_side_planes(ortho * Projection(Transform3D(Basis(), Vector3(30, 0, 0))), planes);
++	CHECK(inside(planes, Vector3(-25, 0, -50)));
++	CHECK_FALSE(inside(planes, Vector3(0, 0, -50)));
++}
++
+ } // namespace TestMarinerE14

@@ -1,0 +1,1477 @@
+From 1db491ab665fc29c18b268311a1a099f353f844b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 4 Nov 2026 21:37:08 +0000
+Subject: [PATCH 36/36] Mariner E23: post set - GT7 tone mapper, film grain,
+ chromatic aberration, lens distortion, CAS
+
+Environment.TONE_MAPPER_GT7 (RenderingServer.ENV_TONE_MAPPER_GT7): the Gran
+Turismo 7 tone mapper (Polyphony Digital, SIGGRAPH 2025), ported from Spartan
+Engine (output.hlsl, commit cb258a150, MIT) to one GLSL include shared by
+Forward+, Mobile and Compatibility; per channel S-curve blended with an ICtCp
+intensity mapping, peak from the output max value (HDR output), constants on
+the CPU.
+
+CameraAttributes.image_* (RenderingServer.camera_attributes_set_image_effects),
+Forward+: lens distortion (barrel / pincushion, aspect-correct, zoom keeps the
+corners) and chromatic aberration in the tonemap pass input, animated film
+grain (value noise, mid-tone weighted, perceptual) before debanding, and
+contrast adaptive sharpening (AMD FidelityFX CAS, MIT, as used by Spartan) of
+the final image after tonemapping, SMAA and spatial upscaling.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ COPYRIGHT.txt                                 |  10 ++
+ doc/classes/CameraAttributes.xml              |  19 +++
+ doc/classes/Environment.xml                   |   3 +
+ doc/classes/RenderingServer.xml               |  15 ++
+ drivers/gles3/shaders/SCsub                   |   2 +
+ drivers/gles3/shaders/effects/SCsub           |   2 +
+ drivers/gles3/shaders/tonemap_inc.glsl        |   6 +
+ scene/resources/camera_attributes.cpp         |  67 ++++++++
+ scene/resources/camera_attributes.h           |  19 +++
+ scene/resources/environment.cpp               |   5 +-
+ scene/resources/environment.h                 |   1 +
+ servers/rendering/renderer_rd/effects/cas.cpp |  92 +++++++++++
+ servers/rendering/renderer_rd/effects/cas.h   |  66 ++++++++
+ .../renderer_rd/effects/tone_mapper.cpp       |  17 ++
+ .../renderer_rd/effects/tone_mapper.h         |  14 +-
+ .../renderer_rd/renderer_scene_render_rd.cpp  |  27 ++++
+ .../renderer_rd/renderer_scene_render_rd.h    |   2 +
+ .../renderer_rd/shaders/effects/cas.glsl      |  99 ++++++++++++
+ .../renderer_rd/shaders/effects/tonemap.glsl  |  92 ++++++++++-
+ .../shaders/effects/tonemap_gt7_inc.glsl      | 148 ++++++++++++++++++
+ .../shaders/effects/tonemap_mobile.glsl       |   5 +
+ servers/rendering/rendering_server.cpp        |   2 +
+ servers/rendering/rendering_server.h          |   1 +
+ servers/rendering/rendering_server_default.h  |   1 +
+ servers/rendering/rendering_server_enums.h    |   1 +
+ .../storage/camera_attributes_storage.cpp     |  23 +++
+ .../storage/camera_attributes_storage.h       |  20 +++
+ .../rendering/storage/environment_storage.cpp |  21 ++-
+ .../rendering/storage/environment_storage.h   |  10 ++
+ tests/mariner/test_mariner_e23.cpp            | 105 +++++++++++++
+ 30 files changed, 884 insertions(+), 11 deletions(-)
+ create mode 100644 servers/rendering/renderer_rd/effects/cas.cpp
+ create mode 100644 servers/rendering/renderer_rd/effects/cas.h
+ create mode 100644 servers/rendering/renderer_rd/shaders/effects/cas.glsl
+ create mode 100644 servers/rendering/renderer_rd/shaders/effects/tonemap_gt7_inc.glsl
+ create mode 100644 tests/mariner/test_mariner_e23.cpp
+
+diff --git a/COPYRIGHT.txt b/COPYRIGHT.txt
+index eb0981f40..367bd68b3 100644
+--- a/COPYRIGHT.txt
++++ b/COPYRIGHT.txt
+@@ -179,6 +179,16 @@ Comment: GTAO with bent normals from Spartan Engine (commit cb258a150, MIT)
+ Copyright: 2015-2026, Panos Karabelas
+ License: Expat
+ 
++Files: servers/rendering/renderer_rd/shaders/effects/tonemap_gt7_inc.glsl
++Comment: Gran Turismo 7 tone mapper from Spartan Engine (commit cb258a150, MIT)
++Copyright: 2015-2026, Panos Karabelas
++License: Expat
++
++Files: servers/rendering/renderer_rd/shaders/effects/cas.glsl
++Comment: AMD FidelityFX Contrast Adaptive Sharpening (as used by Spartan Engine, commit cb258a150)
++Copyright: 2017-2019, Advanced Micro Devices, Inc.
++License: Expat
++
+ Files: servers/rendering/renderer_rd/shaders/effects/smaa_blending.glsl
+  servers/rendering/renderer_rd/shaders/effects/smaa_weight_calculation.glsl
+  servers/rendering/renderer_rd/shaders/effects/smaa_edge_detection.glsl
+diff --git a/doc/classes/CameraAttributes.xml b/doc/classes/CameraAttributes.xml
+index 2aa1cc75e..f89c4cccb 100644
+--- a/doc/classes/CameraAttributes.xml
++++ b/doc/classes/CameraAttributes.xml
+@@ -30,6 +30,25 @@
+ 			If [member auto_exposure_enabled] is [code]true[/code], this can be used as a method of exposure compensation, doubling the value will increase the exposure value (measured in EV100) by 1 stop.
+ 			[b]Note:[/b] Only available when [member ProjectSettings.rendering/lights_and_shadows/use_physical_light_units] is enabled.
+ 		</member>
++		<member name="image_chromatic_aberration" type="float" setter="set_image_chromatic_aberration" getter="get_image_chromatic_aberration" default="0.0">
++			Chromatic aberration of the lens: red is shifted towards the center and blue outwards, in proportion to the distance from the center. At [code]1.0[/code] each channel moves by 2% of the image size at the edge of the frame. [code]0.0[/code] disables it.
++			[b]Note:[/b] Only supported by the Forward+ renderer, single view (not XR).
++		</member>
++		<member name="image_film_grain" type="float" setter="set_image_film_grain" getter="get_image_film_grain" default="0.0">
++			Strength of animated film grain. The grain is monochrome, added to the final (perceptual) image and strongest in the mid tones; it changes every frame. [code]0.0[/code] disables it.
++			[b]Note:[/b] Only supported by the Forward+ renderer, single view (not XR).
++		</member>
++		<member name="image_film_grain_size" type="float" setter="set_image_film_grain_size" getter="get_image_film_grain_size" default="1.5">
++			Size of the film grain in pixels of the output.
++		</member>
++		<member name="image_lens_distortion" type="float" setter="set_image_lens_distortion" getter="get_image_lens_distortion" default="0.0">
++			Radial lens distortion. Positive values give barrel distortion (straight lines near the edges bow outwards; the image is zoomed in so that the corners stay covered), negative values pincushion distortion (the edges of the image are cropped). [code]0.0[/code] disables it.
++			[b]Note:[/b] Only supported by the Forward+ renderer, single view (not XR).
++		</member>
++		<member name="image_sharpening" type="float" setter="set_image_sharpening" getter="get_image_sharpening" default="0.0">
++			Strength of contrast adaptive sharpening (AMD FidelityFX CAS) of the final image, after tonemapping, antialiasing and upscaling: edges and fine detail get sharper, flat areas and strong edges are left alone. Useful with TAA, FSR 2 or DLSS, which soften the image. [code]1.0[/code] is the CAS maximum, [code]0.0[/code] disables it.
++			[b]Note:[/b] Only supported by the Forward+ renderer, single view (not XR), without 2D MSAA on the viewport.
++		</member>
+ 		<member name="lens_dirt_intensity" type="float" setter="set_lens_dirt_intensity" getter="get_lens_dirt_intensity" default="1.0">
+ 			How much [member lens_dirt_texture] brightens the lens flare where it is light (and around the sun).
+ 		</member>
+diff --git a/doc/classes/Environment.xml b/doc/classes/Environment.xml
+index f424c204a..8dfb2e9e5 100644
+--- a/doc/classes/Environment.xml
++++ b/doc/classes/Environment.xml
+@@ -521,6 +521,9 @@
+ 		<constant name="TONE_MAPPER_AGX" value="4" enum="ToneMapper">
+ 			Uses an adjustable film-like tonemapping curve and desaturates bright values for a more realistic appearance. Better than other tonemappers at maintaining the hue of colors as they become brighter. The slowest tonemapping option.
+ 		</constant>
++		<constant name="TONE_MAPPER_GT7" value="5" enum="ToneMapper">
++			The Gran Turismo 7 tonemapper by Polyphony Digital (SIGGRAPH 2025). The darks and mid tones stay close to the input (mid grey [code]0.18[/code] maps to [code]0.179[/code]), the highlights roll off smoothly to the display peak; the saturation and the hue of bright colours are balanced in the ICtCp color space, so very bright colours fade towards white without shifting hue. With HDR output the curve uses the available peak brightness. [member tonemap_white] is not used.
++		</constant>
+ 		<constant name="GLOW_BLEND_MODE_ADDITIVE" value="0" enum="GlowBlendMode">
+ 			Adds the glow effect to the scene.
+ 		</constant>
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index b0dcd490c..dcfef1e32 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -111,6 +111,18 @@
+ 				[/codeblock]
+ 			</description>
+ 		</method>
++		<method name="camera_attributes_set_image_effects">
++			<return type="void" />
++			<param index="0" name="camera_attributes" type="RID" />
++			<param index="1" name="chromatic_aberration" type="float" />
++			<param index="2" name="lens_distortion" type="float" />
++			<param index="3" name="film_grain" type="float" />
++			<param index="4" name="film_grain_size" type="float" />
++			<param index="5" name="sharpening" type="float" />
++			<description>
++				Sets the image effects of the camera attributes: chromatic aberration, lens distortion, film grain (strength and size in pixels) and contrast adaptive sharpening. See [member CameraAttributes.image_chromatic_aberration], [member CameraAttributes.image_lens_distortion], [member CameraAttributes.image_film_grain], [member CameraAttributes.image_film_grain_size] and [member CameraAttributes.image_sharpening].
++			</description>
++		</method>
+ 		<method name="camera_attributes_set_lens_dirt">
+ 			<return type="void" />
+ 			<param index="0" name="camera_attributes" type="RID" />
+@@ -6079,6 +6091,9 @@
+ 		<constant name="ENV_TONE_MAPPER_AGX" value="4" enum="EnvironmentToneMapper">
+ 			Uses an adjustable film-like tonemapping curve and desaturates bright values for a more realistic appearance. Better than other tonemappers at maintaining the hue of colors as they become brighter. The slowest tonemapping option.
+ 		</constant>
++		<constant name="ENV_TONE_MAPPER_GT7" value="5" enum="EnvironmentToneMapper">
++			The Gran Turismo 7 tonemapper. See [constant Environment.TONE_MAPPER_GT7].
++		</constant>
+ 		<constant name="ENV_SSR_ROUGHNESS_QUALITY_DISABLED" value="0" enum="EnvironmentSSRRoughnessQuality">
+ 			Lowest quality of roughness filter for screen-space reflections. Rough materials will not have blurrier screen-space reflections compared to smooth (non-rough) materials. This is the fastest option.
+ 		</constant>
+diff --git a/drivers/gles3/shaders/SCsub b/drivers/gles3/shaders/SCsub
+index ecbaaf0c9..5211ac2b5 100644
+--- a/drivers/gles3/shaders/SCsub
++++ b/drivers/gles3/shaders/SCsub
+@@ -6,6 +6,8 @@ Import("env")
+ if "GLES3_GLSL" in env["BUILDERS"]:
+     # find all include files
+     gl_include_files = [str(f) for f in Glob("*_inc.glsl")]
++    # Mariner E23: tonemap_inc.glsl includes the GT7 tone mapper of the RenderingDevice renderers.
++    gl_include_files += ["#servers/rendering/renderer_rd/shaders/effects/tonemap_gt7_inc.glsl"]
+ 
+     # find all shader code(all glsl files excluding our include files)
+     glsl_files = [str(f) for f in Glob("*.glsl") if str(f) not in gl_include_files]
+diff --git a/drivers/gles3/shaders/effects/SCsub b/drivers/gles3/shaders/effects/SCsub
+index 387c317b9..7b8f1f091 100644
+--- a/drivers/gles3/shaders/effects/SCsub
++++ b/drivers/gles3/shaders/effects/SCsub
+@@ -6,6 +6,8 @@ Import("env")
+ if "GLES3_GLSL" in env["BUILDERS"]:
+     # find all include files
+     gl_include_files = [str(f) for f in Glob("*_inc.glsl")]
++    # Mariner E23: post.glsl includes ../tonemap_inc.glsl, which includes the GT7 tone mapper of the RD renderers.
++    gl_include_files += ["#drivers/gles3/shaders/tonemap_inc.glsl", "#servers/rendering/renderer_rd/shaders/effects/tonemap_gt7_inc.glsl"]
+ 
+     # find all shader code(all glsl files excluding our include files)
+     glsl_files = [str(f) for f in Glob("*.glsl") if str(f) not in gl_include_files]
+diff --git a/drivers/gles3/shaders/tonemap_inc.glsl b/drivers/gles3/shaders/tonemap_inc.glsl
+index eb160a1f1..83c56b994 100644
+--- a/drivers/gles3/shaders/tonemap_inc.glsl
++++ b/drivers/gles3/shaders/tonemap_inc.glsl
+@@ -174,6 +174,10 @@ vec3 tonemap_agx(vec3 color) {
+ #define TONEMAPPER_FILMIC 2
+ #define TONEMAPPER_ACES 3
+ #define TONEMAPPER_AGX 4
++#define TONEMAPPER_GT7 5
++
++// Mariner E23: shared with the RenderingDevice renderers.
++#include "../../../servers/rendering/renderer_rd/shaders/effects/tonemap_gt7_inc.glsl"
+ 
+ vec3 apply_tonemapping(vec3 color) { // inputs are LINEAR
+ 	if (tonemapper == TONEMAPPER_LINEAR) {
+@@ -190,6 +194,8 @@ vec3 apply_tonemapping(vec3 color) { // inputs are LINEAR
+ 		return tonemap_filmic(color);
+ 	} else if (tonemapper == TONEMAPPER_ACES) {
+ 		return tonemap_aces(color);
++	} else if (tonemapper == TONEMAPPER_GT7) {
++		return tonemap_gt7(color, tonemapper_params.x, tonemapper_params.y);
+ 	} else { // TONEMAPPER_AGX
+ 		return tonemap_agx(color);
+ 	}
+diff --git a/scene/resources/camera_attributes.cpp b/scene/resources/camera_attributes.cpp
+index dbf8e0f90..0beee2d76 100644
+--- a/scene/resources/camera_attributes.cpp
++++ b/scene/resources/camera_attributes.cpp
+@@ -244,6 +244,55 @@ float CameraAttributes::get_lens_dirt_intensity() const {
+ 	return lens_dirt_intensity;
+ }
+ 
++void CameraAttributes::_update_image_effects() {
++	RS::get_singleton()->camera_attributes_set_image_effects(get_rid(), image_chromatic_aberration, image_lens_distortion, image_film_grain, image_film_grain_size, image_sharpening);
++}
++
++void CameraAttributes::set_image_chromatic_aberration(float p_value) {
++	image_chromatic_aberration = CLAMP(p_value, 0.0f, 1.0f);
++	_update_image_effects();
++}
++
++float CameraAttributes::get_image_chromatic_aberration() const {
++	return image_chromatic_aberration;
++}
++
++void CameraAttributes::set_image_lens_distortion(float p_value) {
++	image_lens_distortion = CLAMP(p_value, -1.0f, 1.0f);
++	_update_image_effects();
++}
++
++float CameraAttributes::get_image_lens_distortion() const {
++	return image_lens_distortion;
++}
++
++void CameraAttributes::set_image_film_grain(float p_value) {
++	image_film_grain = CLAMP(p_value, 0.0f, 1.0f);
++	_update_image_effects();
++}
++
++float CameraAttributes::get_image_film_grain() const {
++	return image_film_grain;
++}
++
++void CameraAttributes::set_image_film_grain_size(float p_value) {
++	image_film_grain_size = CLAMP(p_value, 1.0f, 3.99f);
++	_update_image_effects();
++}
++
++float CameraAttributes::get_image_film_grain_size() const {
++	return image_film_grain_size;
++}
++
++void CameraAttributes::set_image_sharpening(float p_value) {
++	image_sharpening = CLAMP(p_value, 0.0f, 1.0f);
++	_update_image_effects();
++}
++
++float CameraAttributes::get_image_sharpening() const {
++	return image_sharpening;
++}
++
+ void CameraAttributes::_validate_property(PropertyInfo &p_property) const {
+ 	if (!Engine::get_singleton()->is_editor_hint()) {
+ 		return;
+@@ -306,6 +355,24 @@ void CameraAttributes::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_camera_motion", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_motion_blur_camera_motion", "get_motion_blur_camera_motion");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_max_length", PROPERTY_HINT_RANGE, "0,0.25,0.001"), "set_motion_blur_max_length", "get_motion_blur_max_length");
+ 
++	ClassDB::bind_method(D_METHOD("set_image_chromatic_aberration", "amount"), &CameraAttributes::set_image_chromatic_aberration);
++	ClassDB::bind_method(D_METHOD("get_image_chromatic_aberration"), &CameraAttributes::get_image_chromatic_aberration);
++	ClassDB::bind_method(D_METHOD("set_image_lens_distortion", "amount"), &CameraAttributes::set_image_lens_distortion);
++	ClassDB::bind_method(D_METHOD("get_image_lens_distortion"), &CameraAttributes::get_image_lens_distortion);
++	ClassDB::bind_method(D_METHOD("set_image_film_grain", "amount"), &CameraAttributes::set_image_film_grain);
++	ClassDB::bind_method(D_METHOD("get_image_film_grain"), &CameraAttributes::get_image_film_grain);
++	ClassDB::bind_method(D_METHOD("set_image_film_grain_size", "size"), &CameraAttributes::set_image_film_grain_size);
++	ClassDB::bind_method(D_METHOD("get_image_film_grain_size"), &CameraAttributes::get_image_film_grain_size);
++	ClassDB::bind_method(D_METHOD("set_image_sharpening", "amount"), &CameraAttributes::set_image_sharpening);
++	ClassDB::bind_method(D_METHOD("get_image_sharpening"), &CameraAttributes::get_image_sharpening);
++
++	ADD_GROUP("Image", "image_");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "image_chromatic_aberration", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_image_chromatic_aberration", "get_image_chromatic_aberration");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "image_lens_distortion", PROPERTY_HINT_RANGE, "-1,1,0.01"), "set_image_lens_distortion", "get_image_lens_distortion");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "image_film_grain", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_image_film_grain", "get_image_film_grain");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "image_film_grain_size", PROPERTY_HINT_RANGE, "1,3.99,0.01,suffix:px"), "set_image_film_grain_size", "get_image_film_grain_size");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "image_sharpening", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_image_sharpening", "get_image_sharpening");
++
+ 	ClassDB::bind_method(D_METHOD("set_lens_flare_enabled", "enabled"), &CameraAttributes::set_lens_flare_enabled);
+ 	ClassDB::bind_method(D_METHOD("is_lens_flare_enabled"), &CameraAttributes::is_lens_flare_enabled);
+ 	ClassDB::bind_method(D_METHOD("set_lens_dirt_texture", "texture"), &CameraAttributes::set_lens_dirt_texture);
+diff --git a/scene/resources/camera_attributes.h b/scene/resources/camera_attributes.h
+index a767fcc2b..55d3dc9e4 100644
+--- a/scene/resources/camera_attributes.h
++++ b/scene/resources/camera_attributes.h
+@@ -76,6 +76,14 @@ protected:
+ 	Ref<Texture2D> lens_dirt_texture;
+ 	void _update_lens_flare();
+ 
++	// Mariner E23: image effects.
++	float image_chromatic_aberration = 0.0;
++	float image_lens_distortion = 0.0;
++	float image_film_grain = 0.0;
++	float image_film_grain_size = 1.5;
++	float image_sharpening = 0.0;
++	void _update_image_effects();
++
+ public:
+ 	virtual RID get_rid() const override;
+ 	virtual float calculate_exposure_normalization() const { return 1.0; }
+@@ -101,6 +109,17 @@ public:
+ 	void set_motion_blur_max_length(float p_length);
+ 	float get_motion_blur_max_length() const;
+ 
++	void set_image_chromatic_aberration(float p_value);
++	float get_image_chromatic_aberration() const;
++	void set_image_lens_distortion(float p_value);
++	float get_image_lens_distortion() const;
++	void set_image_film_grain(float p_value);
++	float get_image_film_grain() const;
++	void set_image_film_grain_size(float p_value);
++	float get_image_film_grain_size() const;
++	void set_image_sharpening(float p_value);
++	float get_image_sharpening() const;
++
+ 	void set_lens_flare_enabled(bool p_enabled);
+ 	bool is_lens_flare_enabled() const;
+ 	void set_lens_flare_intensity(float p_value);
+diff --git a/scene/resources/environment.cpp b/scene/resources/environment.cpp
+index bebcc1427..2e67c6ec1 100644
+--- a/scene/resources/environment.cpp
++++ b/scene/resources/environment.cpp
+@@ -1388,7 +1388,7 @@ void Environment::_validate_property(PropertyInfo &p_property) const {
+ 	}
+ 
+ 	if (p_property.name == "tonemap_white") {
+-		if (tone_mapper == TONE_MAPPER_LINEAR || tone_mapper == TONE_MAPPER_AGX) {
++		if (tone_mapper == TONE_MAPPER_LINEAR || tone_mapper == TONE_MAPPER_AGX || tone_mapper == TONE_MAPPER_GT7) {
+ 			p_property.usage = PROPERTY_USAGE_NO_EDITOR;
+ 		}
+ 		return;
+@@ -1555,7 +1555,7 @@ void Environment::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_tonemap_agx_contrast"), &Environment::get_tonemap_agx_contrast);
+ 
+ 	ADD_GROUP("Tonemap", "tonemap_");
+-	ADD_PROPERTY(PropertyInfo(Variant::INT, "tonemap_mode", PROPERTY_HINT_ENUM, "Linear,Reinhard,Filmic,ACES,AgX"), "set_tonemapper", "get_tonemapper");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "tonemap_mode", PROPERTY_HINT_ENUM, "Linear,Reinhard,Filmic,ACES,AgX,Gran Turismo 7"), "set_tonemapper", "get_tonemapper");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "tonemap_exposure", PROPERTY_HINT_RANGE, "0,4,0.01,or_greater"), "set_tonemap_exposure", "get_tonemap_exposure");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "tonemap_white", PROPERTY_HINT_RANGE, "1,16,0.01,or_greater"), "set_tonemap_white", "get_tonemap_white");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "tonemap_agx_white", PROPERTY_HINT_RANGE, "2,16.5,0.01,or_greater"), "set_tonemap_agx_white", "get_tonemap_agx_white");
+@@ -1948,6 +1948,7 @@ void Environment::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(TONE_MAPPER_FILMIC);
+ 	BIND_ENUM_CONSTANT(TONE_MAPPER_ACES);
+ 	BIND_ENUM_CONSTANT(TONE_MAPPER_AGX);
++	BIND_ENUM_CONSTANT(TONE_MAPPER_GT7);
+ 
+ 	BIND_ENUM_CONSTANT(GLOW_BLEND_MODE_ADDITIVE);
+ 	BIND_ENUM_CONSTANT(GLOW_BLEND_MODE_SCREEN);
+diff --git a/scene/resources/environment.h b/scene/resources/environment.h
+index 289ec7a27..79d03941f 100644
+--- a/scene/resources/environment.h
++++ b/scene/resources/environment.h
+@@ -69,6 +69,7 @@ public:
+ 		TONE_MAPPER_FILMIC,
+ 		TONE_MAPPER_ACES,
+ 		TONE_MAPPER_AGX,
++		TONE_MAPPER_GT7, // Mariner E23.
+ 	};
+ 
+ 	enum SDFGIYScale {
+diff --git a/servers/rendering/renderer_rd/effects/cas.cpp b/servers/rendering/renderer_rd/effects/cas.cpp
+new file mode 100644
+index 000000000..e3bcd0979
+--- /dev/null
++++ b/servers/rendering/renderer_rd/effects/cas.cpp
+@@ -0,0 +1,92 @@
++/**************************************************************************/
++/*  cas.cpp                                                               */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "cas.h"
++
++#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
++#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
++#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
++
++using namespace RendererRD;
++
++CAS::CAS() {
++	Vector<String> modes;
++	modes.push_back("");
++	shader.initialize(modes);
++	shader_version = shader.version_create();
++	pipeline.setup(shader.version_get_shader(shader_version, 0), RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), RD::PipelineDepthStencilState(), RD::PipelineColorBlendState::create_disabled(), 0);
++}
++
++CAS::~CAS() {
++	pipeline.clear();
++	shader.version_free(shader_version);
++}
++
++float CAS::peak_for_amount(float p_amount) {
++	float amount = CLAMP(p_amount, 0.0f, 1.0f);
++	return -amount / Math::lerp(8.0f, 5.0f, amount);
++}
++
++void CAS::process(RenderSceneBuffersRD *p_buffers, RID p_target, RID p_target_framebuffer, const Size2i &p_size, float p_amount, float p_max_value) {
++	ERR_FAIL_NULL(p_buffers);
++	RD *rd = RD::get_singleton();
++	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
++	MaterialStorage *material_storage = MaterialStorage::get_singleton();
++
++	// The render target is read around each pixel while it is written: sharpen from a copy.
++	const RD::DataFormat format = rd->texture_get_format(p_target).format;
++	const StringName context = SNAME("Mariner_cas");
++	const StringName name = SNAME("source");
++	if (p_buffers->has_texture(context, name)) {
++		RD::TextureFormat tf = p_buffers->get_texture_format(context, name);
++		if (tf.format != format || int(tf.width) != p_size.x || int(tf.height) != p_size.y) {
++			p_buffers->clear_context(context); // Output format or size changed (HDR toggled, resized target).
++		}
++	}
++	RID source = p_buffers->has_texture(context, name) ? p_buffers->get_texture(context, name) : p_buffers->create_texture(context, name, format, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT, RD::TEXTURE_SAMPLES_1, p_size, 1, 1, true);
++	rd->texture_copy(p_target, source, Vector3(), Vector3(), Vector3(p_size.x, p_size.y, 1), 0, 0, 0, 0);
++
++	Params params;
++	params.size[0] = p_size.x;
++	params.size[1] = p_size.y;
++	params.peak = peak_for_amount(p_amount);
++	params.inv_max_value = 1.0f / MAX(p_max_value, 1.0f);
++
++	RID shader_rid = shader.version_get_shader(shader_version, 0);
++	RID nearest = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
++	RD::Uniform u_source(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, source }));
++
++	RD::DrawListID draw_list = rd->draw_list_begin(p_target_framebuffer);
++	rd->draw_list_bind_render_pipeline(draw_list, pipeline.get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(p_target_framebuffer), false, rd->draw_list_get_current_pass()));
++	rd->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader_rid, 0, u_source), 0);
++	rd->draw_list_set_push_constant(draw_list, &params, sizeof(Params));
++	rd->draw_list_draw(draw_list, false, 1u, 3u);
++	rd->draw_list_end();
++}
+diff --git a/servers/rendering/renderer_rd/effects/cas.h b/servers/rendering/renderer_rd/effects/cas.h
+new file mode 100644
+index 000000000..caedce3d9
+--- /dev/null
++++ b/servers/rendering/renderer_rd/effects/cas.h
+@@ -0,0 +1,66 @@
++/**************************************************************************/
++/*  cas.h                                                                 */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
++#include "servers/rendering/renderer_rd/shaders/effects/cas.glsl.gen.h"
++#include "servers/rendering/rendering_device.h"
++
++class RenderSceneBuffersRD;
++
++namespace RendererRD {
++
++// Mariner E23: contrast adaptive sharpening (AMD FidelityFX CAS) of the final image (CameraAttributes.image_sharpening).
++class CAS {
++	struct Params {
++		int32_t size[2];
++		float peak;
++		float inv_max_value;
++	};
++
++	CasShaderRD shader;
++	RID shader_version;
++	PipelineCacheRD pipeline;
++
++public:
++	CAS();
++	~CAS();
++
++	// CAS peak weight for an amount (0 = off, 1 = the CAS maximum): -1 / lerp(8, 5, amount), scaled by the amount
++	// so that small amounts sharpen little.
++	static float peak_for_amount(float p_amount);
++
++	// Sharpens the render target texture p_target (p_size) in place: copies it into a texture of p_buffers, then
++	// draws the sharpened image into p_target_framebuffer.
++	void process(RenderSceneBuffersRD *p_buffers, RID p_target, RID p_target_framebuffer, const Size2i &p_size, float p_amount, float p_max_value);
++};
++
++} // namespace RendererRD
+diff --git a/servers/rendering/renderer_rd/effects/tone_mapper.cpp b/servers/rendering/renderer_rd/effects/tone_mapper.cpp
+index 3ee5b78aa..4d2f1bb7a 100644
+--- a/servers/rendering/renderer_rd/effects/tone_mapper.cpp
++++ b/servers/rendering/renderer_rd/effects/tone_mapper.cpp
+@@ -170,6 +170,21 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
+ 
+ 	tonemap.push_constant.flags |= p_settings.convert_to_srgb ? TONEMAP_FLAG_CONVERT_TO_SRGB : 0;
+ 
++	// Mariner E23: lens distortion, chromatic aberration and film grain; not for multiview.
++	if (p_settings.view_count == 1) {
++		if (p_settings.chromatic_aberration > 0.0f || p_settings.lens_distortion != 0.0f) {
++			tonemap.push_constant.flags |= TONEMAP_FLAG_USE_LENS_DISTORTION;
++			tonemap.push_constant.image_effects[0] = p_settings.chromatic_aberration;
++			tonemap.push_constant.image_effects[1] = p_settings.lens_distortion;
++		}
++		if (p_settings.film_grain > 0.0f) {
++			tonemap.push_constant.flags |= TONEMAP_FLAG_USE_FILM_GRAIN;
++			tonemap.push_constant.image_effects[2] = p_settings.film_grain;
++			// Integer part: seed of the frame; fraction: grain size / 4 (1 to 4 pixels).
++			tonemap.push_constant.image_effects[3] = float(p_settings.frame % 4096u) + CLAMP(p_settings.film_grain_size, 1.0f, 3.99f) * 0.25f;
++		}
++	}
++
+ 	if (p_settings.view_count > 1) {
+ 		// Use USE_MULTIVIEW versions
+ 		mode += 4;
+@@ -264,6 +279,7 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
+ 	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_FILMIC ? TONEMAP_MOBILE_FLAG_TONEMAPPER_FILMIC : 0;
+ 	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_ACES ? TONEMAP_MOBILE_FLAG_TONEMAPPER_ACES : 0;
+ 	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_AGX ? TONEMAP_MOBILE_FLAG_TONEMAPPER_AGX : 0;
++	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_GT7 ? TONEMAP_MOBILE_FLAG_TONEMAPPER_GT7 : 0;
+ 	spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_ADDITIVE ? TONEMAP_MOBILE_FLAG_GLOW_MODE_ADD : 0;
+ 	spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_SCREEN ? TONEMAP_MOBILE_FLAG_GLOW_MODE_SCREEN : 0;
+ 	spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_SOFTLIGHT ? TONEMAP_MOBILE_FLAG_GLOW_MODE_SOFTLIGHT : 0;
+@@ -354,6 +370,7 @@ void ToneMapper::tonemapper_subpass(RD::DrawListID p_subpass_draw_list, RID p_so
+ 	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_FILMIC ? TONEMAP_MOBILE_FLAG_TONEMAPPER_FILMIC : 0;
+ 	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_ACES ? TONEMAP_MOBILE_FLAG_TONEMAPPER_ACES : 0;
+ 	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_AGX ? TONEMAP_MOBILE_FLAG_TONEMAPPER_AGX : 0;
++	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_GT7 ? TONEMAP_MOBILE_FLAG_TONEMAPPER_GT7 : 0;
+ 	//spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_ADDITIVE ? TONEMAP_MOBILE_FLAG_GLOW_MODE_ADD : 0;
+ 	//spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_SCREEN ? TONEMAP_MOBILE_FLAG_GLOW_MODE_SCREEN : 0;
+ 	//spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_SOFTLIGHT ? TONEMAP_MOBILE_FLAG_GLOW_MODE_SOFTLIGHT : 0;
+diff --git a/servers/rendering/renderer_rd/effects/tone_mapper.h b/servers/rendering/renderer_rd/effects/tone_mapper.h
+index 68b6da175..d24a14653 100644
+--- a/servers/rendering/renderer_rd/effects/tone_mapper.h
++++ b/servers/rendering/renderer_rd/effects/tone_mapper.h
+@@ -75,6 +75,8 @@ private:
+ 		TONEMAP_FLAG_USE_FXAA = (1 << 4),
+ 		TONEMAP_FLAG_USE_8_BIT_DEBANDING = (1 << 5),
+ 		TONEMAP_FLAG_CONVERT_TO_SRGB = (1 << 6),
++		TONEMAP_FLAG_USE_LENS_DISTORTION = (1 << 7), // Mariner E23.
++		TONEMAP_FLAG_USE_FILM_GRAIN = (1 << 8),
+ 	};
+ 
+ 	enum FlagsMobile {
+@@ -98,7 +100,8 @@ private:
+ 		TONEMAP_MOBILE_FLAG_GLOW_MODE_SOFTLIGHT = (1 << 15),
+ 		TONEMAP_MOBILE_FLAG_GLOW_MODE_REPLACE = (1 << 16),
+ 		TONEMAP_MOBILE_FLAG_GLOW_MODE_MIX = (1 << 17),
+-		TONEMAP_MOBILE_ADRENO_BUG = (1 << 18), // Needs to be last so we force the pipeline cache to specify specializations for all variants.
++		TONEMAP_MOBILE_FLAG_TONEMAPPER_GT7 = (1 << 18), // Mariner E23.
++		TONEMAP_MOBILE_ADRENO_BUG = (1 << 19), // Needs to be last so we force the pipeline cache to specify specializations for all variants.
+ 	};
+ 
+ 	struct TonemapPushConstant {
+@@ -122,6 +125,8 @@ private:
+ 		float luminance_multiplier; //  4 - 96
+ 
+ 		float tonemapper_params[4]; //  16 - 112
++
++		float image_effects[4]; //  16 - 128, Mariner E23: chromatic aberration, lens distortion, grain, grain seed + size.
+ 	};
+ 
+ 	struct TonemapPushConstantMobile {
+@@ -207,6 +212,13 @@ public:
+ 		bool bilinear_filtering = true;
+ 
+ 		bool convert_to_srgb = false;
++
++		// Mariner E23 (Forward+ only, single view): lens and film effects of the camera attributes.
++		float chromatic_aberration = 0.0;
++		float lens_distortion = 0.0;
++		float film_grain = 0.0;
++		float film_grain_size = 1.5;
++		uint32_t frame = 0;
+ 	};
+ 
+ 	void tonemapper(RID p_source_color, RID p_dst_framebuffer, const TonemapSettings &p_settings);
+diff --git a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+index b18f41f5a..f5b99f03e 100644
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+@@ -830,6 +830,16 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
+ 		tonemap.luminance_multiplier = rb->get_luminance_multiplier();
+ 		tonemap.view_count = rb->get_view_count();
+ 
++		// Mariner E23: lens distortion, chromatic aberration and film grain of the camera attributes (Forward+).
++		if (can_use_effects && can_use_storage) {
++			const RendererCameraAttributes::ImageEffects image_effects = RSG::camera_attributes->camera_attributes_get_image_effects(p_render_data->camera_attributes);
++			tonemap.chromatic_aberration = image_effects.chromatic_aberration;
++			tonemap.lens_distortion = image_effects.lens_distortion;
++			tonemap.film_grain = image_effects.film_grain;
++			tonemap.film_grain_size = image_effects.film_grain_size;
++			tonemap.frame = uint32_t(RSG::rasterizer->get_frame_number());
++		}
++
+ 		RID dest_fb;
+ 		RD::DataFormat dest_fb_format;
+ 		if (using_scaling_pass || use_smaa) {
+@@ -958,6 +968,18 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
+ 		RD::get_singleton()->draw_command_end_label();
+ 	}
+ 
++	// Mariner E23: contrast adaptive sharpening of the final image (after tonemapping, SMAA and spatial upscaling).
++	if (cas && can_use_effects && can_use_storage && rb->get_view_count() == 1 && !dest_is_msaa_2d) {
++		const float sharpening = RSG::camera_attributes->camera_attributes_get_image_effects(p_render_data->camera_attributes).sharpening;
++		if (sharpening > 0.0f) {
++			RENDER_TIMESTAMP("CAS");
++			RD::get_singleton()->draw_command_begin_label("CAS");
++			const bool using_hdr = texture_storage->render_target_is_using_hdr(render_target);
++			cas->process(rb.ptr(), texture_storage->render_target_get_rd_texture(render_target), texture_storage->render_target_get_rd_framebuffer(render_target), target_size, sharpening, using_hdr ? p_render_data->window_output_max_value : 1.0f);
++			RD::get_singleton()->draw_command_end_label();
++		}
++	}
++
+ 	texture_storage->render_target_disable_clear_request(render_target);
+ }
+ 
+@@ -1937,6 +1959,7 @@ void RendererSceneRenderRD::init() {
+ 	if (can_use_storage) {
+ 		motion_blur = memnew(RendererRD::MotionBlur); // Mariner E15a.
+ 		lens_flare = memnew(RendererRD::LensFlare); // Mariner E15b.
++		cas = memnew(RendererRD::CAS); // Mariner E23.
+ 	}
+ 	copy_effects = memnew(RendererRD::CopyEffects(raster_effects));
+ 	debug_effects = memnew(RendererRD::DebugEffects);
+@@ -1960,6 +1983,10 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
+ 		memdelete(forward_id_storage);
+ 	}
+ 
++	if (cas) {
++		memdelete(cas); // Mariner E23.
++		cas = nullptr;
++	}
+ 	if (lens_flare) {
+ 		memdelete(lens_flare); // Mariner E15b.
+ 		lens_flare = nullptr;
+diff --git a/servers/rendering/renderer_rd/renderer_scene_render_rd.h b/servers/rendering/renderer_rd/renderer_scene_render_rd.h
+index 32e6d2e02..3ae9406fa 100644
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.h
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.h
+@@ -32,6 +32,7 @@
+ 
+ #include "servers/rendering/renderer_compositor.h"
+ #include "servers/rendering/renderer_rd/effects/bokeh_dof.h"
++#include "servers/rendering/renderer_rd/effects/cas.h"
+ #include "servers/rendering/renderer_rd/effects/copy_effects.h"
+ #include "servers/rendering/renderer_rd/effects/debug_effects.h"
+ #include "servers/rendering/renderer_rd/effects/fsr.h"
+@@ -65,6 +66,7 @@ protected:
+ 	RendererRD::BokehDOF *bokeh_dof = nullptr;
+ 	RendererRD::MotionBlur *motion_blur = nullptr; // Mariner E15a.
+ 	RendererRD::LensFlare *lens_flare = nullptr; // Mariner E15b.
++	RendererRD::CAS *cas = nullptr; // Mariner E23.
+ 	RendererRD::CopyEffects *copy_effects = nullptr;
+ 	RendererRD::DebugEffects *debug_effects = nullptr;
+ 	RendererRD::Luminance *luminance = nullptr;
+diff --git a/servers/rendering/renderer_rd/shaders/effects/cas.glsl b/servers/rendering/renderer_rd/shaders/effects/cas.glsl
+new file mode 100644
+index 000000000..83fe30a83
+--- /dev/null
++++ b/servers/rendering/renderer_rd/shaders/effects/cas.glsl
+@@ -0,0 +1,99 @@
++#[vertex]
++
++#version 450
++
++#VERSION_DEFINES
++
++void main() {
++	vec2 vertex_base;
++	if (gl_VertexIndex == 0) {
++		vertex_base = vec2(-1.0, -1.0);
++	} else if (gl_VertexIndex == 1) {
++		vertex_base = vec2(-1.0, 3.0);
++	} else {
++		vertex_base = vec2(3.0, -1.0);
++	}
++	gl_Position = vec4(vertex_base, 0.0, 1.0);
++}
++
++#[fragment]
++
++#version 450
++
++#VERSION_DEFINES
++
++// Mariner E23: contrast adaptive sharpening, the no-scaling path of AMD FidelityFX CAS (ffx_cas.h 1.20190610, with
++// CAS_BETTER_DIAGONALS and CAS_GO_SLOWER), as used by Spartan Engine (data/shaders/amd_fidelity_fx/cas.hlsl,
++// commit cb258a150). Translated from HLSL / ffx_a.h to GLSL for a Godot raster pass; values are normalized by the
++// output max value so that HDR output keeps its range.
++//
++// Copyright (c) 2017-2019 Advanced Micro Devices, Inc. All rights reserved.
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
++// documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
++// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
++// persons to whom the Software is furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
++// Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
++// WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
++// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
++// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++
++layout(set = 0, binding = 0) uniform sampler2D source_color;
++
++layout(push_constant, std430) uniform Params {
++	ivec2 size;
++	float peak; // -1 / mix(8, 5, sharpness) × amount: weight of the 4 neighbours at full contrast headroom.
++	float inv_max_value;
++}
++params;
++
++layout(location = 0) out vec4 frag_color;
++
++vec3 cas_load(ivec2 p) {
++	return clamp(texelFetch(source_color, clamp(p, ivec2(0), params.size - 1), 0).rgb * params.inv_max_value, vec3(0.0), vec3(1.0));
++}
++
++void main() {
++	ivec2 sp = ivec2(gl_FragCoord.xy);
++
++	// a b c
++	// d e f
++	// g h i
++	vec3 a = cas_load(sp + ivec2(-1, -1));
++	vec3 b = cas_load(sp + ivec2(0, -1));
++	vec3 c = cas_load(sp + ivec2(1, -1));
++	vec3 d = cas_load(sp + ivec2(-1, 0));
++	vec4 e4 = texelFetch(source_color, sp, 0);
++	vec3 e = clamp(e4.rgb * params.inv_max_value, vec3(0.0), vec3(1.0));
++	vec3 f = cas_load(sp + ivec2(1, 0));
++	vec3 g = cas_load(sp + ivec2(-1, 1));
++	vec3 h = cas_load(sp + ivec2(0, 1));
++	vec3 i = cas_load(sp + ivec2(1, 1));
++
++	// Soft min and max (cross + full 3x3, 2.0x bigger).
++	vec3 mn = min(min(min(d, e), min(f, b)), h);
++	vec3 mn2 = min(min(min(mn, a), min(c, g)), i);
++	mn = mn + mn2;
++	vec3 mx = max(max(max(d, e), max(f, b)), h);
++	vec3 mx2 = max(max(max(mx, a), max(c, g)), i);
++	mx = mx + mx2;
++
++	// Smooth minimum distance to the signal limit divided by the smooth max.
++	vec3 rcp_m = 1.0 / max(mx, vec3(1e-5));
++	vec3 amp = clamp(min(mn, 2.0 - mx) * rcp_m, vec3(0.0), vec3(1.0));
++	amp = sqrt(amp);
++
++	// Filter shape:
++	// 0 w 0
++	// w 1 w
++	// 0 w 0
++	float w = amp.g * params.peak;
++	float rcp_weight = 1.0 / (1.0 + 4.0 * w);
++	vec3 pix = clamp((b * w + d * w + f * w + h * w + e) * rcp_weight, vec3(0.0), vec3(1.0));
++
++	frag_color = vec4(pix / params.inv_max_value, e4.a);
++}
+diff --git a/servers/rendering/renderer_rd/shaders/effects/tonemap.glsl b/servers/rendering/renderer_rd/shaders/effects/tonemap.glsl
+index 0d6659251..5b5a7dbbf 100644
+--- a/servers/rendering/renderer_rd/shaders/effects/tonemap.glsl
++++ b/servers/rendering/renderer_rd/shaders/effects/tonemap.glsl
+@@ -62,6 +62,8 @@ layout(set = 3, binding = 0) uniform sampler3D source_color_correction;
+ #define FLAG_USE_FXAA (1 << 4)
+ #define FLAG_USE_8_BIT_DEBANDING (1 << 5)
+ #define FLAG_CONVERT_TO_SRGB (1 << 6)
++#define FLAG_USE_LENS_DISTORTION (1 << 7) // Mariner E23: lens distortion and/or chromatic aberration.
++#define FLAG_USE_FILM_GRAIN (1 << 8) // Mariner E23.
+ 
+ layout(push_constant, std430) uniform Params {
+ 	vec3 bcs;
+@@ -84,9 +86,15 @@ layout(push_constant, std430) uniform Params {
+ 	float luminance_multiplier;
+ 
+ 	vec4 tonemapper_params;
++
++	// Mariner E23: x chromatic aberration, y lens distortion, z film grain, w grain seed (integer part) and grain size
++	// (fraction × 4, in pixels).
++	vec4 image_effects;
+ }
+ params;
+ 
++#include "tonemap_gt7_inc.glsl"
++
+ layout(location = 0) out vec4 frag_color;
+ 
+ // Based on Reinhard's extended formula, see equation 4 in https://doi.org/cjbgrt
+@@ -242,6 +250,7 @@ vec3 srgb_to_linear(vec3 color) {
+ #define TONEMAPPER_FILMIC 2
+ #define TONEMAPPER_ACES 3
+ #define TONEMAPPER_AGX 4
++#define TONEMAPPER_GT7 5
+ 
+ vec3 apply_tonemapping(vec3 color) { // inputs are LINEAR
+ 	if (params.tonemapper == TONEMAPPER_LINEAR) {
+@@ -258,6 +267,8 @@ vec3 apply_tonemapping(vec3 color) { // inputs are LINEAR
+ 		return tonemap_filmic(color);
+ 	} else if (params.tonemapper == TONEMAPPER_ACES) {
+ 		return tonemap_aces(color);
++	} else if (params.tonemapper == TONEMAPPER_GT7) {
++		return tonemap_gt7(color, params.tonemapper_params.x, params.tonemapper_params.y);
+ 	} else { // TONEMAPPER_AGX
+ 		return tonemap_agx(color);
+ 	}
+@@ -851,11 +862,59 @@ vec3 screen_space_dither(vec2 frag_coord, float bit_alignment_diviser) {
+ 	return (dither.rgb - 0.5) / bit_alignment_diviser;
+ }
+ 
++// Mariner E23: radial lens distortion (barrel for positive amounts, pincushion for negative). The radius is measured
++// with the aspect ratio of the view, 1.0 at the corners; barrel distortion zooms in so that the corners stay inside.
++// After the lens distortion of Spartan Engine (chromatic_aberration.hlsl, MIT); own aspect handling and zoom.
++vec2 lens_distort(vec2 uv) {
++	float aspect = params.pixel_size.y / params.pixel_size.x;
++	vec2 d = (uv - 0.5) * vec2(aspect, 1.0);
++	float r2 = dot(d, d) / (0.25 * (aspect * aspect + 1.0));
++	float k = params.image_effects.y;
++	float zoom = 1.0 / (1.0 + max(k, 0.0));
++	return 0.5 + (uv - 0.5) * (1.0 + k * r2) * zoom;
++}
++
++// Mariner E23: film grain. Animated value noise in cells of the grain size, roughly gaussian (sum of two), monochrome,
++// strongest in the mid tones like film. Own code.
++float grain_hash(vec2 p, float seed) {
++	vec3 p3 = fract(vec3(p.xyx) * 0.1031 + seed * 0.0137);
++	p3 += dot(p3, p3.yzx + 33.33);
++	return fract((p3.x + p3.y) * p3.z);
++}
++
++float grain_value_noise(vec2 p, float seed) {
++	vec2 i = floor(p);
++	vec2 f = fract(p);
++	f = f * f * (3.0 - 2.0 * f);
++	float a = grain_hash(i, seed);
++	float b = grain_hash(i + vec2(1.0, 0.0), seed);
++	float c = grain_hash(i + vec2(0.0, 1.0), seed);
++	float d = grain_hash(i + vec2(1.0, 1.0), seed);
++	return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
++}
++
++// p_color is perceptual (sRGB encoded).
++vec3 apply_film_grain(vec3 p_color, vec2 frag_coord) {
++	float seed = floor(params.image_effects.w);
++	float size = max(fract(params.image_effects.w) * 4.0, 1.0);
++	vec2 p = frag_coord / size;
++	float n = grain_value_noise(p, seed) + grain_value_noise(p + vec2(17.3, 41.9), seed + 7.0) - 1.0; // -1..1, peak at 0.
++	float luma = clamp(dot(p_color, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
++	float response = 0.25 + 3.0 * luma * (1.0 - luma); // 0.25 in black and white, 1.0 in mid grey.
++	return p_color + n * params.image_effects.z * 0.12 * response;
++}
++
+ void main() {
++	vec2 uv = uv_interp;
++#ifndef USE_MULTIVIEW
++	if (bool(params.flags & FLAG_USE_LENS_DISTORTION)) {
++		uv = lens_distort(uv_interp);
++	}
++#endif
+ #ifdef USE_MULTIVIEW
+-	vec4 color = textureLod(source_color, vec3(uv_interp, ViewIndex), 0.0f);
++	vec4 color = textureLod(source_color, vec3(uv, ViewIndex), 0.0f);
+ #else
+-	vec4 color = textureLod(source_color, uv_interp, 0.0f);
++	vec4 color = textureLod(source_color, uv, 0.0f);
+ #endif
+ 	color.rgb *= params.luminance_multiplier;
+ 
+@@ -872,13 +931,23 @@ void main() {
+ 	// Single-pass FXAA and pre-tonemap glow.
+ 	if (bool(params.flags & FLAG_USE_FXAA)) {
+ 		// FXAA must be performed before glow to preserve the "bleed" effect of glow.
+-		color.rgb = do_fxaa(color.rgb, exposure, uv_interp);
++		color.rgb = do_fxaa(color.rgb, exposure, uv);
+ 	}
+ 
++#ifndef USE_MULTIVIEW
++	if (bool(params.flags & FLAG_USE_LENS_DISTORTION) && params.image_effects.x > 0.0) {
++		// Mariner E23: chromatic aberration, red outwards and blue inwards in proportion to the distance from the center
++		// (as in Spartan Engine's chromatic_aberration.hlsl, MIT).
++		vec2 offset = (uv - 0.5) * params.image_effects.x * 0.02;
++		color.r = textureLod(source_color, uv + offset, 0.0f).r * params.luminance_multiplier * exposure;
++		color.b = textureLod(source_color, uv - offset, 0.0f).b * params.luminance_multiplier * exposure;
++	}
++#endif
++
+ 	if (bool(params.flags & FLAG_USE_GLOW) && params.glow_mode != GLOW_MODE_SOFTLIGHT) {
+-		vec3 glow = gather_glow(source_glow, uv_interp) * params.glow_intensity;
++		vec3 glow = gather_glow(source_glow, uv) * params.glow_intensity;
+ 		if (params.glow_map_strength > 0.001) {
+-			glow = mix(glow, texture(glow_map, uv_interp).rgb * glow, params.glow_map_strength);
++			glow = mix(glow, texture(glow_map, uv).rgb * glow, params.glow_map_strength);
+ 		}
+ 
+ 		if (params.glow_mode == GLOW_MODE_MIX) {
+@@ -898,9 +967,9 @@ void main() {
+ 		// Apply soft light after tonemapping to mitigate the issue of discontinuity
+ 		// at 1.0 and higher. This makes the issue only appear with HDR output that
+ 		// can exceed a 1.0 output value.
+-		vec3 glow = gather_glow(source_glow, uv_interp) * params.glow_intensity;
++		vec3 glow = gather_glow(source_glow, uv) * params.glow_intensity;
+ 		if (params.glow_map_strength > 0.001) {
+-			glow = mix(glow, texture(glow_map, uv_interp).rgb * glow, params.glow_map_strength);
++			glow = mix(glow, texture(glow_map, uv).rgb * glow, params.glow_map_strength);
+ 		}
+ 		glow = apply_tonemapping(glow);
+ 		color.rgb = apply_glow(color.rgb, glow, params.white);
+@@ -943,6 +1012,15 @@ void main() {
+ 		color.rgb = linear_to_srgb(color.rgb);
+ 	}
+ 
++	if (bool(params.flags & FLAG_USE_FILM_GRAIN)) {
++		// Mariner E23: grain is added to perceptual values.
++		if (bool(params.flags & FLAG_CONVERT_TO_SRGB)) {
++			color.rgb = apply_film_grain(color.rgb, gl_FragCoord.xy);
++		} else {
++			color.rgb = srgb_to_linear(apply_film_grain(linear_to_srgb(max(color.rgb, vec3(0.0))), gl_FragCoord.xy));
++		}
++	}
++
+ 	// Debanding should be done at the end of tonemapping, but before writing to the LDR buffer.
+ 	// Otherwise, we're adding noise to an already-quantized image.
+ 
+diff --git a/servers/rendering/renderer_rd/shaders/effects/tonemap_gt7_inc.glsl b/servers/rendering/renderer_rd/shaders/effects/tonemap_gt7_inc.glsl
+new file mode 100644
+index 000000000..b8beb33a7
+--- /dev/null
++++ b/servers/rendering/renderer_rd/shaders/effects/tonemap_gt7_inc.glsl
+@@ -0,0 +1,148 @@
++// Mariner E23: Gran Turismo 7 tone mapper (Polyphony Digital, SIGGRAPH 2025).
++//
++// Ported from Spartan Engine, data/shaders/output.hlsl, commit cb258a150 (the last revision under the MIT license),
++// which ports the C++ reference code of the presentation. Translated from HLSL to GLSL for Godot (Forward+, Mobile and
++// Compatibility include this file); Godot's scene linear (1.0 = SDR paper white) is mapped to GT7's frame buffer units,
++// the curve constants that depend only on the display peak are computed on the CPU
++// (RendererEnvironmentStorage::environment_get_tonemap_parameters()).
++//
++// Copyright (c) 2015-2026 Panos Karabelas
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and / or sell
++// copies of the Software, and to permit persons to whom the Software is furnished
++// to do so, subject to the following conditions :
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
++// FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.IN NO EVENT SHALL THE AUTHORS OR
++// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
++// IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++// CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++
++// In GT7, 1.0 in the frame buffer is 100 cd/m^2 and SDR paper white is 250 cd/m^2.
++#define GT7_PAPER_WHITE_FB 2.5
++
++// GLSL matrices are column-major: mat3(r0, r1, r2) with v * m gives dot(v, r_i), the HLSL mul(M, v) of the rows.
++const mat3 gt7_rec709_to_rec2020 = mat3(
++		vec3(0.6274040, 0.3292820, 0.0433136),
++		vec3(0.0690970, 0.9195400, 0.0113612),
++		vec3(0.0163916, 0.0880132, 0.8955950));
++
++const mat3 gt7_rec2020_to_rec709 = mat3(
++		vec3(1.6604910, -0.5876411, -0.0728499),
++		vec3(-0.1245505, 1.1328999, -0.0083494),
++		vec3(-0.0181508, -0.1005789, 1.1187297));
++
++// ST 2084 (PQ) inverse EOTF of frame buffer units (1.0 = 100 cd/m^2): linear light -> perceptual signal.
++float gt7_inverse_eotf(float v) {
++	const float m1 = 0.1593017578125;
++	const float m2 = 78.84375;
++	const float c1 = 0.8359375;
++	const float c2 = 18.8515625;
++	const float c3 = 18.6875;
++	float y = v * (100.0 / 10000.0);
++	float ym = pow(max(y, 0.0), m1);
++	return exp2(m2 * (log2(c1 + c2 * ym) - log2(1.0 + c3 * ym)));
++}
++
++// PQ EOTF: perceptual signal -> frame buffer units.
++float gt7_eotf(float n) {
++	const float m1 = 0.1593017578125;
++	const float m2 = 78.84375;
++	const float c1 = 0.8359375;
++	const float c2 = 18.8515625;
++	const float c3 = 18.6875;
++	float np = pow(clamp(n, 0.0, 1.0), 1.0 / m2);
++	float l = max(np - c1, 0.0);
++	l = l / (c2 - c3 * np);
++	l = pow(l, 1.0 / m1);
++	return l * (10000.0 / 100.0);
++}
++
++// ICtCp (Rec. 2020): intensity apart from chroma, so the highlights can be mapped without hue shifts.
++vec3 gt7_rgb_to_ictcp(vec3 rgb) {
++	float l = (rgb.r * 1688.0 + rgb.g * 2146.0 + rgb.b * 262.0) / 4096.0;
++	float m = (rgb.r * 683.0 + rgb.g * 2951.0 + rgb.b * 462.0) / 4096.0;
++	float s = (rgb.r * 99.0 + rgb.g * 309.0 + rgb.b * 3688.0) / 4096.0;
++
++	float lpq = gt7_inverse_eotf(l);
++	float mpq = gt7_inverse_eotf(m);
++	float spq = gt7_inverse_eotf(s);
++
++	return vec3(
++			(2048.0 * lpq + 2048.0 * mpq) / 4096.0,
++			(6610.0 * lpq - 13613.0 * mpq + 7003.0 * spq) / 4096.0,
++			(17933.0 * lpq - 17390.0 * mpq - 543.0 * spq) / 4096.0);
++}
++
++vec3 gt7_ictcp_to_rgb(vec3 ictcp) {
++	float l = ictcp.x + 0.00860904 * ictcp.y + 0.11103 * ictcp.z;
++	float m = ictcp.x - 0.00860904 * ictcp.y - 0.11103 * ictcp.z;
++	float s = ictcp.x + 0.560031 * ictcp.y - 0.320627 * ictcp.z;
++
++	float l_lin = gt7_eotf(l);
++	float m_lin = gt7_eotf(m);
++	float s_lin = gt7_eotf(s);
++
++	return max(vec3(
++					   3.43661 * l_lin - 2.50645 * m_lin + 0.0698454 * s_lin,
++					   -0.79133 * l_lin + 1.9836 * m_lin - 0.192271 * s_lin,
++					   -0.0259499 * l_lin - 0.0989137 * m_lin + 1.12486 * s_lin),
++			vec3(0.0));
++}
++
++// The S-curve: toe and linear section below the shoulder, exponential shoulder towards the peak.
++float gt7_evaluate_curve(float x, float peak) {
++	const float alpha = 0.25;
++	const float linear_section = 0.444;
++	const float mid_point = 0.538;
++	const float toe_strength = 1.280;
++	const float k = (linear_section - 1.0) / (alpha - 1.0);
++
++	if (x < 0.0) {
++		return 0.0;
++	}
++
++	if (x >= linear_section * peak) {
++		float ka = peak * linear_section + peak * k;
++		float kb = -peak * k * exp(linear_section / k);
++		float kc = -1.0 / (k * peak);
++		return ka + kb * exp(x * kc);
++	}
++
++	float weight_linear = smoothstep(0.0, mid_point, x);
++	float toe_mapped = mid_point * pow(max(x / mid_point, 0.0), toe_strength);
++	return (1.0 - weight_linear) * toe_mapped + weight_linear * x;
++}
++
++// p_color: linear Rec. 709, 1.0 = paper white. p_peak: display peak in frame buffer units (2.5 for SDR, more for HDR
++// output), p_peak_intensity: gt7_inverse_eotf(p_peak). Returns linear Rec. 709, 1.0 = paper white, at most
++// p_peak / GT7_PAPER_WHITE_FB.
++vec3 tonemap_gt7(vec3 p_color, float p_peak, float p_peak_intensity) {
++	vec3 rgb = (p_color * GT7_PAPER_WHITE_FB) * gt7_rec709_to_rec2020;
++
++	vec3 ucs = gt7_rgb_to_ictcp(rgb);
++
++	// Path 1: per channel, keeps the saturation, may shift the hue.
++	vec3 skewed_rgb = vec3(
++			gt7_evaluate_curve(rgb.r, p_peak),
++			gt7_evaluate_curve(rgb.g, p_peak),
++			gt7_evaluate_curve(rgb.b, p_peak));
++	vec3 skewed_ucs = gt7_rgb_to_ictcp(skewed_rgb);
++
++	// Path 2: intensity only, keeps the hue, the highlights fade to white.
++	const float fade_start = 0.98;
++	const float fade_end = 1.16;
++	float chroma_scale = 1.0 - smoothstep(fade_start, fade_end, ucs.x / p_peak_intensity);
++	vec3 scaled_rgb = gt7_ictcp_to_rgb(vec3(skewed_ucs.x, ucs.y * chroma_scale, ucs.z * chroma_scale));
++
++	const float blend_ratio = 0.6;
++	vec3 out_rgb = min((1.0 - blend_ratio) * skewed_rgb + blend_ratio * scaled_rgb, vec3(p_peak));
++	return max((out_rgb * gt7_rec2020_to_rec709) * (1.0 / GT7_PAPER_WHITE_FB), vec3(0.0));
++}
+diff --git a/servers/rendering/renderer_rd/shaders/effects/tonemap_mobile.glsl b/servers/rendering/renderer_rd/shaders/effects/tonemap_mobile.glsl
+index b3f3d944d..11794f8d7 100644
+--- a/servers/rendering/renderer_rd/shaders/effects/tonemap_mobile.glsl
++++ b/servers/rendering/renderer_rd/shaders/effects/tonemap_mobile.glsl
+@@ -78,6 +78,7 @@ layout(constant_id = 14) const bool glow_mode_screen = false;
+ layout(constant_id = 15) const bool glow_mode_softlight = false;
+ layout(constant_id = 16) const bool glow_mode_replace = false;
+ layout(constant_id = 17) const bool glow_mode_mix = false;
++layout(constant_id = 18) const bool tonemapper_gt7 = false; // Mariner E23.
+ 
+ layout(push_constant, std430) uniform Params {
+ 	vec3 bcs;
+@@ -98,6 +99,8 @@ layout(push_constant, std430) uniform Params {
+ }
+ params;
+ 
++#include "tonemap_gt7_inc.glsl"
++
+ layout(location = 0) out vec4 frag_color;
+ 
+ // Based on Reinhard's extended formula, see equation 4 in https://doi.org/cjbgrt
+@@ -263,6 +266,8 @@ vec3 apply_tonemapping(vec3 color) { // inputs are LINEAR
+ 		return tonemap_filmic(color);
+ 	} else if (tonemapper_aces) {
+ 		return tonemap_aces(color);
++	} else if (tonemapper_gt7) {
++		return tonemap_gt7(color, params.tonemapper_params.x, params.tonemapper_params.y);
+ 	} else { // tonemapper_agx
+ 		return tonemap_agx(color);
+ 	}
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index a10c34060..b5e05a5d7 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -3234,6 +3234,7 @@ void RenderingServer::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_FILMIC);
+ 	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_ACES);
+ 	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_AGX);
++	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_GT7);
+ 
+ 	BIND_ENUM_CONSTANT(RSE::ENV_SSR_ROUGHNESS_QUALITY_DISABLED);
+ 	BIND_ENUM_CONSTANT(RSE::ENV_SSR_ROUGHNESS_QUALITY_LOW);
+@@ -3294,6 +3295,7 @@ void RenderingServer::_bind_methods() {
+ 
+ 	ClassDB::bind_method(D_METHOD("camera_attributes_set_lens_flare", "camera_attributes", "enable", "intensity", "threshold", "ghosts", "ghost_spacing", "halo_width", "chromatic", "sun_streaks", "streak_count"), &RenderingServer::camera_attributes_set_lens_flare);
+ 	ClassDB::bind_method(D_METHOD("camera_attributes_set_lens_dirt", "camera_attributes", "texture", "intensity"), &RenderingServer::camera_attributes_set_lens_dirt);
++	ClassDB::bind_method(D_METHOD("camera_attributes_set_image_effects", "camera_attributes", "chromatic_aberration", "lens_distortion", "film_grain", "film_grain_size", "sharpening"), &RenderingServer::camera_attributes_set_image_effects);
+ 	ClassDB::bind_method(D_METHOD("camera_attributes_set_motion_blur", "camera_attributes", "enable", "intensity", "camera_motion", "max_length"), &RenderingServer::camera_attributes_set_motion_blur);
+ 	ClassDB::bind_method(D_METHOD("camera_attributes_set_dof_blur", "camera_attributes", "far_enable", "far_distance", "far_transition", "near_enable", "near_distance", "near_transition", "amount"), &RenderingServer::camera_attributes_set_dof_blur);
+ 	ClassDB::bind_method(D_METHOD("camera_attributes_set_exposure", "camera_attributes", "multiplier", "normalization"), &RenderingServer::camera_attributes_set_exposure);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index a2ec4e5f8..ebd7eded0 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -748,6 +748,7 @@ public:
+ 	virtual void camera_attributes_set_lens_flare(RID p_camera_attributes, bool p_enable, float p_intensity, float p_threshold, int p_ghosts, float p_ghost_spacing, float p_halo_width, float p_chromatic, float p_sun_streaks, int p_streak_count) = 0; // Mariner E15b.
+ 	virtual void camera_attributes_set_lens_dirt(RID p_camera_attributes, RID p_texture, float p_intensity) = 0;
+ 	virtual void camera_attributes_set_motion_blur(RID p_camera_attributes, bool p_enable, float p_intensity, float p_camera_motion, float p_max_length) = 0; // Mariner E15a.
++	virtual void camera_attributes_set_image_effects(RID p_camera_attributes, float p_chromatic_aberration, float p_lens_distortion, float p_film_grain, float p_film_grain_size, float p_sharpening) = 0; // Mariner E23.
+ 	virtual void camera_attributes_set_exposure(RID p_camera_attributes, float p_multiplier, float p_exposure_normalization) = 0;
+ 	virtual void camera_attributes_set_auto_exposure(RID p_camera_attributes, bool p_enable, float p_min_sensitivity, float p_max_sensitivity, float p_speed, float p_scale) = 0;
+ 
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 8e1596201..ece5bd052 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -956,6 +956,7 @@ public:
+ 	FUNC5(camera_attributes_set_motion_blur, RID, bool, float, float, float)
+ 	FUNC10(camera_attributes_set_lens_flare, RID, bool, float, float, int, float, float, float, float, int)
+ 	FUNC3(camera_attributes_set_lens_dirt, RID, RID, float)
++	FUNC6(camera_attributes_set_image_effects, RID, float, float, float, float, float)
+ 	FUNC3(camera_attributes_set_exposure, RID, float, float)
+ 	FUNC6(camera_attributes_set_auto_exposure, RID, bool, float, float, float, float)
+ 
+diff --git a/servers/rendering/rendering_server_enums.h b/servers/rendering/rendering_server_enums.h
+index cbb0fe571..3501479c0 100644
+--- a/servers/rendering/rendering_server_enums.h
++++ b/servers/rendering/rendering_server_enums.h
+@@ -675,6 +675,7 @@ enum EnvironmentToneMapper {
+ 	ENV_TONE_MAPPER_FILMIC,
+ 	ENV_TONE_MAPPER_ACES,
+ 	ENV_TONE_MAPPER_AGX,
++	ENV_TONE_MAPPER_GT7, // Mariner E23.
+ };
+ 
+ enum EnvironmentSSRRoughnessQuality {
+diff --git a/servers/rendering/storage/camera_attributes_storage.cpp b/servers/rendering/storage/camera_attributes_storage.cpp
+index 57d070b31..e4c68507f 100644
+--- a/servers/rendering/storage/camera_attributes_storage.cpp
++++ b/servers/rendering/storage/camera_attributes_storage.cpp
+@@ -151,6 +151,29 @@ bool RendererCameraAttributes::camera_attributes_get_lens_flare(RID p_camera_att
+ 	return r_lens_flare.intensity > 0.0f || r_lens_flare.sun_streaks > 0.0f;
+ }
+ 
++void RendererCameraAttributes::camera_attributes_set_image_effects(RID p_camera_attributes, float p_chromatic_aberration, float p_lens_distortion, float p_film_grain, float p_film_grain_size, float p_sharpening) {
++	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
++	ERR_FAIL_NULL(cam_attributes);
++	cam_attributes->chromatic_aberration = CLAMP(p_chromatic_aberration, 0.0f, 1.0f);
++	cam_attributes->lens_distortion = CLAMP(p_lens_distortion, -1.0f, 1.0f);
++	cam_attributes->film_grain = CLAMP(p_film_grain, 0.0f, 1.0f);
++	cam_attributes->film_grain_size = CLAMP(p_film_grain_size, 1.0f, 3.99f);
++	cam_attributes->sharpening = CLAMP(p_sharpening, 0.0f, 1.0f);
++}
++
++RendererCameraAttributes::ImageEffects RendererCameraAttributes::camera_attributes_get_image_effects(RID p_camera_attributes) const {
++	ImageEffects effects;
++	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
++	if (cam_attributes) {
++		effects.chromatic_aberration = cam_attributes->chromatic_aberration;
++		effects.lens_distortion = cam_attributes->lens_distortion;
++		effects.film_grain = cam_attributes->film_grain;
++		effects.film_grain_size = cam_attributes->film_grain_size;
++		effects.sharpening = cam_attributes->sharpening;
++	}
++	return effects;
++}
++
+ bool RendererCameraAttributes::camera_attributes_get_dof_far_enabled(RID p_camera_attributes) {
+ 	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
+ 	ERR_FAIL_NULL_V(cam_attributes, false);
+diff --git a/servers/rendering/storage/camera_attributes_storage.h b/servers/rendering/storage/camera_attributes_storage.h
+index b7d7b47be..3c9e01518 100644
+--- a/servers/rendering/storage/camera_attributes_storage.h
++++ b/servers/rendering/storage/camera_attributes_storage.h
+@@ -75,6 +75,13 @@ private:
+ 		int lens_flare_streak_count = 6;
+ 		RID lens_dirt_texture;
+ 		float lens_dirt_intensity = 1.0;
++
++		// Mariner E23: image effects (Forward+).
++		float chromatic_aberration = 0.0; // Red/blue offset at the corners, 1.0 = 2 % of the image.
++		float lens_distortion = 0.0; // Barrel > 0, pincushion < 0.
++		float film_grain = 0.0;
++		float film_grain_size = 1.5; // Pixels.
++		float sharpening = 0.0; // AMD FidelityFX CAS, 1.0 = its maximum.
+ 	};
+ 
+ 	RSE::DOFBlurQuality dof_blur_quality = RSE::DOF_BLUR_QUALITY_MEDIUM;
+@@ -99,6 +106,15 @@ public:
+ 		float dirt_intensity;
+ 	};
+ 
++	// Mariner E23: image effects of a camera attributes.
++	struct ImageEffects {
++		float chromatic_aberration = 0.0;
++		float lens_distortion = 0.0;
++		float film_grain = 0.0;
++		float film_grain_size = 1.5;
++		float sharpening = 0.0;
++	};
++
+ 	static RendererCameraAttributes *get_singleton() { return singleton; }
+ 
+ 	RendererCameraAttributes();
+@@ -138,6 +154,10 @@ public:
+ 	void camera_attributes_set_lens_dirt(RID p_camera_attributes, RID p_texture, float p_intensity);
+ 	bool camera_attributes_get_lens_flare(RID p_camera_attributes, LensFlare &r_lens_flare);
+ 
++	// Mariner E23.
++	void camera_attributes_set_image_effects(RID p_camera_attributes, float p_chromatic_aberration, float p_lens_distortion, float p_film_grain, float p_film_grain_size, float p_sharpening);
++	ImageEffects camera_attributes_get_image_effects(RID p_camera_attributes) const;
++
+ 	_FORCE_INLINE_ bool camera_attributes_uses_dof(RID p_camera_attributes) {
+ 		CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
+ 
+diff --git a/servers/rendering/storage/environment_storage.cpp b/servers/rendering/storage/environment_storage.cpp
+index 89ff3fd0b..f542fd4f0 100644
+--- a/servers/rendering/storage/environment_storage.cpp
++++ b/servers/rendering/storage/environment_storage.cpp
+@@ -233,7 +233,8 @@ float RendererEnvironmentStorage::environment_get_white(RID p_env, bool p_limit_
+ 
+ 	// Glow with screen blend mode does not work when white < 1.0, so make sure
+ 	// it is at least 1.0 for all tonemappers:
+-	if (env->tone_mapper == RSE::ENV_TONE_MAPPER_LINEAR) {
++	if (env->tone_mapper == RSE::ENV_TONE_MAPPER_LINEAR || env->tone_mapper == RSE::ENV_TONE_MAPPER_GT7) {
++		// GT7 maps to the display peak by itself; white is not a parameter of it.
+ 		return p_output_max_value;
+ 	} else if (env->tone_mapper == RSE::ENV_TONE_MAPPER_FILMIC || env->tone_mapper == RSE::ENV_TONE_MAPPER_ACES) {
+ 		// Filmic and ACES only support SDR; their white is stable regardless
+@@ -338,11 +339,29 @@ RendererEnvironmentStorage::TonemapParameters RendererEnvironmentStorage::enviro
+ 		tonemap_parameters.awp_toe_a = awp_toe_a;
+ 		tonemap_parameters.awp_slope = awp_slope;
+ 		tonemap_parameters.awp_w = awp_w;
++	} else if (env->tone_mapper == RSE::ENV_TONE_MAPPER_GT7) {
++		gt7_tonemap_parameters(p_output_max_value, tonemap_parameters.gt7_peak, tonemap_parameters.gt7_peak_intensity);
+ 	}
+ 
+ 	return tonemap_parameters;
+ }
+ 
++void RendererEnvironmentStorage::gt7_tonemap_parameters(float p_output_max_value, float &r_peak, float &r_peak_intensity) {
++	// GT7 places SDR paper white at 250 cd/m^2 (2.5 frame buffer units); the curve tunings assume a peak of at least
++	// that (Polyphony Digital reference), the PQ range ends at 10000 cd/m^2. Must match tonemap_gt7_inc.glsl.
++	const float paper_white = 2.5f;
++	r_peak = CLAMP(paper_white * MAX(p_output_max_value, 1.0f), paper_white, 100.0f);
++
++	// ICtCp intensity of grey at the peak: the PQ inverse EOTF of the peak (L = M = S for grey).
++	const double m1 = 0.1593017578125;
++	const double m2 = 78.84375;
++	const double c1 = 0.8359375;
++	const double c2 = 18.8515625;
++	const double c3 = 18.6875;
++	double ym = Math::pow(double(r_peak) * 100.0 / 10000.0, m1);
++	r_peak_intensity = float(Math::pow((c1 + c2 * ym) / (1.0 + c3 * ym), m2));
++}
++
+ // Fog
+ 
+ void RendererEnvironmentStorage::environment_set_fog(RID p_env, bool p_enable, const Color &p_light_color, float p_light_energy, float p_sun_scatter, float p_density, float p_height, float p_height_density, float p_fog_aerial_perspective, float p_sky_affect, RSE::EnvironmentFogMode p_mode) {
+diff --git a/servers/rendering/storage/environment_storage.h b/servers/rendering/storage/environment_storage.h
+index 2357d46c7..0403cfa03 100644
+--- a/servers/rendering/storage/environment_storage.h
++++ b/servers/rendering/storage/environment_storage.h
+@@ -56,8 +56,18 @@ public:
+ 			float awp_slope;
+ 			float awp_w;
+ 		};
++
++		// Mariner E23, Gran Turismo 7: display peak in GT7 frame buffer units (1.0 = 100 cd/m^2) and its ICtCp
++		// intensity.
++		struct {
++			float gt7_peak;
++			float gt7_peak_intensity;
++		};
+ 	};
+ 
++	// Mariner E23: GT7 curve constants for an output max value (1.0 for SDR; HDR output: peak / paper white).
++	static void gt7_tonemap_parameters(float p_output_max_value, float &r_peak, float &r_peak_intensity);
++
+ private:
+ 	static RendererEnvironmentStorage *singleton;
+ 
+diff --git a/tests/mariner/test_mariner_e23.cpp b/tests/mariner/test_mariner_e23.cpp
+new file mode 100644
+index 000000000..5ee1dff57
+--- /dev/null
++++ b/tests/mariner/test_mariner_e23.cpp
+@@ -0,0 +1,105 @@
++/**************************************************************************/
++/*  test_mariner_e23.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_e23)
++
++#include "core/object/class_db.h"
++#include "scene/resources/camera_attributes.h"
++#include "scene/resources/environment.h"
++#include "servers/rendering/renderer_rd/effects/cas.h"
++#include "servers/rendering/rendering_server.h"
++#include "servers/rendering/storage/environment_storage.h"
++
++// Mariner engine patch E23: post set — Gran Turismo 7 tone mapper, film grain, chromatic aberration, lens distortion,
++// contrast adaptive sharpening. Here: the enums, the properties and the CPU-side curve constants; the image (GT7 curve,
++// grain statistics, colour fringes at the edges, sharpened edges) on lavapipe by engine/tests/e23/post.gd.
++
++namespace TestMarinerE23 {
++
++TEST_CASE("[Mariner][E23] Gran Turismo 7 tone mapper") {
++	CHECK(int(Environment::TONE_MAPPER_GT7) == 5);
++	CHECK(int(RSE::ENV_TONE_MAPPER_GT7) == 5);
++	CHECK(ClassDB::get_integer_constant("Environment", "TONE_MAPPER_GT7") == 5);
++
++	Ref<Environment> env;
++	env.instantiate();
++	env->set_tonemapper(Environment::TONE_MAPPER_GT7);
++	CHECK(env->get_tonemapper() == Environment::TONE_MAPPER_GT7);
++
++	// SDR: peak at GT7's paper white (250 cd/m^2 = 2.5 frame buffer units).
++	float peak = 0.0f;
++	float intensity = 0.0f;
++	RendererEnvironmentStorage::gt7_tonemap_parameters(1.0f, peak, intensity);
++	CHECK(peak == doctest::Approx(2.5f));
++	// PQ of 250 cd/m^2 (ST 2084): 0.6026.
++	CHECK(intensity == doctest::Approx(0.6026f).epsilon(0.002));
++	// HDR output at 4x paper white: 1000 cd/m^2, PQ 0.7518.
++	RendererEnvironmentStorage::gt7_tonemap_parameters(4.0f, peak, intensity);
++	CHECK(peak == doctest::Approx(10.0f));
++	CHECK(intensity == doctest::Approx(0.7518f).epsilon(0.002));
++	// Below SDR and above the PQ range: clamped.
++	RendererEnvironmentStorage::gt7_tonemap_parameters(0.5f, peak, intensity);
++	CHECK(peak == doctest::Approx(2.5f));
++	RendererEnvironmentStorage::gt7_tonemap_parameters(100.0f, peak, intensity);
++	CHECK(peak == doctest::Approx(100.0f));
++	CHECK(intensity == doctest::Approx(1.0f).epsilon(0.001));
++}
++
++TEST_CASE("[Mariner][E23] CameraAttributes image effects") {
++	Ref<CameraAttributesPractical> attributes;
++	attributes.instantiate();
++	CHECK(attributes->get_image_chromatic_aberration() == 0.0f);
++	CHECK(attributes->get_image_lens_distortion() == 0.0f);
++	CHECK(attributes->get_image_film_grain() == 0.0f);
++	CHECK(attributes->get_image_film_grain_size() == doctest::Approx(1.5f));
++	CHECK(attributes->get_image_sharpening() == 0.0f);
++
++	attributes->set_image_chromatic_aberration(2.0f);
++	CHECK(attributes->get_image_chromatic_aberration() == 1.0f);
++	attributes->set_image_lens_distortion(-3.0f);
++	CHECK(attributes->get_image_lens_distortion() == -1.0f);
++	attributes->set_image_film_grain(0.3f);
++	CHECK(float(attributes->get("image_film_grain")) == doctest::Approx(0.3f));
++	attributes->set_image_film_grain_size(10.0f);
++	CHECK(attributes->get_image_film_grain_size() == doctest::Approx(3.99f));
++	attributes->set_image_sharpening(0.5f);
++	CHECK(attributes->get_image_sharpening() == doctest::Approx(0.5f));
++
++	CHECK(ClassDB::has_method("RenderingServer", "camera_attributes_set_image_effects"));
++
++	// CAS weights: none at 0, the CAS maximum (-1/5) at 1.
++	CHECK(RendererRD::CAS::peak_for_amount(0.0f) == 0.0f);
++	CHECK(RendererRD::CAS::peak_for_amount(1.0f) == doctest::Approx(-0.2f));
++	CHECK(RendererRD::CAS::peak_for_amount(0.5f) == doctest::Approx(-0.5f / 6.5f));
++}
++
++} // namespace TestMarinerE23
+-- 
+2.43.0
+

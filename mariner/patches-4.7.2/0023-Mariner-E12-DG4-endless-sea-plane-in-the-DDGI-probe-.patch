@@ -1,0 +1,483 @@
+From 6e2783a4e88ac51efa21bd26dd0fd266ee87d0d8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 3 Nov 2026 20:25:52 +0000
+Subject: [PATCH] Mariner E12 DG4: endless sea plane in the DDGI probe rays
+
+Environment.ddgi_sea_enabled / ddgi_sea_level / ddgi_sea_color and
+RenderingServer.environment_set_ddgi_sea. Probe rays that see no closer
+geometry hit a horizontal sea plane: Fresnel reflection of the ambient
+light over the light scattered out of the water body (sea color), the
+direct part in the lights channel with ray traced shadows. Probes under
+the sea level count as inside geometry (inactive / relocated up).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/Environment.xml                   |  9 +++++
+ doc/classes/RenderingServer.xml               | 10 +++++
+ scene/resources/environment.cpp               | 37 +++++++++++++++++++
+ scene/resources/environment.h                 |  9 +++++
+ .../forward_clustered/render_ddgi.cpp         |  9 ++++-
+ .../forward_clustered/render_ddgi.h           |  4 +-
+ .../renderer_rd/shaders/ddgi_data_inc.glsl    |  2 +
+ .../shaders/raytracing/ddgi_trace.glsl        | 36 +++++++++++++++++-
+ servers/rendering/renderer_scene_cull.h       |  1 +
+ servers/rendering/renderer_scene_render.cpp   |  4 ++
+ servers/rendering/renderer_scene_render.h     |  1 +
+ servers/rendering/rendering_method.h          |  1 +
+ servers/rendering/rendering_server.cpp        |  1 +
+ servers/rendering/rendering_server.h          |  1 +
+ servers/rendering/rendering_server_default.h  |  1 +
+ .../rendering/storage/environment_storage.cpp | 26 +++++++++++++
+ .../rendering/storage/environment_storage.h   |  7 ++++
+ tests/mariner/test_mariner_ddgi.cpp           | 18 ++++++++-
+ 18 files changed, 172 insertions(+), 5 deletions(-)
+
+diff --git a/doc/classes/Environment.xml b/doc/classes/Environment.xml
+index df1285701..3b5f7ccaf 100644
+--- a/doc/classes/Environment.xml
++++ b/doc/classes/Environment.xml
+@@ -113,6 +113,15 @@
+ 		<member name="ddgi_relocation" type="bool" setter="set_ddgi_relocation" getter="is_ddgi_relocation_enabled" default="true">
+ 			If [code]true[/code], probes move out of geometry: a probe inside a mesh moves through its closest back face, a probe very close to a surface (for example exactly in the plane of a wall or deck) moves away from it, by at most 0.45 probe spacings. Reduces light leaking and stripes along walls; turn off to see the raw grid.
+ 		</member>
++		<member name="ddgi_sea_color" type="Color" setter="set_ddgi_sea_color" getter="get_ddgi_sea_color" default="Color(0.02, 0.08, 0.1, 1)">
++			Color of the light scattered out of the water body of the [member ddgi_sea_enabled] sea plane (its diffuse reflectance, without the Fresnel reflection of the sky, which is added on top). Darker for deep open ocean, greener and brighter for shallow coastal water.
++		</member>
++		<member name="ddgi_sea_enabled" type="bool" setter="set_ddgi_sea_enabled" getter="is_ddgi_sea_enabled" default="false">
++			If [code]true[/code], the DDGI probe rays see an endless horizontal sea plane at [member ddgi_sea_level], wherever no geometry of the raytracing scene is closer. The ocean mesh, if it is in the raytracing scene at all, ends near the camera; without the plane, probe rays looking down past it see the sky, and hull sides, superstructures and coasts get bright sky light from below. With it they get the dim, Fresnel-weighted light of the sea, and the sun reflected off the water in shade of the hulls (ray traced). Probes below the plane (outside closed hulls) count as under water and move up with [member ddgi_relocation]. Mariner engine patch E12.
++		</member>
++		<member name="ddgi_sea_level" type="float" setter="set_ddgi_sea_level" getter="get_ddgi_sea_level" default="0.0">
++			Height of the [member ddgi_sea_enabled] sea plane (world Y, meters). Set it to the mean water level; waves are not modeled in the probe rays.
++		</member>
+ 		<member name="ddgi_sky_energy" type="float" setter="set_ddgi_sky_energy" getter="get_ddgi_sky_energy" default="1.0">
+ 			Multiplier of the DDGI sky channel: light that came from the ambient light / sky, with its bounces (and the sky reflection and the ambient light where no probe grid applies). Acts at once, the probes do not need to converge again: for a lightning flash or quick cloud changes set it every frame. Mariner engine patch E12.
+ 		</member>
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index 7378b8df4..feacd97fe 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -1401,6 +1401,16 @@
+ 				Sets the multipliers of the DDGI sky and lights channels, see [member Environment.ddgi_sky_energy] and [member Environment.ddgi_lights_energy].
+ 			</description>
+ 		</method>
++		<method name="environment_set_ddgi_sea">
++			<return type="void" />
++			<param index="0" name="env" type="RID" />
++			<param index="1" name="enable" type="bool" />
++			<param index="2" name="level" type="float" />
++			<param index="3" name="color" type="Color" />
++			<description>
++				Sets the endless sea plane seen by the DDGI probe rays, see [member Environment.ddgi_sea_enabled], [member Environment.ddgi_sea_level] and [member Environment.ddgi_sea_color].
++			</description>
++		</method>
+ 		<method name="environment_set_ddgi_update">
+ 			<return type="void" />
+ 			<param index="0" name="env" type="RID" />
+diff --git a/scene/resources/environment.cpp b/scene/resources/environment.cpp
+index c01040693..2aec38efc 100644
+--- a/scene/resources/environment.cpp
++++ b/scene/resources/environment.cpp
+@@ -1293,10 +1293,38 @@ float Environment::get_ddgi_lights_energy() const {
+ 	return ddgi_lights_energy;
+ }
+ 
++void Environment::set_ddgi_sea_enabled(bool p_enabled) {
++	ddgi_sea_enabled = p_enabled;
++	_update_ddgi();
++}
++
++bool Environment::is_ddgi_sea_enabled() const {
++	return ddgi_sea_enabled;
++}
++
++void Environment::set_ddgi_sea_level(float p_level) {
++	ddgi_sea_level = p_level;
++	_update_ddgi();
++}
++
++float Environment::get_ddgi_sea_level() const {
++	return ddgi_sea_level;
++}
++
++void Environment::set_ddgi_sea_color(const Color &p_color) {
++	ddgi_sea_color = p_color;
++	_update_ddgi();
++}
++
++Color Environment::get_ddgi_sea_color() const {
++	return ddgi_sea_color;
++}
++
+ void Environment::_update_ddgi() {
+ 	RS::get_singleton()->environment_set_ddgi(environment, ddgi_enabled, ddgi_probe_count, ddgi_probe_spacing, ddgi_rays_per_probe, ddgi_hysteresis, ddgi_energy, ddgi_bias, ddgi_specular_occlusion);
+ 	RS::get_singleton()->environment_set_ddgi_update(environment, ddgi_probes_per_frame, ddgi_relocation);
+ 	RS::get_singleton()->environment_set_ddgi_channels(environment, ddgi_sky_energy, ddgi_lights_energy);
++	RS::get_singleton()->environment_set_ddgi_sea(environment, ddgi_sea_enabled, ddgi_sea_level, ddgi_sea_color);
+ }
+ 
+ // Private methods, constructor and destructor
+@@ -1847,6 +1875,12 @@ void Environment::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_ddgi_sky_energy"), &Environment::get_ddgi_sky_energy);
+ 	ClassDB::bind_method(D_METHOD("set_ddgi_lights_energy", "energy"), &Environment::set_ddgi_lights_energy);
+ 	ClassDB::bind_method(D_METHOD("get_ddgi_lights_energy"), &Environment::get_ddgi_lights_energy);
++	ClassDB::bind_method(D_METHOD("set_ddgi_sea_enabled", "enabled"), &Environment::set_ddgi_sea_enabled);
++	ClassDB::bind_method(D_METHOD("is_ddgi_sea_enabled"), &Environment::is_ddgi_sea_enabled);
++	ClassDB::bind_method(D_METHOD("set_ddgi_sea_level", "level"), &Environment::set_ddgi_sea_level);
++	ClassDB::bind_method(D_METHOD("get_ddgi_sea_level"), &Environment::get_ddgi_sea_level);
++	ClassDB::bind_method(D_METHOD("set_ddgi_sea_color", "color"), &Environment::set_ddgi_sea_color);
++	ClassDB::bind_method(D_METHOD("get_ddgi_sea_color"), &Environment::get_ddgi_sea_color);
+ 
+ 	ADD_GROUP("DDGI", "ddgi_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ddgi_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_ddgi_enabled", "is_ddgi_enabled");
+@@ -1861,6 +1895,9 @@ void Environment::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ddgi_relocation"), "set_ddgi_relocation", "is_ddgi_relocation_enabled");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_sky_energy", PROPERTY_HINT_RANGE, "0,16,0.01,or_greater"), "set_ddgi_sky_energy", "get_ddgi_sky_energy");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_lights_energy", PROPERTY_HINT_RANGE, "0,16,0.01,or_greater"), "set_ddgi_lights_energy", "get_ddgi_lights_energy");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ddgi_sea_enabled"), "set_ddgi_sea_enabled", "is_ddgi_sea_enabled");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_sea_level", PROPERTY_HINT_RANGE, "-100,100,0.01,or_less,or_greater,suffix:m"), "set_ddgi_sea_level", "get_ddgi_sea_level");
++	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "ddgi_sea_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_ddgi_sea_color", "get_ddgi_sea_color");
+ 
+ 	// Constants
+ 
+diff --git a/scene/resources/environment.h b/scene/resources/environment.h
+index f18141c1d..067e90e98 100644
+--- a/scene/resources/environment.h
++++ b/scene/resources/environment.h
+@@ -277,6 +277,9 @@ private:
+ 	bool ddgi_relocation = true;
+ 	float ddgi_sky_energy = 1.0;
+ 	float ddgi_lights_energy = 1.0;
++	bool ddgi_sea_enabled = false;
++	float ddgi_sea_level = 0.0;
++	Color ddgi_sea_color = Color(0.02, 0.08, 0.1);
+ 	void _update_ddgi();
+ 
+ protected:
+@@ -547,6 +550,12 @@ public:
+ 	float get_ddgi_sky_energy() const;
+ 	void set_ddgi_lights_energy(float p_energy);
+ 	float get_ddgi_lights_energy() const;
++	void set_ddgi_sea_enabled(bool p_enabled);
++	bool is_ddgi_sea_enabled() const;
++	void set_ddgi_sea_level(float p_level);
++	float get_ddgi_sea_level() const;
++	void set_ddgi_sea_color(const Color &p_color);
++	Color get_ddgi_sea_color() const;
+ 
+ 	Environment();
+ 	~Environment();
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
+index 2ac86484f..42d99254a 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
+@@ -314,7 +314,10 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
+ 	DDGI_ParamsBlock block = {};
+ 	uint32_t slot_counts[RenderSceneBuffersRD::DDGI_VOLUME_MAX] = {};
+ 	const Basis rotation = ray_rotation(dd.frame_index);
+-	const int32_t common_flags = FLAG_ACTIVE | (env_storage->environment_get_ddgi_relocation(env) ? FLAG_RELOCATION : 0);
++	const bool sea = env_storage->environment_get_ddgi_sea(env);
++	const int32_t common_flags = FLAG_ACTIVE | (env_storage->environment_get_ddgi_relocation(env) ? FLAG_RELOCATION : 0) | (sea ? FLAG_SEA : 0);
++	const Color sea_color = env_storage->environment_get_ddgi_sea_color(env).srgb_to_linear();
++	const float sea_level = env_storage->environment_get_ddgi_sea_level(env);
+ 	for (uint32_t vi = 0; vi < RenderSceneBuffersRD::DDGI_VOLUME_MAX; vi++) {
+ 		const VolumeSetup &setup = setups[vi];
+ 		DDGI_Params &params = block.volumes[vi];
+@@ -322,6 +325,10 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
+ 		params.spacing[0] = params.spacing[1] = params.spacing[2] = 1.0f;
+ 		params.channels[0] = env_storage->environment_get_ddgi_sky_energy(env);
+ 		params.channels[1] = env_storage->environment_get_ddgi_lights_energy(env);
++		params.sea[0] = sea_color.r;
++		params.sea[1] = sea_color.g;
++		params.sea[2] = sea_color.b;
++		params.sea[3] = sea_level;
+ 		if (!setup.enabled) {
+ 			if (rb->ddgi.volumes[vi].irradiance.is_valid()) {
+ 				rb->free_ddgi_volume(vi);
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h
+index fce3e2c3a..86858ee8b 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h
+@@ -62,8 +62,9 @@ struct DDGI_Params {
+ 	float grid_to_world[16]; // Column major, rigid: grid space (cell * spacing) -> world.
+ 	float world_to_grid[16];
+ 	float channels[4]; // Multiplier of the sky channel, of the lights channel (DG3), unused, unused.
++	float sea[4]; // DG4: rgb: color of the light out of the sea body (linear), a: sea level (world y).
+ };
+-static_assert(sizeof(DDGI_Params) == 288, "DDGI_Params must be 288 bytes for std140");
++static_assert(sizeof(DDGI_Params) == 304, "DDGI_Params must be 304 bytes for std140");
+ 
+ // The parameter block of the scene shader and the passes: the world grid, then the local (ship) grid.
+ struct DDGI_ParamsBlock {
+@@ -77,6 +78,7 @@ public:
+ 		DISTANCE_TEXELS = 16,
+ 		FLAG_ACTIVE = 1,
+ 		FLAG_RELOCATION = 2,
++		FLAG_SEA = 4,
+ 	};
+ 
+ 	// World cell of the first probe of a grid of p_count probes, p_spacing apart, centered on the camera. The grid
+diff --git a/servers/rendering/renderer_rd/shaders/ddgi_data_inc.glsl b/servers/rendering/renderer_rd/shaders/ddgi_data_inc.glsl
+index 38b951d72..bd10e9a94 100644
+--- a/servers/rendering/renderer_rd/shaders/ddgi_data_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/ddgi_data_inc.glsl
+@@ -24,6 +24,7 @@ struct DDGIData {
+ 	mat4 grid_to_world;
+ 	mat4 world_to_grid;
+ 	vec4 channels; // x: multiplier of the sky channel, y: of the lights channel (DG3); zw: unused.
++	vec4 sea; // DG4: rgb: color of the light scattered out of the sea body (linear), a: sea level (world y).
+ };
+ 
+ // DG3: two irradiance channels per probe, each with its own bounces: "sky" (light that came from the ambient light /
+@@ -36,6 +37,7 @@ struct DDGIData {
+ 
+ #define DDGI_FLAG_ACTIVE 1
+ #define DDGI_FLAG_RELOCATION 2 // Probes move out of geometry (offset per probe, DG1b).
++#define DDGI_FLAG_SEA 4 // DG4: probe rays see an endless sea plane at sea.a (the ocean mesh ends near the camera).
+ 
+ // Per probe slot state (ddgi_update.glsl, read by the ray pass).
+ struct DDGIProbeState {
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl
+index d2a664b31..e8ab0b3f2 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl
+@@ -331,7 +331,41 @@ void main() {
+ 	float dist;
+ 	pt_transmission_seed = pcg_hash(slot_index * 7919u + ray_index * 104729u + floatBitsToUint(d.ray_rotation[0][0]));
+ 	RayHit r = trace_closest_two_sided(origin, dir, params.ray_length);
+-	if (!r.hit) {
++
++	// DG4: the sea as an endless plane, where it is closer than the scene's geometry (the ocean mesh, if it is in the
++	// raytracing scene at all, ends near the camera; beyond it rays would see the sky below the horizon).
++	float sea_t = -1.0;
++	bool under_sea = false;
++	if ((d.grid_min.w & DDGI_FLAG_SEA) != 0 && origin.y < d.sea.a && !r.hit && dir.y <= 0.0) {
++		// A probe under the sea level (outside closed hulls), looking down into the water: like the inside of geometry,
++		// so that the probe counts as inactive (no sky light from below the sea) or moves up out of the water.
++		under_sea = true;
++	} else if ((d.grid_min.w & DDGI_FLAG_SEA) != 0 && abs(dir.y) > 1e-4) {
++		float t = (d.sea.a - origin.y) / dir.y;
++		if (t > 0.0 && t < params.ray_length && (!r.hit || t < r.t)) {
++			sea_t = t;
++		}
++	}
++	if (under_sea) {
++		radiance = vec3(0.0);
++		dist = -params.ray_length * 0.2;
++	} else if (sea_t > 0.0) {
++		if (dir.y > 0.0) {
++			// From below the sea level (outside closed geometry): the probe is under water, like inside geometry.
++			radiance = vec3(0.0);
++			dist = -sea_t * 0.2;
++		} else {
++			// Fresnel reflection of the ambient light over the light scattered out of the water body (sea color x the
++			// light from above, the direct part in the lights channel with ray traced shadows of hulls and coasts).
++			const vec3 n = vec3(0.0, 1.0, 0.0);
++			const float f0 = 0.02; // Water, IOR 1.33.
++			float fresnel = schlick_fresnel(max(-dir.y, 0.0), f0);
++			vec3 p = origin + dir * sea_t;
++			radiance = ambient_radiance(reflect(dir, n), 0.2) * fresnel + (1.0 - fresnel) * d.sea.rgb * ambient_radiance(n, 1.0);
++			radiance_lights = (1.0 - fresnel) * d.sea.rgb * direct_diffuse(p, n);
++			dist = sea_t;
++		}
++	} else if (!r.hit) {
+ 		radiance = ambient_radiance(dir, 0.5); // Prefiltered a little: a sun disk in the sky would flicker.
+ 		dist = 1e4;
+ 	} else {
+diff --git a/servers/rendering/renderer_scene_cull.h b/servers/rendering/renderer_scene_cull.h
+index 017ff8336..6136fd2da 100644
+--- a/servers/rendering/renderer_scene_cull.h
++++ b/servers/rendering/renderer_scene_cull.h
+@@ -1476,6 +1476,7 @@ public:
+ 	PASS9(environment_set_ddgi, RID, bool, const Vector3i &, float, int, float, float, float, float)
+ 	PASS3(environment_set_ddgi_update, RID, int, bool)
+ 	PASS3(environment_set_ddgi_channels, RID, float, float)
++	PASS4(environment_set_ddgi_sea, RID, bool, float, const Color &)
+ 	PASS1RC(bool, environment_get_pathtracing_enabled, RID)
+ 	PASS0RC(bool, pathtracing_is_supported)
+ 
+diff --git a/servers/rendering/renderer_scene_render.cpp b/servers/rendering/renderer_scene_render.cpp
+index 7c8b88901..f8f35b87e 100644
+--- a/servers/rendering/renderer_scene_render.cpp
++++ b/servers/rendering/renderer_scene_render.cpp
+@@ -757,6 +757,10 @@ void RendererSceneRender::environment_set_ddgi_channels(RID p_env, float p_sky_e
+ 	environment_storage.environment_set_ddgi_channels(p_env, p_sky_energy, p_lights_energy);
+ }
+ 
++void RendererSceneRender::environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) {
++	environment_storage.environment_set_ddgi_sea(p_env, p_enable, p_level, p_color);
++}
++
+ bool RendererSceneRender::environment_get_ddgi_enabled(RID p_env) const {
+ 	return environment_storage.environment_get_ddgi_enabled(p_env);
+ }
+diff --git a/servers/rendering/renderer_scene_render.h b/servers/rendering/renderer_scene_render.h
+index 8f14f7bc6..f20821921 100644
+--- a/servers/rendering/renderer_scene_render.h
++++ b/servers/rendering/renderer_scene_render.h
+@@ -268,6 +268,7 @@ public:
+ 	void environment_set_ddgi(RID p_env, bool p_enable, const Vector3i &p_probe_count, float p_probe_spacing, int p_rays_per_probe, float p_hysteresis, float p_energy, float p_bias, float p_specular_occlusion);
+ 	bool environment_get_ddgi_enabled(RID p_env) const;
+ 	void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy);
++	void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color);
+ 	void environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation);
+ 	bool environment_get_pathtracing_enabled(RID p_env) const;
+ 	int environment_get_pathtracing_debug_mode(RID p_env) const;
+diff --git a/servers/rendering/rendering_method.h b/servers/rendering/rendering_method.h
+index e25573340..0e71f8fb8 100644
+--- a/servers/rendering/rendering_method.h
++++ b/servers/rendering/rendering_method.h
+@@ -331,6 +331,7 @@ public:
+ 	virtual void environment_set_ddgi(RID p_env, bool p_enable, const Vector3i &p_probe_count, float p_probe_spacing, int p_rays_per_probe, float p_hysteresis, float p_energy, float p_bias, float p_specular_occlusion) = 0;
+ 	virtual void environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation) = 0;
+ 	virtual void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy) = 0;
++	virtual void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) = 0;
+ 	virtual bool environment_get_pathtracing_enabled(RID p_env) const = 0;
+ 	virtual bool pathtracing_is_supported() const = 0;
+ 
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index f66ec0a6d..67fdc1f50 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -3099,6 +3099,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("environment_set_ddgi", "env", "enable", "probe_count", "probe_spacing", "rays_per_probe", "hysteresis", "energy", "bias", "specular_occlusion"), &RenderingServer::environment_set_ddgi);
+ 	ClassDB::bind_method(D_METHOD("environment_set_ddgi_update", "env", "probes_per_frame", "relocation"), &RenderingServer::environment_set_ddgi_update);
+ 	ClassDB::bind_method(D_METHOD("environment_set_ddgi_channels", "env", "sky_energy", "lights_energy"), &RenderingServer::environment_set_ddgi_channels);
++	ClassDB::bind_method(D_METHOD("environment_set_ddgi_sea", "env", "enable", "level", "color"), &RenderingServer::environment_set_ddgi_sea);
+ 	ClassDB::bind_method(D_METHOD("pathtracing_is_supported"), &RenderingServer::pathtracing_is_supported);
+ 	ClassDB::bind_method(D_METHOD("directional_shadow_cache_set_enabled", "enabled"), &RenderingServer::directional_shadow_cache_set_enabled);
+ 	ClassDB::bind_method(D_METHOD("directional_shadow_cache_get_stats"), &RenderingServer::directional_shadow_cache_get_stats);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 42a205156..6e892ae89 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -680,6 +680,7 @@ public:
+ 	virtual void environment_set_ddgi(RID p_env, bool p_enable, const Vector3i &p_probe_count, float p_probe_spacing, int p_rays_per_probe, float p_hysteresis, float p_energy, float p_bias, float p_specular_occlusion) = 0;
+ 	virtual void environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation) = 0;
+ 	virtual void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy) = 0;
++	virtual void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) = 0;
+ 
+ 	virtual void environment_set_ssr(RID p_env, bool p_enable, int p_max_steps, float p_fade_in, float p_fade_out, float p_depth_tolerance) = 0;
+ 
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 57a3e60a1..d1ca6f106 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -884,6 +884,7 @@ public:
+ 	FUNC9(environment_set_ddgi, RID, bool, const Vector3i &, float, int, float, float, float, float)
+ 	FUNC3(environment_set_ddgi_update, RID, int, bool)
+ 	FUNC3(environment_set_ddgi_channels, RID, float, float)
++	FUNC4(environment_set_ddgi_sea, RID, bool, float, const Color &)
+ 	FUNC0RC(bool, pathtracing_is_supported)
+ 	FUNC1(directional_shadow_cache_set_enabled, bool)
+ 	FUNC0RC(Dictionary, directional_shadow_cache_get_stats)
+diff --git a/servers/rendering/storage/environment_storage.cpp b/servers/rendering/storage/environment_storage.cpp
+index 86839eb35..7f1a2e4f3 100644
+--- a/servers/rendering/storage/environment_storage.cpp
++++ b/servers/rendering/storage/environment_storage.cpp
+@@ -1132,3 +1132,29 @@ float RendererEnvironmentStorage::environment_get_ddgi_lights_energy(RID p_env)
+ 	ERR_FAIL_NULL_V(env, 1.0);
+ 	return env->ddgi_lights_energy;
+ }
++
++void RendererEnvironmentStorage::environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL(env);
++	env->ddgi_sea = p_enable;
++	env->ddgi_sea_level = p_level;
++	env->ddgi_sea_color = p_color;
++}
++
++bool RendererEnvironmentStorage::environment_get_ddgi_sea(RID p_env) const {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL_V(env, false);
++	return env->ddgi_sea;
++}
++
++float RendererEnvironmentStorage::environment_get_ddgi_sea_level(RID p_env) const {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL_V(env, 0.0);
++	return env->ddgi_sea_level;
++}
++
++Color RendererEnvironmentStorage::environment_get_ddgi_sea_color(RID p_env) const {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL_V(env, Color());
++	return env->ddgi_sea_color;
++}
+diff --git a/servers/rendering/storage/environment_storage.h b/servers/rendering/storage/environment_storage.h
+index f8047533c..26ad67306 100644
+--- a/servers/rendering/storage/environment_storage.h
++++ b/servers/rendering/storage/environment_storage.h
+@@ -203,6 +203,9 @@ private:
+ 		bool ddgi_relocation = true;
+ 		float ddgi_sky_energy = 1.0;
+ 		float ddgi_lights_energy = 1.0;
++		bool ddgi_sea = false;
++		float ddgi_sea_level = 0.0;
++		Color ddgi_sea_color = Color(0.02, 0.08, 0.1);
+ 	};
+ 
+ 	mutable RID_Owner<Environment, true> environment_owner;
+@@ -388,4 +391,8 @@ public:
+ 	void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy);
+ 	float environment_get_ddgi_sky_energy(RID p_env) const;
+ 	float environment_get_ddgi_lights_energy(RID p_env) const;
++	void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color);
++	bool environment_get_ddgi_sea(RID p_env) const;
++	float environment_get_ddgi_sea_level(RID p_env) const;
++	Color environment_get_ddgi_sea_color(RID p_env) const;
+ };
+diff --git a/tests/mariner/test_mariner_ddgi.cpp b/tests/mariner/test_mariner_ddgi.cpp
+index 954350c20..671c76e6c 100644
+--- a/tests/mariner/test_mariner_ddgi.cpp
++++ b/tests/mariner/test_mariner_ddgi.cpp
+@@ -71,6 +71,9 @@ TEST_CASE("[Mariner][E12] Environment DDGI properties") {
+ 		{ "ddgi_relocation", Variant::BOOL, true },
+ 		{ "ddgi_sky_energy", Variant::FLOAT, 1.0 },
+ 		{ "ddgi_lights_energy", Variant::FLOAT, 1.0 },
++		{ "ddgi_sea_enabled", Variant::BOOL, false },
++		{ "ddgi_sea_level", Variant::FLOAT, 0.0 },
++		{ "ddgi_sea_color", Variant::COLOR, Color(0.02, 0.08, 0.1) },
+ 	};
+ 	for (const Prop &p : props) {
+ 		PropertyInfo pi;
+@@ -96,6 +99,10 @@ TEST_CASE("[Mariner][E12] Environment DDGI properties") {
+ 	m = ClassDB::get_method("RenderingServer", "environment_set_ddgi_channels");
+ 	REQUIRE(m != nullptr);
+ 	CHECK(m->get_argument_count() == 3);
++	m = ClassDB::get_method("RenderingServer", "environment_set_ddgi_sea");
++	REQUIRE(m != nullptr);
++	CHECK(m->get_argument_count() == 4);
++	CHECK(m->get_argument_type(3) == Variant::COLOR);
+ }
+ 
+ TEST_CASE("[Mariner][E12] Environment DDGI setters clamp and reach the environment storage") {
+@@ -134,6 +141,13 @@ TEST_CASE("[Mariner][E12] Environment DDGI setters clamp and reach the environme
+ 	env->set_ddgi_lights_energy(-1.0);
+ 	CHECK(storage->environment_get_ddgi_sky_energy(rid) == doctest::Approx(4.0));
+ 	CHECK(storage->environment_get_ddgi_lights_energy(rid) == 0.0);
++	CHECK_FALSE(storage->environment_get_ddgi_sea(rid));
++	env->set_ddgi_sea_enabled(true);
++	env->set_ddgi_sea_level(-1.25);
++	env->set_ddgi_sea_color(Color(0.1, 0.2, 0.3));
++	CHECK(storage->environment_get_ddgi_sea(rid));
++	CHECK(storage->environment_get_ddgi_sea_level(rid) == doctest::Approx(-1.25));
++	CHECK(storage->environment_get_ddgi_sea_color(rid).is_equal_approx(Color(0.1, 0.2, 0.3)));
+ 	env->set_ddgi_probes_per_frame(-3);
+ 	CHECK(env->get_ddgi_probes_per_frame() == 0);
+ 
+@@ -192,8 +206,8 @@ TEST_CASE("[Mariner][E12] Atlas layout and ray rotations") {
+ 		CHECK(b.is_equal_approx(RenderDDGI::ray_rotation(frame)));
+ 		CHECK_FALSE(b.is_equal_approx(RenderDDGI::ray_rotation(frame + 1)));
+ 	}
+-	CHECK(sizeof(DDGI_Params) == 288);
+-	CHECK(sizeof(DDGI_ParamsBlock) == 576);
++	CHECK(sizeof(DDGI_Params) == 304);
++	CHECK(sizeof(DDGI_ParamsBlock) == 608);
+ }
+ 
+ TEST_CASE("[Mariner][E12] Probe slots to update: new cells first, then round robin") {
+-- 
+2.43.0
+

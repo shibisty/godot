@@ -1,0 +1,10 @@
+# Vulkan validation layer settings for bench/sw_resolve_diag.gd (Mariner 4.8 trial): core + synchronization validation.
+# Use: $env:VK_LAYER_SETTINGS_PATH = "$PWD\bench\vk_layer_settings.txt"  (from mariner\tests\v5), then godot ... --gpu-validation
+khronos_validation.validate_core = true
+khronos_validation.validate_sync = true
+khronos_validation.syncval_submit_time_validation = true
+khronos_validation.syncval_shader_accesses_heuristic = true
+khronos_validation.report_flags = error,warn
+khronos_validation.debug_action = VK_DBG_LAYER_ACTION_LOG_MSG
+khronos_validation.log_filename = vksync.txt
+khronos_validation.enable_message_limit = false

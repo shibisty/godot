@@ -1,0 +1,486 @@
+From d0029907eda57e7f36edf428c3b9477d33affaee Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 06:55:00 +0000
+Subject: [PATCH] V5-T3: software raster split by size on screen
+
+An indirect MultiMesh with software_raster and camera culling (E25a) gets one
+more cull bucket: instances whose bounding sphere is at most 32 pixels across
+(inside the view, not occluded by the E25b pyramid) go to the software
+rasterizer and its visibility resolve, the other buckets are drawn by the GPU
+with their LOD. visibility_resolve surfaces get a twin surface cache entry for
+the resolve draw.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/MultiMesh.xml                     |   2 +-
+ .../effects/multimesh_shadow_cull.h           |   3 +-
+ .../render_forward_clustered.cpp              | 113 +++++++++++++++---
+ .../render_forward_clustered.h                |   1 +
+ .../forward_clustered/render_sw_raster.cpp    |  26 ++--
+ .../forward_clustered/render_sw_raster.h      |  13 +-
+ .../effects/multimesh_shadow_cull.glsl        |  20 +++-
+ .../shaders/forward_clustered/sw_raster.glsl  |   4 +-
+ .../renderer_rd/storage_rd/mesh_storage.h     |   2 +
+ 9 files changed, 152 insertions(+), 32 deletions(-)
+
+diff --git a/doc/classes/MultiMesh.xml b/doc/classes/MultiMesh.xml
+index 63aa346fe..04f984505 100644
+--- a/doc/classes/MultiMesh.xml
++++ b/doc/classes/MultiMesh.xml
+@@ -155,7 +155,7 @@
+ 			[b]Note:[/b] Fast quality does not equate to low quality. Except in the special cases mentioned above, the quality should be comparable to high quality.
+ 		</member>
+ 		<member name="software_raster" type="bool" setter="set_software_raster" getter="is_software_raster" default="false">
+-			If [code]true[/code], the instances are drawn by the renderer's software rasterizer (compute) into a visibility buffer instead of by the GPU's rasterizer: meant for many small objects (stones on the ground) whose triangles are a few pixels on screen, where the hardware rasterizer wastes most of its work. Without more, the instances are only in the visibility buffer of the viewport (depth, instance, triangle and the mesh attributes; the named textures [code]mariner_swraster[/code] of [RenderSceneBuffersRD]). When the material of the mesh's first surface has [code]render_mode visibility_resolve[/code], it shades them: the surface is drawn as one full screen triangle in the camera's depth prepass and opaque pass, and its [code]fragment()[/code] gets VERTEX, NORMAL, TANGENT, BINORMAL, UV, COLOR (vertex colour times the instance colour) of each pixel from the visibility buffer, so lights, shadows, GI and fog apply as to any opaque surface. Its [code]vertex()[/code] does not run there (varyings are not set; UV2 and CUSTOM are zero); shadows and other renderers draw the mesh as usual with the same material. Uses the first surface of [member mesh]; triangles larger than 32 pixels across and triangles crossing the near plane are not drawn by it; at most 127 such multimeshes per frame. Forward+ only (other renderers draw the instances as usual). Mariner engine patches V5-T1, V5-T2.
++			If [code]true[/code], the instances are drawn by the renderer's software rasterizer (compute) into a visibility buffer instead of by the GPU's rasterizer: meant for many small objects (stones on the ground) whose triangles are a few pixels on screen, where the hardware rasterizer wastes most of its work. Without more, the instances are only in the visibility buffer of the viewport (depth, instance, triangle and the mesh attributes; the named textures [code]mariner_swraster[/code] of [RenderSceneBuffersRD]). When the material of the mesh's first surface has [code]render_mode visibility_resolve[/code], it shades them: the surface is drawn as one full screen triangle in the camera's depth prepass and opaque pass, and its [code]fragment()[/code] gets VERTEX, NORMAL, TANGENT, BINORMAL, UV, COLOR (vertex colour times the instance colour) of each pixel from the visibility buffer, so lights, shadows, GI and fog apply as to any opaque surface. Its [code]vertex()[/code] does not run there (varyings are not set; UV2 and CUSTOM are zero); shadows and other renderers draw the mesh as usual with the same material. An indirect multimesh with camera culling ([method RenderingServer.multimesh_set_indirect_view_culling]) is split by size on screen: only its instances at most 32 pixels across (bounding sphere), inside the view and not occluded, go to the software rasterizer; the others are drawn by the GPU as usual (with their mesh LOD). Without camera culling all instances go to it, and triangles larger than 32 pixels across and triangles crossing the near plane are not drawn. Uses the first surface of [member mesh]; at most 127 such multimeshes per frame. Forward+ only (other renderers draw the instances as usual). Mariner engine patches V5-T1, V5-T2, V5-T3.
+ 		</member>
+ 		<member name="transform_2d_array" type="PackedVector2Array" setter="_set_transform_2d_array" getter="_get_transform_2d_array" deprecated="Accessing this property is very slow. Use [method set_instance_transform_2d] and [method get_instance_transform_2d] instead.">
+ 			Array containing each [Transform2D] value used by all instances of this mesh, as a [PackedVector2Array]. Each transform is divided into 3 [Vector2] values corresponding to the transforms' [code]x[/code], [code]y[/code], and [code]origin[/code].
+diff --git a/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h
+index 6940b86bf..328ef1f30 100644
+--- a/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h
++++ b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h
+@@ -67,6 +67,7 @@ public:
+ 		SECTION_RANGE = 2, // By the visibility range (fade disabled) from camera, with world_rows and the mesh box.
+ 		SECTION_LOD = 4, // Into LOD buckets by the distance from camera (lod_limits, lod_counts).
+ 		SECTION_LOD_ORTHOGONAL = 8, // LOD distance 1 (orthogonal camera, as the renderer).
++		SECTION_SOFTWARE = 16, // Mariner V5-T3: the last bucket - small on screen (info[2]: float radius / distance limit).
+ 	};
+ 	struct SectionData {
+ 		float view_rows[3][4];
+@@ -77,7 +78,7 @@ public:
+ 		float camera[4]; // xyz: camera position (world); w: lod_distance_multiplier / lod_bias.
+ 		float range[4]; // Begin, end, begin margin, end margin.
+ 		float lod_limits[MAX_LOD_BUCKETS];
+-		uint32_t info[4]; // Buckets, SectionFlags.
++		uint32_t info[4]; // Buckets, SectionFlags, software raster limit (float bits).
+ 		uint32_t lod_counts[MAX_LOD_BUCKETS * MAX_LOD_SURFACES];
+ 
+ 		void set_view(const Transform3D &p_view_from_multimesh, const Projection &p_projection);
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index a3ee5a05a..30d105bf2 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -497,11 +497,14 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
+ 		// Mariner E14b / E25a: an indirect multimesh culled for this shadow pass (or this camera) draws its own section.
+ 		const RendererRD::MeshStorage::MultiMeshShadowCull *shadow_cull = nullptr;
+ 		uint32_t shadow_cull_section = 0;
+-		if (p_params->cull_sections && (surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT) && !element_info.visibility_resolve) {
++		if (p_params->cull_sections && (surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT)) {
+ 			const uint32_t *section = p_params->cull_sections->getptr(uint64_t(surf->owner));
+ 			if (section) {
+ 				shadow_cull = p_params->cull_data->getptr(surf->owner->data->base);
+ 				shadow_cull_section = *section;
++				if (shadow_cull && element_info.visibility_resolve && !shadow_cull->software_bucket) {
++					shadow_cull = nullptr; // Mariner V5-T3: the software raster read the multimesh itself.
++				}
+ 				if (shadow_cull) {
+ 					xforms_uniform_set = shadow_cull->uniform_set;
+ 				}
+@@ -686,6 +689,10 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
+ 			if (shadow_cull) {
+ 				// Mariner E14b: the section's instances (E25c: its first LOD bucket).
+ 				push_constant.multimesh_motion_vectors_current_offset = shadow_cull_section * shadow_cull->buckets * shadow_cull->capacity;
++				if (element_info.visibility_resolve) {
++					// Mariner V5-T3: the resolve reads the instances of the software bucket (as the software raster did).
++					push_constant.multimesh_motion_vectors_current_offset = (shadow_cull_section * shadow_cull->buckets + shadow_cull->buckets - 1) * shadow_cull->capacity;
++				}
+ 				push_constant.multimesh_motion_vectors_previous_offset = push_constant.multimesh_motion_vectors_current_offset;
+ 			}
+ 
+@@ -717,7 +724,8 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
+ 				RD::get_singleton()->draw_list_draw(draw_list, false, mesh_storage->mesh_surface_get_vertex_count(mesh_surface), instance_count * 6);
+ 			} else if (indirect && shadow_cull && shadow_cull->buckets > 1 && surf->surface_index < RendererRD::MeshStorage::MultiMeshShadowCull::MAX_LOD_SURFACES) {
+ 				// Mariner E25c: one draw per LOD bucket of the section, with the bucket's LOD of this surface.
+-				for (uint32_t b = 0; b < shadow_cull->buckets; b++) {
++				const uint32_t hardware_buckets = shadow_cull->software_bucket ? shadow_cull->buckets - 1 : shadow_cull->buckets; // Mariner V5-T3.
++				for (uint32_t b = 0; b < hardware_buckets; b++) {
+ 					const uint32_t region = shadow_cull_section * shadow_cull->buckets + b;
+ 					RID bucket_index_array = mesh_storage->mesh_surface_get_index_array(mesh_surface, shadow_cull->bucket_lods[b][surf->surface_index]);
+ 					if (bucket_index_array.is_valid() && prev_index_array_rd != bucket_index_array) {
+@@ -1014,7 +1022,7 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
+ 
+ 		instance_data.flags = inst->flags_cache;
+ 		// Mariner V5-T2: the resolve draw of a software rasterized multimesh (the camera list it was collected for).
+-		const bool visibility_resolve = p_render_list == RENDER_LIST_OPAQUE && scene_state.sw_raster_pass != 0 && inst->sw_raster_pass == scene_state.sw_raster_pass && inst->sw_raster_object != 0 && (surface->flags & GeometryInstanceSurfaceDataCache::FLAG_VISIBILITY_RESOLVE);
++		const bool visibility_resolve = p_render_list == RENDER_LIST_OPAQUE && scene_state.sw_raster_pass != 0 && inst->sw_raster_pass == scene_state.sw_raster_pass && inst->sw_raster_object != 0 && (surface->flags & GeometryInstanceSurfaceDataCache::FLAG_VISIBILITY_RESOLVE_TWIN);
+ 		if (visibility_resolve) {
+ 			instance_data.flags = (instance_data.flags & ~(0x7Fu << 17)) | 1u | (inst->sw_raster_object << 17);
+ 		}
+@@ -1131,23 +1139,30 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
+ 
+ 	for (int i = 0; i < (int)p_render_data->instances->size(); i++) {
+ 		GeometryInstanceForwardClustered *inst = static_cast<GeometryInstanceForwardClustered *>((*p_render_data->instances)[i]);
+-		bool sw_resolve = false;
++		bool sw_resolve = false; // Mariner V5-T2: only the resolve draws (the visibility buffer has all instances).
++		bool sw_twins = false; // Mariner V5-T3: the resolve draws are added (with the camera-culled hardware draws or alone).
+ 
+ 		if (sw_raster_collect && (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH) && inst->data && mesh_storage->multimesh_get_software_raster(inst->data->base)) {
+ 			if (!sw_raster) {
+ 				sw_raster = memnew(RenderSoftwareRaster);
+ 			}
+-			const uint32_t object = sw_raster->add(inst->data->base, inst->transform);
++			const uint32_t object = sw_raster->add(inst->data->base, inst->transform, uint64_t(inst));
+ 			inst->sw_raster_object = object;
+ 			inst->sw_raster_pass = scene_state.sw_raster_pass;
+-			bool resolve = false;
+-			for (GeometryInstanceSurfaceDataCache *s = inst->surface_caches; s && object; s = s->next) {
+-				resolve = resolve || (s->flags & GeometryInstanceSurfaceDataCache::FLAG_VISIBILITY_RESOLVE);
+-			}
+-			if (!resolve) {
+-				continue; // Only in the visibility buffer (V5-T1).
++			// Mariner V5-T3: an indirect multimesh culled for the camera splits by size on screen - the small instances
++			// go to the software raster (the cull's last bucket), the others are drawn by the GPU as usual.
++			const bool split = object != 0 && multimesh_shadow_cull && (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT) && mesh_storage->multimesh_get_indirect_view_culling(inst->data->base);
++			if (!split) {
++				bool resolve = false;
++				for (GeometryInstanceSurfaceDataCache *s = inst->surface_caches; s && object; s = s->next) {
++					resolve = resolve || (s->flags & GeometryInstanceSurfaceDataCache::FLAG_VISIBILITY_RESOLVE_TWIN);
++				}
++				if (!resolve) {
++					continue; // Only in the visibility buffer (V5-T1).
++				}
++				sw_resolve = true;
+ 			}
+-			sw_resolve = true; // Its visibility_resolve surface: one full screen triangle in the prepass and opaque pass.
++			sw_twins = object != 0; // Its visibility_resolve surface: the object's rectangle in the prepass and opaque pass.
+ 		}
+ 
+ 		Vector3 center = inst->transform.origin;
+@@ -1299,9 +1314,10 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
+ 			surf->sort.uses_forward_gi = 0;
+ 			surf->sort.uses_lightmap = 0;
+ 
+-			if (sw_resolve) {
+-				// Mariner V5-T2: the software raster draws the mesh's first surface; its resolve shades it.
+-				if ((surf->flags & GeometryInstanceSurfaceDataCache::FLAG_VISIBILITY_RESOLVE) && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE) && surf->surface_index == 0) {
++			if ((surf->flags & GeometryInstanceSurfaceDataCache::FLAG_VISIBILITY_RESOLVE_TWIN) || sw_resolve) {
++				// Mariner V5-T2 / T3: the software raster draws the mesh's first surface; the resolve twin of its
++				// visibility_resolve material shades it. The twins are drawn only so; sw_resolve: nothing else is.
++				if (sw_twins && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_VISIBILITY_RESOLVE_TWIN) && surf->surface_index == 0) {
+ 					surf->sort.lod_index = 0;
+ 					surf->color_pass_inclusion_mask = 0;
+ 					rl->add_element(surf);
+@@ -2299,6 +2315,17 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 	}
+ 	sw_raster_frame_bounds = RID();
+ 	if (sw_raster && sw_raster->has_items() && rb_data.is_valid() && !is_reflection_probe) {
++		// Mariner V5-T3: a multimesh culled for the camera gives the raster only its software bucket (small on screen,
++		// inside the view, not occluded).
++		for (uint32_t i = 0; i < sw_raster->get_item_count(); i++) {
++			const RenderSoftwareRaster::Item &item = sw_raster->get_item(i);
++			const uint32_t *section = scene_state.view_cull_sections.getptr(item.owner);
++			const RendererRD::MeshStorage::MultiMeshShadowCull *cull = section ? scene_state.view_cull_data.getptr(item.multimesh) : nullptr;
++			if (cull && cull->software_bucket) {
++				const uint32_t region = *section * cull->buckets + cull->buckets - 1;
++				sw_raster->set_item_source(i, cull->data_buffer, region * cull->capacity, cull->capacity, cull->command_buffer, region * cull->surface_count * RendererRD::MeshStorage::INDIRECT_MULTIMESH_COMMAND_STRIDE);
++			}
++		}
+ 		// Mariner V5: the software rasterized multimeshes into the visibility buffer, before the passes that shade it.
+ 		RENDER_TIMESTAMP("Software Raster");
+ 		sw_raster->render(p_render_data);
+@@ -4009,6 +4036,16 @@ void RenderForwardClustered::_view_cull_indirect_multimeshes(const RenderDataRD
+ 
+ 	const Vector3 camera_position = scene_data->main_cam_transform.origin;
+ 	const float lod_threshold = scene_data->screen_mesh_lod_threshold;
++	// Mariner V5-T3: instances whose bounding sphere is at most SW_RASTER_MAX_PIXELS across go to the software raster:
++	// radius / distance below this (the camera's vertical scale over the viewport's pixel height).
++	float sw_raster_limit = 0.0f;
++	if (p_render_data->render_buffers.is_valid() && p_render_data->reflection_probe.is_null()) {
++		const float height = float(p_render_data->render_buffers->get_internal_size().y);
++		const float scale = scene_data->cam_projection.columns[1][1];
++		if (height > 0.0f && Math::abs(scale) > 0.0f) {
++			sw_raster_limit = float(RenderSoftwareRaster::MAX_PIXELS_SOFTWARE) / (Math::abs(scale) * height);
++		}
++	}
+ 	for (const KeyValue<RID, LocalVector<const GeometryInstanceForwardClustered *>> &E : users) {
+ 		const RID multimesh = E.key;
+ 		const uint32_t section_count = E.value.size();
+@@ -4016,7 +4053,14 @@ void RenderForwardClustered::_view_cull_indirect_multimeshes(const RenderDataRD
+ 		RendererRD::MeshStorage::MultiMeshShadowCull lods;
+ 		LocalVector<float> limits;
+ 		uint32_t lod_counts[Cull::MAX_LOD_BUCKETS * Cull::MAX_LOD_SURFACES] = {};
+-		const uint32_t buckets = _indirect_lod_buckets(multimesh, lod_threshold, limits, lods, lod_counts);
++		uint32_t lod_buckets = _indirect_lod_buckets(multimesh, lod_threshold, limits, lods, lod_counts);
++		// Mariner V5-T3: a software rasterized multimesh gets one more bucket, the instances small on screen.
++		const bool software = sw_raster_limit > 0.0f && mesh_storage->multimesh_get_software_raster(multimesh);
++		if (software && lod_buckets >= Cull::MAX_LOD_BUCKETS) {
++			limits.resize(Cull::MAX_LOD_BUCKETS - 2);
++			lod_buckets = Cull::MAX_LOD_BUCKETS - 1;
++		}
++		const uint32_t buckets = lod_buckets + (software ? 1 : 0);
+ 
+ 		RendererRD::MeshStorage::MultiMeshShadowCull cull;
+ 		if (!mesh_storage->multimesh_view_cull_prepare(multimesh, section_count * buckets, scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET, cull)) {
+@@ -4026,6 +4070,7 @@ void RenderForwardClustered::_view_cull_indirect_multimeshes(const RenderDataRD
+ 			continue;
+ 		}
+ 		cull.buckets = buckets;
++		cull.software_bucket = software;
+ 		memcpy(cull.bucket_lods, lods.bucket_lods, sizeof(cull.bucket_lods));
+ 
+ 		LocalVector<Cull::Pass> passes;
+@@ -4056,9 +4101,13 @@ void RenderForwardClustered::_view_cull_indirect_multimeshes(const RenderDataRD
+ 			}
+ 			data.info[0] = 1;
+ 			data.info[1] = flags;
+-			if (buckets > 1) {
++			if (lod_buckets > 1) {
+ 				_set_section_lods(data, limits, lod_counts, scene_data->cam_orthogonal);
+ 			}
++			if (software) {
++				memcpy(&data.info[2], &sw_raster_limit, sizeof(float));
++				data.info[1] |= uint32_t(Cull::SECTION_SOFTWARE) | (scene_data->cam_orthogonal ? uint32_t(Cull::SECTION_LOD_ORTHOGONAL) : 0u);
++			}
+ 			pass.has_data = data.info[1] != 0;
+ 		}
+ 		multimesh_shadow_cull->process(cull, passes.ptr(), section_count, section_count, use_occlusion ? &occlusion : nullptr);
+@@ -5920,6 +5969,36 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
+ 	sdcache->next = ginstance->surface_caches;
+ 	ginstance->surface_caches = sdcache;
+ 
++	if (p_material->shader_data->uses_visibility_resolve) {
++		// Mariner V5-T3: the resolve draw's own copy of the surface (its own render list element and sort key), so that
++		// a software rasterized multimesh split by size draws both the hardware instances and the resolve.
++		GeometryInstanceSurfaceDataCache *twin = geometry_instance_surface_alloc.alloc();
++		twin->flags = GeometryInstanceSurfaceDataCache::FLAG_VISIBILITY_RESOLVE | GeometryInstanceSurfaceDataCache::FLAG_VISIBILITY_RESOLVE_TWIN;
++		twin->shader = p_material->shader_data;
++		twin->material = p_material;
++		twin->material_uniform_set = p_material->uniform_set;
++		twin->surface = sdcache->surface;
++		twin->primitive = sdcache->primitive;
++		twin->surface_index = p_surface;
++		twin->shader_shadow = p_material->shader_data;
++		twin->material_uniform_set_shadow = p_material->uniform_set;
++		twin->surface_shadow = sdcache->surface;
++		twin->owner = ginstance;
++		twin->next = ginstance->surface_caches;
++		ginstance->surface_caches = twin;
++		twin->sort.sort_key1 = 0;
++		twin->sort.sort_key2 = 0;
++		twin->sort.surface_index = (p_surface & 0x7F) | 0x80;
++		twin->sort.material_id_hi = (p_material_id & 0xFF000000) >> 24;
++		twin->sort.material_id_lo = (p_material_id & 0x00FFFFFF);
++		twin->sort.shader_id = p_shader_id;
++		twin->sort.geometry_id = p_mesh.get_local_index();
++		twin->sort.priority = p_material->priority;
++		twin->sort.uses_forward_gi = ginstance->can_sdfgi;
++		twin->sort.uses_projector = ginstance->using_projectors;
++		twin->sort.uses_softshadow = ginstance->using_softshadows;
++	}
++
+ 	//sortkey
+ 
+ 	sdcache->sort.sort_key1 = 0;
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index 4fd2e2f4c..5a851a901 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -597,6 +597,7 @@ private:
+ 			FLAG_PASS_ALPHA_FRINGE = 1048576, // Mariner AA: render_mode alpha_fringe - opaque core plus the edge in the alpha pass
+ 			FLAG_PASS_SURFACE_DECAL = 2097152, // Mariner GB2: render_mode surface_decal - only the decal pass
+ 			FLAG_VISIBILITY_RESOLVE = 4194304, // Mariner V5-T2: render_mode visibility_resolve
++			FLAG_VISIBILITY_RESOLVE_TWIN = 8388608, // Mariner V5-T3: the resolve draw's own copy of such a surface
+ 		};
+ 
+ 		union {
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp
+index f5da21223..5041bc8e1 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp
+@@ -61,7 +61,17 @@ void RenderSoftwareRaster::_initialize() {
+ 	bounds_buffer = RD::get_singleton()->storage_buffer_create((MAX_OBJECTS + 1) * 4 * sizeof(uint32_t));
+ }
+ 
+-uint32_t RenderSoftwareRaster::add(RID p_multimesh, const Transform3D &p_transform) {
++void RenderSoftwareRaster::set_item_source(uint32_t p_index, RID p_buffer, uint32_t p_offset, uint32_t p_capacity, RID p_commands, uint32_t p_command_word) {
++	ERR_FAIL_UNSIGNED_INDEX(p_index, items.size());
++	Item &item = items[p_index];
++	item.source_buffer = p_buffer;
++	item.source_offset = p_offset;
++	item.source_capacity = p_capacity;
++	item.command_buffer = p_commands;
++	item.command_word = p_command_word;
++}
++
++uint32_t RenderSoftwareRaster::add(RID p_multimesh, const Transform3D &p_transform, uint64_t p_owner) {
+ 	if (items.size() >= MAX_OBJECTS) {
+ 		WARN_PRINT_ONCE("Software raster: more than 127 multimeshes in a frame; the rest are not drawn.");
+ 		return 0;
+@@ -69,6 +79,7 @@ uint32_t RenderSoftwareRaster::add(RID p_multimesh, const Transform3D &p_transfo
+ 	Item item;
+ 	item.multimesh = p_multimesh;
+ 	item.transform = p_transform;
++	item.owner = p_owner;
+ 	items.push_back(item);
+ 	return items.size(); // Object ids from 1 (0: an empty payload).
+ }
+@@ -134,15 +145,16 @@ void RenderSoftwareRaster::render(const RenderDataRD *p_render_data) {
+ 			const RID vertex_buffer = mesh_storage->mesh_surface_get_vertex_buffer(surface);
+ 			const RID index_buffer = mesh_storage->mesh_surface_get_index_buffer(surface);
+ 			const uint32_t index_count = mesh_storage->mesh_surface_get_index_count(surface);
+-			const RID instance_buffer = mesh_storage->_multimesh_get_buffer_rd_rid(item.multimesh);
++			const bool culled = item.source_buffer.is_valid() && item.command_buffer.is_valid(); // Mariner V5-T3.
++			const RID instance_buffer = culled ? item.source_buffer : mesh_storage->_multimesh_get_buffer_rd_rid(item.multimesh);
+ 			if (vertex_buffer.is_null() || index_buffer.is_null() || index_count < 3 || instance_buffer.is_null() || (format & RSE::ARRAY_FLAG_USE_2D_VERTICES) || mesh_storage->multimesh_get_transform_format(item.multimesh) != RSE::MULTIMESH_TRANSFORM_3D) {
+ 				continue;
+ 			}
+-			const bool indirect = mesh_storage->multimesh_is_indirect(item.multimesh);
+-			const RID commands = indirect ? mesh_storage->_multimesh_get_command_buffer_rd_rid(item.multimesh) : RID();
++			const bool indirect = culled || mesh_storage->multimesh_is_indirect(item.multimesh);
++			const RID commands = culled ? item.command_buffer : (indirect ? mesh_storage->_multimesh_get_command_buffer_rd_rid(item.multimesh) : RID());
+ 			const int allocated = mesh_storage->_multimesh_get_instance_count(item.multimesh);
+ 			int visible = mesh_storage->_multimesh_get_visible_instances(item.multimesh);
+-			const uint32_t max_instances = uint32_t(visible < 0 ? allocated : MIN(visible, allocated));
++			const uint32_t max_instances = culled ? item.source_capacity : uint32_t(visible < 0 ? allocated : MIN(visible, allocated));
+ 			if (max_instances == 0) {
+ 				continue;
+ 			}
+@@ -161,14 +173,14 @@ void RenderSoftwareRaster::render(const RenderDataRD *p_render_data) {
+ 			}
+ 			push.instance_count = indirect ? 0xFFFFFFFF : max_instances;
+ 			push.stride = mesh_storage->multimesh_get_stride(item.multimesh);
+-			push.base_offset = mesh_storage->multimesh_get_current_offset(item.multimesh) * push.stride;
++			push.base_offset = (culled ? item.source_offset : mesh_storage->multimesh_get_current_offset(item.multimesh)) * push.stride;
+ 			push.object_id = object + 1;
+ 			push.width = size.width;
+ 			push.height = size.height;
+ 			push.triangle_count = index_count / 3;
+ 			const uint32_t vertex_count = mesh_storage->mesh_surface_get_vertex_count(surface);
+ 			const bool index_16 = vertex_count <= 65536 && vertex_count > 0; // As the mesh storage creates the index buffer.
+-			push.flags = (index_16 ? 1 : 0) | (compressed ? 2 : 0);
++			push.flags = (index_16 ? 1 : 0) | (compressed ? 2 : 0) | ((culled ? item.command_word : 0u) << 8);
+ 			// Normals and tangents follow the positions in the vertex buffer; colour and UV are in the attribute buffer.
+ 			uint32_t offsets[RSE::ARRAY_MAX];
+ 			uint32_t vertex_size = 0, normal_size = 0, attrib_size = 0, skin_size = 0;
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h
+index d0cdf9e22..92d03ed6b 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h
+@@ -55,6 +55,14 @@ public:
+ 	struct Item {
+ 		RID multimesh;
+ 		Transform3D transform; // The multimesh node's.
++		uint64_t owner = 0; // The geometry instance.
++		// Mariner V5-T3: the instances from the camera's cull (the software bucket): data, its first instance, room;
++		// the instance count at command_word + 1 of command_buffer. Else the multimesh's own.
++		RID source_buffer;
++		uint32_t source_offset = 0;
++		uint32_t source_capacity = 0;
++		RID command_buffer;
++		uint32_t command_word = 0;
+ 	};
+ 
+ private:
+@@ -72,11 +80,14 @@ private:
+ public:
+ 	enum {
+ 		MAX_OBJECTS = 127, // Object ids 1-127: 7 bits of the instance flags of the resolve draw (8 in the payload).
++		MAX_PIXELS_SOFTWARE = 32, // V5-T3: instances at most this many pixels across (bounding sphere) are drawn here.
+ 	};
+ 
+ 	void clear() { items.clear(); }
+ 	// Returns the object id of the multimesh in the payload (1 and up), 0 when it is not drawn.
+-	uint32_t add(RID p_multimesh, const Transform3D &p_transform);
++	uint32_t add(RID p_multimesh, const Transform3D &p_transform, uint64_t p_owner = 0);
++	const Item &get_item(uint32_t p_index) const { return items[p_index]; }
++	void set_item_source(uint32_t p_index, RID p_buffer, uint32_t p_offset, uint32_t p_capacity, RID p_commands, uint32_t p_command_word);
+ 	bool has_items() const { return !items.is_empty(); }
+ 	RID get_bounds_buffer() const { return bounds_buffer; }
+ 	uint32_t get_item_count() const { return items.size(); }
+diff --git a/servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl b/servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl
+index f95b18bc6..28f962fd3 100644
+--- a/servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl
++++ b/servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl
+@@ -49,6 +49,7 @@ occlusion_depth;
+ #define SECTION_RANGE 2
+ #define SECTION_LOD 4
+ #define SECTION_LOD_ORTHOGONAL 8
++#define SECTION_SOFTWARE 16 // Mariner V5-T3: the last bucket is the software raster's (small on screen), info.z its limit.
+ 
+ #define MAX_LOD_BUCKETS 8
+ #define MAX_LOD_SURFACES 8
+@@ -63,7 +64,7 @@ struct SectionData {
+ 	vec4 camera; // xyz: the camera's position (world); w: LOD distance factor (lod_distance_multiplier / lod_bias).
+ 	vec4 range; // Mariner E25c: visibility range begin, end, begin margin, end margin (0: no limit).
+ 	vec4 lod_limits[2]; // Mariner E25c: upper end of each LOD bucket but the last (LOD distance / model scale).
+-	uvec4 info; // Buckets, SECTION_* flags.
++	uvec4 info; // Buckets, SECTION_* flags, software raster limit (float bits: radius / distance).
+ 	uvec4 lod_counts[MAX_LOD_BUCKETS * MAX_LOD_SURFACES / 4]; // Index count per bucket and surface.
+ };
+ 
+@@ -277,7 +278,9 @@ void main() {
+ 			}
+ 		}
+ 
+-		if ((flags & SECTION_LOD) != 0 && buckets > 1) {
++		// Mariner V5-T3: with SECTION_SOFTWARE the last bucket is the software raster's, the LOD buckets before it.
++		uint lod_buckets = (flags & SECTION_SOFTWARE) != 0 ? buckets - 1u : buckets;
++		if ((flags & SECTION_LOD) != 0 && lod_buckets > 1) {
+ 			// Mariner E25c: mesh LOD per instance, as the renderer picks it per instance (distance from the camera to the
+ 			// instance's world box, over its largest scale); the bucket's LODs are picked on the CPU.
+ 			float lod_distance = 1.0;
+@@ -296,12 +299,23 @@ void main() {
+ 			mat3 basis = mat3(world_from_instance);
+ 			float model_scale = max(length(basis[0]), max(length(basis[1]), length(basis[2])));
+ 			float normalized = lod_distance * section_data.camera.w / max(model_scale, 1e-6);
+-			for (uint b = 0; b < buckets - 1; b++) {
++			for (uint b = 0; b < lod_buckets - 1; b++) {
+ 				if (normalized >= section_data.lod_limits[b / 4][b % 4]) {
+ 					bucket = b + 1;
+ 				}
+ 			}
+ 		}
++		if ((flags & SECTION_SOFTWARE) != 0 && buckets > 1) {
++			// Mariner V5-T3: small on screen (bounding sphere radius over its distance from the camera below the limit;
++			// orthogonal: the radius) - the software raster draws it.
++			vec3 sphere_center = (world_from_instance * vec4(params.sphere.xyz, 1.0)).xyz;
++			mat3 sphere_basis = mat3(world_from_instance);
++			float sphere_radius = params.sphere.w * max(length(sphere_basis[0]), max(length(sphere_basis[1]), length(sphere_basis[2])));
++			float sphere_distance = (flags & SECTION_LOD_ORTHOGONAL) != 0 ? 1.0 : max(distance(section_data.camera.xyz, sphere_center) - sphere_radius, 1e-4);
++			if (sphere_radius / sphere_distance < uintBitsToFloat(section_data.info.z)) {
++				bucket = buckets - 1u;
++			}
++		}
+ 	} else {
+ 		vec4 c = vec4(params.sphere.xyz, 1.0);
+ 		vec3 center = vec3(dot(r0, c), dot(r1, c), dot(r2, c));
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster.glsl
+index 1f2fdbcc1..dbc08c626 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster.glsl
+@@ -34,7 +34,7 @@ layout(set = 0, binding = 2, std430) restrict readonly buffer Instances {
+ instances;
+ 
+ layout(set = 0, binding = 3, std430) restrict readonly buffer Commands {
+-	uint data[]; // Indirect multimesh: [1] is the instance count of the first surface.
++	uint data[]; // Indirect multimesh: [word + 1] is the instance count of the first surface (word: flags >> 8).
+ }
+ commands;
+ 
+@@ -176,7 +176,7 @@ float edge(vec2 a, vec2 b, vec2 p) {
+ void rasterize(uint id, inout uvec4 r_bounds) {
+ 	uint instance = id / params.triangle_count;
+ 	uint triangle = id % params.triangle_count;
+-	uint count = params.instance_count == 0xFFFFFFFFu ? commands.data[1] : params.instance_count;
++	uint count = params.instance_count == 0xFFFFFFFFu ? commands.data[(params.flags >> 8u) + 1u] : params.instance_count;
+ 	if (instance >= count) {
+ 		return;
+ 	}
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+index 32f679843..78bee909c 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+@@ -814,6 +814,8 @@ public:
+ 		static constexpr uint32_t MAX_LOD_SURFACES = 8;
+ 		uint32_t buckets = 1;
+ 		uint8_t bucket_lods[MAX_LOD_BUCKETS][MAX_LOD_SURFACES] = {};
++		// Mariner V5-T3: the last bucket holds the instances small on screen, drawn by the software raster.
++		bool software_bucket = false;
+ 	};
+ 	// Buffers for p_sections sections (grown as needed); false if the multimesh can't be culled (no data, no mesh).
+ 	bool multimesh_shadow_cull_prepare(RID p_multimesh, uint32_t p_sections, RID p_shader, uint32_t p_set, MultiMeshShadowCull &r_cull);
+-- 
+2.43.0
+

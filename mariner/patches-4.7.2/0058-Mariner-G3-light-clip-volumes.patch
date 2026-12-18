@@ -1,0 +1,617 @@
+From 2523483d76111f31f6166733bb8748a7336faf17 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 11 Nov 2026 10:01:14 +0000
+Subject: [PATCH] Mariner G3: light clip volumes
+
+Light3D.clip_volume_enabled / _offset / _size (RS.light_set_clip_volume): a box
+in the light's space outside which an omni, spot or area light does not shine -
+a cabin or wheelhouse lamp without shadows does not light the deck, the sea or
+the next room through the hull and bulkheads (the idea of CryEngine's clip
+volumes; own implementation).
+
+* LightData (light_data_inc.glsl, 272 bytes): the free pad is the clip flag,
+  three rows of the box in view space follow (the box coordinate along each of
+  the light's axes, -1 .. 1 inside; the light's basis orthonormalized).
+* The surface lighting (light_process_omni / spot / area, the vertex lights)
+  and the volumetric fog skip a light outside its box: Forward+ and Mobile.
+* A light with a clip volume is rasterized even with light_restir (ReSTIR DI
+  traces shadow rays: walls stop it there already).
+* The editor draws the box of a selected light.
+
+engine/tests/g/light_clip.gd (Forward+ and Mobile): the floor outside the omni
+light's box 0.162 -> 0.000, outside the spot's 0.424 -> 0.000, inside
+unchanged; the lit fog around the omni light 0.026 -> 0.011.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/Light3D.xml                       |  10 ++
+ doc/classes/RenderingServer.xml               |  10 ++
+ .../scene/3d/gizmos/light_3d_gizmo_plugin.cpp |  12 ++
+ scene/3d/light_3d.cpp                         |  50 ++++++++
+ scene/3d/light_3d.h                           |  11 ++
+ .../environment/volumetric_fog_process.glsl   |   6 +-
+ .../renderer_rd/shaders/light_data_inc.glsl   |  16 ++-
+ .../shaders/scene_forward_lights_inc.glsl     |  12 ++
+ .../scene_forward_vertex_lights_inc.glsl      |   6 +
+ .../renderer_rd/storage_rd/light_storage.cpp  |  45 +++++++-
+ .../renderer_rd/storage_rd/light_storage.h    |  14 ++-
+ servers/rendering/rendering_server.cpp        |   1 +
+ servers/rendering/rendering_server.h          |   1 +
+ servers/rendering/rendering_server_default.h  |   1 +
+ servers/rendering/storage/light_storage.h     |   1 +
+ tests/mariner/test_mariner_g3.cpp             | 107 ++++++++++++++++++
+ 16 files changed, 296 insertions(+), 7 deletions(-)
+ create mode 100644 tests/mariner/test_mariner_g3.cpp
+
+diff --git a/doc/classes/Light3D.xml b/doc/classes/Light3D.xml
+index dd84c61c1..a26574a74 100644
+--- a/doc/classes/Light3D.xml
++++ b/doc/classes/Light3D.xml
+@@ -35,6 +35,16 @@
+ 		</method>
+ 	</methods>
+ 	<members>
++		<member name="clip_volume_enabled" type="bool" setter="set_clip_volume_enabled" getter="is_clip_volume_enabled" default="false">
++			If [code]true[/code], the light does not shine outside a box in its own space ([member clip_volume_offset], [member clip_volume_size]): a cabin or wheelhouse lamp without shadows does not light the deck, the sea or the next room through the hull and bulkheads (Mariner G3; the idea of CryEngine's clip volumes). The box clips the light's surface lighting and its volumetric fog. Omni, spot and area lights; Forward+ and Mobile.
++			[b]Note:[/b] A light with a clip volume is rasterized even with [member light_restir] (ReSTIR DI traces shadow rays, so walls already stop it there).
++		</member>
++		<member name="clip_volume_offset" type="Vector3" setter="set_clip_volume_offset" getter="get_clip_volume_offset" default="Vector3(0, 0, 0)">
++			The center of the clip box in the light's space (meters): its axes are the light's (a spot light's [code]-Z[/code] is the direction it shines).
++		</member>
++		<member name="clip_volume_size" type="Vector3" setter="set_clip_volume_size" getter="get_clip_volume_size" default="Vector3(4, 3, 4)">
++			The size of the clip box along the light's axes, in meters. Make it the size of the room plus a few centimeters, less than the walls' thickness: the inner faces of the walls are inside, the outer ones outside.
++		</member>
+ 		<member name="distance_fade_begin" type="float" setter="set_distance_fade_begin" getter="get_distance_fade_begin" default="40.0" keywords="lod_begin">
+ 			The distance from the camera at which the light begins to fade away (in 3D units).
+ 			[b]Note:[/b] Only effective for [OmniLight3D] and [SpotLight3D].
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index 7b6850ac2..f1c45a722 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -2508,6 +2508,16 @@
+ 				Sets the bake mode to use for the specified 3D light. Equivalent to [member Light3D.light_bake_mode].
+ 			</description>
+ 		</method>
++		<method name="light_set_clip_volume">
++			<return type="void" />
++			<param index="0" name="light" type="RID" />
++			<param index="1" name="enable" type="bool" />
++			<param index="2" name="offset" type="Vector3" />
++			<param index="3" name="size" type="Vector3" />
++			<description>
++				Sets the clip box of a positional light (Mariner G3): with [param enable], the light does not shine outside the box of [param size] centered at [param offset] in the light's space. Equivalent to [member Light3D.clip_volume_enabled].
++			</description>
++		</method>
+ 		<method name="light_set_color">
+ 			<return type="void" />
+ 			<param index="0" name="light" type="RID" />
+diff --git a/editor/scene/3d/gizmos/light_3d_gizmo_plugin.cpp b/editor/scene/3d/gizmos/light_3d_gizmo_plugin.cpp
+index 4408a2dd6..5012f06b5 100644
+--- a/editor/scene/3d/gizmos/light_3d_gizmo_plugin.cpp
++++ b/editor/scene/3d/gizmos/light_3d_gizmo_plugin.cpp
+@@ -416,6 +416,18 @@ void Light3DGizmoPlugin::redraw(EditorNode3DGizmo *p_gizmo) {
+ 		const Ref<Material> icon = get_material("light_area_icon", p_gizmo);
+ 		p_gizmo->add_unscaled_billboard(icon, 0.05, color);
+ 	}
++	// Mariner G3: the clip box of a positional light (selected).
++	if (!Object::cast_to<DirectionalLight3D>(light) && light->is_clip_volume_enabled() && p_gizmo->is_selected()) {
++		const AABB box(light->get_clip_volume_offset() - light->get_clip_volume_size() * 0.5, light->get_clip_volume_size());
++		Vector<Vector3> box_lines;
++		for (int i = 0; i < 12; i++) {
++			Vector3 a, b;
++			box.get_edge(i, a, b);
++			box_lines.push_back(a);
++			box_lines.push_back(b);
++		}
++		p_gizmo->add_lines(box_lines, get_material("lines_secondary", p_gizmo), false, color);
++	}
+ }
+ 
+ float Light3DGizmoPlugin::_find_closest_angle_to_half_pi_arc(const Vector3 &p_from, const Vector3 &p_to, float p_arc_radius, const Transform3D &p_arc_xform) {
+diff --git a/scene/3d/light_3d.cpp b/scene/3d/light_3d.cpp
+index 440e862d9..8a54d2182 100644
+--- a/scene/3d/light_3d.cpp
++++ b/scene/3d/light_3d.cpp
+@@ -159,6 +159,40 @@ uint32_t Light3D::get_shadow_caster_mask() const {
+ 	return shadow_caster_mask;
+ }
+ 
++// Mariner G3.
++void Light3D::_update_clip_volume() {
++	RS::get_singleton()->light_set_clip_volume(light, clip_volume_enabled, clip_volume_offset, clip_volume_size);
++	update_gizmos();
++}
++
++void Light3D::set_clip_volume_enabled(bool p_enable) {
++	clip_volume_enabled = p_enable;
++	_update_clip_volume();
++	notify_property_list_changed();
++}
++
++bool Light3D::is_clip_volume_enabled() const {
++	return clip_volume_enabled;
++}
++
++void Light3D::set_clip_volume_offset(const Vector3 &p_offset) {
++	clip_volume_offset = p_offset;
++	_update_clip_volume();
++}
++
++Vector3 Light3D::get_clip_volume_offset() const {
++	return clip_volume_offset;
++}
++
++void Light3D::set_clip_volume_size(const Vector3 &p_size) {
++	clip_volume_size = p_size.maxf(0.001);
++	_update_clip_volume();
++}
++
++Vector3 Light3D::get_clip_volume_size() const {
++	return clip_volume_size;
++}
++
+ void Light3D::set_restir(bool p_enable) {
+ 	restir = p_enable;
+ 	RS::get_singleton()->light_set_restir(light, restir);
+@@ -353,6 +387,9 @@ void Light3D::_validate_property(PropertyInfo &p_property) const {
+ 		p_property.usage = PROPERTY_USAGE_NONE;
+ 	} else if (get_light_type() == RSE::LIGHT_AREA && p_property.name == "light_projector") {
+ 		p_property.usage = PROPERTY_USAGE_NONE;
++	} else if (get_light_type() == RSE::LIGHT_DIRECTIONAL && p_property.name.begins_with("clip_volume_")) {
++		// Mariner G3: positional lights only.
++		p_property.usage = PROPERTY_USAGE_NONE;
+ 	} else if (get_light_type() != RSE::LIGHT_OMNI && get_light_type() != RSE::LIGHT_SPOT && p_property.name == "light_restir") {
+ 		p_property.usage = PROPERTY_USAGE_NONE; // Mariner E20: omni and spot lights only.
+ 	}
+@@ -425,6 +462,19 @@ void Light3D::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "light_cull_mask", PROPERTY_HINT_LAYERS_3D_RENDER), "set_cull_mask", "get_cull_mask");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "light_restir"), "set_restir", "is_restir");
+ 
++	// Mariner G3.
++	ClassDB::bind_method(D_METHOD("set_clip_volume_enabled", "enable"), &Light3D::set_clip_volume_enabled);
++	ClassDB::bind_method(D_METHOD("is_clip_volume_enabled"), &Light3D::is_clip_volume_enabled);
++	ClassDB::bind_method(D_METHOD("set_clip_volume_offset", "offset"), &Light3D::set_clip_volume_offset);
++	ClassDB::bind_method(D_METHOD("get_clip_volume_offset"), &Light3D::get_clip_volume_offset);
++	ClassDB::bind_method(D_METHOD("set_clip_volume_size", "size"), &Light3D::set_clip_volume_size);
++	ClassDB::bind_method(D_METHOD("get_clip_volume_size"), &Light3D::get_clip_volume_size);
++	ADD_GROUP("Clip Volume", "clip_volume_");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "clip_volume_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_clip_volume_enabled", "is_clip_volume_enabled");
++	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "clip_volume_offset", PROPERTY_HINT_NONE, "suffix:m"), "set_clip_volume_offset", "get_clip_volume_offset");
++	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "clip_volume_size", PROPERTY_HINT_RANGE, "0.001,1024,0.001,or_greater,suffix:m"), "set_clip_volume_size", "get_clip_volume_size");
++	ADD_GROUP("", "");
++
+ 	ADD_GROUP("Shadow", "shadow_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "shadow_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_shadow", "has_shadow");
+ 	ADD_PROPERTYI(PropertyInfo(Variant::FLOAT, "shadow_bias", PROPERTY_HINT_RANGE, "0,10,0.001"), "set_param", "get_param", PARAM_SHADOW_BIAS);
+diff --git a/scene/3d/light_3d.h b/scene/3d/light_3d.h
+index c25eff1d4..412c4c611 100644
+--- a/scene/3d/light_3d.h
++++ b/scene/3d/light_3d.h
+@@ -76,6 +76,10 @@ private:
+ 	uint32_t cull_mask = 0;
+ 	uint32_t shadow_caster_mask = 0xFFFFFFFF;
+ 	bool restir = false; // Mariner E20.
++	bool clip_volume_enabled = false; // Mariner G3.
++	Vector3 clip_volume_offset;
++	Vector3 clip_volume_size = Vector3(4, 3, 4);
++	void _update_clip_volume();
+ 	bool distance_fade_enabled = false;
+ 	real_t distance_fade_begin = 40.0;
+ 	real_t distance_fade_shadow = 50.0;
+@@ -141,6 +145,13 @@ public:
+ 
+ 	void set_restir(bool p_enable);
+ 	bool is_restir() const;
++	// Mariner G3: the box (in this light's space) outside which the light does not shine.
++	void set_clip_volume_enabled(bool p_enable);
++	bool is_clip_volume_enabled() const;
++	void set_clip_volume_offset(const Vector3 &p_offset);
++	Vector3 get_clip_volume_offset() const;
++	void set_clip_volume_size(const Vector3 &p_size);
++	Vector3 get_clip_volume_size() const;
+ 
+ 	void set_bake_mode(BakeMode p_mode);
+ 	BakeMode get_bake_mode() const;
+diff --git a/servers/rendering/renderer_rd/shaders/environment/volumetric_fog_process.glsl b/servers/rendering/renderer_rd/shaders/environment/volumetric_fog_process.glsl
+index 92e0bb779..ddc1c7c59 100644
+--- a/servers/rendering/renderer_rd/shaders/environment/volumetric_fog_process.glsl
++++ b/servers/rendering/renderer_rd/shaders/environment/volumetric_fog_process.glsl
+@@ -492,7 +492,7 @@ void main() {
+ 					float d = distance(omni_lights.data[light_index].position, view_pos);
+ 					float shadow_attenuation = 1.0;
+ 
+-					if (omni_lights.data[light_index].volumetric_fog_energy > 0.001 && d * omni_lights.data[light_index].inv_radius < 1.0) {
++					if (omni_lights.data[light_index].volumetric_fog_energy > 0.001 && d * omni_lights.data[light_index].inv_radius < 1.0 && light_clip_inside(omni_lights.data[light_index].clip_x, omni_lights.data[light_index].clip_y, omni_lights.data[light_index].clip_z, omni_lights.data[light_index].clip, view_pos)) { // Mariner G3.
+ 						float attenuation = get_omni_attenuation(d, omni_lights.data[light_index].inv_radius, omni_lights.data[light_index].attenuation);
+ 
+ 						vec3 light = omni_lights.data[light_index].color;
+@@ -560,7 +560,7 @@ void main() {
+ 					float d = length(light_rel_vec);
+ 					float shadow_attenuation = 1.0;
+ 
+-					if (spot_lights.data[light_index].volumetric_fog_energy > 0.001 && d * spot_lights.data[light_index].inv_radius < 1.0) {
++					if (spot_lights.data[light_index].volumetric_fog_energy > 0.001 && d * spot_lights.data[light_index].inv_radius < 1.0 && light_clip_inside(spot_lights.data[light_index].clip_x, spot_lights.data[light_index].clip_y, spot_lights.data[light_index].clip_z, spot_lights.data[light_index].clip, view_pos)) { // Mariner G3.
+ 						float attenuation = get_omni_attenuation(d, spot_lights.data[light_index].inv_radius, spot_lights.data[light_index].attenuation);
+ 
+ 						vec3 spot_dir = spot_lights.data[light_index].direction;
+@@ -622,7 +622,7 @@ void main() {
+ 					vec3 area_direction = area_lights.data[light_index].direction;
+ 					float EPSILON = 1e-4f;
+ 
+-					if (area_lights.data[light_index].volumetric_fog_energy > 0.001 && dot(area_width, area_width) > EPSILON && dot(area_height, area_height) > EPSILON) {
++					if (area_lights.data[light_index].volumetric_fog_energy > 0.001 && dot(area_width, area_width) > EPSILON && dot(area_height, area_height) > EPSILON && light_clip_inside(area_lights.data[light_index].clip_x, area_lights.data[light_index].clip_y, area_lights.data[light_index].clip_z, area_lights.data[light_index].clip, view_pos)) { // Mariner G3.
+ 						float a_len = length(area_width);
+ 						float b_len = length(area_height);
+ 						vec3 area_width_norm = normalize(area_width);
+diff --git a/servers/rendering/renderer_rd/shaders/light_data_inc.glsl b/servers/rendering/renderer_rd/shaders/light_data_inc.glsl
+index 63b01bdc4..76f9580b9 100644
+--- a/servers/rendering/renderer_rd/shaders/light_data_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/light_data_inc.glsl
+@@ -21,7 +21,7 @@ struct LightData { //this structure needs to be as packed as possible
+ 	float specular_amount;
+ 	float shadow_opacity;
+ 	float restir; // Mariner E20: 1.0 if the opaque pass gets this light from ReSTIR DI (it skips it).
+-	float pad;
++	float clip; // Mariner G3: 1.0 if the light is clipped to its box (clip_x, clip_y, clip_z).
+ 
+ 	vec4 atlas_rect; // rect in the shadow atlas
+ 	mat4 shadow_matrix;
+@@ -34,8 +34,22 @@ struct LightData { //this structure needs to be as packed as possible
+ 	float volumetric_fog_energy;
+ 	uint bake_mode;
+ 	vec4 projector_rect; //projector rect in srgb decal atlas
++	// Mariner G3: the clip box (Light3D.clip_volume_*) in view space: the box coordinate along axis i (-1 .. 1 inside) is
++	// dot(clip_i.xyz, vertex) + clip_i.w.
++	vec4 clip_x;
++	vec4 clip_y;
++	vec4 clip_z;
+ };
+ 
++// Mariner G3: whether a point (view space) is inside the light's clip box (true without a box).
++bool light_clip_inside(vec4 p_clip_x, vec4 p_clip_y, vec4 p_clip_z, float p_clip, vec3 p_vertex) {
++	if (p_clip < 0.5) {
++		return true;
++	}
++	vec3 local = vec3(dot(p_clip_x.xyz, p_vertex) + p_clip_x.w, dot(p_clip_y.xyz, p_vertex) + p_clip_y.w, dot(p_clip_z.xyz, p_vertex) + p_clip_z.w);
++	return all(lessThanEqual(abs(local), vec3(1.0)));
++}
++
+ #define REFLECTION_AMBIENT_DISABLED 0
+ #define REFLECTION_AMBIENT_ENVIRONMENT 1
+ #define REFLECTION_AMBIENT_COLOR 2
+diff --git a/servers/rendering/renderer_rd/shaders/scene_forward_lights_inc.glsl b/servers/rendering/renderer_rd/shaders/scene_forward_lights_inc.glsl
+index 1c0a52cb8..3fb405d44 100644
+--- a/servers/rendering/renderer_rd/shaders/scene_forward_lights_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/scene_forward_lights_inc.glsl
+@@ -687,6 +687,10 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
+ 		hvec3 binormal, hvec3 tangent, half anisotropy,
+ #endif
+ 		inout hvec3 diffuse_light, inout hvec3 specular_light) {
++	// Mariner G3: not outside the light's clip box (a cabin lamp does not light the deck through the hull).
++	if (!light_clip_inside(omni_lights.data[idx].clip_x, omni_lights.data[idx].clip_y, omni_lights.data[idx].clip_z, omni_lights.data[idx].clip, vertex)) {
++		return;
++	}
+ 
+ 	// Omni light attenuation.
+ 	vec3 light_rel_vec = omni_lights.data[idx].position - vertex;
+@@ -989,6 +993,10 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
+ #endif
+ 		inout hvec3 diffuse_light,
+ 		inout hvec3 specular_light) {
++	// Mariner G3: not outside the light's clip box (a cabin lamp does not light the deck through the hull).
++	if (!light_clip_inside(spot_lights.data[idx].clip_x, spot_lights.data[idx].clip_y, spot_lights.data[idx].clip_z, spot_lights.data[idx].clip, vertex)) {
++		return;
++	}
+ 
+ 	// Spot light attenuation.
+ 	vec3 light_rel_vec = spot_lights.data[idx].position - vertex;
+@@ -1179,6 +1187,10 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
+ 		hvec3 binormal, hvec3 tangent, half anisotropy,
+ #endif
+ 		inout hvec3 diffuse_light, inout hvec3 specular_light) {
++	// Mariner G3: not outside the light's clip box (a cabin lamp does not light the deck through the hull).
++	if (!light_clip_inside(area_lights.data[idx].clip_x, area_lights.data[idx].clip_y, area_lights.data[idx].clip_z, area_lights.data[idx].clip, vertex)) {
++		return;
++	}
+ 	half EPSILON = half(1e-7);
+ 	hvec3 area_width = hvec3(area_lights.data[idx].area_width);
+ 	hvec3 area_height = hvec3(area_lights.data[idx].area_height);
+diff --git a/servers/rendering/renderer_rd/shaders/scene_forward_vertex_lights_inc.glsl b/servers/rendering/renderer_rd/shaders/scene_forward_vertex_lights_inc.glsl
+index 10da24c68..207b7aed9 100644
+--- a/servers/rendering/renderer_rd/shaders/scene_forward_vertex_lights_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/scene_forward_vertex_lights_inc.glsl
+@@ -49,6 +49,9 @@ half get_omni_attenuation(float distance, float inv_range, float decay) {
+ 
+ void light_process_omni_vertex(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, half roughness,
+ 		inout hvec3 diffuse_light, inout hvec3 specular_light) {
++	if (!light_clip_inside(omni_lights.data[idx].clip_x, omni_lights.data[idx].clip_y, omni_lights.data[idx].clip_z, omni_lights.data[idx].clip, vertex)) { // Mariner G3.
++		return;
++	}
+ 	vec3 light_rel_vec = omni_lights.data[idx].position - vertex;
+ 	float light_length = length(light_rel_vec);
+ 	hvec3 light_rel_vec_norm = hvec3(light_rel_vec / light_length);
+@@ -63,6 +66,9 @@ void light_process_omni_vertex(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 norma
+ void light_process_spot_vertex(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, half roughness,
+ 		inout hvec3 diffuse_light,
+ 		inout hvec3 specular_light) {
++	if (!light_clip_inside(spot_lights.data[idx].clip_x, spot_lights.data[idx].clip_y, spot_lights.data[idx].clip_z, spot_lights.data[idx].clip, vertex)) { // Mariner G3.
++		return;
++	}
+ 	vec3 light_rel_vec = spot_lights.data[idx].position - vertex;
+ 	float light_length = length(light_rel_vec);
+ 	hvec3 light_rel_vec_norm = hvec3(light_rel_vec / light_length);
+diff --git a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+index 262f88429..3d25c14b4 100644
+--- a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+@@ -359,7 +359,37 @@ void LightStorage::light_set_restir(RID p_light, bool p_enable) {
+ bool LightStorage::light_is_restir(RID p_light) const {
+ 	Light *light = light_owner.get_or_null(p_light);
+ 	ERR_FAIL_NULL_V(light, false);
+-	return light->restir;
++	return light->restir && !light->clip_volume; // Mariner G3: clipped lights stay rasterized.
++}
++
++// Mariner G3.
++void LightStorage::light_set_clip_volume(RID p_light, bool p_enable, const Vector3 &p_offset, const Vector3 &p_size) {
++	Light *light = light_owner.get_or_null(p_light);
++	ERR_FAIL_NULL(light);
++	light->clip_volume = p_enable;
++	light->clip_volume_offset = p_offset;
++	light->clip_volume_size = p_size.maxf(0.001);
++	light->version++;
++	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
++}
++
++bool LightStorage::light_has_clip_volume(RID p_light) const {
++	Light *light = light_owner.get_or_null(p_light);
++	ERR_FAIL_NULL_V(light, false);
++	return light->clip_volume;
++}
++
++void LightStorage::clip_volume_rows(const Transform3D &p_world_to_view, const Transform3D &p_light_transform, const Vector3 &p_offset, const Vector3 &p_size, float r_rows[3][4]) {
++	// The box's axes are the light's (orthonormalized: a scaled light node does not stretch the box twice).
++	const Transform3D to_view = p_world_to_view * Transform3D(p_light_transform.basis.orthonormalized(), p_light_transform.origin);
++	const Vector3 center = to_view.xform(p_offset);
++	for (int i = 0; i < 3; i++) {
++		const Vector3 axis = to_view.basis.get_column(i).normalized() / MAX(p_size[i] * 0.5f, 0.0005f);
++		r_rows[i][0] = axis.x;
++		r_rows[i][1] = axis.y;
++		r_rows[i][2] = axis.z;
++		r_rows[i][3] = -axis.dot(center);
++	}
+ }
+ 
+ void LightStorage::light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mode) {
+@@ -1312,7 +1342,18 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
+ 		light_data.color[2] = linear_col.b * energy;
+ 		light_data.specular_amount = light->param[RSE::LIGHT_PARAM_SPECULAR] * 2.0;
+ 		// Mariner E20: lit by ReSTIR DI in the opaque pass (negative lights stay rasterized: they are not resampled).
+-		light_data.restir = (light->restir && !light->negative && p_render_data && p_render_data->restir_active && (type == RSE::LIGHT_OMNI || type == RSE::LIGHT_SPOT)) ? 1.0f : 0.0f;
++		light_data.restir = (light->restir && !light->clip_volume && !light->negative && p_render_data && p_render_data->restir_active && (type == RSE::LIGHT_OMNI || type == RSE::LIGHT_SPOT)) ? 1.0f : 0.0f;
++		// Mariner G3: the clip box in view space.
++		light_data.clip = light->clip_volume ? 1.0f : 0.0f;
++		{
++			float rows[3][4] = {};
++			if (light->clip_volume) {
++				clip_volume_rows(inverse_transform, light_transform, light->clip_volume_offset, light->clip_volume_size, rows);
++			}
++			memcpy(light_data.clip_x, rows[0], sizeof(light_data.clip_x));
++			memcpy(light_data.clip_y, rows[1], sizeof(light_data.clip_y));
++			memcpy(light_data.clip_z, rows[2], sizeof(light_data.clip_z));
++		}
+ 		light_data.volumetric_fog_energy = light->param[RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY];
+ 		light_data.bake_mode = light->bake_mode;
+ 
+diff --git a/servers/rendering/renderer_rd/storage_rd/light_storage.h b/servers/rendering/renderer_rd/storage_rd/light_storage.h
+index b40078be6..c33c1429d 100644
+--- a/servers/rendering/renderer_rd/storage_rd/light_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/light_storage.h
+@@ -71,6 +71,10 @@ private:
+ 		uint32_t cull_mask = 0xFFFFFFFF;
+ 		uint32_t shadow_caster_mask = 0xFFFFFFFF;
+ 		bool restir = false; // Mariner E20.
++		// Mariner G3: the box the light is clipped to, in the light's space (center, size).
++		bool clip_volume = false;
++		Vector3 clip_volume_offset;
++		Vector3 clip_volume_size = Vector3(4, 3, 4);
+ 		bool distance_fade = false;
+ 		real_t distance_fade_begin = 40.0;
+ 		real_t distance_fade_shadow = 50.0;
+@@ -164,7 +168,7 @@ private:
+ 		float shadow_opacity;
+ 
+ 		float restir; // Mariner E20: 1.0 if the opaque pass gets this light from ReSTIR DI (it skips it), else 0.0.
+-		float pad;
++		float clip; // Mariner G3: 1.0 if clipped to the box below.
+ 		float atlas_rect[4]; // in omni, used for atlas uv, in spot, used for projector uv
+ 		float shadow_matrix[16];
+ 		float shadow_bias;
+@@ -176,7 +180,11 @@ private:
+ 		float volumetric_fog_energy;
+ 		uint32_t bake_mode;
+ 		float projector_rect[4];
++		float clip_x[4]; // Mariner G3: the clip box in view space (see light_data_inc.glsl).
++		float clip_y[4];
++		float clip_z[4];
+ 	};
++	static_assert(sizeof(LightData) == 272, "LightData must match light_data_inc.glsl (std430).");
+ 
+ 	struct LightInstanceDepthSort {
+ 		float depth;
+@@ -535,6 +543,10 @@ public:
+ 	virtual void light_set_shadow_caster_mask(RID p_light, uint32_t p_caster_mask) override;
+ 	virtual uint32_t light_get_shadow_caster_mask(RID p_light) const override;
+ 	virtual void light_set_restir(RID p_light, bool p_enable) override;
++	virtual void light_set_clip_volume(RID p_light, bool p_enable, const Vector3 &p_offset, const Vector3 &p_size) override; // Mariner G3.
++	bool light_has_clip_volume(RID p_light) const;
++	// The rows of the clip box in view space (dot(row.xyz, vertex) + row.w is -1 .. 1 inside).
++	static void clip_volume_rows(const Transform3D &p_world_to_view, const Transform3D &p_light_transform, const Vector3 &p_offset, const Vector3 &p_size, float r_rows[3][4]);
+ 	virtual bool light_is_restir(RID p_light) const override;
+ 	virtual void light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mode) override;
+ 	virtual void light_set_max_sdfgi_cascade(RID p_light, uint32_t p_cascade) override;
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index ec8511470..1c0f721bc 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -2611,6 +2611,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("light_set_reverse_cull_face_mode", "light", "enabled"), &RenderingServer::light_set_reverse_cull_face_mode);
+ 	ClassDB::bind_method(D_METHOD("light_set_shadow_caster_mask", "light", "mask"), &RenderingServer::light_set_shadow_caster_mask);
+ 	ClassDB::bind_method(D_METHOD("light_set_restir", "light", "enable"), &RenderingServer::light_set_restir);
++	ClassDB::bind_method(D_METHOD("light_set_clip_volume", "light", "enable", "offset", "size"), &RenderingServer::light_set_clip_volume); // Mariner G3.
+ 	ClassDB::bind_method(D_METHOD("light_set_bake_mode", "light", "bake_mode"), &RenderingServer::light_set_bake_mode);
+ 	ClassDB::bind_method(D_METHOD("light_set_max_sdfgi_cascade", "light", "cascade"), &RenderingServer::light_set_max_sdfgi_cascade);
+ 
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 5e9494031..11cbbeb2e 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -327,6 +327,7 @@ public:
+ 	virtual void light_set_reverse_cull_face_mode(RID p_light, bool p_enabled) = 0;
+ 	virtual void light_set_shadow_caster_mask(RID p_light, uint32_t p_caster_mask) = 0;
+ 	virtual void light_set_restir(RID p_light, bool p_enable) = 0; // Mariner E20.
++	virtual void light_set_clip_volume(RID p_light, bool p_enable, const Vector3 &p_offset, const Vector3 &p_size) = 0; // Mariner G3.
+ 
+ 	virtual void light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mode) = 0;
+ 	virtual void light_set_max_sdfgi_cascade(RID p_light, uint32_t p_cascade) = 0;
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 6aa561b3a..3a420c5df 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -513,6 +513,7 @@ public:
+ 	FUNC2(light_set_reverse_cull_face_mode, RID, bool)
+ 	FUNC2(light_set_shadow_caster_mask, RID, uint32_t)
+ 	FUNC2(light_set_restir, RID, bool)
++	FUNC4(light_set_clip_volume, RID, bool, const Vector3 &, const Vector3 &) // Mariner G3.
+ 	FUNC2(light_set_bake_mode, RID, RSE::LightBakeMode)
+ 	FUNC2(light_set_max_sdfgi_cascade, RID, uint32_t)
+ 
+diff --git a/servers/rendering/storage/light_storage.h b/servers/rendering/storage/light_storage.h
+index 80aa706db..b997952e1 100644
+--- a/servers/rendering/storage/light_storage.h
++++ b/servers/rendering/storage/light_storage.h
+@@ -65,6 +65,7 @@ public:
+ 	virtual uint32_t light_get_shadow_caster_mask(RID p_light) const = 0;
+ 	// Mariner E20: direct light of the light from ReSTIR DI with ray traced shadows (Forward+ with raytracing).
+ 	virtual void light_set_restir(RID p_light, bool p_enable) {}
++	virtual void light_set_clip_volume(RID p_light, bool p_enable, const Vector3 &p_offset, const Vector3 &p_size) {} // Mariner G3.
+ 	virtual bool light_is_restir(RID p_light) const { return false; }
+ 	virtual void light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mode) = 0;
+ 	virtual void light_set_max_sdfgi_cascade(RID p_light, uint32_t p_cascade) = 0;
+diff --git a/tests/mariner/test_mariner_g3.cpp b/tests/mariner/test_mariner_g3.cpp
+new file mode 100644
+index 000000000..9c21c5e39
+--- /dev/null
++++ b/tests/mariner/test_mariner_g3.cpp
+@@ -0,0 +1,107 @@
++/**************************************************************************/
++/*  test_mariner_g3.cpp                                                   */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_g3)
++
++#include "core/object/class_db.h"
++#include "scene/3d/light_3d.h"
++#include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
++
++// Mariner engine patch G3: light clip volumes (Light3D.clip_volume_*) - a box in the light's space outside which an
++// omni, spot or area light does not shine (a cabin lamp does not light the deck through the hull, CryEngine's clip
++// volumes as an idea). Images on lavapipe: engine/tests/g/light_clip.gd.
++
++namespace TestMarinerG3 {
++
++using RendererRD::LightStorage;
++
++static Vector3 box_local(const float p_rows[3][4], const Vector3 &p_view) {
++	Vector3 r;
++	for (int i = 0; i < 3; i++) {
++		r[i] = p_rows[i][0] * p_view.x + p_rows[i][1] * p_view.y + p_rows[i][2] * p_view.z + p_rows[i][3];
++	}
++	return r;
++}
++
++TEST_CASE("[Mariner][G3] Light3D clip volume properties") {
++	OmniLight3D *light = memnew(OmniLight3D);
++	CHECK_FALSE(light->is_clip_volume_enabled());
++	CHECK(light->get_clip_volume_size().is_equal_approx(Vector3(4, 3, 4)));
++	CHECK(light->get_clip_volume_offset().is_zero_approx());
++	light->set_clip_volume_enabled(true);
++	light->set_clip_volume_offset(Vector3(0, -1, 0));
++	light->set_clip_volume_size(Vector3(-1, 2, 3));
++	CHECK(light->is_clip_volume_enabled());
++	CHECK(light->get_clip_volume_offset().is_equal_approx(Vector3(0, -1, 0)));
++	CHECK(light->get_clip_volume_size().is_equal_approx(Vector3(0.001, 2, 3))); // Positive.
++	memdelete(light);
++	for (const char *name : { "clip_volume_enabled", "clip_volume_offset", "clip_volume_size" }) {
++		PropertyInfo pi;
++		CHECK_MESSAGE(ClassDB::get_property_info("SpotLight3D", name, &pi), name);
++	}
++	MethodBind *m = ClassDB::get_method("RenderingServer", "light_set_clip_volume");
++	REQUIRE(m != nullptr);
++	CHECK(m->get_argument_count() == 4);
++	// The light buffer grew by the box: static_assert in light_storage.h (272 bytes, light_data_inc.glsl).
++}
++
++TEST_CASE("[Mariner][G3] Clip box rows in view space") {
++	// A light at (10, 2, 0) turned 90 degrees about Y, the box 4 x 2 x 6 m below it (offset -1 in y); the camera at
++	// (10, 1, 20) looking along -Z.
++	Transform3D light_xform(Basis(Vector3(0, 1, 0), Math::PI * 0.5), Vector3(10, 2, 0));
++	Transform3D camera(Basis(), Vector3(10, 1, 20));
++	const Transform3D world_to_view = camera.affine_inverse();
++	float rows[3][4];
++	LightStorage::clip_volume_rows(world_to_view, light_xform, Vector3(0, -1, 0), Vector3(4, 2, 6), rows);
++	// The box center (world (10, 1, 0)): local 0.
++	CHECK(box_local(rows, world_to_view.xform(Vector3(10, 1, 0))).is_zero_approx());
++	// The light's local x is world -z (turned 90 degrees): 2 m along it is the face (+1).
++	CHECK(box_local(rows, world_to_view.xform(Vector3(10, 1, -2))).x == doctest::Approx(1.0));
++	// Its local z is world +x: 3 m is the face; 3.5 m is outside.
++	CHECK(box_local(rows, world_to_view.xform(Vector3(13, 1, 0))).z == doctest::Approx(1.0));
++	CHECK(Math::abs(box_local(rows, world_to_view.xform(Vector3(13.5, 1, 0))).z) > 1.0);
++	// y: the box spans 0 .. 2 m in world y.
++	CHECK(box_local(rows, world_to_view.xform(Vector3(10, 0, 0))).y == doctest::Approx(-1.0));
++	CHECK(box_local(rows, world_to_view.xform(Vector3(10, 2.5, 0))).y > 1.0);
++	// A scaled light node does not stretch the box.
++	Transform3D scaled = light_xform;
++	scaled.basis.scale(Vector3(3, 3, 3));
++	float rows_scaled[3][4];
++	LightStorage::clip_volume_rows(world_to_view, scaled, Vector3(0, -1, 0), Vector3(4, 2, 6), rows_scaled);
++	for (int i = 0; i < 3; i++) {
++		for (int j = 0; j < 4; j++) {
++			CHECK(rows_scaled[i][j] == doctest::Approx(rows[i][j]));
++		}
++	}
++}
++
++} // namespace TestMarinerG3
+-- 
+2.43.0
+

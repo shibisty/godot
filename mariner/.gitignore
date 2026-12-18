@@ -1,0 +1,8 @@
+*.log
+tests/_runs/*
+aa_bench/*
+bin/
+deps/
+venv/
+*.bundle
+_tmp_u6/

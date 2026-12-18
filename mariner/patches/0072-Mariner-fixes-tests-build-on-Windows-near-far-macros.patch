@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 12 Nov 2026 14:13:53 +0000
+Subject: [PATCH 072/119] Mariner fixes: tests build on Windows (near / far
+ macros)
+
+windef.h defines near and far: the G7 and M doctests used them as
+variable names and did not compile with MinGW or MSVC.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ tests/mariner/test_mariner_g7.cpp | 6 +++---
+ tests/mariner/test_mariner_m.cpp  | 6 +++---
+ 2 files changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/tests/mariner/test_mariner_g7.cpp b/tests/mariner/test_mariner_g7.cpp
+index b96ccb1db0..b33f0a1366 100644
+--- a/tests/mariner/test_mariner_g7.cpp
++++ b/tests/mariner/test_mariner_g7.cpp
+@@ -308,12 +308,12 @@ TEST_CASE("[Mariner][G7] MeshTessellator LODs on the displaced shape") {
+ 	// The LODs keep their vertices on the bump: its share of the indices grows as they coarsen; the flat plane's LODs
+ 	// have no reason to.
+ 	const auto near_share = [&](const PackedInt32Array &p_indices) {
+-		int near = 0;
++		int near_count = 0;
+ 		for (int i = 0; i < p_indices.size(); i++) {
+ 			const Vector3 &p = v[p_indices[i]];
+-			near += Vector2(p.x, p.z).length() < 0.3 ? 1 : 0;
++			near_count += Vector2(p.x, p.z).length() < 0.3 ? 1 : 0;
+ 		}
+-		return float(near) / MAX(1, p_indices.size());
++		return float(near_count) / MAX(1, p_indices.size());
+ 	};
+ 	const auto best_share = [&](const Dictionary &p_lods, const String &p_what) {
+ 		float best = 0.0;
+diff --git a/tests/mariner/test_mariner_m.cpp b/tests/mariner/test_mariner_m.cpp
+index 6dd9770258..02d7bf48d6 100644
+--- a/tests/mariner/test_mariner_m.cpp
++++ b/tests/mariner/test_mariner_m.cpp
+@@ -182,11 +182,11 @@ TEST_CASE("[Mariner][M5] Height and cavity from a normal map") {
+ 	CHECK(height->get_format() == Image::FORMAT_RF);
+ 	const float centre = height->get_pixel(32, 32).r;
+ 	const float rim = height->get_pixel(32, 32 + 14).r;
+-	const float far = height->get_pixel(4, 4).r;
+-	MESSAGE("height: centre ", centre, ", rim ", rim, ", far ", far);
++	const float far_value = height->get_pixel(4, 4).r;
++	MESSAGE("height: centre ", centre, ", rim ", rim, ", far ", far_value);
+ 	CHECK(rim - centre > 4.0); // About 6 texels deep.
+ 	CHECK(rim - centre < 7.5);
+-	CHECK(Math::abs(far - rim) < 1.0); // Flat outside.
++	CHECK(Math::abs(far_value - rim) < 1.0); // Flat outside.
+ 
+ 	// Green down (DirectX convention) read as such gives the same height.
+ 	Ref<Image> dx = normal_map->duplicate();

@@ -1,0 +1,230 @@
+From 9b4b6d19ace26e10c5258fc2cd5218bb8af662b2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 12 Nov 2026 00:09:45 +0000
+Subject: [PATCH 69/69] Mariner G7c: the displacement's mipmap for a
+ tessellated mesh
+
+The G7 tail: displacement_texture_lod was to be chosen by hand.
+
+* MeshTessellator.get_displacement_texture_lod(mesh, material, edge_length)
+  (static): the mipmap with about one texel per edge on the mesh - the texels
+  per meter from the UV area (with uv1_scale) over the area of its triangles.
+  Finer texels than vertices would alias. -1 without a displacement.
+* The editor's Tessellate Mesh... sets it on the material it uses (in the same
+  undoable action).
+* Fix (G7b): the VisualShader module lists the classes of its two new nodes,
+  so the doc tool keeps their pages in the module.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/MeshTessellator.xml               |  9 +++
+ .../3d/mesh_instance_3d_editor_plugin.cpp     |  7 ++
+ modules/visual_shader/config.py               |  2 +
+ scene/resources/3d/mesh_tessellator.cpp       | 39 +++++++++++
+ scene/resources/3d/mesh_tessellator.h         |  4 ++
+ tests/mariner/test_mariner_g7c.cpp            | 64 +++++++++++++++++++
+ 6 files changed, 125 insertions(+)
+ create mode 100644 tests/mariner/test_mariner_g7c.cpp
+
+diff --git a/doc/classes/MeshTessellator.xml b/doc/classes/MeshTessellator.xml
+index c87bbc4da..c642c817c 100644
+--- a/doc/classes/MeshTessellator.xml
++++ b/doc/classes/MeshTessellator.xml
+@@ -22,6 +22,15 @@
+ 				Returns the positions of a surface's vertices ([param arrays] as from [method Mesh.surface_get_arrays]) moved as the displacement of [param material] moves them (a [BaseMaterial3D] with [member BaseMaterial3D.displacement_enabled]), read on the CPU from the first mipmap of its texture. Without a displacement, returns them as they are.
+ 			</description>
+ 		</method>
++		<method name="get_displacement_texture_lod" qualifiers="static">
++			<return type="float" />
++			<param index="0" name="mesh" type="Mesh" />
++			<param index="1" name="material" type="Material" />
++			<param index="2" name="edge_length" type="float" />
++			<description>
++				Returns the mipmap level of [param material]'s displacement texture with about one texel per edge of [param edge_length] on [param mesh] - for [member BaseMaterial3D.displacement_texture_lod], so that texels finer than the vertices do not alias (Mariner G7c). [code]-1.0[/code] if the material has no displacement. The editor's [b]Tessellate Mesh...[/b] sets it on the material it uses.
++			</description>
++		</method>
+ 		<method name="tessellate" qualifiers="const">
+ 			<return type="ArrayMesh" />
+ 			<param index="0" name="mesh" type="Mesh" />
+diff --git a/editor/scene/3d/mesh_instance_3d_editor_plugin.cpp b/editor/scene/3d/mesh_instance_3d_editor_plugin.cpp
+index a1600911c..666a5b0cc 100644
+--- a/editor/scene/3d/mesh_instance_3d_editor_plugin.cpp
++++ b/editor/scene/3d/mesh_instance_3d_editor_plugin.cpp
+@@ -771,6 +771,13 @@ void MeshInstance3DEditor::_tessellate_mesh() {
+ 	ur->create_action(TTR("Tessellate Mesh"));
+ 	ur->add_do_method(node, "set_mesh", tessellated);
+ 	ur->add_undo_method(node, "set_mesh", mesh);
++	// Mariner G7c: the displacement read at the mipmap of about one texel per edge (no aliasing).
++	Ref<BaseMaterial3D> displaced = material.is_valid() ? material : mesh->surface_get_material(0);
++	const float lod = MeshTessellator::get_displacement_texture_lod(tessellated, displaced, tessellator->get_target_edge_length());
++	if (lod >= 0.0f) {
++		ur->add_do_method(displaced.ptr(), "set_displacement_texture_lod", lod);
++		ur->add_undo_method(displaced.ptr(), "set_displacement_texture_lod", displaced->get_displacement_texture_lod());
++	}
+ 	ur->commit_action();
+ }
+ 
+diff --git a/modules/visual_shader/config.py b/modules/visual_shader/config.py
+index 5bcccdf60..1c9aecbb7 100644
+--- a/modules/visual_shader/config.py
++++ b/modules/visual_shader/config.py
+@@ -28,6 +28,7 @@ def get_doc_classes():
+         "VisualShaderNodeCustom",
+         "VisualShaderNodeDerivativeFunc",
+         "VisualShaderNodeDeterminant",
++        "VisualShaderNodeDisplace",
+         "VisualShaderNodeDistanceFade",
+         "VisualShaderNodeDotProduct",
+         "VisualShaderNodeExpression",
+@@ -40,6 +41,7 @@ def get_doc_classes():
+         "VisualShaderNodeFresnel",
+         "VisualShaderNodeGlobalExpression",
+         "VisualShaderNodeGroupBase",
++        "VisualShaderNodeHeightNormal",
+         "VisualShaderNodeIf",
+         "VisualShaderNodeInput",
+         "VisualShaderNodeIntConstant",
+diff --git a/scene/resources/3d/mesh_tessellator.cpp b/scene/resources/3d/mesh_tessellator.cpp
+index 5473c118e..7c159a6bd 100644
+--- a/scene/resources/3d/mesh_tessellator.cpp
++++ b/scene/resources/3d/mesh_tessellator.cpp
+@@ -425,6 +425,44 @@ PackedVector3Array MeshTessellator::get_displaced_vertices(const Array &p_arrays
+ 	return positions;
+ }
+ 
++float MeshTessellator::get_displacement_texture_lod(const Ref<Mesh> &p_mesh, const Ref<Material> &p_material, float p_edge_length) {
++	ERR_FAIL_COND_V(p_mesh.is_null(), -1.0f);
++	DisplacementSampler sampler;
++	if (!sampler.setup(p_material) || p_edge_length <= 0.0f) {
++		return -1.0f;
++	}
++	// The texels per meter on the surface: the UV area (in texels) over the area, over all the triangles.
++	double texel_area = 0.0;
++	double area = 0.0;
++	for (int s = 0; s < p_mesh->get_surface_count(); s++) {
++		if (p_mesh->surface_get_primitive_type(s) != Mesh::PRIMITIVE_TRIANGLES) {
++			continue;
++		}
++		const Array arrays = p_mesh->surface_get_arrays(s);
++		const PackedVector3Array v = arrays[Mesh::ARRAY_VERTEX];
++		const PackedVector2Array uv = arrays[Mesh::ARRAY_TEX_UV];
++		if (uv.size() != v.size()) {
++			continue;
++		}
++		const PackedInt32Array indices = surface_indices(arrays);
++		for (int i = 0; i + 2 < indices.size(); i += 3) {
++			const int a = indices[i];
++			const int b = indices[i + 1];
++			const int c = indices[i + 2];
++			area += 0.5 * (v[b] - v[a]).cross(v[c] - v[a]).length();
++			const Vector2 ta = uv[a] * sampler.uv_scale * Vector2(sampler.width, sampler.height);
++			const Vector2 tb = uv[b] * sampler.uv_scale * Vector2(sampler.width, sampler.height);
++			const Vector2 tc = uv[c] * sampler.uv_scale * Vector2(sampler.width, sampler.height);
++			texel_area += 0.5 * Math::abs((tb - ta).cross(tc - ta));
++		}
++	}
++	if (area <= 0.0 || texel_area <= 0.0) {
++		return -1.0f;
++	}
++	const double texels_per_edge = Math::sqrt(texel_area / area) * p_edge_length;
++	return MAX(0.0f, float(Math::log2(texels_per_edge)));
++}
++
+ Ref<ArrayMesh> MeshTessellator::tessellate(const Ref<Mesh> &p_mesh, const Ref<Material> &p_material_override) const {
+ 	ERR_FAIL_COND_V(p_mesh.is_null(), Ref<ArrayMesh>());
+ 	ERR_FAIL_COND_V_MSG(target_edge_length <= 0.0f, Ref<ArrayMesh>(), "MeshTessellator: The target edge length must be positive.");
+@@ -732,6 +770,7 @@ void MeshTessellator::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_max_triangles"), &MeshTessellator::get_max_triangles);
+ 	ClassDB::bind_method(D_METHOD("tessellate", "mesh", "material_override"), &MeshTessellator::tessellate, DEFVAL(Ref<Material>()));
+ 	ClassDB::bind_static_method("MeshTessellator", D_METHOD("get_displaced_vertices", "arrays", "material"), &MeshTessellator::get_displaced_vertices);
++	ClassDB::bind_static_method("MeshTessellator", D_METHOD("get_displacement_texture_lod", "mesh", "material", "edge_length"), &MeshTessellator::get_displacement_texture_lod); // Mariner G7c.
+ 
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "target_edge_length", PROPERTY_HINT_RANGE, "0.001,10,0.001,or_greater,suffix:m"), "set_target_edge_length", "get_target_edge_length");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "phong_enabled"), "set_phong_enabled", "is_phong_enabled");
+diff --git a/scene/resources/3d/mesh_tessellator.h b/scene/resources/3d/mesh_tessellator.h
+index fbab5fbd2..8cac31f02 100644
+--- a/scene/resources/3d/mesh_tessellator.h
++++ b/scene/resources/3d/mesh_tessellator.h
+@@ -70,4 +70,8 @@ public:
+ 
+ 	// The positions of a surface's vertices as the material's displacement moves them (none: as they are).
+ 	static PackedVector3Array get_displaced_vertices(const Array &p_arrays, const Ref<Material> &p_material);
++
++	// Mariner G7c: the mipmap of the material's displacement texture that has about one texel per edge of that length
++	// on the mesh (BaseMaterial3D.displacement_texture_lod): finer texels than vertices would alias. -1 without one.
++	static float get_displacement_texture_lod(const Ref<Mesh> &p_mesh, const Ref<Material> &p_material, float p_edge_length);
+ };
+diff --git a/tests/mariner/test_mariner_g7c.cpp b/tests/mariner/test_mariner_g7c.cpp
+new file mode 100644
+index 000000000..1ebb44dfa
+--- /dev/null
++++ b/tests/mariner/test_mariner_g7c.cpp
+@@ -0,0 +1,64 @@
++/**************************************************************************/
++/*  test_mariner_g7c.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_g7c)
++
++#include "core/io/image.h"
++#include "scene/resources/3d/mesh_tessellator.h"
++#include "scene/resources/3d/primitive_meshes.h"
++#include "scene/resources/image_texture.h"
++#include "scene/resources/material.h"
++
++// Mariner engine patch G7c: the displacement's mipmap for a tessellated mesh
++// (MeshTessellator.get_displacement_texture_lod; set by the editor's Tessellate Mesh).
++
++namespace TestMarinerG7c {
++
++TEST_CASE("[Mariner][G7c] MeshTessellator.get_displacement_texture_lod") {
++	Ref<PlaneMesh> plane;
++	plane.instantiate(); // 2 x 2 m, UV 0 .. 1.
++	Ref<StandardMaterial3D> material;
++	material.instantiate();
++	CHECK(MeshTessellator::get_displacement_texture_lod(plane, material, 0.1) == doctest::Approx(-1.0)); // No displacement.
++
++	material->set_feature(BaseMaterial3D::FEATURE_DISPLACEMENT, true);
++	material->set_texture(BaseMaterial3D::TEXTURE_DISPLACEMENT, ImageTexture::create_from_image(Image::create_empty(256, 256, false, Image::FORMAT_RF)));
++	// 256 texels over 2 m: 128 per meter; edges of 1/16 m span 8 texels - the mipmap 3.
++	CHECK(MeshTessellator::get_displacement_texture_lod(plane, material, 1.0 / 16.0) == doctest::Approx(3.0));
++	// An edge shorter than a texel: the first mipmap.
++	CHECK(MeshTessellator::get_displacement_texture_lod(plane, material, 0.001) == doctest::Approx(0.0));
++	// The UV scale repeats the texture: twice the texels per meter, one mipmap more.
++	material->set_uv1_scale(Vector3(2, 2, 1));
++	CHECK(MeshTessellator::get_displacement_texture_lod(plane, material, 1.0 / 16.0) == doctest::Approx(4.0));
++}
++
++} // namespace TestMarinerG7c
+-- 
+2.43.0
+

@@ -1,0 +1,429 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 20 Nov 2026 01:10:00 +0000
+Subject: [PATCH 111/119] Mariner GB4: render_mode material_prepass runs
+ fragment() once
+
+Forward+ runs the fragment function of an opaque material twice: in the depth
+pre-pass (for the normal and roughness that GTAO, the ray traced passes and the
+screen probes read) and again in the colour pass. For a heavy material that is
+most of the frame: on the Terra stand the terrain costs 8-19 ms in the pre-pass
+and 17-37 ms in the colour pass at 1.23 Mpx.
+
+render_mode material_prepass: the pre-pass keeps what fragment() produced - the
+normal and roughness (as before), the albedo and surface class in the thin
+G-buffer (GB1), and the AO, MAIN_LIGHT_SHADOW and WET_FILM in a second target of
+the thin G-buffer (new; alpha 1 marks a material_prepass surface). The colour
+pass (opaque and motion lists) reads them back at the pixel instead of running
+fragment() and only lights it. A pixel where the pre-pass drew another kind of
+surface is discarded. Such a surface in the opaque list asks for the thin
+G-buffer (and so for the pre-pass).
+
+Where the buffers do not exist (reflection probes, the path tracer, several
+views) the scene flag is off and fragment() runs as before. Not carried over:
+EMISSION, SSS, backlight, rim, clearcoat, anisotropy, ALPHA - materials that
+need them should not use the mode. The roughness the pre-pass stored is after the
+roughness limiter: the colour pass takes the limiter kernel off again (same
+normals, same kernel) before the wet film and the limiter run once more. With DEPTH written the shader also needs
+render_mode depth_farther (E16b): the colour pass then keeps the depth of the
+geometry, which is never behind the stored one.
+---
+ .../render_forward_clustered.cpp              | 46 +++++++++++++++--
+ .../render_forward_clustered.h                |  8 +++
+ .../scene_shader_forward_clustered.cpp        |  7 ++-
+ .../scene_shader_forward_clustered.h          |  1 +
+ .../scene_forward_clustered.glsl              | 50 +++++++++++++++++++
+ .../scene_forward_clustered_inc.glsl          |  2 +
+ .../renderer_rd/shaders/scene_data_inc.glsl   |  1 +
+ .../storage_rd/render_scene_data_rd.cpp       |  1 +
+ .../storage_rd/render_scene_data_rd.h         |  2 +
+ servers/rendering/shader_types.cpp            |  1 +
+ 10 files changed, 114 insertions(+), 5 deletions(-)
+
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 416a739e49..686855972b 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -109,6 +109,14 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_gbuffer()
+ 			render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_GBUFFER_MSAA, get_normal_roughness_format(), get_normal_roughness_usage_bits(false, msaa, render_buffers->get_can_be_storage()), render_buffers->get_texture_samples());
+ 		}
+ 	}
++	// Mariner GB4: the second target, always drawn together with the first.
++	if (!render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_GBUFFER_AUX)) {
++		bool msaa = render_buffers->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED;
++		render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_GBUFFER_AUX, get_normal_roughness_format(), get_normal_roughness_usage_bits(msaa, false, render_buffers->get_can_be_storage()) | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT);
++		if (msaa) {
++			render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_GBUFFER_AUX_MSAA, get_normal_roughness_format(), get_normal_roughness_usage_bits(false, msaa, render_buffers->get_can_be_storage()), render_buffers->get_texture_samples());
++		}
++	}
+ }
+ 
+ void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_fsr2(RendererRD::FSR2Effect *p_effect) {
+@@ -304,7 +312,9 @@ RID RenderForwardClustered::RenderBufferDataForwardClustered::get_depth_fb(Depth
+ 			RID normal_roughness_buffer = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, use_msaa ? RB_TEX_NORMAL_ROUGHNESS_MSAA : RB_TEX_NORMAL_ROUGHNESS);
+ 			RID gbuffer = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, use_msaa ? RB_TEX_GBUFFER_MSAA : RB_TEX_GBUFFER);
+ 
+-			return FramebufferCacheRD::get_singleton()->get_cache_multiview(render_buffers->get_view_count(), depth, normal_roughness_buffer, gbuffer);
++			RID gbuffer_aux = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, use_msaa ? RB_TEX_GBUFFER_AUX_MSAA : RB_TEX_GBUFFER_AUX); // Mariner GB4.
++
++			return FramebufferCacheRD::get_singleton()->get_cache_multiview(render_buffers->get_view_count(), depth, normal_roughness_buffer, gbuffer, gbuffer_aux);
+ 		} break;
+ 		case DEPTH_FB_ROUGHNESS_VOXELGI_GBUFFER: {
+ 			ensure_normal_roughness_texture();
+@@ -315,7 +325,9 @@ RID RenderForwardClustered::RenderBufferDataForwardClustered::get_depth_fb(Depth
+ 			RID voxelgi_buffer = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, use_msaa ? RB_TEX_VOXEL_GI_MSAA : RB_TEX_VOXEL_GI);
+ 			RID gbuffer = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, use_msaa ? RB_TEX_GBUFFER_MSAA : RB_TEX_GBUFFER);
+ 
+-			return FramebufferCacheRD::get_singleton()->get_cache_multiview(render_buffers->get_view_count(), depth, normal_roughness_buffer, voxelgi_buffer, gbuffer);
++			RID gbuffer_aux = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, use_msaa ? RB_TEX_GBUFFER_AUX_MSAA : RB_TEX_GBUFFER_AUX); // Mariner GB4.
++
++			return FramebufferCacheRD::get_singleton()->get_cache_multiview(render_buffers->get_view_count(), depth, normal_roughness_buffer, voxelgi_buffer, gbuffer, gbuffer_aux);
+ 		} break;
+ 		default: {
+ 			ERR_FAIL_V(RID());
+@@ -1488,6 +1500,9 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
+ 				if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_NORMAL_TEXTURE) {
+ 					scene_state.used_normal_texture = true;
+ 				}
++				if (p_render_list == RENDER_LIST_OPAQUE && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_MATERIAL_PREPASS)) {
++					scene_state.used_material_prepass = true; // Mariner GB4.
++				}
+ 				if (!opaque_late && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DEPTH_TEXTURE)) {
+ 					scene_state.used_depth_texture = true;
+ 				}
+@@ -2417,6 +2432,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 	scene_state.surface_decals_allowed = rb_data.is_valid() && !is_reflection_probe && !using_pathtracing && rb->get_view_count() == 1 && rb->has_depth_texture();
+ 	scene_state.used_surface_decals = false;
+ 	scene_state.surface_decals_drawn = false;
++	scene_state.used_material_prepass = false; // Mariner GB4.
++	scene_state.material_prepass_ready = false;
+ 	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, PASS_MODE_COLOR, using_sdfgi, using_sdfgi || using_voxelgi, using_motion_pass);
+ 	_view_cull_indirect_multimeshes(p_render_data); // Mariner E25a.
+ 	_select_cluster_lods(p_render_data); // Mariner V2.
+@@ -2464,6 +2481,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 		_fill_instance_data(RENDER_LIST_SURFACE_DECAL, render_info); // Mariner GB2.
+ 		needs_gbuffer = true; // The decals read the surface class and albedo.
+ 	}
++	if (scene_state.used_material_prepass && rb_data.is_valid() && !is_reflection_probe && !using_pathtracing && rb->get_view_count() == 1) {
++		needs_gbuffer = true; // Mariner GB4: the colour pass reads these materials from the prepass.
++	}
+ 	if (scene_state.used_opaque_late) {
+ 		_fill_instance_data(RENDER_LIST_OPAQUE_LATE, render_info);
+ 	} else if (scene_state.opaque_late_blocked && !is_reflection_probe && rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
+@@ -2515,12 +2535,14 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 				depth_framebuffer = rb_data->get_depth_fb(RenderBufferDataForwardClustered::DEPTH_FB_ROUGHNESS_GBUFFER);
+ 				depth_pass_clear.push_back(Color(0, 0, 0, 0));
+ 				depth_pass_clear.push_back(Color(0, 0, 0, 0));
++				depth_pass_clear.push_back(Color(0, 0, 0, 0)); // Mariner GB4: the second target (a 0: no material_prepass surface).
+ 			} break;
+ 			case PASS_MODE_DEPTH_NORMAL_ROUGHNESS_VOXEL_GI_GBUFFER: {
+ 				depth_framebuffer = rb_data->get_depth_fb(RenderBufferDataForwardClustered::DEPTH_FB_ROUGHNESS_VOXELGI_GBUFFER);
+ 				depth_pass_clear.push_back(Color(0, 0, 0, 0));
+ 				depth_pass_clear.push_back(Color(0, 0, 0, 0));
+ 				depth_pass_clear.push_back(Color(0, 0, 0, 0));
++				depth_pass_clear.push_back(Color(0, 0, 0, 0)); // Mariner GB4.
+ 			} break;
+ 			default: {
+ 			};
+@@ -2734,6 +2756,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 				if (depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS_GBUFFER || depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS_VOXEL_GI_GBUFFER) {
+ 					// Mariner GB1: averaged (the surface class is exact away from edges between classes).
+ 					RD::get_singleton()->texture_resolve_multisample(rb_data->get_gbuffer_msaa(), rb_data->get_gbuffer());
++					RD::get_singleton()->texture_resolve_multisample(rb_data->get_gbuffer_aux_msaa(), rb_data->get_gbuffer_aux()); // Mariner GB4.
+ 				}
+ 			} else if (finish_depth) {
+ 				for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+@@ -2743,6 +2766,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 			RD::get_singleton()->draw_command_end_label();
+ 		}
+ 
++		// Mariner GB4: the prepass just drawn holds the materials of the material_prepass surfaces - the colour pass
++		// reads them (albedo, normal, roughness, AO, MAIN_LIGHT_SHADOW, WET_FILM) and does not run fragment() again.
++		scene_state.material_prepass_ready = scene_state.used_material_prepass && rb_data.is_valid() && rb_data->has_gbuffer() && !is_reflection_probe && rb->get_view_count() == 1 && (depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS_GBUFFER || depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS_VOXEL_GI_GBUFFER);
++
+ 		if (scene_state.used_surface_decals && rb_data.is_valid() && rb_data->has_gbuffer()) {
+ 			// Mariner GB2: surface decals into the decal buffer - each pixel of a decal's box reads the surface point
+ 			// under it (the depth, normals and thin G-buffer of the prepass just drawn) and adds its height, wetness
+@@ -2906,8 +2933,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 	_update_render_base_uniform_set();
+ 
+ 	p_render_data->scene_data->surface_decals = scene_state.surface_decals_drawn; // Mariner GB3: the opaque pass reads the decal buffer.
++	p_render_data->scene_data->material_prepass = scene_state.material_prepass_ready; // Mariner GB4: and the materials of the prepass.
+ 	uint32_t opaque_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, true, using_motion_pass);
+ 	p_render_data->scene_data->surface_decals = false;
++	p_render_data->scene_data->material_prepass = false;
+ 
+ 	RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, p_render_data, is_multiview, radiance_texture, samplers, opaque_pass_uniform_buffer_index, true);
+ 
+@@ -5702,8 +5731,15 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
+ 		RD::Uniform g;
+ 		g.binding = 55;
+ 		g.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+-		g.append_id(p_render_list == RENDER_LIST_SURFACE_DECAL && rb_data.is_valid() && rb_data->has_gbuffer() ? rb_data->get_gbuffer() : black);
++		// Mariner GB4: and for the colour passes (opaque, motion) that read the materials of the prepass.
++		const bool gb_read = rb_data.is_valid() && rb_data->has_gbuffer() && (p_render_list == RENDER_LIST_SURFACE_DECAL || ((p_render_list == RENDER_LIST_OPAQUE || p_render_list == RENDER_LIST_MOTION) && scene_state.material_prepass_ready));
++		g.append_id(gb_read ? rb_data->get_gbuffer() : black);
+ 		uniforms.push_back(g);
++		RD::Uniform ga;
++		ga.binding = 66;
++		ga.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
++		ga.append_id(gb_read ? rb_data->get_gbuffer_aux() : black);
++		uniforms.push_back(ga);
+ 		const bool decals = p_render_list == RENDER_LIST_OPAQUE && scene_state.surface_decals_drawn && rb.is_valid() && rb->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_SURFACE_DECALS_0);
+ 		RD::Uniform d0;
+ 		d0.binding = 56;
+@@ -6173,6 +6209,10 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
+ 		global_surface_data.normal_texture_used = true;
+ 	}
+ 
++	if (p_material->shader_data->uses_material_prepass) {
++		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_MATERIAL_PREPASS; // Mariner GB4.
++	}
++
+ 	if (ginstance->data->cast_double_sided_shadows) {
+ 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_DOUBLE_SIDED_SHADOWS;
+ 	}
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index d4d9b8d5ec..97f70639e6 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -64,6 +64,9 @@
+ // Mariner GB1: the thin G-buffer from the prepass (rgb albedo, sqrt; a surface class / 255), when asked for.
+ #define RB_TEX_GBUFFER SNAME("gbuffer")
+ #define RB_TEX_GBUFFER_MSAA SNAME("gbuffer_msaa")
++// Mariner GB4: its second target (r AO, g MAIN_LIGHT_SHADOW, b WET_FILM, a 1 where a material_prepass surface is).
++#define RB_TEX_GBUFFER_AUX SNAME("gbuffer_aux")
++#define RB_TEX_GBUFFER_AUX_MSAA SNAME("gbuffer_aux_msaa")
+ // Mariner GB2: the decal buffer (0 RGBA16F height, wetness, roughness offset; 1 RGBA8 albedo over black, coverage).
+ #define RB_TEX_SURFACE_DECALS_0 SNAME("surface_decals_0")
+ #define RB_TEX_SURFACE_DECALS_1 SNAME("surface_decals_1")
+@@ -178,6 +181,8 @@ public:
+ 		RID get_gbuffer(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_GBUFFER, p_layer, 0); }
+ 		RID get_gbuffer_msaa() const { return render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_GBUFFER_MSAA); }
+ 		RID get_gbuffer_msaa(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_GBUFFER_MSAA, p_layer, 0); }
++		RID get_gbuffer_aux() const { return render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_GBUFFER_AUX); } // Mariner GB4.
++		RID get_gbuffer_aux_msaa() const { return render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_GBUFFER_AUX_MSAA); }
+ 
+ 		void ensure_fsr2(RendererRD::FSR2Effect *p_effect);
+ 		RendererRD::FSR2Context *get_fsr2_context() const { return fsr2_context; }
+@@ -496,6 +501,8 @@ private:
+ 		bool surface_decals_allowed = false; // Mariner GB2: this render draws surface decals (one view, not a probe)
+ 		bool used_surface_decals = false; // Mariner GB2: RENDER_LIST_SURFACE_DECAL is not empty
+ 		bool surface_decals_drawn = false; // Mariner GB3: the decal buffer holds this frame's decals
++		bool used_material_prepass = false; // Mariner GB4: the opaque list has a material_prepass surface
++		bool material_prepass_ready = false; // Mariner GB4: the prepass of this render wrote the thin G-buffer for them
+ 
+ 		struct ShadowPass {
+ 			uint32_t element_from;
+@@ -628,6 +635,7 @@ private:
+ 			FLAG_PASS_SURFACE_DECAL = 2097152, // Mariner GB2: render_mode surface_decal - only the decal pass
+ 			FLAG_VISIBILITY_RESOLVE = 4194304, // Mariner V5-T2: render_mode visibility_resolve
+ 			FLAG_VISIBILITY_RESOLVE_TWIN = 8388608, // Mariner V5-T3: the resolve draw's own copy of such a surface
++			FLAG_USES_MATERIAL_PREPASS = 16777216, // Mariner GB4: render_mode material_prepass
+ 		};
+ 
+ 		union {
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+index 02ba0ba7ff..13e3957fcd 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+@@ -87,6 +87,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
+ 	writes_modelview_or_projection = false;
+ 	writes_depth = false;
+ 	depth_farther = false;
++	uses_material_prepass = false;
+ 	uses_world_coordinates = false;
+ 	uses_particle_trails = false;
+ 	uses_z_clip_scale = false;
+@@ -136,6 +137,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
+ 	actions.usage_flag_pointers["ALPHA_TEXTURE_COORDINATE"] = &uses_alpha_antialiasing;
+ 	actions.render_mode_flags["depth_prepass_alpha"] = &uses_depth_prepass_alpha;
+ 	actions.render_mode_flags["depth_farther"] = &depth_farther; // Mariner E16b.
++	actions.render_mode_flags["material_prepass"] = &uses_material_prepass; // Mariner GB4.
+ 	actions.render_mode_flags["motion_vectors_transparent"] = &uses_transparent_motion_vectors;
+ 	actions.render_mode_flags["opaque_late"] = &uses_opaque_late;
+ 	actions.render_mode_flags["surface_decal"] = &uses_surface_decal; // Mariner GB2.
+@@ -514,11 +516,11 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
+ 				break;
+ 			case PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_GBUFFER: // Mariner GB1: + the thin G-buffer.
+ 			case PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_GBUFFER_MULTIVIEW:
+-				blend_state = RD::PipelineColorBlendState::create_disabled(2);
++				blend_state = RD::PipelineColorBlendState::create_disabled(3); // Mariner GB4: + the second target.
+ 				break;
+ 			case PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI_AND_GBUFFER:
+ 			case PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI_AND_GBUFFER_MULTIVIEW:
+-				blend_state = RD::PipelineColorBlendState::create_disabled(3);
++				blend_state = RD::PipelineColorBlendState::create_disabled(4);
+ 				break;
+ 			case PIPELINE_VERSION_SURFACE_DECAL: {
+ 				// Mariner GB2: the decal buffer - 0 added up (heights, wetness, roughness offsets), 1 the albedo blended over
+@@ -995,6 +997,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
+ 		actions.render_mode_defines["particle_trails"] = "#define USE_PARTICLE_TRAILS\n";
+ 		actions.render_mode_defines["depth_prepass_alpha"] = "#define USE_OPAQUE_PREPASS\n";
+ 		actions.render_mode_defines["depth_farther"] = "#define DEPTH_FARTHER_USED\n"; // Mariner E16b.
++		actions.render_mode_defines["material_prepass"] = "#define MATERIAL_PREPASS_USED\n"; // Mariner GB4.
+ 		actions.render_mode_defines["visibility_resolve"] = "#define USE_VISIBILITY_RESOLVE\n"; // Mariner V5-T2.
+ 		actions.render_mode_defines["alpha_fringe"] = "#define ALPHA_FRINGE_USED\n";
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
+index 68739b7301..cc56524b5d 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
+@@ -288,6 +288,7 @@ public:
+ 		bool writes_modelview_or_projection = false;
+ 		bool writes_depth = false; // Mariner E16: DEPTH written in fragment().
+ 		bool depth_farther = false; // Mariner E16b: DEPTH is never nearer than the geometry (conservative depth).
++		bool uses_material_prepass = false; // Mariner GB4: render_mode material_prepass - the colour pass reads the prepass.
+ 		bool uses_world_coordinates = false;
+ 		bool uses_screen_texture_mipmaps = false;
+ 		bool uses_z_clip_scale = false;
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index d09d955fbf..0ba141822a 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -1112,8 +1112,10 @@ layout(location = 1) out uvec2 voxel_gi_buffer;
+ // Mariner GB1: the thin G-buffer - rgb the albedo (sqrt: gamma 2), a the surface class / 255.
+ #ifdef MODE_RENDER_VOXEL_GI
+ layout(location = 2) out vec4 gbuffer_output_buffer;
++layout(location = 3) out vec4 gbuffer_aux_output_buffer; // Mariner GB4.
+ #else
+ layout(location = 1) out vec4 gbuffer_output_buffer;
++layout(location = 2) out vec4 gbuffer_aux_output_buffer; // Mariner GB4.
+ #endif
+ #endif
+ 
+@@ -1485,6 +1487,48 @@ void fragment_shader(in SceneData scene_data) {
+ 	float overhead_cover_builtin = overhead_map_cover(overhead_builtin_position, overhead_builtin_normal);
+ #endif
+ 
++#if defined(MATERIAL_PREPASS_USED) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_RENDER_MATERIAL) && !defined(MODE_RENDER_SDF) && !defined(USE_MULTIVIEW)
++	// Mariner GB4 (render_mode material_prepass): the prepass ran fragment() and left its results in the normal-roughness
++	// target and the thin G-buffer; the colour pass reads them and only lights the pixel. A pixel where the prepass
++	// drew another kind of surface (a 0 in the second target) is not this material's: discarded. Without the buffers
++	// (reflection probes, the path tracer, several views) the flag is off and fragment() runs as usual.
++	if (bool(scene_data.flags & SCENE_DATA_FLAGS_MATERIAL_PREPASS)) {
++		ivec2 mp_pixel = ivec2(gl_FragCoord.xy);
++		vec4 mp_aux = texelFetch(sampler2D(gbuffer_aux_buffer, SAMPLER_NEAREST_CLAMP), mp_pixel, 0);
++		if (mp_aux.a < 0.5) {
++			discard;
++		}
++		vec4 mp_gbuffer = texelFetch(sampler2D(gbuffer_buffer, SAMPLER_NEAREST_CLAMP), mp_pixel, 0);
++		vec4 mp_normal_roughness = texelFetch(sampler2D(normal_roughness_buffer, SAMPLER_NEAREST_CLAMP), mp_pixel, 0);
++		albedo_highp = mp_gbuffer.rgb * mp_gbuffer.rgb;
++		surface_class = int(round(mp_gbuffer.a * 255.0));
++#ifdef NORMAL_USED
++		normal_highp = normalize(mp_normal_roughness.xyz * 2.0 - 1.0);
++#endif
++		float mp_roughness = mp_normal_roughness.a;
++		if (mp_roughness > 0.5) {
++			mp_roughness = 1.0 - mp_roughness; // The dynamic bit (see the prepass output below).
++		}
++		roughness_highp = mp_roughness * (255.0 / 127.0);
++#ifdef NORMAL_USED
++		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER)) {
++			// The prepass stored the roughness after the roughness limiter, and the limiter below runs again (after the
++			// wet film): take its kernel off - the same normals give the same kernel (else smooth, wet surfaces came
++			// out rougher: limited twice, the film applied to the limited roughness).
++			vec3 mp_dndu = dFdx(normal_highp);
++			vec3 mp_dndv = dFdy(normal_highp);
++			float mp_kernel = min(2.0 * scene_data.roughness_limiter_amount * (dot(mp_dndu, mp_dndu) + dot(mp_dndv, mp_dndv)), scene_data.roughness_limiter_limit);
++			roughness_highp = sqrt(max(roughness_highp * roughness_highp - mp_kernel, 0.0));
++		}
++#endif
++		ao = mp_aux.r;
++		main_light_shadow = mp_aux.g;
++		wet_film = mp_aux.b;
++#ifdef DEPTH_FARTHER_USED
++		gl_FragDepth = gl_FragCoord.z; // The depth of the geometry: not behind the depth the prepass wrote (E16b).
++#endif
++	} else
++#endif
+ 	{
+ #CODE : FRAGMENT
+ 	}
+@@ -3604,6 +3648,12 @@ void fragment_shader(in SceneData scene_data) {
+ 
+ #ifdef MODE_RENDER_GBUFFER
+ 	gbuffer_output_buffer = vec4(sqrt(clamp(albedo, vec3(0.0), vec3(1.0))), float(clamp(surface_class, 0, 255)) * (1.0 / 255.0));
++#ifdef MATERIAL_PREPASS_USED
++	// Mariner GB4: what else the colour pass needs from fragment() of a material_prepass surface.
++	gbuffer_aux_output_buffer = vec4(clamp(ao, 0.0, 1.0), clamp(main_light_shadow, 0.0, 1.0), clamp(wet_film, 0.0, 1.0), 1.0);
++#else
++	gbuffer_aux_output_buffer = vec4(1.0, 1.0, 0.0, 0.0);
++#endif
+ #endif
+ 
+ #endif //MODE_RENDER_NORMAL_ROUGHNESS
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+index 9795f270db..91a82392db 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+@@ -662,10 +662,12 @@ layout(set = 1, binding = 54) uniform texture2D overhead_map_height_texture;
+ // (0: height, wetness, roughness offset; 1: albedo over black, coverage), read by the opaque pass. Black when unused.
+ #ifdef USE_MULTIVIEW
+ layout(set = 1, binding = 55) uniform texture2DArray gbuffer_buffer;
++layout(set = 1, binding = 66) uniform texture2DArray gbuffer_aux_buffer; // Mariner GB4.
+ layout(set = 1, binding = 56) uniform texture2DArray surface_decal_buffer0;
+ layout(set = 1, binding = 57) uniform texture2DArray surface_decal_buffer1;
+ #else
+ layout(set = 1, binding = 55) uniform texture2D gbuffer_buffer;
++layout(set = 1, binding = 66) uniform texture2D gbuffer_aux_buffer; // Mariner GB4: r AO, g MAIN_LIGHT_SHADOW, b WET_FILM, a 1 on material_prepass surfaces.
+ layout(set = 1, binding = 56) uniform texture2D surface_decal_buffer0;
+ layout(set = 1, binding = 57) uniform texture2D surface_decal_buffer1;
+ #endif
+diff --git a/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl b/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl
+index 655ae9bc60..2eec2f0079 100644
+--- a/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl
+@@ -13,6 +13,7 @@
+ #define SCENE_DATA_FLAGS_IN_SHADOW_PASS (1 << 7)
+ #define SCENE_DATA_FLAGS_TRANSLUCENT_SHADOW_PASS (1 << 8) // Mariner E21.
+ #define SCENE_DATA_FLAGS_SURFACE_DECALS (1 << 9) // Mariner GB3: the opaque pass reads the decal buffer.
++#define SCENE_DATA_FLAGS_MATERIAL_PREPASS (1 << 10) // Mariner GB4: the opaque pass reads the material from the prepass.
+ 
+ struct SceneData {
+ 	mat4 projection_matrix;
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
+index b136ffcb10..4c6451ddc3 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
+@@ -157,6 +157,7 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw
+ 	ubo.flags |= shadow_pass ? SCENE_DATA_FLAGS_IN_SHADOW_PASS : 0;
+ 	ubo.flags |= translucent_shadow_pass ? SCENE_DATA_FLAGS_TRANSLUCENT_SHADOW_PASS : 0;
+ 	ubo.flags |= surface_decals ? SCENE_DATA_FLAGS_SURFACE_DECALS : 0;
++	ubo.flags |= material_prepass ? SCENE_DATA_FLAGS_MATERIAL_PREPASS : 0;
+ 
+ 	if (p_debug_mode == RSE::VIEWPORT_DEBUG_DRAW_UNSHADED) {
+ 		ubo.flags |= SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT;
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
+index 9fcecf98e9..753f57a5ef 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
+@@ -83,6 +83,7 @@ public:
+ 	bool shadow_pass = false;
+ 	bool translucent_shadow_pass = false; // Mariner E21.
+ 	bool surface_decals = false; // Mariner GB3: the pass reads the decal buffer.
++	bool material_prepass = false; // Mariner GB4: the pass reads the materials of render_mode material_prepass from the prepass.
+ 
+ 	Size2 shadow_atlas_pixel_size;
+ 	Size2 directional_shadow_pixel_size;
+@@ -121,6 +122,7 @@ private:
+ 		SCENE_DATA_FLAGS_IN_SHADOW_PASS = 1 << 7, // Only used by Forward+ renderer.
+ 		SCENE_DATA_FLAGS_TRANSLUCENT_SHADOW_PASS = 1 << 8, // Mariner E21: the material pass writes the transmitted colour.
+ 		SCENE_DATA_FLAGS_SURFACE_DECALS = 1 << 9, // Mariner GB3: the opaque pass reads the decal buffer.
++		SCENE_DATA_FLAGS_MATERIAL_PREPASS = 1 << 10, // Mariner GB4: the opaque pass reads the material from the prepass.
+ 		SCENE_DATA_FLAGS_MAX
+ 	};
+ 
+diff --git a/servers/rendering/shader_types.cpp b/servers/rendering/shader_types.cpp
+index 7035cfafae..f34f1d6dc4 100644
+--- a/servers/rendering/shader_types.cpp
++++ b/servers/rendering/shader_types.cpp
+@@ -285,6 +285,7 @@ ShaderTypes::ShaderTypes() {
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("depth_draw"), "opaque", "always", "never" });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("depth_prepass_alpha") });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("depth_farther") }); // Mariner E16b: DEPTH is never nearer than the geometry
++		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("material_prepass") }); // Mariner GB4: fragment() runs once, in the prepass (Forward+)
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("motion_vectors_transparent") }); // Mariner: transparent pass writes motion vectors
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("opaque_late") }); // Mariner: late opaque pass, screen/depth textures = scene before it
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("surface_decal") }); // Mariner GB2: a surface decal (Forward+), drawn into the decal buffer

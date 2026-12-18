@@ -1,0 +1,1868 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mariner <mariner@local>
+Date: Thu, 22 Oct 2026 10:09:30 +0000
+Subject: [PATCH 003/119] Mariner E2b: NVIDIA Nsight Aftermath GPU crash dumps
+ + D3D12 PIX markers
+
+Port of the Aftermath and PIX marker parts of NVIDIA's Godot fork
+(https://github.com/NVIDIA-RTX/godot, branch nvidia-pt-dlss, 135dff3).
+
+- drivers/aftermath: Aftermath singleton/context. Loads GFSDK_Aftermath_Lib.x64.dll
+  at runtime, writes .nv-gpudmp (+ decoded .json), shader binaries and .nvdbg debug
+  info to a per-process folder in %TEMP% (gdamXXXX.tmp). Active only with
+  --debug-shaders / --generate-spirv-debug-info. Feature toggles through the
+  GODOT_AFTERMATH_* environment variables.
+- SCons option use_aftermath (default no, Windows only). The SDK headers are taken
+  from thirdparty/aftermath/include (git-ignored) or fetched with
+  misc/utility/thirdparty_fetch.py from NVIDIA's URL; if neither works the build
+  continues without Aftermath.
+- D3D12: DXIL blobs registered for crash correlation, GFSDK_Aftermath_DX12_Initialize
+  after device creation, dump flush on DXGI device removed/reset at present.
+  Vulkan: VK_NV_device_diagnostics_config / diagnostic checkpoints extensions and
+  the diagnostics pNext, SPIR-V registration, dump flush in on_device_lost().
+- D3D12 debug labels are emitted as PIX V2 event blobs through BeginEvent/EndEvent
+  (no WinPixEventRuntime needed). New --gpu-markers command line flag (also turns
+  on Vulkan debug utils); --debug-shaders alias; GPU debug flags are forwarded
+  from the editor to the running project.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018unTHXASa3zttA9z3y8xHn
+---
+ .gitignore                                    |   3 +
+ SConstruct                                    |  27 +
+ core/config/engine.cpp                        |   4 +
+ core/config/engine.h                          |   2 +
+ drivers/SCsub                                 |   3 +
+ drivers/aftermath/SCsub                       |  30 +
+ drivers/aftermath/aftermath.cpp               | 108 ++++
+ drivers/aftermath/aftermath.h                 |  81 +++
+ drivers/aftermath/aftermath_context.cpp       | 591 ++++++++++++++++++
+ drivers/aftermath/aftermath_context.h         | 127 ++++
+ drivers/aftermath/aftermath_data.h            |  58 ++
+ drivers/aftermath/aftermath_headers.h         |  67 ++
+ drivers/d3d12/d3d12_pix_markers.cpp           |  93 +++
+ drivers/d3d12/d3d12_pix_markers.h             |  43 ++
+ .../d3d12/rendering_context_driver_d3d12.cpp  |   9 +-
+ .../d3d12/rendering_device_driver_d3d12.cpp   |  42 +-
+ .../rendering_context_driver_vulkan.cpp       |   3 +
+ .../vulkan/rendering_device_driver_vulkan.cpp |  32 +
+ main/main.cpp                                 |  32 +-
+ misc/utility/thirdparty_fetch.py              |  95 +++
+ servers/rendering/rendering_device.cpp        |   3 +
+ 21 files changed, 1440 insertions(+), 13 deletions(-)
+ create mode 100644 drivers/aftermath/SCsub
+ create mode 100644 drivers/aftermath/aftermath.cpp
+ create mode 100644 drivers/aftermath/aftermath.h
+ create mode 100644 drivers/aftermath/aftermath_context.cpp
+ create mode 100644 drivers/aftermath/aftermath_context.h
+ create mode 100644 drivers/aftermath/aftermath_data.h
+ create mode 100644 drivers/aftermath/aftermath_headers.h
+ create mode 100644 drivers/d3d12/d3d12_pix_markers.cpp
+ create mode 100644 drivers/d3d12/d3d12_pix_markers.h
+ create mode 100644 misc/utility/thirdparty_fetch.py
+
+diff --git a/.gitignore b/.gitignore
+index 1406aa529c..6ed2b7977b 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -396,3 +396,6 @@ $RECYCLE.BIN/
+ *.msp
+ *.lnk
+ *.generated.props
++
++# NVIDIA Nsight Aftermath SDK headers (fetched or copied by hand, not redistributed)
++thirdparty/aftermath/
+diff --git a/SConstruct b/SConstruct
+index 274df5e4ff..f02e35ff45 100644
+--- a/SConstruct
++++ b/SConstruct
+@@ -209,6 +209,7 @@ opts.Add(BoolVariable("d3d12", "Enable the Direct3D 12 rendering driver on suppo
+ opts.Add(BoolVariable("metal", "Enable the Metal rendering driver on supported platforms (Apple arm64 only)", False))
+ opts.Add(BoolVariable("use_volk", "Use the volk library to load the Vulkan loader dynamically", True))
+ opts.Add(BoolVariable("use_streamline", "Enable NVIDIA Streamline (DLSS) support (Windows only)", True))
++opts.Add(BoolVariable("use_aftermath", "Enable NVIDIA Nsight Aftermath GPU crash dump support", False))
+ opts.Add(BoolVariable("accesskit", "Enable the AccessKit driver for screen reader support", True))
+ opts.Add(BoolVariable("angle", "Enable the ANGLE rendering driver for OpenGL ES 3.0 on supported platforms", True))
+ opts.Add(BoolVariable("sdl", "Enable the SDL3 input driver", True))
+@@ -618,6 +619,32 @@ if env["use_streamline"]:
+     else:
+         env["use_streamline"] = False
+ 
++if env["use_aftermath"]:
++    if env["platform"] == "windows":
++        # Headers go to thirdparty/aftermath/include (git-ignored). They can be put there by hand (the NVIDIA download
++        # needs a developer account login); otherwise the SDK zip is fetched like NVIDIA's fork does.
++        if not os.path.isfile("thirdparty/aftermath/include/GFSDK_Aftermath.h"):
++            from misc.utility.thirdparty_fetch import fetch_zip
++
++            if not fetch_zip(
++                name="NVIDIA Nsight Aftermath SDK",
++                url=(
++                    "https://developer.nvidia.com/downloads/assets/tools/secure/"
++                    "nsight-aftermath-sdk/2025_5_0/windows_x64/"
++                    "NVIDIA_Nsight_Aftermath_SDK_2025.5.0.25317-windows_x64.zip"
++                ),
++                dest_dir="thirdparty/aftermath/include",
++                zip_subdir="include",
++            ):
++                print_warning("NVIDIA Nsight Aftermath SDK headers not found, building without Aftermath.")
++                env["use_aftermath"] = False
++    else:
++        # Aftermath is Windows-only.
++        env["use_aftermath"] = False
++
++    if env["use_aftermath"]:
++        env.AppendUnique(CPPDEFINES=["AFTERMATH_ENABLED"])
++
+ # Library Support
+ if env["library_type"] != "executable":
+     if "library" not in env.get("supported", []):
+diff --git a/core/config/engine.cpp b/core/config/engine.cpp
+index 348deddb6f..ab436ef276 100644
+--- a/core/config/engine.cpp
++++ b/core/config/engine.cpp
+@@ -291,6 +291,10 @@ bool Engine::is_generate_spirv_debug_info_enabled() const {
+ 	return generate_spirv_debug_info;
+ }
+ 
++bool Engine::is_gpu_markers_enabled() const {
++	return use_gpu_markers;
++}
++
+ bool Engine::is_extra_gpu_memory_tracking_enabled() const {
+ 	return extra_gpu_memory_tracking;
+ }
+diff --git a/core/config/engine.h b/core/config/engine.h
+index 9e5e2f728f..ce5874ff22 100644
+--- a/core/config/engine.h
++++ b/core/config/engine.h
+@@ -77,6 +77,7 @@ private:
+ 	bool abort_on_gpu_errors = false;
+ 	bool use_validation_layers = false;
+ 	bool generate_spirv_debug_info = false;
++	bool use_gpu_markers = false;
+ 	bool extra_gpu_memory_tracking = false;
+ #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 	bool accurate_breadcrumbs = false;
+@@ -211,6 +212,7 @@ public:
+ 	bool is_abort_on_gpu_errors_enabled() const;
+ 	bool is_validation_layers_enabled() const;
+ 	bool is_generate_spirv_debug_info_enabled() const;
++	bool is_gpu_markers_enabled() const;
+ 	bool is_extra_gpu_memory_tracking_enabled() const;
+ #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 	bool is_accurate_breadcrumbs_enabled() const;
+diff --git a/drivers/SCsub b/drivers/SCsub
+index 73dba0520b..e23469d2b7 100644
+--- a/drivers/SCsub
++++ b/drivers/SCsub
+@@ -72,6 +72,9 @@ SConscript("png/SCsub")
+ # NVIDIA Streamline (DLSS)
+ SConscript("streamline/SCsub")
+ 
++# NVIDIA Nsight Aftermath (GPU crash dumps)
++SConscript("aftermath/SCsub")
++
+ env.add_source_files(env.drivers_sources, "*.cpp")
+ 
+ lib = env.add_library("drivers", env.drivers_sources)
+diff --git a/drivers/aftermath/SCsub b/drivers/aftermath/SCsub
+new file mode 100644
+index 0000000000..e923b23ef3
+--- /dev/null
++++ b/drivers/aftermath/SCsub
+@@ -0,0 +1,30 @@
++#!/usr/bin/env python
++from misc.utility.scons_hints import *
++
++Import("env")
++
++thirdparty_vulkan_dir = "#thirdparty/vulkan"
++thirdparty_aftermath_dir = "#thirdparty/aftermath"
++
++env_aftermath = env.Clone()
++
++driver_obj = []
++
++if env["use_aftermath"]:
++    env_aftermath.Prepend(CPPPATH=[thirdparty_aftermath_dir + "/include"])
++
++if env["vulkan"]:
++    env_aftermath.Prepend(CPPPATH=[thirdparty_vulkan_dir, thirdparty_vulkan_dir + "/include"])
++    if env["use_aftermath"]:
++        env_aftermath.Prepend(CPPDEFINES=["AFTERMATH_ENABLED_VULKAN=1"])
++
++if env["d3d12"]:
++    env_aftermath.Prepend(CPPPATH=["#thirdparty/directx_headers/include/directx"])
++    if env["use_aftermath"]:
++        env_aftermath.Prepend(CPPDEFINES=["AFTERMATH_ENABLED_D3D12=1"])
++        if not env.msvc:
++            # Match the MinGW rpcndr.h like drivers/d3d12/SCsub does.
++            env_aftermath.Append(CPPDEFINES=[("__REQUIRED_RPCNDR_H_VERSION__", 475)])
++
++env_aftermath.add_source_files(driver_obj, "*.cpp")
++env.drivers_sources += driver_obj
+diff --git a/drivers/aftermath/aftermath.cpp b/drivers/aftermath/aftermath.cpp
+new file mode 100644
+index 0000000000..3c20e3c756
+--- /dev/null
++++ b/drivers/aftermath/aftermath.cpp
+@@ -0,0 +1,108 @@
++/**************************************************************************/
++/*  aftermath.cpp                                                         */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "aftermath.h"
++
++#ifdef AFTERMATH_ENABLED
++#include "core/config/engine.h"
++#include "drivers/aftermath/aftermath_context.h"
++#endif
++
++Aftermath *Aftermath::singleton = nullptr;
++
++void Aftermath::_bind_methods() {
++	// No GDScript bindings - Aftermath is an internal driver module.
++}
++
++Aftermath::Aftermath() {
++	singleton = this;
++}
++
++Aftermath::~Aftermath() {
++	singleton = nullptr;
++}
++
++bool Aftermath::is_active() {
++#ifdef AFTERMATH_ENABLED
++	return Engine::get_singleton()->is_generate_spirv_debug_info_enabled();
++#else
++	return false;
++#endif
++}
++
++void Aftermath::emit_marker(AftermathMarkerType p_marker) {
++#ifdef AFTERMATH_ENABLED
++	AftermathContext &ctx = AftermathContext::get();
++	switch (p_marker) {
++		case AFTERMATH_MARKER_INITIALIZE_D3D12:
++		case AFTERMATH_MARKER_INITIALIZE_VULKAN:
++			if (!is_active()) {
++				return;
++			}
++			ctx.load_functions();
++			return;
++
++		case AFTERMATH_MARKER_AFTER_DEVICE_CREATION:
++			// D3D12: initialize_d3d12() is called separately via emit_marker(INITIALIZE_D3D12).
++			// Vulkan: initialized implicitly via VkDeviceDiagnosticsConfigCreateInfoNV.
++			return;
++
++		case AFTERMATH_MARKER_ON_DEVICE_LOST:
++			ctx.wait_for_dump();
++			return;
++
++		case AFTERMATH_MARKER_BEFORE_DEVICE_DESTROY:
++			// Nothing to do; crash-dump callbacks are process-lifetime.
++			return;
++	}
++#endif
++}
++
++void Aftermath::register_shader(AftermathShaderType p_type, const uint8_t *p_bytes, uint32_t p_size) {
++#ifdef AFTERMATH_ENABLED
++	if (!is_active()) {
++		return;
++	}
++	AftermathContext::get().register_shader(p_type, p_bytes, p_size);
++#endif
++}
++
++void *Aftermath::get_internal_parameter(AftermathInternalParameterType p_type) {
++#ifdef AFTERMATH_ENABLED
++	AftermathContext &ctx = AftermathContext::get();
++	switch (p_type) {
++		case AFTERMATH_INTERNAL_PARAM_VK_REQUIRED_EXTENSIONS:
++			return (void *)ctx.vk_required_extensions();
++		case AFTERMATH_INTERNAL_PARAM_VK_DEVICE_DIAGNOSTICS_CONFIG:
++			return ctx.vk_device_diagnostics_config();
++	}
++#endif
++	return nullptr;
++}
+diff --git a/drivers/aftermath/aftermath.h b/drivers/aftermath/aftermath.h
+new file mode 100644
+index 0000000000..59c0645ff0
+--- /dev/null
++++ b/drivers/aftermath/aftermath.h
+@@ -0,0 +1,81 @@
++/**************************************************************************/
++/*  aftermath.h                                                           */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "core/object/object.h"
++#include "drivers/aftermath/aftermath_data.h"
++
++/**
++ * Aftermath - thin singleton wrapper around AftermathContext.
++ *
++ * Activation: both build flag AFTERMATH_ENABLED and
++ * Engine::is_generate_spirv_debug_info_enabled() must be true at runtime.
++ * All public methods compile to inline no-ops when AFTERMATH_ENABLED is off.
++ *
++ * No project settings, no GDScript bindings, no editor UI.
++ */
++class Aftermath : public Object {
++	GDCLASS(Aftermath, Object);
++
++protected:
++	static Aftermath *singleton;
++	static void _bind_methods();
++
++public:
++	static Aftermath *get_singleton() { return singleton; }
++
++	/**
++	 * Returns true when Aftermath is both compiled in and the runtime
++	 * debug-info flag is set.  All internal calls gate on this.
++	 */
++	static bool is_active();
++
++	/**
++	 * Lifecycle / backend-init markers.  Driver backends call these at
++	 * the appropriate points.
++	 */
++	void emit_marker(AftermathMarkerType p_marker);
++
++	/**
++	 * Register a shader binary for Aftermath hash-lookup.
++	 * Only effective when is_active() == true.
++	 */
++	void register_shader(AftermathShaderType p_type, const uint8_t *p_bytes, uint32_t p_size);
++
++	/**
++	 * Vulkan-specific: return extension names / pNext structure pointers
++	 * needed during VkDevice creation.
++	 */
++	void *get_internal_parameter(AftermathInternalParameterType p_type);
++
++	Aftermath();
++	virtual ~Aftermath();
++};
+diff --git a/drivers/aftermath/aftermath_context.cpp b/drivers/aftermath/aftermath_context.cpp
+new file mode 100644
+index 0000000000..0776120f84
+--- /dev/null
++++ b/drivers/aftermath/aftermath_context.cpp
+@@ -0,0 +1,591 @@
++/**************************************************************************/
++/*  aftermath_context.cpp                                                 */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++// All Godot and platform headers are only needed when Aftermath is compiled in.
++// Godot headers come first so their typedefs don't clash with Windows/SDK macros.
++// Platform headers must come BEFORE the SDK headers - the Aftermath SDK gates
++// its D3D12/Vulkan PFN typedefs and structs on __d3d12_h__ / VULKAN_H_ being
++// already defined. Without this, those typedefs simply don't exist.
++#ifdef AFTERMATH_ENABLED
++#include "core/error/error_macros.h"
++#include "core/os/os.h"
++#include "core/string/print_string.h"
++#include "core/string/ustring.h"
++#ifdef _WIN32
++#include <windows.h>
++#endif
++#ifdef AFTERMATH_ENABLED_D3D12
++#include <d3d12.h>
++#endif
++#ifdef AFTERMATH_ENABLED_VULKAN
++#include <vulkan/vulkan.h>
++#endif
++#include "drivers/aftermath/aftermath_headers.h"
++#endif // AFTERMATH_ENABLED
++
++#include "aftermath_context.h"
++
++// ---------------------------------------------------------------------------
++// Singleton (always compiled)
++// ---------------------------------------------------------------------------
++
++AftermathContext &AftermathContext::get() {
++	static AftermathContext ctx;
++	return ctx;
++}
++
++// ---------------------------------------------------------------------------
++// Stub implementations when AFTERMATH_ENABLED is off
++// ---------------------------------------------------------------------------
++
++#ifndef AFTERMATH_ENABLED
++
++bool AftermathContext::load_functions() {
++	return false;
++}
++void AftermathContext::register_shader(AftermathShaderType, const uint8_t *, uint32_t) {}
++void AftermathContext::initialize_d3d12(void *) {}
++void AftermathContext::wait_for_dump() {}
++const char *const *AftermathContext::vk_required_extensions() const {
++	return nullptr;
++}
++void *AftermathContext::vk_device_diagnostics_config() {
++	return nullptr;
++}
++
++#else // AFTERMATH_ENABLED
++
++// ---------------------------------------------------------------------------
++// Macro: cast stored void* to the SDK function pointer type and call it.
++// Usage: AM_CALL(PFN_GFSDK_Aftermath_Foo, fn_Foo, arg1, arg2, ...)
++// ---------------------------------------------------------------------------
++#define AM_CALL(PFNType, field, ...) \
++	(reinterpret_cast<PFNType>(field)(__VA_ARGS__))
++
++// ---------------------------------------------------------------------------
++// Environment-variable feature toggles
++//
++// Defaults are tuned for "post-mortem mode": collect everything needed to
++// debug a real crash, but DON'T add new fault sources of our own.
++// Set to "0" to disable, anything else (or unset) keeps the default.
++//   GODOT_AFTERMATH_SHADER_DEBUG_INFO         (default: on)
++//   GODOT_AFTERMATH_RESOURCE_TRACKING         (default: on)
++//   GODOT_AFTERMATH_AUTOMATIC_CHECKPOINTS     (default: on)
++//   GODOT_AFTERMATH_CALLSTACK_CAPTURE         (default: on,  D3D12 only)
++//   GODOT_AFTERMATH_MARKERS                   (default: on,  D3D12 only)
++//   GODOT_AFTERMATH_SHADER_ERROR_REPORTING    (default: OFF; turns silent
++//                                              shader UB into device-loss)
++// ---------------------------------------------------------------------------
++struct AftermathEnvOption {
++	const char *name;
++	bool default_on;
++	const char *description;
++};
++
++static const AftermathEnvOption AFTERMATH_ENV_OPTIONS[] = {
++	{ "GODOT_AFTERMATH_SHADER_DEBUG_INFO", true, "Embed shader debug info (.nvdbg) for source-level crash analysis" },
++	{ "GODOT_AFTERMATH_RESOURCE_TRACKING", true, "Track resource usage for richer crash reports" },
++	{ "GODOT_AFTERMATH_AUTOMATIC_CHECKPOINTS", true, "Vulkan only: insert automatic checkpoints" },
++	{ "GODOT_AFTERMATH_CALLSTACK_CAPTURE", true, "D3D12 only: capture CPU callstacks at submit" },
++	{ "GODOT_AFTERMATH_MARKERS", true, "D3D12 only: enable user event markers" },
++	{ "GODOT_AFTERMATH_SHADER_ERROR_REPORTING", false, "Strict: turn silent shader UB into device-loss" },
++};
++
++static bool _aftermath_env_flag(const char *p_name, bool p_default) {
++	OS *os = OS::get_singleton();
++	if (os == nullptr || !os->has_environment(p_name)) {
++		return p_default;
++	}
++	const String value = os->get_environment(p_name);
++	const bool is_disabled = (value == "0");
++	return !is_disabled;
++}
++
++static void _aftermath_log_env_options() {
++	print_line("Aftermath: feature toggles (set env var to '0' to disable, anything else enables):");
++	for (const AftermathEnvOption &opt : AFTERMATH_ENV_OPTIONS) {
++		const bool active = _aftermath_env_flag(opt.name, opt.default_on);
++		const char *state = active ? "ON " : "off";
++		const char *def = opt.default_on ? "default ON " : "default OFF";
++		print_line(String("  [") + state + "] " + opt.name + " (" + def + ") - " + opt.description);
++	}
++}
++
++// ---------------------------------------------------------------------------
++// Static data
++// ---------------------------------------------------------------------------
++
++const char *AftermathContext::vk_ext_names[3] = {
++#ifdef AFTERMATH_ENABLED_VULKAN
++	VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME,
++	VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME,
++#else
++	nullptr,
++	nullptr,
++#endif
++	nullptr,
++};
++
++// ---------------------------------------------------------------------------
++// Loader
++// ---------------------------------------------------------------------------
++
++bool AftermathContext::load_functions() {
++	if (_initialized) {
++		return true;
++	}
++
++#ifdef _WIN32
++	HMODULE lib = LoadLibraryA("GFSDK_Aftermath_Lib.x64.dll");
++	if (!lib) {
++		WARN_PRINT("Aftermath: GFSDK_Aftermath_Lib.x64.dll not found - GPU crash dumps disabled. Place the DLL next to the executable.");
++		return false;
++	}
++
++#define AM_GETPROC(field, export_name) \
++	field = (void *)GetProcAddress(lib, export_name); \
++	if (!field) { \
++		print_verbose("Aftermath: missing export " export_name "."); \
++		return false; \
++	}
++
++	AM_GETPROC(fn_EnableGpuCrashDumps, "GFSDK_Aftermath_EnableGpuCrashDumps")
++	AM_GETPROC(fn_DisableGpuCrashDumps, "GFSDK_Aftermath_DisableGpuCrashDumps")
++	AM_GETPROC(fn_GetCrashDumpStatus, "GFSDK_Aftermath_GetCrashDumpStatus")
++	AM_GETPROC(fn_GetShaderDebugInfoIdentifier, "GFSDK_Aftermath_GetShaderDebugInfoIdentifier")
++	AM_GETPROC(fn_GpuCrashDump_CreateDecoder, "GFSDK_Aftermath_GpuCrashDump_CreateDecoder")
++	AM_GETPROC(fn_GpuCrashDump_GenerateJSON, "GFSDK_Aftermath_GpuCrashDump_GenerateJSON")
++	AM_GETPROC(fn_GpuCrashDump_GetJSON, "GFSDK_Aftermath_GpuCrashDump_GetJSON")
++	AM_GETPROC(fn_GpuCrashDump_DestroyDecoder, "GFSDK_Aftermath_GpuCrashDump_DestroyDecoder")
++
++#ifdef AFTERMATH_ENABLED_D3D12
++	AM_GETPROC(fn_DX12_Initialize, "GFSDK_Aftermath_DX12_Initialize")
++	AM_GETPROC(fn_GetShaderHash, "GFSDK_Aftermath_GetShaderHash")
++#endif
++#ifdef AFTERMATH_ENABLED_VULKAN
++	AM_GETPROC(fn_GetShaderHashSpirv, "GFSDK_Aftermath_GetShaderHashSpirv")
++#endif
++
++#undef AM_GETPROC
++
++	_create_dump_dirs();
++
++	GFSDK_Aftermath_Result res = AM_CALL(PFN_GFSDK_Aftermath_EnableGpuCrashDumps, fn_EnableGpuCrashDumps,
++			GFSDK_Aftermath_Version_API,
++			GFSDK_Aftermath_GpuCrashDumpWatchedApiFlags_DX | GFSDK_Aftermath_GpuCrashDumpWatchedApiFlags_Vulkan,
++			GFSDK_Aftermath_GpuCrashDumpFeatureFlags_DeferDebugInfoCallbacks,
++			reinterpret_cast<PFN_GFSDK_Aftermath_GpuCrashDumpCb>(&AftermathContext::_cb_gpu_crash_dump),
++			reinterpret_cast<PFN_GFSDK_Aftermath_ShaderDebugInfoCb>(&AftermathContext::_cb_shader_debug_info),
++			reinterpret_cast<PFN_GFSDK_Aftermath_GpuCrashDumpDescriptionCb>(&AftermathContext::_cb_description),
++			reinterpret_cast<PFN_GFSDK_Aftermath_ResolveMarkerCb>(&AftermathContext::_cb_resolve_marker),
++			this);
++
++	if (res != GFSDK_Aftermath_Result_Success) {
++		WARN_PRINT("Aftermath: EnableGpuCrashDumps failed - GPU crash dumps disabled.");
++		return false;
++	}
++
++	_initialized = true;
++	print_line("Aftermath: GPU crash dump capture enabled.");
++	print_line(String("Aftermath: Output directory -> ") + _dump_dir);
++	print_line("Aftermath: Crash dumps, shader binaries and debug info are all colocated here. Open the .nv-gpudmp file in Nsight - shaders are auto-discovered.");
++	_aftermath_log_env_options();
++	return true;
++#else
++	return false;
++#endif // _WIN32
++}
++
++// ---------------------------------------------------------------------------
++// Dump directory creation
++// ---------------------------------------------------------------------------
++
++void AftermathContext::_create_dump_dirs() {
++#ifdef _WIN32
++	char tmp_path[MAX_PATH] = {};
++	GetTempPathA(MAX_PATH, tmp_path);
++
++	// GetTempFileNameA creates a uniquely named file; delete it and create a
++	// directory with the same name so the path is unique per process.
++	char tmp_file[MAX_PATH] = {};
++	GetTempFileNameA(tmp_path, "gdam", 0, tmp_file);
++	DeleteFileA(tmp_file);
++	CreateDirectoryA(tmp_file, nullptr);
++
++	snprintf(_dump_dir, sizeof(_dump_dir), "%s", tmp_file);
++#endif
++}
++
++// ---------------------------------------------------------------------------
++// Shader registration
++// ---------------------------------------------------------------------------
++
++void AftermathContext::register_shader(AftermathShaderType p_type, const uint8_t *p_bytes, uint32_t p_size) {
++	if (!_initialized || !p_bytes || !p_size) {
++		return;
++	}
++
++	switch (p_type) {
++#ifdef AFTERMATH_ENABLED_D3D12
++		case AFTERMATH_SHADER_DXIL: {
++			D3D12_SHADER_BYTECODE shader_binary = {};
++			shader_binary.pShaderBytecode = p_bytes;
++			shader_binary.BytecodeLength = p_size;
++			GFSDK_Aftermath_ShaderBinaryHash hash = {};
++			GFSDK_Aftermath_Result res = AM_CALL(PFN_GFSDK_Aftermath_GetShaderHash, fn_GetShaderHash,
++					GFSDK_Aftermath_Version_API, &shader_binary, &hash);
++			if (res != GFSDK_Aftermath_Result_Success) {
++				return;
++			}
++			uint64_t key = hash.hash;
++			{
++				MutexLock lock(shader_map_mutex);
++				if (shader_map.has(key)) {
++					return;
++				}
++				shader_map[key].resize(p_size);
++				memcpy(shader_map[key].ptrw(), p_bytes, p_size);
++			}
++			char path[512] = {};
++			snprintf(path, sizeof(path), "%s\\%016llx.cso", _dump_dir, (unsigned long long)key);
++			_write_file(path, p_bytes, p_size);
++			print_verbose(String("Aftermath: dumped DXIL shader hash=") + String::num_uint64(key, 16, true) + " -> " + path);
++		} break;
++#endif
++#ifdef AFTERMATH_ENABLED_VULKAN
++		case AFTERMATH_SHADER_SPIRV: {
++			GFSDK_Aftermath_SpirvCode spirv;
++			spirv.pData = p_bytes;
++			spirv.size = p_size;
++			GFSDK_Aftermath_ShaderBinaryHash hash = {};
++			GFSDK_Aftermath_Result res = AM_CALL(PFN_GFSDK_Aftermath_GetShaderHashSpirv, fn_GetShaderHashSpirv,
++					GFSDK_Aftermath_Version_API, &spirv, &hash);
++			if (res != GFSDK_Aftermath_Result_Success) {
++				return;
++			}
++			uint64_t key = hash.hash;
++			{
++				MutexLock lock(shader_map_mutex);
++				if (shader_map.has(key)) {
++					return;
++				}
++				shader_map[key].resize(p_size);
++				memcpy(shader_map[key].ptrw(), p_bytes, p_size);
++			}
++			char path[512] = {};
++			snprintf(path, sizeof(path), "%s\\%016llx.spv", _dump_dir, (unsigned long long)key);
++			_write_file(path, p_bytes, p_size);
++			print_verbose(String("Aftermath: dumped SPIR-V shader hash=") + String::num_uint64(key, 16, true) + " -> " + path);
++		} break;
++#endif
++		default:
++			break;
++	}
++}
++
++// ---------------------------------------------------------------------------
++// Backend initialization
++// ---------------------------------------------------------------------------
++
++void AftermathContext::initialize_d3d12(void *p_d3d12_device) {
++#ifdef AFTERMATH_ENABLED_D3D12
++	if (!_initialized || !p_d3d12_device) {
++		return;
++	}
++	ID3D12Device *device = static_cast<ID3D12Device *>(p_d3d12_device);
++	uint32_t feature_flags = 0;
++	if (_aftermath_env_flag("GODOT_AFTERMATH_MARKERS", true)) {
++		feature_flags |= GFSDK_Aftermath_FeatureFlags_EnableMarkers;
++	}
++	if (_aftermath_env_flag("GODOT_AFTERMATH_RESOURCE_TRACKING", true)) {
++		feature_flags |= GFSDK_Aftermath_FeatureFlags_EnableResourceTracking;
++	}
++	if (_aftermath_env_flag("GODOT_AFTERMATH_CALLSTACK_CAPTURE", true)) {
++		feature_flags |= GFSDK_Aftermath_FeatureFlags_CallStackCapturing;
++	}
++	if (_aftermath_env_flag("GODOT_AFTERMATH_SHADER_DEBUG_INFO", true)) {
++		feature_flags |= GFSDK_Aftermath_FeatureFlags_GenerateShaderDebugInfo;
++	}
++	if (_aftermath_env_flag("GODOT_AFTERMATH_SHADER_ERROR_REPORTING", false)) {
++		feature_flags |= GFSDK_Aftermath_FeatureFlags_EnableShaderErrorReporting;
++	}
++	GFSDK_Aftermath_Result res = AM_CALL(PFN_GFSDK_Aftermath_DX12_Initialize, fn_DX12_Initialize,
++			GFSDK_Aftermath_Version_API,
++			feature_flags,
++			device);
++	if (res != GFSDK_Aftermath_Result_Success) {
++		WARN_PRINT("Aftermath: DX12_Initialize failed. Shader-level crash data may be missing.");
++	} else {
++		WARN_PRINT("Aftermath: D3D12 active. Note: spirv2dxil strips DXIL debug info; only instruction-level crash dumps are available.");
++	}
++#endif
++}
++
++// ---------------------------------------------------------------------------
++// Vulkan extension helpers
++// ---------------------------------------------------------------------------
++
++const char *const *AftermathContext::vk_required_extensions() const {
++	return vk_ext_names;
++}
++
++void *AftermathContext::vk_device_diagnostics_config() {
++#ifdef AFTERMATH_ENABLED_VULKAN
++	static bool built = false;
++	if (!built) {
++		built = true;
++		VkDeviceDiagnosticsConfigCreateInfoNV *info =
++				reinterpret_cast<VkDeviceDiagnosticsConfigCreateInfoNV *>(vk_diag_config_storage);
++		memset(info, 0, sizeof(*info));
++		info->sType = VK_STRUCTURE_TYPE_DEVICE_DIAGNOSTICS_CONFIG_CREATE_INFO_NV;
++		VkDeviceDiagnosticsConfigFlagsNV flags = 0;
++		if (_aftermath_env_flag("GODOT_AFTERMATH_SHADER_DEBUG_INFO", true)) {
++			flags |= VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_DEBUG_INFO_BIT_NV;
++		}
++		if (_aftermath_env_flag("GODOT_AFTERMATH_RESOURCE_TRACKING", true)) {
++			flags |= VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_RESOURCE_TRACKING_BIT_NV;
++		}
++		if (_aftermath_env_flag("GODOT_AFTERMATH_AUTOMATIC_CHECKPOINTS", true)) {
++			flags |= VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_AUTOMATIC_CHECKPOINTS_BIT_NV;
++		}
++		if (_aftermath_env_flag("GODOT_AFTERMATH_SHADER_ERROR_REPORTING", false)) {
++			flags |= VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_ERROR_REPORTING_BIT_NV;
++		}
++		info->flags = flags;
++	}
++	print_line("Aftermath: Vulkan GPU crash dump capture active (VK_NV_device_diagnostics_config enabled).");
++	return vk_diag_config_storage;
++#else
++	return nullptr;
++#endif
++}
++
++// ---------------------------------------------------------------------------
++// Wait for dump flush
++// ---------------------------------------------------------------------------
++
++void AftermathContext::wait_for_dump() {
++	if (!_initialized) {
++		return;
++	}
++#ifdef _WIN32
++	constexpr int MAX_WAIT_MS = 5000;
++	constexpr int SLEEP_MS = 50;
++	for (int elapsed = 0; elapsed < MAX_WAIT_MS; elapsed += SLEEP_MS) {
++		GFSDK_Aftermath_CrashDump_Status status = GFSDK_Aftermath_CrashDump_Status_Unknown;
++		AM_CALL(PFN_GFSDK_Aftermath_GetCrashDumpStatus, fn_GetCrashDumpStatus, &status);
++		if (status == GFSDK_Aftermath_CrashDump_Status_Finished) {
++			print_line("Aftermath: crash dump complete.");
++			return;
++		}
++		Sleep(SLEEP_MS);
++	}
++	WARN_PRINT("Aftermath: timed out waiting for crash dump.");
++#endif
++}
++
++// ---------------------------------------------------------------------------
++// File helper
++// ---------------------------------------------------------------------------
++
++void AftermathContext::_write_file(const char *p_path, const void *p_data, uint32_t p_size) {
++#ifdef _WIN32
++	HANDLE f = CreateFileA(p_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++	if (f == INVALID_HANDLE_VALUE) {
++		return;
++	}
++	DWORD written = 0;
++	WriteFile(f, p_data, p_size, &written, nullptr);
++	CloseHandle(f);
++#endif
++}
++
++// ---------------------------------------------------------------------------
++// Crash-dump callback: write .nv-gpudmp and JSON sidecar
++// ---------------------------------------------------------------------------
++
++void AftermathContext::_cb_gpu_crash_dump(const void *p_data, const uint32_t p_size, void *p_user) {
++	AftermathContext *self = static_cast<AftermathContext *>(p_user);
++
++	char dump_path[512] = {};
++#ifdef _WIN32
++	SYSTEMTIME st = {};
++	GetLocalTime(&st);
++	snprintf(dump_path, sizeof(dump_path), "%s\\%04d%02d%02d_%02d%02d%02d.nv-gpudmp",
++			self->_dump_dir, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
++#endif
++
++	self->_write_file(dump_path, p_data, p_size);
++	print_line(String("Aftermath: GPU crash dump written to: ") + dump_path);
++
++	// Decode and write JSON sidecar.
++	GFSDK_Aftermath_GpuCrashDump_Decoder decoder = {};
++	GFSDK_Aftermath_Result res = AM_CALL(PFN_GFSDK_Aftermath_GpuCrashDump_CreateDecoder,
++			self->fn_GpuCrashDump_CreateDecoder,
++			GFSDK_Aftermath_Version_API, p_data, p_size, &decoder);
++	if (res != GFSDK_Aftermath_Result_Success) {
++		return;
++	}
++
++	uint32_t json_size = 0;
++	res = AM_CALL(PFN_GFSDK_Aftermath_GpuCrashDump_GenerateJSON,
++			self->fn_GpuCrashDump_GenerateJSON,
++			decoder,
++			GFSDK_Aftermath_GpuCrashDumpDecoderFlags_ALL_INFO,
++			GFSDK_Aftermath_GpuCrashDumpFormatterFlags_NONE,
++			reinterpret_cast<PFN_GFSDK_Aftermath_ShaderDebugInfoLookupCb>(&AftermathContext::_cb_shader_debug_info_lookup),
++			reinterpret_cast<PFN_GFSDK_Aftermath_ShaderLookupCb>(&AftermathContext::_cb_shader_lookup),
++			reinterpret_cast<PFN_GFSDK_Aftermath_ShaderSourceDebugInfoLookupCb>(&AftermathContext::_cb_shader_source_debug_info_lookup),
++			self,
++			&json_size);
++
++	if (res == GFSDK_Aftermath_Result_Success && json_size > 0) {
++		Vector<char> json_buf;
++		json_buf.resize(json_size);
++		res = AM_CALL(PFN_GFSDK_Aftermath_GpuCrashDump_GetJSON,
++				self->fn_GpuCrashDump_GetJSON,
++				decoder, json_size, json_buf.ptrw());
++		if (res == GFSDK_Aftermath_Result_Success) {
++			char json_path[512] = {};
++			snprintf(json_path, sizeof(json_path), "%s.json", dump_path);
++			self->_write_file(json_path, json_buf.ptr(), json_size);
++		}
++	}
++
++	AM_CALL(PFN_GFSDK_Aftermath_GpuCrashDump_DestroyDecoder,
++			self->fn_GpuCrashDump_DestroyDecoder, decoder);
++}
++
++// ---------------------------------------------------------------------------
++// Shader debug-info callback: write .nvdbg blobs
++// ---------------------------------------------------------------------------
++
++void AftermathContext::_cb_shader_debug_info(const void *p_data, const uint32_t p_size, void *p_user) {
++	AftermathContext *self = static_cast<AftermathContext *>(p_user);
++
++	GFSDK_Aftermath_ShaderDebugInfoIdentifier id = {};
++	GFSDK_Aftermath_Result res = AM_CALL(PFN_GFSDK_Aftermath_GetShaderDebugInfoIdentifier,
++			self->fn_GetShaderDebugInfoIdentifier,
++			GFSDK_Aftermath_Version_API,
++			p_data,
++			p_size,
++			&id);
++	if (res != GFSDK_Aftermath_Result_Success) {
++		return;
++	}
++
++	// Keep the blob in memory so _cb_shader_debug_info_lookup can hand it back
++	// to the decoder at crash time; without this, the JSON has no PC->source map.
++	{
++		MutexLock lock(self->debug_info_mutex);
++		ShaderDebugInfoBlob blob;
++		blob.id0 = id.id[0];
++		blob.id1 = id.id[1];
++		blob.data.resize(p_size);
++		memcpy(blob.data.ptrw(), p_data, p_size);
++		self->debug_info_blobs.push_back(blob);
++	}
++
++	char path[512] = {};
++	snprintf(path, sizeof(path), "%s\\shader-%016llx-%016llx.nvdbg",
++			self->_dump_dir,
++			(unsigned long long)id.id[0],
++			(unsigned long long)id.id[1]);
++	self->_write_file(path, p_data, p_size);
++	print_line(String("Aftermath: wrote shader debug info -> ") + path);
++}
++
++// ---------------------------------------------------------------------------
++// Description callback
++// ---------------------------------------------------------------------------
++
++void AftermathContext::_cb_description(void *p_add_value_fn, void *p_user) {
++	auto add_value = reinterpret_cast<PFN_GFSDK_Aftermath_AddGpuCrashDumpDescription>(p_add_value_fn);
++	add_value(GFSDK_Aftermath_GpuCrashDumpDescriptionKey_ApplicationName, "Godot Engine");
++}
++
++// ---------------------------------------------------------------------------
++// Resolve marker callback (no custom markers)
++// ---------------------------------------------------------------------------
++
++void AftermathContext::_cb_resolve_marker(const void *, uint32_t, void *, void **pp_resolved, uint32_t *p_resolved_size) {
++	*pp_resolved = nullptr;
++	*p_resolved_size = 0;
++}
++
++// ---------------------------------------------------------------------------
++// Shader lookup callbacks
++// ---------------------------------------------------------------------------
++
++void AftermathContext::_cb_shader_lookup(const void *p_hash, void *p_set_shader_fn, void *p_user) {
++	AftermathContext *self = static_cast<AftermathContext *>(p_user);
++	const GFSDK_Aftermath_ShaderBinaryHash *hash = static_cast<const GFSDK_Aftermath_ShaderBinaryHash *>(p_hash);
++	auto set_binary = reinterpret_cast<PFN_GFSDK_Aftermath_SetData>(p_set_shader_fn);
++
++	MutexLock lock(self->shader_map_mutex);
++	uint64_t key = hash->hash;
++	if (self->shader_map.has(key)) {
++		const Vector<uint8_t> &bytes = self->shader_map[key];
++		set_binary(bytes.ptr(), bytes.size());
++		print_line(String("Aftermath: shader binary lookup HIT hash=") + String::num_uint64(key, 16, true) + " (" + itos(bytes.size()) + " bytes)");
++	} else {
++		print_line(String("Aftermath: shader binary lookup MISS hash=") + String::num_uint64(key, 16, true) + " (have " + itos(self->shader_map.size()) + " registered)");
++	}
++}
++
++void AftermathContext::_cb_shader_debug_info_lookup(const void *p_id, void *p_set_debug_info_fn, void *p_user) {
++	AftermathContext *self = static_cast<AftermathContext *>(p_user);
++	const GFSDK_Aftermath_ShaderDebugInfoIdentifier *id =
++			static_cast<const GFSDK_Aftermath_ShaderDebugInfoIdentifier *>(p_id);
++	auto set_debug_info = reinterpret_cast<PFN_GFSDK_Aftermath_SetData>(p_set_debug_info_fn);
++
++	char id_str[40] = {};
++	snprintf(id_str, sizeof(id_str), "%016llx-%016llx",
++			(unsigned long long)id->id[0], (unsigned long long)id->id[1]);
++
++	MutexLock lock(self->debug_info_mutex);
++	for (const ShaderDebugInfoBlob &blob : self->debug_info_blobs) {
++		if (blob.id0 == id->id[0] && blob.id1 == id->id[1]) {
++			set_debug_info(blob.data.ptr(), blob.data.size());
++			print_line(String("Aftermath: debug info lookup HIT id=") + id_str + " (" + itos(blob.data.size()) + " bytes)");
++			return;
++		}
++	}
++	print_line(String("Aftermath: debug info lookup MISS id=") + id_str + " (have " + itos(self->debug_info_blobs.size()) + " registered)");
++}
++
++void AftermathContext::_cb_shader_source_debug_info_lookup(const void *, void *, void *) {
++	// Source-debug-info is keyed by a separate ShaderDebugName (used with
++	// externally stripped source, e.g. DXIL PDBs). We embed debug info directly
++	// in the SPIR-V, so there is nothing to serve on this path.
++}
++
++#undef AM_CALL
++#endif // AFTERMATH_ENABLED
+diff --git a/drivers/aftermath/aftermath_context.h b/drivers/aftermath/aftermath_context.h
+new file mode 100644
+index 0000000000..591e63dac8
+--- /dev/null
++++ b/drivers/aftermath/aftermath_context.h
+@@ -0,0 +1,127 @@
++/**************************************************************************/
++/*  aftermath_context.h                                                   */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "core/typedefs.h"
++#include "drivers/aftermath/aftermath_data.h"
++
++#ifdef AFTERMATH_ENABLED
++#include "core/os/mutex.h"
++#include "core/templates/hash_map.h"
++#include "core/templates/vector.h"
++#endif
++
++/**
++ * AftermathContext - process-singleton owning all Aftermath state.
++ * Always declared so call sites never need #ifdefs.
++ * Method bodies compile to empty stubs when AFTERMATH_ENABLED is off.
++ */
++class AftermathContext {
++public:
++	static AftermathContext &get();
++
++	bool load_functions();
++	bool is_initialized() const { return _initialized; }
++
++	void register_shader(AftermathShaderType p_type, const uint8_t *p_bytes, uint32_t p_size);
++	// D3D12 requires an explicit init call after device creation.
++	// Vulkan initializes implicitly via VkDeviceDiagnosticsConfigCreateInfoNV.
++	void initialize_d3d12(void *p_d3d12_device);
++	void wait_for_dump();
++
++	const char *const *vk_required_extensions() const;
++	void *vk_device_diagnostics_config();
++
++	const char *dump_dir() const {
++#ifdef AFTERMATH_ENABLED
++		return _dump_dir;
++#else
++		return "";
++#endif
++	}
++
++private:
++	bool _initialized = false;
++
++#ifdef AFTERMATH_ENABLED
++	// Function pointers loaded from GFSDK_Aftermath_Lib.x64.dll.
++	void *fn_EnableGpuCrashDumps = nullptr;
++	void *fn_DisableGpuCrashDumps = nullptr;
++	void *fn_GetCrashDumpStatus = nullptr;
++	void *fn_GetShaderDebugInfoIdentifier = nullptr;
++	void *fn_GpuCrashDump_CreateDecoder = nullptr;
++	void *fn_GpuCrashDump_GenerateJSON = nullptr;
++	void *fn_GpuCrashDump_GetJSON = nullptr;
++	void *fn_GpuCrashDump_DestroyDecoder = nullptr;
++
++#ifdef AFTERMATH_ENABLED_D3D12
++	void *fn_DX12_Initialize = nullptr;
++	void *fn_GetShaderHash = nullptr;
++#endif
++
++#ifdef AFTERMATH_ENABLED_VULKAN
++	void *fn_GetShaderHashSpirv = nullptr;
++#endif
++
++	Mutex shader_map_mutex;
++	HashMap<uint64_t, Vector<uint8_t>> shader_map;
++
++	// In-memory store of shader debug info (.nvdbg) blobs, keyed by the
++	// 128-bit GFSDK_Aftermath_ShaderDebugInfoIdentifier. The decoder requests
++	// these by identifier at crash time to map a GPU PC back to IL/source.
++	// Keep the key as raw uint64s so this header stays free of SDK types.
++	struct ShaderDebugInfoBlob {
++		uint64_t id0 = 0;
++		uint64_t id1 = 0;
++		Vector<uint8_t> data;
++	};
++	Mutex debug_info_mutex;
++	Vector<ShaderDebugInfoBlob> debug_info_blobs;
++
++	char _dump_dir[512] = {};
++	// Raw storage for VkDeviceDiagnosticsConfigCreateInfoNV (avoids leaking SDK types).
++	uint8_t vk_diag_config_storage[64] = {};
++
++	static const char *vk_ext_names[3];
++
++	void _create_dump_dirs();
++	void _write_file(const char *p_path, const void *p_data, uint32_t p_size);
++
++	// Static Aftermath C-callable callbacks (full signatures in aftermath_context.cpp).
++	static void _cb_gpu_crash_dump(const void *p_data, uint32_t p_size, void *p_user);
++	static void _cb_shader_debug_info(const void *p_data, uint32_t p_size, void *p_user);
++	static void _cb_description(void *p_add_value_fn, void *p_user);
++	static void _cb_resolve_marker(const void *p_marker, uint32_t p_size, void *p_user, void **pp_resolved, uint32_t *p_resolved_size);
++	static void _cb_shader_lookup(const void *p_hash, void *p_set_shader_fn, void *p_user);
++	static void _cb_shader_debug_info_lookup(const void *p_id, void *p_set_debug_info_fn, void *p_user);
++	static void _cb_shader_source_debug_info_lookup(const void *p_name, void *p_set_debug_info_fn, void *p_user);
++#endif // AFTERMATH_ENABLED
++};
+diff --git a/drivers/aftermath/aftermath_data.h b/drivers/aftermath/aftermath_data.h
+new file mode 100644
+index 0000000000..2b5982908b
+--- /dev/null
++++ b/drivers/aftermath/aftermath_data.h
+@@ -0,0 +1,58 @@
++/**************************************************************************/
++/*  aftermath_data.h                                                      */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++// Opaque marker types passed across the driver boundary.
++// No Aftermath SDK types leak beyond aftermath_context.h.
++
++enum AftermathMarkerType {
++	AFTERMATH_MARKER_INITIALIZE_D3D12,
++	AFTERMATH_MARKER_INITIALIZE_VULKAN,
++	AFTERMATH_MARKER_AFTER_DEVICE_CREATION,
++	AFTERMATH_MARKER_BEFORE_DEVICE_DESTROY,
++	AFTERMATH_MARKER_ON_DEVICE_LOST,
++};
++
++// Shader bytecode types we receive from the driver backends.
++enum AftermathShaderType {
++	AFTERMATH_SHADER_DXIL, // DXIL bytecode (D3D12 final stage blob)
++	AFTERMATH_SHADER_SPIRV, // SPIR-V bytecode (Vulkan)
++};
++
++// Keys for get_internal_parameter() - used by Vulkan to query
++// the VkDeviceDiagnosticsConfigCreateInfoNV pNext structure.
++enum AftermathInternalParameterType {
++	// Returns a const char* const* - null-terminated array of extension name strings.
++	AFTERMATH_INTERNAL_PARAM_VK_REQUIRED_EXTENSIONS,
++	// Returns a void* pointing to a static VkDeviceDiagnosticsConfigCreateInfoNV
++	// suitable for chaining into VkDeviceCreateInfo.pNext.
++	AFTERMATH_INTERNAL_PARAM_VK_DEVICE_DIAGNOSTICS_CONFIG,
++};
+diff --git a/drivers/aftermath/aftermath_headers.h b/drivers/aftermath/aftermath_headers.h
+new file mode 100644
+index 0000000000..fc0024484c
+--- /dev/null
++++ b/drivers/aftermath/aftermath_headers.h
+@@ -0,0 +1,67 @@
++/**************************************************************************/
++/*  aftermath_headers.h                                                   */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++// Included ONLY by aftermath_context.cpp.
++// Pulls in the vendored SDK headers (thirdparty/aftermath/include/).
++// The SDK headers already define all PFN_ typedefs we need - we do not
++// redeclare them here.
++
++#ifdef AFTERMATH_ENABLED
++
++#if defined(__clang__)
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wnon-virtual-dtor"
++#pragma clang diagnostic ignored "-Wshadow"
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++#elif defined(_MSC_VER)
++#pragma warning(push)
++#pragma warning(disable : 4201 4100)
++#elif defined(__GNUC__)
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wnon-virtual-dtor"
++#pragma GCC diagnostic ignored "-Wshadow"
++#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
++#endif
++
++#include <GFSDK_Aftermath.h>
++#include <GFSDK_Aftermath_GpuCrashDump.h>
++#include <GFSDK_Aftermath_GpuCrashDumpDecoding.h>
++
++#if defined(__clang__)
++#pragma clang diagnostic pop
++#elif defined(_MSC_VER)
++#pragma warning(pop)
++#elif defined(__GNUC__)
++#pragma GCC diagnostic pop
++#endif
++
++#endif // AFTERMATH_ENABLED
+diff --git a/drivers/d3d12/d3d12_pix_markers.cpp b/drivers/d3d12/d3d12_pix_markers.cpp
+new file mode 100644
+index 0000000000..64e423e107
+--- /dev/null
++++ b/drivers/d3d12/d3d12_pix_markers.cpp
+@@ -0,0 +1,93 @@
++/**************************************************************************/
++/*  d3d12_pix_markers.cpp                                                 */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "d3d12_pix_markers.h"
++
++#include "core/error/error_macros.h"
++
++#include <d3d12.h>
++
++// PIX V2 blob constants (PIXEventsCommon.h / pix3_win.h).
++// Blob layout: [header][color][context ptr][label bytes...][0 terminator]
++static const uint32_t PIX_EVENT_RECORD_QWORDS = 64;
++static const uint32_t PIX_EVENT_TAIL_QWORDS = 2;
++
++// Bits 0-6: size, bits 7-11: event type, bits 12-19: metadata, bits 20-63: timestamp.
++static const uint64_t PIX_EVENT_BEGIN_TYPE = 0x01;
++// ON_CONTEXT (0x01) | STRING_IS_ANSI (0x02) | HAS_COLOR (0xF0)
++static const uint8_t PIX_EVENT_METADATA_BEGIN = 0xF3;
++
++static uint64_t _pix_encode_event_info(uint8_t p_size_qwords) {
++	return ((PIX_EVENT_BEGIN_TYPE & 0x1Full) << 7) |
++			((static_cast<uint64_t>(PIX_EVENT_METADATA_BEGIN) & 0xFFull) << 12) |
++			((static_cast<uint64_t>(p_size_qwords) & 0x7Full) << 0);
++}
++
++static void _pix_copy_ansi_string(uint64_t *&r_dest, const uint64_t *p_limit, const char *p_string) {
++	while (r_dest < p_limit) {
++		uint64_t x = 0;
++		for (int i = 0; i < 8; i++) {
++			const unsigned char c = (unsigned char)p_string[i];
++			if (!c) {
++				*r_dest++ = x;
++				return;
++			}
++			x |= (uint64_t)c << (i * 8);
++		}
++		*r_dest++ = x;
++		p_string += 8;
++	}
++}
++
++void d3d12_pix_begin_event(ID3D12GraphicsCommandList *p_command_list, uint32_t p_bgra_color, const char *p_name) {
++	ERR_FAIL_NULL(p_command_list);
++	ERR_FAIL_NULL(p_name);
++
++	uint64_t buffer[PIX_EVENT_RECORD_QWORDS] = {};
++	uint64_t *dest = buffer;
++	const uint64_t *limit = buffer + PIX_EVENT_RECORD_QWORDS - PIX_EVENT_TAIL_QWORDS;
++
++	uint64_t *header = dest++;
++	*dest++ = (uint64_t)p_bgra_color;
++	*dest++ = (uint64_t)(uintptr_t)p_command_list;
++	_pix_copy_ansi_string(dest, limit, p_name);
++	if (dest < limit) {
++		*dest++ = 0;
++	}
++
++	*header = _pix_encode_event_info((uint8_t)(dest - buffer));
++
++	p_command_list->BeginEvent(D3D12_PIX_EVENT_METADATA_V2, buffer, (UINT)((dest - buffer) * sizeof(uint64_t)));
++}
++
++void d3d12_pix_end_event(ID3D12GraphicsCommandList *p_command_list) {
++	ERR_FAIL_NULL(p_command_list);
++	p_command_list->EndEvent();
++}
+diff --git a/drivers/d3d12/d3d12_pix_markers.h b/drivers/d3d12/d3d12_pix_markers.h
+new file mode 100644
+index 0000000000..d4c7b94cf0
+--- /dev/null
++++ b/drivers/d3d12/d3d12_pix_markers.h
+@@ -0,0 +1,43 @@
++/**************************************************************************/
++/*  d3d12_pix_markers.h                                                   */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "core/typedefs.h"
++
++struct ID3D12GraphicsCommandList;
++
++// Emits PIX V2 event blobs directly via ID3D12GraphicsCommandList::BeginEvent/EndEvent.
++// No WinPixEventRuntime link required. Decoded by GPU Trace, PIX, and RenderDoc.
++// Metadata value: WINPIX_EVENT_PIX3BLOB_V2.
++static constexpr uint32_t D3D12_PIX_EVENT_METADATA_V2 = 6345127u;
++
++void d3d12_pix_begin_event(ID3D12GraphicsCommandList *p_command_list, uint32_t p_bgra_color, const char *p_name);
++void d3d12_pix_end_event(ID3D12GraphicsCommandList *p_command_list);
+diff --git a/drivers/d3d12/rendering_context_driver_d3d12.cpp b/drivers/d3d12/rendering_context_driver_d3d12.cpp
+index 7976865a56..1c524d1470 100644
+--- a/drivers/d3d12/rendering_context_driver_d3d12.cpp
++++ b/drivers/d3d12/rendering_context_driver_d3d12.cpp
+@@ -32,6 +32,7 @@
+ 
+ #include "core/config/engine.h"
+ #include "core/config/project_settings.h"
++#include "core/os/os.h"
+ #include "core/string/ustring.h"
+ #include "core/templates/local_vector.h"
+ #include "drivers/streamline/streamline.h"
+@@ -359,9 +360,15 @@ void RenderingContextDriverD3D12::surface_destroy(SurfaceID p_surface) {
+ }
+ 
+ bool RenderingContextDriverD3D12::is_debug_utils_enabled() const {
+-#ifdef PIX_ENABLED
++#if defined(PIX_ENABLED) || defined(DEV_ENABLED)
+ 	return true;
+ #else
++	if (Engine::get_singleton() && Engine::get_singleton()->is_gpu_markers_enabled()) {
++		return true;
++	}
++	if (OS::get_singleton() && OS::get_singleton()->is_stdout_verbose()) {
++		return true;
++	}
+ 	return false;
+ #endif
+ }
+diff --git a/drivers/d3d12/rendering_device_driver_d3d12.cpp b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+index abf67bc0b5..695151b536 100644
+--- a/drivers/d3d12/rendering_device_driver_d3d12.cpp
++++ b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+@@ -33,7 +33,10 @@
+ #include "core/config/engine.h"
+ #include "core/config/project_settings.h"
+ #include "core/os/os.h"
++#include "drivers/aftermath/aftermath.h"
++#include "drivers/aftermath/aftermath_context.h"
+ #include "drivers/d3d12/d3d12_hooks.h"
++#include "drivers/d3d12/d3d12_pix_markers.h"
+ #include "drivers/d3d12/rendering_context_driver_d3d12.h"
+ #include "drivers/streamline/streamline.h"
+ 
+@@ -2673,6 +2676,10 @@ Error RenderingDeviceDriverD3D12::command_queue_execute_and_present(CommandQueue
+ 		if (!SUCCEEDED(res)) {
+ 			print_verbose(vformat("D3D12: Presenting swapchain failed with error 0x%08ux.", (uint64_t)res));
+ 			any_present_failed = true;
++			if ((res == DXGI_ERROR_DEVICE_REMOVED || res == DXGI_ERROR_DEVICE_RESET) && Aftermath::get_singleton()) {
++				// Give Aftermath time to write the GPU crash dump before the engine goes down.
++				Aftermath::get_singleton()->emit_marker(AFTERMATH_MARKER_ON_DEVICE_LOST);
++			}
+ 		}
+ 	}
+ 
+@@ -5577,6 +5584,15 @@ RDD::PipelineID RenderingDeviceDriverD3D12::render_pipeline_create(
+ 		(SIZE_T)final_stages_bytecode[SHADER_STAGE_FRAGMENT].size()
+ 	};
+ 
++	// Register each DXIL stage blob with Aftermath for crash-dump correlation.
++	if (Aftermath::is_active() && Aftermath::get_singleton()) {
++		for (const KeyValue<ShaderStage, Vector<uint8_t>> &E : final_stages_bytecode) {
++			if (E.value.size() > 0) {
++				Aftermath::get_singleton()->register_shader(AFTERMATH_SHADER_DXIL, E.value.ptr(), E.value.size());
++			}
++		}
++	}
++
+ 	ComPtr<ID3D12Device2> device_2;
+ 	device->QueryInterface(device_2.GetAddressOf());
+ 	ComPtr<ID3D12PipelineState> pso;
+@@ -5720,6 +5736,14 @@ RDD::PipelineID RenderingDeviceDriverD3D12::compute_pipeline_create(ShaderID p_s
+ 		(SIZE_T)final_stages_bytecode[SHADER_STAGE_COMPUTE].size()
+ 	};
+ 
++	// Register the compute DXIL blob with Aftermath for crash-dump correlation.
++	if (Aftermath::is_active() && Aftermath::get_singleton()) {
++		const Vector<uint8_t> &cs_bytes = final_stages_bytecode[SHADER_STAGE_COMPUTE];
++		if (cs_bytes.size() > 0) {
++			Aftermath::get_singleton()->register_shader(AFTERMATH_SHADER_DXIL, cs_bytes.ptr(), cs_bytes.size());
++		}
++	}
++
+ 	ComPtr<ID3D12Device2> device_2;
+ 	device->QueryInterface(device_2.GetAddressOf());
+ 	ComPtr<ID3D12PipelineState> pso;
+@@ -5881,17 +5905,14 @@ void RenderingDeviceDriverD3D12::command_timestamp_write(CommandBufferID p_cmd_b
+ }
+ 
+ void RenderingDeviceDriverD3D12::command_begin_label(CommandBufferID p_cmd_buffer, const char *p_label_name, const Color &p_color) {
+-#ifdef PIX_ENABLED
++	// PIX V2 event blobs emitted directly (no WinPixEventRuntime needed); only called when GPU markers are enabled.
+ 	const CommandBufferInfo *cmd_buf_info = (const CommandBufferInfo *)p_cmd_buffer.id;
+-	PIXBeginEvent(cmd_buf_info->cmd_list.Get(), p_color.to_argb32(), p_label_name);
+-#endif
++	d3d12_pix_begin_event(cmd_buf_info->cmd_list.Get(), p_color.to_argb32(), p_label_name);
+ }
+ 
+ void RenderingDeviceDriverD3D12::command_end_label(CommandBufferID p_cmd_buffer) {
+-#ifdef PIX_ENABLED
+ 	const CommandBufferInfo *cmd_buf_info = (const CommandBufferInfo *)p_cmd_buffer.id;
+-	PIXEndEvent(cmd_buf_info->cmd_list.Get());
+-#endif
++	d3d12_pix_end_event(cmd_buf_info->cmd_list.Get());
+ }
+ 
+ void RenderingDeviceDriverD3D12::command_insert_breadcrumb(CommandBufferID p_cmd_buffer, uint32_t p_data) {
+@@ -6210,6 +6231,9 @@ RenderingDeviceDriverD3D12::~RenderingDeviceDriverD3D12() {
+ 		// Shuts Streamline down if this is the device it was set up for (no-op for local devices).
+ 		Streamline::get_singleton()->set_internal_parameter("device_destroyed", (void *)device.Get());
+ 	}
++	if (Aftermath::get_singleton()) {
++		Aftermath::get_singleton()->emit_marker(AFTERMATH_MARKER_BEFORE_DEVICE_DESTROY);
++	}
+ 
+ 	if (D3D12Hooks::get_singleton() != nullptr) {
+ 		D3D12Hooks::get_singleton()->cleanup_device();
+@@ -6704,6 +6728,12 @@ Error RenderingDeviceDriverD3D12::initialize(uint32_t p_device_index, uint32_t p
+ 		Streamline::get_singleton()->set_internal_parameter("d3d12_device", (void *)device.Get());
+ 	}
+ 
++	if (Aftermath::get_singleton()) {
++		// No-op unless Aftermath is active (--debug-shaders) and GFSDK_Aftermath_Lib.x64.dll was loaded.
++		Aftermath::get_singleton()->emit_marker(AFTERMATH_MARKER_INITIALIZE_D3D12);
++		AftermathContext::get().initialize_d3d12((void *)device.Get());
++	}
++
+ 	err = _check_capabilities();
+ 	ERR_FAIL_COND_V(err != OK, ERR_CANT_CREATE);
+ 
+diff --git a/drivers/vulkan/rendering_context_driver_vulkan.cpp b/drivers/vulkan/rendering_context_driver_vulkan.cpp
+index b75d07b6da..938fedf2fe 100644
+--- a/drivers/vulkan/rendering_context_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_context_driver_vulkan.cpp
+@@ -457,6 +457,9 @@ Error RenderingContextDriverVulkan::_initialize_instance_extensions() {
+ #else
+ 	bool want_debug_utils = OS::get_singleton()->is_stdout_verbose();
+ #endif
++	if (Engine::get_singleton() && Engine::get_singleton()->is_gpu_markers_enabled()) {
++		want_debug_utils = true;
++	}
+ 	if (want_debug_utils) {
+ 		_register_requested_instance_extension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME, false);
+ 	}
+diff --git a/drivers/vulkan/rendering_device_driver_vulkan.cpp b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+index bb4c5ea6f8..a316b9291c 100644
+--- a/drivers/vulkan/rendering_device_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+@@ -34,6 +34,7 @@
+ #include "core/config/project_settings.h"
+ #include "core/os/os.h"
+ #include "core/templates/fixed_vector.h"
++#include "drivers/aftermath/aftermath.h"
+ #include "drivers/streamline/streamline.h"
+ #include "drivers/vulkan/vulkan_hooks.h"
+ 
+@@ -608,6 +609,12 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
+ 		_register_requested_device_extension(VK_KHR_SHADER_NON_SEMANTIC_INFO_EXTENSION_NAME, true);
+ 	}
+ 
++	// Aftermath requires these two NV extensions when active.
++	if (Aftermath::is_active()) {
++		_register_requested_device_extension(VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME, false);
++		_register_requested_device_extension(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME, false);
++	}
++
+ #if defined(VK_TRACK_DEVICE_MEMORY)
+ 	if (Engine::get_singleton()->is_extra_gpu_memory_tracking_enabled()) {
+ 		_register_requested_device_extension(VK_EXT_DEVICE_MEMORY_REPORT_EXTENSION_NAME, false);
+@@ -1523,6 +1530,15 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
+ 		}
+ 	}
+ 
++	if (Aftermath::is_active() && Aftermath::get_singleton() &&
++			enabled_device_extension_names.has(VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME)) {
++		void *diag_config = Aftermath::get_singleton()->get_internal_parameter(AFTERMATH_INTERNAL_PARAM_VK_DEVICE_DIAGNOSTICS_CONFIG);
++		if (diag_config) {
++			static_cast<VkBaseOutStructure *>(diag_config)->pNext = static_cast<VkBaseOutStructure *>(create_info_next);
++			create_info_next = diag_config;
++		}
++	}
++
+ 	VkDeviceCreateInfo create_info = {};
+ 	create_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+ 	create_info.pNext = create_info_next;
+@@ -4494,6 +4510,10 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
+ 		shader_info.spirv_stage_bytes.push_back(decoded_spirv);
+ #endif
+ 
++		if (Aftermath::is_active() && Aftermath::get_singleton()) {
++			Aftermath::get_singleton()->register_shader(AFTERMATH_SHADER_SPIRV, decoded_spirv.ptr(), decoded_spirv.size());
++		}
++
+ 		VkShaderModuleCreateInfo shader_module_create_info = {};
+ 		shader_module_create_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+ 		shader_module_create_info.codeSize = decoded_spirv.size();
+@@ -6246,6 +6266,10 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
+ #endif
+ 
+ 					// Create the shader module with the optimized output.
++					if (Aftermath::is_active() && Aftermath::get_singleton()) {
++						Aftermath::get_singleton()->register_shader(AFTERMATH_SHADER_SPIRV,
++								reinterpret_cast<const uint8_t *>(respv_optimized_data.data()), respv_optimized_data.size());
++					}
+ 					VkShaderModule shader_module = VK_NULL_HANDLE;
+ 					VkShaderModuleCreateInfo shader_module_create_info = {};
+ 					shader_module_create_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+@@ -7034,6 +7058,11 @@ void RenderingDeviceDriverVulkan::command_insert_breadcrumb(CommandBufferID p_cm
+ }
+ 
+ void RenderingDeviceDriverVulkan::on_device_lost() const {
++	if (Aftermath::get_singleton()) {
++		// Give Aftermath time to write the GPU crash dump before the engine goes down.
++		Aftermath::get_singleton()->emit_marker(AFTERMATH_MARKER_ON_DEVICE_LOST);
++	}
++
+ 	if (device_functions.GetDeviceFaultInfoEXT == nullptr) {
+ 		_err_print_error(FUNCTION_STR, __FILE__, __LINE__, "VK_EXT_device_fault not available.");
+ 		return;
+@@ -7602,6 +7631,9 @@ RenderingDeviceDriverVulkan::~RenderingDeviceDriverVulkan() {
+ 		// Shuts Streamline down if this is the device it was set up for (no-op for local devices).
+ 		Streamline::get_singleton()->set_internal_parameter("device_destroyed", (void *)vk_device);
+ 	}
++	if (Aftermath::get_singleton()) {
++		Aftermath::get_singleton()->emit_marker(AFTERMATH_MARKER_BEFORE_DEVICE_DESTROY);
++	}
+ 
+ #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 	if (breadcrumb_buffer != BufferID()) {
+diff --git a/main/main.cpp b/main/main.cpp
+index dde45a0583..6528c80e52 100644
+--- a/main/main.cpp
++++ b/main/main.cpp
+@@ -158,6 +158,7 @@
+ #endif // TOOLS_ENABLED && !GDSCRIPT_NO_LSP
+ #endif // MODULE_GDSCRIPT_ENABLED
+ 
++#include "drivers/aftermath/aftermath.h"
+ #include "drivers/streamline/streamline.h"
+ 
+ /* Static members */
+@@ -193,6 +194,7 @@ static ThemeDB *theme_db = nullptr;
+ static XRServer *xr_server = nullptr;
+ #endif // XR_DISABLED
+ static Streamline *streamline = nullptr;
++static Aftermath *aftermath = nullptr;
+ // We error out if setup2() doesn't turn this true
+ static bool _start_success = false;
+ 
+@@ -610,8 +612,8 @@ void Main::print_help(const char *p_binary) {
+ #ifdef DEBUG_ENABLED
+ 	print_help_option("--gpu-abort", "Abort on graphics API usage errors (usually validation layer errors). May help see the problem if your system freezes.\n", CLI_OPTION_AVAILABILITY_TEMPLATE_DEBUG);
+ #endif
+-	print_help_option("--generate-spirv-debug-info", "Generate SPIR-V debug information (Vulkan only). This allows source-level shader debugging with RenderDoc.\n");
+-	print_help_option("--clear-shader-cache", "Clear the shader_cache directory at launch, so it's re-generated.\n");
++	print_help_option("--debug-shaders, --generate-spirv-debug-info", "Generate SPIR-V debug information (Vulkan only). This allows source-level shader debugging with RenderDoc. In builds with NVIDIA Nsight Aftermath (use_aftermath=yes), also enables GPU crash dumps.\n");
++	print_help_option("--gpu-markers", "Emit GPU begin/end event markers for tools such as Nsight Graphics, PIX and RenderDoc (Vulkan: debug utils; D3D12: PIX V2 BeginEvent/EndEvent).\n");
+ #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 	print_help_option("--extra-gpu-memory-tracking", "Enables additional memory tracking (see class reference for `RenderingDevice.get_driver_and_device_memory_report()` and linked methods). Currently only implemented for Vulkan. Enabling this feature may cause crashes on some systems due to buggy drivers or bugs in the Vulkan Loader. See https://github.com/godotengine/godot/issues/95967\n", CLI_OPTION_AVAILABILITY_TEMPLATE_DEBUG);
+ 	print_help_option("--accurate-breadcrumbs", "Force barriers between breadcrumbs. Useful for narrowing down a command causing GPU resets. Currently only implemented for Vulkan.\n", CLI_OPTION_AVAILABILITY_TEMPLATE_DEBUG);
+@@ -1044,6 +1046,9 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
+ 	streamline = memnew(Streamline);
+ 	Streamline::register_singleton();
+ 
++	/* create aftermath singleton (no project settings; DLL loaded on demand) */
++	aftermath = memnew(Aftermath);
++
+ 	/* argument parsing and main creation */
+ 	List<String> args;
+ 	List<String> main_args;
+@@ -1143,7 +1148,11 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
+ #ifdef TOOLS_ENABLED
+ 		if (arg == "--debug" ||
+ 				arg == "--verbose" ||
+-				arg == "--disable-crash-handler") {
++				arg == "--disable-crash-handler" ||
++				arg == "--debug-shaders" ||
++				arg == "--generate-spirv-debug-info" ||
++				arg == "--gpu-markers" ||
++				arg == "--gpu-validation") {
+ 			forwardable_cli_arguments[CLI_SCOPE_TOOL].push_back(arg);
+ 			forwardable_cli_arguments[CLI_SCOPE_PROJECT].push_back(arg);
+ 		}
+@@ -1326,10 +1335,10 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
+ 		} else if (arg == "--gpu-abort") {
+ 			Engine::singleton->abort_on_gpu_errors = true;
+ #endif
+-		} else if (arg == "--generate-spirv-debug-info") {
++		} else if (arg == "--debug-shaders" || arg == "--generate-spirv-debug-info") {
+ 			Engine::singleton->generate_spirv_debug_info = true;
+-		} else if (arg == "--clear-shader-cache") {
+-			clear_shader_cache = true;
++		} else if (arg == "--gpu-markers") {
++			Engine::singleton->use_gpu_markers = true;
+ #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 		} else if (arg == "--extra-gpu-memory-tracking") {
+ 			Engine::singleton->extra_gpu_memory_tracking = true;
+@@ -2693,10 +2702,13 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
+ 	OS::get_singleton()->set_current_rendering_method(rendering_method, rendering_method_source);
+ 
+ 	// Start Streamline (NVIDIA DLSS) now that we know the API; it must hook device creation.
++	// Aftermath (GPU crash dumps) is only active with --debug-shaders / --generate-spirv-debug-info.
+ 	if (rendering_driver == "vulkan") {
+ 		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_INITIALIZE_VULKAN);
++		Aftermath::get_singleton()->emit_marker(AFTERMATH_MARKER_INITIALIZE_VULKAN);
+ 	} else if (rendering_driver == "d3d12") {
+ 		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_INITIALIZE_D3D12);
++		Aftermath::get_singleton()->emit_marker(AFTERMATH_MARKER_INITIALIZE_D3D12);
+ 	}
+ 
+ #ifdef TOOLS_ENABLED
+@@ -3083,6 +3095,10 @@ error:
+ 		memdelete(streamline);
+ 		streamline = nullptr;
+ 	}
++	if (aftermath) {
++		memdelete(aftermath);
++		aftermath = nullptr;
++	}
+ 
+ 	EngineDebugger::deinitialize();
+ 
+@@ -5423,6 +5439,10 @@ void Main::cleanup(bool p_force) {
+ 		memdelete(streamline);
+ 		streamline = nullptr;
+ 	}
++	if (aftermath) {
++		memdelete(aftermath);
++		aftermath = nullptr;
++	}
+ 	if (input) {
+ 		memdelete(input);
+ 	}
+diff --git a/misc/utility/thirdparty_fetch.py b/misc/utility/thirdparty_fetch.py
+new file mode 100644
+index 0000000000..3e319152f2
+--- /dev/null
++++ b/misc/utility/thirdparty_fetch.py
+@@ -0,0 +1,95 @@
++"""
++thirdparty_fetch.py - Generic helper for fetching SDK/thirdparty zip packages.
++
++Usage in SConstruct / SCsub:
++    from misc.utility.thirdparty_fetch import fetch_zip
++
++    fetch_zip(
++        name       = "NVIDIA Nsight Aftermath SDK",
++        url        = "https://...",
++        dest_dir   = "thirdparty/aftermath/include",
++        zip_subdir = "include",   # only extract this subtree from the zip
++    )
++
++All parameters except name/url/dest_dir are optional.
++Returns True if headers are available (already present or freshly downloaded),
++False if the download failed.
++
++Re-extraction is triggered automatically when the URL changes.
++"""
++
++import io
++import os
++import shutil
++import urllib.request
++import zipfile
++
++# Name of the file written inside dest_dir to record which URL was fetched.
++_URL_STAMP = ".fetch_url"
++
++
++def fetch_zip(
++    name,
++    url,
++    dest_dir,
++    zip_subdir=None,
++):
++    """
++    Ensure that `dest_dir` contains the contents of the zip at `url`.
++
++    name       - Human-readable SDK name used in log messages.
++    url        - Direct download URL for the zip file.
++    dest_dir   - Local directory to extract into.
++    zip_subdir - If set, only entries whose zip path starts with this prefix
++                 are extracted, and that prefix is stripped from dest paths.
++                 E.g. zip_subdir="include" extracts include/foo.h -> dest_dir/foo.h.
++    """
++    prefix = (zip_subdir.rstrip("/") + "/") if zip_subdir else ""
++    stamp = os.path.join(dest_dir, _URL_STAMP)
++
++    os.makedirs(dest_dir, exist_ok=True)
++
++    # Check whether the previously fetched URL matches the requested one.
++    cached_url = None
++    if os.path.isfile(stamp):
++        with open(stamp, "r") as f:
++            cached_url = f.read().strip()
++
++    if cached_url == url:
++        return True
++
++    if cached_url is not None:
++        print(f"{name}: URL changed - clearing '{dest_dir}' and re-fetching.")
++        shutil.rmtree(dest_dir)
++        os.makedirs(dest_dir, exist_ok=True)
++    else:
++        print(f"{name}: not found. Downloading from:\n  {url}")
++
++    try:
++        with urllib.request.urlopen(url, timeout=60) as resp:
++            data = resp.read()
++
++        with zipfile.ZipFile(io.BytesIO(data)) as zf:
++            extracted = 0
++            for member in zf.namelist():
++                if member.endswith("/"):
++                    continue
++                if prefix and not member.startswith(prefix):
++                    continue
++                rel = member[len(prefix) :]
++                dest = os.path.join(dest_dir, rel)
++                os.makedirs(os.path.dirname(dest), exist_ok=True)
++                with zf.open(member) as src, open(dest, "wb") as dst:
++                    dst.write(src.read())
++                extracted += 1
++
++        # Write the stamp so future runs can detect URL changes.
++        with open(stamp, "w") as f:
++            f.write(url)
++
++        print(f"{name}: extracted {extracted} file(s) to '{dest_dir}'.")
++        return True
++
++    except Exception as e:
++        print(f"ERROR: Failed to fetch {name}: {e}")
++        return False
+diff --git a/servers/rendering/rendering_device.cpp b/servers/rendering/rendering_device.cpp
+index 872d94b93b..88f9ca04cf 100644
+--- a/servers/rendering/rendering_device.cpp
++++ b/servers/rendering/rendering_device.cpp
+@@ -8078,6 +8078,9 @@ void RenderingDevice::draw_command_begin_label(const Span<char> p_label_name, co
+ 	ERR_RENDER_THREAD_GUARD();
+ 
+ 	if (!context->is_debug_utils_enabled()) {
++		if (Engine::get_singleton() && Engine::get_singleton()->is_gpu_markers_enabled()) {
++			WARN_PRINT_ONCE("GPU markers are unavailable for this rendering driver or build.");
++		}
+ 		return;
+ 	}
+ 

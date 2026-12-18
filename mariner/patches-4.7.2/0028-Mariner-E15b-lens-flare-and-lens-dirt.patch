@@ -1,0 +1,1183 @@
+From 751b1b6d14902f8e3f4f5437feec68fc94154f9d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 4 Nov 2026 03:26:28 +0000
+Subject: [PATCH] Mariner E15b: lens flare and lens dirt
+
+CameraAttributes.lens_flare_* (intensity, threshold, ghosts, ghost spacing,
+halo width, chromatic fringing, sun streaks, streak count) and
+lens_dirt_texture / lens_dirt_intensity; RenderingServer
+camera_attributes_set_lens_flare / _set_lens_dirt. Forward+ post process
+after DOF on the HDR color: bright pass at a quarter resolution, ghosts and
+a halo mirrored through the image center with color fringing, blur,
+composite with the dirt texture; the brightest directional light adds a
+starburst and glare scaled by the visible part of its disc (depth buffer).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/CameraAttributes.xml              |  33 ++++
+ doc/classes/RenderingServer.xml               |  25 +++
+ scene/resources/camera_attributes.cpp         | 146 +++++++++++++++
+ scene/resources/camera_attributes.h           |  38 ++++
+ .../renderer_rd/effects/lens_flare.cpp        | 152 ++++++++++++++++
+ .../renderer_rd/effects/lens_flare.h          |  96 ++++++++++
+ .../renderer_rd/renderer_scene_render_rd.cpp  |  40 ++++
+ .../renderer_rd/renderer_scene_render_rd.h    |   2 +
+ .../shaders/effects/lens_flare.glsl           | 172 ++++++++++++++++++
+ .../renderer_rd/storage_rd/light_storage.cpp  |  23 +++
+ .../renderer_rd/storage_rd/light_storage.h    |   9 +
+ servers/rendering/rendering_server.cpp        |   2 +
+ servers/rendering/rendering_server.h          |   2 +
+ servers/rendering/rendering_server_default.h  |   2 +
+ .../storage/camera_attributes_storage.cpp     |  39 ++++
+ .../storage/camera_attributes_storage.h       |  32 ++++
+ tests/mariner/test_mariner_e15.cpp            |  67 ++++++-
+ 17 files changed, 879 insertions(+), 1 deletion(-)
+ create mode 100644 servers/rendering/renderer_rd/effects/lens_flare.cpp
+ create mode 100644 servers/rendering/renderer_rd/effects/lens_flare.h
+ create mode 100644 servers/rendering/renderer_rd/shaders/effects/lens_flare.glsl
+
+diff --git a/doc/classes/CameraAttributes.xml b/doc/classes/CameraAttributes.xml
+index 17dcf4fa6..2aa1cc75e 100644
+--- a/doc/classes/CameraAttributes.xml
++++ b/doc/classes/CameraAttributes.xml
+@@ -30,6 +30,39 @@
+ 			If [member auto_exposure_enabled] is [code]true[/code], this can be used as a method of exposure compensation, doubling the value will increase the exposure value (measured in EV100) by 1 stop.
+ 			[b]Note:[/b] Only available when [member ProjectSettings.rendering/lights_and_shadows/use_physical_light_units] is enabled.
+ 		</member>
++		<member name="lens_dirt_intensity" type="float" setter="set_lens_dirt_intensity" getter="get_lens_dirt_intensity" default="1.0">
++			How much [member lens_dirt_texture] brightens the lens flare where it is light (and around the sun).
++		</member>
++		<member name="lens_dirt_texture" type="Texture2D" setter="set_lens_dirt_texture" getter="get_lens_dirt_texture">
++			Dirt, smudges or rain drops on the lens (stretched over the image, black: clean): the lens flare and the glare of the sun are brighter there, as light scattered by the dirt. Swap it for rain or spray at sea.
++		</member>
++		<member name="lens_flare_chromatic" type="float" setter="set_lens_flare_chromatic" getter="get_lens_flare_chromatic" default="0.006">
++			Color fringing of the ghosts and the halo (red and blue shifted apart along the flare's axis), in UV.
++		</member>
++		<member name="lens_flare_enabled" type="bool" setter="set_lens_flare_enabled" getter="is_lens_flare_enabled" default="false">
++			If [code]true[/code], light brighter than [member lens_flare_threshold] makes a lens flare: ghosts along the line through the center of the image and a ring (halo), as reflections between the elements of a lens do, plus a starburst and glare around the sun (the brightest directional light) while its disc is seen. Lamps at night get their ghosts and halos the same way. Added to the HDR image after depth of field (Forward+ only, one view). Mariner engine patch E15b.
++		</member>
++		<member name="lens_flare_ghost_spacing" type="float" setter="set_lens_flare_ghost_spacing" getter="get_lens_flare_ghost_spacing" default="0.35">
++			Distance between the ghosts along the line through the center, as a fraction of the distance from the light to the center.
++		</member>
++		<member name="lens_flare_ghosts" type="int" setter="set_lens_flare_ghosts" getter="get_lens_flare_ghosts" default="4">
++			Number of ghosts (0 to 8).
++		</member>
++		<member name="lens_flare_halo_width" type="float" setter="set_lens_flare_halo_width" getter="get_lens_flare_halo_width" default="0.45">
++			Radius of the halo ring, as a fraction of the image height. [code]0.0[/code]: no halo.
++		</member>
++		<member name="lens_flare_intensity" type="float" setter="set_lens_flare_intensity" getter="get_lens_flare_intensity" default="0.02">
++			Brightness of the ghosts and the halo, relative to the light above the threshold.
++		</member>
++		<member name="lens_flare_streak_count" type="int" setter="set_lens_flare_streak_count" getter="get_lens_flare_streak_count" default="6">
++			Rays of the sun's starburst (twice the number of aperture blades for an odd count, as many for an even one: 6 for a hexagonal aperture).
++		</member>
++		<member name="lens_flare_sun_streaks" type="float" setter="set_lens_flare_sun_streaks" getter="get_lens_flare_sun_streaks" default="1.0">
++			Brightness of the sun's starburst and glare, relative to the sun's light. Scaled by how much of the sun's disc is seen (not behind geometry) and faded at the edges of the image. [code]0.0[/code]: none.
++		</member>
++		<member name="lens_flare_threshold" type="float" setter="set_lens_flare_threshold" getter="get_lens_flare_threshold" default="4.0">
++			Luminance of the HDR image (scene linear, before tonemapping) above which light makes ghosts and a halo.
++		</member>
+ 		<member name="motion_blur_camera_motion" type="float" setter="set_motion_blur_camera_motion" getter="get_motion_blur_camera_motion" default="1.0">
+ 			How much the camera's own motion (turning, moving, rolling with a ship) blurs the image. [code]0.0[/code]: only objects moving relative to the world blur; [code]1.0[/code]: the full motion relative to the camera, as a real camera sees it. Geometry moving with the camera (the deck of a ship the camera is on) never blurs from the camera's motion.
+ 		</member>
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index e28e41bcb..be13daddd 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -111,6 +111,31 @@
+ 				[/codeblock]
+ 			</description>
+ 		</method>
++		<method name="camera_attributes_set_lens_dirt">
++			<return type="void" />
++			<param index="0" name="camera_attributes" type="RID" />
++			<param index="1" name="texture" type="RID" />
++			<param index="2" name="intensity" type="float" />
++			<description>
++				Sets the lens dirt texture and its intensity, see [member CameraAttributes.lens_dirt_texture].
++			</description>
++		</method>
++		<method name="camera_attributes_set_lens_flare">
++			<return type="void" />
++			<param index="0" name="camera_attributes" type="RID" />
++			<param index="1" name="enable" type="bool" />
++			<param index="2" name="intensity" type="float" />
++			<param index="3" name="threshold" type="float" />
++			<param index="4" name="ghosts" type="int" />
++			<param index="5" name="ghost_spacing" type="float" />
++			<param index="6" name="halo_width" type="float" />
++			<param index="7" name="chromatic" type="float" />
++			<param index="8" name="sun_streaks" type="float" />
++			<param index="9" name="streak_count" type="int" />
++			<description>
++				Sets the lens flare of the camera attributes, see [member CameraAttributes.lens_flare_enabled] and the other [code]lens_flare_*[/code] properties.
++			</description>
++		</method>
+ 		<method name="camera_attributes_set_motion_blur">
+ 			<return type="void" />
+ 			<param index="0" name="camera_attributes" type="RID" />
+diff --git a/scene/resources/camera_attributes.cpp b/scene/resources/camera_attributes.cpp
+index c17fa997a..dbf8e0f90 100644
+--- a/scene/resources/camera_attributes.cpp
++++ b/scene/resources/camera_attributes.cpp
+@@ -139,6 +139,111 @@ float CameraAttributes::get_motion_blur_max_length() const {
+ 	return motion_blur_max_length;
+ }
+ 
++void CameraAttributes::_update_lens_flare() {
++	RS::get_singleton()->camera_attributes_set_lens_flare(get_rid(), lens_flare_enabled, lens_flare_intensity, lens_flare_threshold, lens_flare_ghosts, lens_flare_ghost_spacing, lens_flare_halo_width, lens_flare_chromatic, lens_flare_sun_streaks, lens_flare_streak_count);
++	RS::get_singleton()->camera_attributes_set_lens_dirt(get_rid(), lens_dirt_texture.is_valid() ? lens_dirt_texture->get_rid() : RID(), lens_dirt_intensity);
++}
++
++void CameraAttributes::set_lens_flare_enabled(bool p_enabled) {
++	lens_flare_enabled = p_enabled;
++	_update_lens_flare();
++	notify_property_list_changed();
++}
++
++bool CameraAttributes::is_lens_flare_enabled() const {
++	return lens_flare_enabled;
++}
++
++void CameraAttributes::set_lens_dirt_texture(const Ref<Texture2D> &p_texture) {
++	lens_dirt_texture = p_texture;
++	_update_lens_flare();
++}
++
++Ref<Texture2D> CameraAttributes::get_lens_dirt_texture() const {
++	return lens_dirt_texture;
++}
++
++void CameraAttributes::set_lens_flare_intensity(float p_value) {
++	lens_flare_intensity = MAX(p_value, 0.0f);
++	_update_lens_flare();
++}
++
++float CameraAttributes::get_lens_flare_intensity() const {
++	return lens_flare_intensity;
++}
++
++void CameraAttributes::set_lens_flare_threshold(float p_value) {
++	lens_flare_threshold = MAX(p_value, 0.0f);
++	_update_lens_flare();
++}
++
++float CameraAttributes::get_lens_flare_threshold() const {
++	return lens_flare_threshold;
++}
++
++void CameraAttributes::set_lens_flare_ghosts(int p_value) {
++	lens_flare_ghosts = CLAMP(p_value, 0, 8);
++	_update_lens_flare();
++}
++
++int CameraAttributes::get_lens_flare_ghosts() const {
++	return lens_flare_ghosts;
++}
++
++void CameraAttributes::set_lens_flare_ghost_spacing(float p_value) {
++	lens_flare_ghost_spacing = CLAMP(p_value, 0.0f, 1.0f);
++	_update_lens_flare();
++}
++
++float CameraAttributes::get_lens_flare_ghost_spacing() const {
++	return lens_flare_ghost_spacing;
++}
++
++void CameraAttributes::set_lens_flare_halo_width(float p_value) {
++	lens_flare_halo_width = CLAMP(p_value, 0.0f, 1.0f);
++	_update_lens_flare();
++}
++
++float CameraAttributes::get_lens_flare_halo_width() const {
++	return lens_flare_halo_width;
++}
++
++void CameraAttributes::set_lens_flare_chromatic(float p_value) {
++	lens_flare_chromatic = CLAMP(p_value, 0.0f, 0.1f);
++	_update_lens_flare();
++}
++
++float CameraAttributes::get_lens_flare_chromatic() const {
++	return lens_flare_chromatic;
++}
++
++void CameraAttributes::set_lens_flare_sun_streaks(float p_value) {
++	lens_flare_sun_streaks = MAX(p_value, 0.0f);
++	_update_lens_flare();
++}
++
++float CameraAttributes::get_lens_flare_sun_streaks() const {
++	return lens_flare_sun_streaks;
++}
++
++void CameraAttributes::set_lens_flare_streak_count(int p_value) {
++	lens_flare_streak_count = CLAMP(p_value, 2, 16);
++	_update_lens_flare();
++}
++
++int CameraAttributes::get_lens_flare_streak_count() const {
++	return lens_flare_streak_count;
++}
++
++void CameraAttributes::set_lens_dirt_intensity(float p_value) {
++	lens_dirt_intensity = MAX(p_value, 0.0f);
++	_update_lens_flare();
++}
++
++float CameraAttributes::get_lens_dirt_intensity() const {
++	return lens_dirt_intensity;
++}
++
+ void CameraAttributes::_validate_property(PropertyInfo &p_property) const {
+ 	if (!Engine::get_singleton()->is_editor_hint()) {
+ 		return;
+@@ -148,6 +253,11 @@ void CameraAttributes::_validate_property(PropertyInfo &p_property) const {
+ 		return;
+ 	}
+ 
++	if (p_property.name.begins_with("lens_") && p_property.name != "lens_flare_enabled" && !lens_flare_enabled) {
++		p_property.usage = PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL;
++		return;
++	}
++
+ 	if (p_property.name.begins_with("motion_blur_") && p_property.name != "motion_blur_enabled" && !motion_blur_enabled) {
+ 		p_property.usage = PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL;
+ 		return;
+@@ -195,6 +305,42 @@ void CameraAttributes::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_intensity", PROPERTY_HINT_RANGE, "0,2,0.01,or_greater"), "set_motion_blur_intensity", "get_motion_blur_intensity");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_camera_motion", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_motion_blur_camera_motion", "get_motion_blur_camera_motion");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_max_length", PROPERTY_HINT_RANGE, "0,0.25,0.001"), "set_motion_blur_max_length", "get_motion_blur_max_length");
++
++	ClassDB::bind_method(D_METHOD("set_lens_flare_enabled", "enabled"), &CameraAttributes::set_lens_flare_enabled);
++	ClassDB::bind_method(D_METHOD("is_lens_flare_enabled"), &CameraAttributes::is_lens_flare_enabled);
++	ClassDB::bind_method(D_METHOD("set_lens_dirt_texture", "texture"), &CameraAttributes::set_lens_dirt_texture);
++	ClassDB::bind_method(D_METHOD("get_lens_dirt_texture"), &CameraAttributes::get_lens_dirt_texture);
++	ClassDB::bind_method(D_METHOD("set_lens_flare_intensity", "intensity"), &CameraAttributes::set_lens_flare_intensity);
++	ClassDB::bind_method(D_METHOD("get_lens_flare_intensity"), &CameraAttributes::get_lens_flare_intensity);
++	ClassDB::bind_method(D_METHOD("set_lens_flare_threshold", "threshold"), &CameraAttributes::set_lens_flare_threshold);
++	ClassDB::bind_method(D_METHOD("get_lens_flare_threshold"), &CameraAttributes::get_lens_flare_threshold);
++	ClassDB::bind_method(D_METHOD("set_lens_flare_ghosts", "ghosts"), &CameraAttributes::set_lens_flare_ghosts);
++	ClassDB::bind_method(D_METHOD("get_lens_flare_ghosts"), &CameraAttributes::get_lens_flare_ghosts);
++	ClassDB::bind_method(D_METHOD("set_lens_flare_ghost_spacing", "spacing"), &CameraAttributes::set_lens_flare_ghost_spacing);
++	ClassDB::bind_method(D_METHOD("get_lens_flare_ghost_spacing"), &CameraAttributes::get_lens_flare_ghost_spacing);
++	ClassDB::bind_method(D_METHOD("set_lens_flare_halo_width", "width"), &CameraAttributes::set_lens_flare_halo_width);
++	ClassDB::bind_method(D_METHOD("get_lens_flare_halo_width"), &CameraAttributes::get_lens_flare_halo_width);
++	ClassDB::bind_method(D_METHOD("set_lens_flare_chromatic", "amount"), &CameraAttributes::set_lens_flare_chromatic);
++	ClassDB::bind_method(D_METHOD("get_lens_flare_chromatic"), &CameraAttributes::get_lens_flare_chromatic);
++	ClassDB::bind_method(D_METHOD("set_lens_flare_sun_streaks", "intensity"), &CameraAttributes::set_lens_flare_sun_streaks);
++	ClassDB::bind_method(D_METHOD("get_lens_flare_sun_streaks"), &CameraAttributes::get_lens_flare_sun_streaks);
++	ClassDB::bind_method(D_METHOD("set_lens_flare_streak_count", "count"), &CameraAttributes::set_lens_flare_streak_count);
++	ClassDB::bind_method(D_METHOD("get_lens_flare_streak_count"), &CameraAttributes::get_lens_flare_streak_count);
++	ClassDB::bind_method(D_METHOD("set_lens_dirt_intensity", "intensity"), &CameraAttributes::set_lens_dirt_intensity);
++	ClassDB::bind_method(D_METHOD("get_lens_dirt_intensity"), &CameraAttributes::get_lens_dirt_intensity);
++
++	ADD_GROUP("Lens Flare", "lens_");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "lens_flare_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_lens_flare_enabled", "is_lens_flare_enabled");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lens_flare_intensity", PROPERTY_HINT_RANGE, "0,1,0.001,or_greater"), "set_lens_flare_intensity", "get_lens_flare_intensity");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lens_flare_threshold", PROPERTY_HINT_RANGE, "0,64,0.01,or_greater"), "set_lens_flare_threshold", "get_lens_flare_threshold");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "lens_flare_ghosts", PROPERTY_HINT_RANGE, "0,8,1"), "set_lens_flare_ghosts", "get_lens_flare_ghosts");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lens_flare_ghost_spacing", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_lens_flare_ghost_spacing", "get_lens_flare_ghost_spacing");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lens_flare_halo_width", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_lens_flare_halo_width", "get_lens_flare_halo_width");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lens_flare_chromatic", PROPERTY_HINT_RANGE, "0,0.1,0.001"), "set_lens_flare_chromatic", "get_lens_flare_chromatic");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lens_flare_sun_streaks", PROPERTY_HINT_RANGE, "0,8,0.01,or_greater"), "set_lens_flare_sun_streaks", "get_lens_flare_sun_streaks");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "lens_flare_streak_count", PROPERTY_HINT_RANGE, "2,16,1"), "set_lens_flare_streak_count", "get_lens_flare_streak_count");
++	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "lens_dirt_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_lens_dirt_texture", "get_lens_dirt_texture");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lens_dirt_intensity", PROPERTY_HINT_RANGE, "0,4,0.01,or_greater"), "set_lens_dirt_intensity", "get_lens_dirt_intensity");
+ }
+ 
+ CameraAttributes::CameraAttributes() {
+diff --git a/scene/resources/camera_attributes.h b/scene/resources/camera_attributes.h
+index 813f47635..a767fcc2b 100644
+--- a/scene/resources/camera_attributes.h
++++ b/scene/resources/camera_attributes.h
+@@ -32,6 +32,7 @@
+ 
+ #include "core/io/resource.h"
+ #include "core/templates/rid.h"
++#include "scene/resources/texture.h"
+ 
+ class CameraAttributes : public Resource {
+ 	GDCLASS(CameraAttributes, Resource);
+@@ -61,6 +62,20 @@ protected:
+ 	float motion_blur_max_length = 0.04;
+ 	void _update_motion_blur();
+ 
++	// Mariner E15b: lens flare and lens dirt.
++	bool lens_flare_enabled = false;
++	float lens_flare_intensity = 0.02;
++	float lens_flare_threshold = 4.0;
++	int lens_flare_ghosts = 4;
++	float lens_flare_ghost_spacing = 0.35;
++	float lens_flare_halo_width = 0.45;
++	float lens_flare_chromatic = 0.006;
++	float lens_flare_sun_streaks = 1.0;
++	int lens_flare_streak_count = 6;
++	float lens_dirt_intensity = 1.0;
++	Ref<Texture2D> lens_dirt_texture;
++	void _update_lens_flare();
++
+ public:
+ 	virtual RID get_rid() const override;
+ 	virtual float calculate_exposure_normalization() const { return 1.0; }
+@@ -86,6 +101,29 @@ public:
+ 	void set_motion_blur_max_length(float p_length);
+ 	float get_motion_blur_max_length() const;
+ 
++	void set_lens_flare_enabled(bool p_enabled);
++	bool is_lens_flare_enabled() const;
++	void set_lens_flare_intensity(float p_value);
++	float get_lens_flare_intensity() const;
++	void set_lens_flare_threshold(float p_value);
++	float get_lens_flare_threshold() const;
++	void set_lens_flare_ghosts(int p_value);
++	int get_lens_flare_ghosts() const;
++	void set_lens_flare_ghost_spacing(float p_value);
++	float get_lens_flare_ghost_spacing() const;
++	void set_lens_flare_halo_width(float p_value);
++	float get_lens_flare_halo_width() const;
++	void set_lens_flare_chromatic(float p_value);
++	float get_lens_flare_chromatic() const;
++	void set_lens_flare_sun_streaks(float p_value);
++	float get_lens_flare_sun_streaks() const;
++	void set_lens_flare_streak_count(int p_value);
++	int get_lens_flare_streak_count() const;
++	void set_lens_dirt_intensity(float p_value);
++	float get_lens_dirt_intensity() const;
++	void set_lens_dirt_texture(const Ref<Texture2D> &p_texture);
++	Ref<Texture2D> get_lens_dirt_texture() const;
++
+ 	CameraAttributes();
+ 	~CameraAttributes();
+ };
+diff --git a/servers/rendering/renderer_rd/effects/lens_flare.cpp b/servers/rendering/renderer_rd/effects/lens_flare.cpp
+new file mode 100644
+index 000000000..3559e8b5b
+--- /dev/null
++++ b/servers/rendering/renderer_rd/effects/lens_flare.cpp
+@@ -0,0 +1,152 @@
++/**************************************************************************/
++/*  lens_flare.cpp                                                        */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++
++#include "lens_flare.h"
++
++#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
++#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
++#include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
++#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
++
++using namespace RendererRD;
++
++LensFlare::LensFlare() {
++	Vector<String> modes;
++	modes.push_back("");
++	shader.initialize(modes);
++	shader_version = shader.version_create();
++	pipeline = RD::get_singleton()->compute_pipeline_create(shader.version_get_shader(shader_version, 0));
++	for (RID &buffer : params_buffers) {
++		buffer = RD::get_singleton()->uniform_buffer_create(sizeof(Params));
++	}
++	sun_buffer = RD::get_singleton()->storage_buffer_create(sizeof(float) * 4);
++}
++
++LensFlare::~LensFlare() {
++	for (RID &buffer : params_buffers) {
++		RD::get_singleton()->free_rid(buffer);
++	}
++	RD::get_singleton()->free_rid(sun_buffer);
++	shader.version_free(shader_version);
++}
++
++void LensFlare::process(RenderSceneBuffersRD *p_buffers, RID p_color, const Size2i &p_color_size, RID p_depth, const Settings &p_settings) {
++	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
++	ERR_FAIL_NULL(uniform_set_cache);
++	MaterialStorage *material_storage = MaterialStorage::get_singleton();
++	ERR_FAIL_NULL(material_storage);
++	TextureStorage *texture_storage = TextureStorage::get_singleton();
++	ERR_FAIL_NULL(texture_storage);
++	RD *rd = RD::get_singleton();
++
++	const Size2i quarter(MAX(1, p_color_size.width / 4), MAX(1, p_color_size.height / 4));
++	const StringName scope = SNAME("mariner_lens_flare");
++	const StringName n_a = SNAME("a");
++	const StringName n_b = SNAME("b");
++	if (p_buffers->has_texture(scope, n_a) && (p_buffers->get_texture_format(scope, n_a).width != uint32_t(quarter.width) || p_buffers->get_texture_format(scope, n_a).height != uint32_t(quarter.height))) {
++		p_buffers->clear_context(scope);
++	}
++	if (!p_buffers->has_texture(scope, n_a)) {
++		const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
++		p_buffers->create_texture(scope, n_a, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, quarter);
++		p_buffers->create_texture(scope, n_b, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, quarter);
++	}
++	const RID tex_a = p_buffers->get_texture(scope, n_a);
++	const RID tex_b = p_buffers->get_texture(scope, n_b);
++
++	Params params = {};
++	params.source_size[0] = p_color_size.width;
++	params.source_size[1] = p_color_size.height;
++	params.sun_uv[0] = p_settings.sun_uv.x;
++	params.sun_uv[1] = p_settings.sun_uv.y;
++	params.sun_in_front = p_settings.sun && p_settings.sun_in_front ? 1.0 : 0.0;
++	params.sun_radius = MAX(p_settings.sun_radius, 0.004f);
++	params.sun_color[0] = p_settings.sun_color.r;
++	params.sun_color[1] = p_settings.sun_color.g;
++	params.sun_color[2] = p_settings.sun_color.b;
++	params.intensity = p_settings.intensity;
++	params.threshold = p_settings.threshold;
++	params.ghost_spacing = p_settings.ghost_spacing;
++	params.halo_width = p_settings.halo_width;
++	params.chromatic = p_settings.chromatic;
++	params.dirt_intensity = p_settings.dirt_intensity;
++	params.aspect = float(p_color_size.width) / float(MAX(1, p_color_size.height));
++	params.streak_count = p_settings.streak_count;
++	params.ghosts = uint32_t(CLAMP(p_settings.ghosts, 0, 8));
++
++	const RID shader_rd = shader.version_get_shader(shader_version, 0);
++	ERR_FAIL_COND(shader_rd.is_null());
++	const RID linear = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
++	const RID nearest = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
++	RID dirt = p_settings.dirt_texture;
++	params.has_dirt = dirt.is_valid() ? 1 : 0;
++	if (dirt.is_null()) {
++		dirt = texture_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
++	}
++
++	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, p_depth }));
++	RD::Uniform u_dirt(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear, dirt }));
++	RD::Uniform u_sun(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, sun_buffer);
++	const RID black = texture_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
++
++	struct Pass {
++		uint32_t mode;
++		Size2i size;
++		RID bright; // Binding 2.
++		RID flare; // Binding 3.
++		RID dest; // Binding 5.
++		bool color_as_source; // Binding 0: the color, else a placeholder.
++	};
++	const Pass passes[6] = {
++		{ 0, quarter, black, black, tex_a, true }, // Bright pass: color -> a.
++		{ 1, quarter, tex_a, black, tex_b, false }, // Ghosts and halo: a -> b.
++		{ 2, quarter, black, tex_b, tex_a, false }, // Blur: b -> a.
++		{ 3, quarter, black, tex_a, tex_b, false }, // Blur: a -> b.
++		{ 4, Size2i(1, 1), black, black, tex_a, false }, // Sun visibility (writes the buffer only).
++		{ 5, p_color_size, black, tex_b, p_color, false }, // Composite: b -> color.
++	};
++	for (uint32_t i = 0; i < 6; i++) {
++		const Pass &pass = passes[i];
++		params.mode = pass.mode;
++		params.dest_size[0] = pass.size.width;
++		params.dest_size[1] = pass.size.height;
++		rd->buffer_update(params_buffers[i], 0, sizeof(Params), &params);
++		RD::Uniform u_source(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ linear, pass.color_as_source ? p_color : black }));
++		RD::Uniform u_bright(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear, pass.bright }));
++		RD::Uniform u_flare(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear, pass.flare }));
++		RD::Uniform u_dest(RD::UNIFORM_TYPE_IMAGE, 5, pass.dest);
++		RD::Uniform u_params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, params_buffers[i]);
++		const RID uniform_set = uniform_set_cache->get_cache(shader_rd, 0, u_source, u_depth, u_bright, u_flare, u_dirt, u_dest, u_sun, u_params);
++		RD::ComputeListID compute_list = rd->compute_list_begin();
++		rd->compute_list_bind_compute_pipeline(compute_list, pipeline);
++		rd->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
++		rd->compute_list_dispatch_threads(compute_list, pass.size.width, pass.size.height, 1);
++		rd->compute_list_end();
++	}
++}
+diff --git a/servers/rendering/renderer_rd/effects/lens_flare.h b/servers/rendering/renderer_rd/effects/lens_flare.h
+new file mode 100644
+index 000000000..973aa3f90
+--- /dev/null
++++ b/servers/rendering/renderer_rd/effects/lens_flare.h
+@@ -0,0 +1,96 @@
++/**************************************************************************/
++/*  lens_flare.h                                                          */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++
++#pragma once
++
++#include "servers/rendering/renderer_rd/shaders/effects/lens_flare.glsl.gen.h"
++#include "servers/rendering/rendering_device.h"
++
++class RenderSceneBuffersRD;
++
++namespace RendererRD {
++
++// Mariner E15b: lens flare (ghosts, halo, sun starburst) and lens dirt (CameraAttributes.lens_*).
++class LensFlare {
++	struct Params {
++		float dest_size[2];
++		float source_size[2];
++		float sun_uv[2];
++		float sun_in_front;
++		float sun_radius;
++		float sun_color[4];
++		float intensity;
++		float threshold;
++		float ghost_spacing;
++		float halo_width;
++		float chromatic;
++		float dirt_intensity;
++		float aspect;
++		float streak_count;
++		uint32_t mode;
++		uint32_t ghosts;
++		uint32_t has_dirt;
++		uint32_t pad;
++	};
++	static_assert(sizeof(Params) == 96);
++
++	LensFlareShaderRD shader;
++	RID shader_version;
++	RID pipeline;
++	RID params_buffers[6]; // One per pass.
++	RID sun_buffer;
++
++public:
++	struct Settings {
++		float intensity = 0.02;
++		float threshold = 4.0;
++		int ghosts = 4;
++		float ghost_spacing = 0.35;
++		float halo_width = 0.45;
++		float chromatic = 0.006;
++		RID dirt_texture; // RD texture, or none.
++		float dirt_intensity = 1.0;
++		// The sun: its position in the image (UV), whether it is in front of the camera, its angular radius (UV of the
++		// height) and color (linear, energy and streak intensity included).
++		bool sun = false;
++		Vector2 sun_uv;
++		bool sun_in_front = false;
++		float sun_radius = 0.01;
++		Color sun_color;
++		float streak_count = 6;
++	};
++
++	LensFlare();
++	~LensFlare();
++
++	// Adds the flare to p_color (storage, RGBA16F, p_color_size) in place; p_depth: the depth buffer.
++	void process(RenderSceneBuffersRD *p_buffers, RID p_color, const Size2i &p_color_size, RID p_depth, const Settings &p_settings);
++};
++
++} // namespace RendererRD
+diff --git a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+index 9657aa148..b18f41f5a 100644
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+@@ -580,6 +580,41 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
+ 		RD::get_singleton()->draw_command_end_label();
+ 	}
+ 
++	// Mariner E15b: lens flare and lens dirt, added to the HDR color after depth of field.
++	RendererCameraAttributes::LensFlare lens_flare_settings;
++	if (can_use_effects && can_use_storage && lens_flare && rb->get_view_count() == 1 && RSG::camera_attributes->camera_attributes_get_lens_flare(p_render_data->camera_attributes, lens_flare_settings)) {
++		RENDER_TIMESTAMP("Lens Flare");
++		RD::get_singleton()->draw_command_begin_label("Lens Flare");
++		RendererRD::LensFlare::Settings settings;
++		settings.intensity = lens_flare_settings.intensity;
++		settings.threshold = lens_flare_settings.threshold;
++		settings.ghosts = lens_flare_settings.ghosts;
++		settings.ghost_spacing = lens_flare_settings.ghost_spacing;
++		settings.halo_width = lens_flare_settings.halo_width;
++		settings.chromatic = lens_flare_settings.chromatic;
++		settings.dirt_intensity = lens_flare_settings.dirt_intensity;
++		if (lens_flare_settings.dirt_texture.is_valid()) {
++			settings.dirt_texture = texture_storage->texture_get_rd_texture(lens_flare_settings.dirt_texture);
++		}
++		settings.streak_count = lens_flare_settings.streak_count;
++		Vector3 sun_direction;
++		Color sun_color;
++		float sun_diameter = 0.0;
++		if (lens_flare_settings.sun_streaks > 0.0f && RendererRD::LightStorage::get_singleton()->get_frame_sun(sun_direction, sun_color, sun_diameter)) {
++			const Projection projection = p_render_data->scene_data->get_cam_projection();
++			const Vector4 clip = projection.xform(Vector4(sun_direction.x, sun_direction.y, sun_direction.z, 0.0));
++			settings.sun = true;
++			settings.sun_in_front = clip.w > 0.0;
++			if (settings.sun_in_front) {
++				settings.sun_uv = Vector2(clip.x / clip.w, clip.y / clip.w) * 0.5 + Vector2(0.5, 0.5);
++			}
++			settings.sun_radius = Math::tan(Math::deg_to_rad(MAX(sun_diameter, 0.5f) * 0.5f)) * Math::abs(projection.columns[1][1]) * 0.5f;
++			settings.sun_color = sun_color * (lens_flare_settings.sun_streaks * 0.5f);
++		}
++		lens_flare->process(rb.ptr(), color_texture, color_size, rb->get_depth_texture(), settings);
++		RD::get_singleton()->draw_command_end_label();
++	}
++
+ 	float auto_exposure_scale = 1.0;
+ 
+ 	if (can_use_effects && RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
+@@ -1901,6 +1936,7 @@ void RendererSceneRenderRD::init() {
+ 	bokeh_dof = memnew(RendererRD::BokehDOF(!can_use_storage));
+ 	if (can_use_storage) {
+ 		motion_blur = memnew(RendererRD::MotionBlur); // Mariner E15a.
++		lens_flare = memnew(RendererRD::LensFlare); // Mariner E15b.
+ 	}
+ 	copy_effects = memnew(RendererRD::CopyEffects(raster_effects));
+ 	debug_effects = memnew(RendererRD::DebugEffects);
+@@ -1924,6 +1960,10 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
+ 		memdelete(forward_id_storage);
+ 	}
+ 
++	if (lens_flare) {
++		memdelete(lens_flare); // Mariner E15b.
++		lens_flare = nullptr;
++	}
+ 	if (motion_blur) {
+ 		memdelete(motion_blur); // Mariner E15a.
+ 		motion_blur = nullptr;
+diff --git a/servers/rendering/renderer_rd/renderer_scene_render_rd.h b/servers/rendering/renderer_rd/renderer_scene_render_rd.h
+index 18e5e6c61..32e6d2e02 100644
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.h
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.h
+@@ -35,6 +35,7 @@
+ #include "servers/rendering/renderer_rd/effects/copy_effects.h"
+ #include "servers/rendering/renderer_rd/effects/debug_effects.h"
+ #include "servers/rendering/renderer_rd/effects/fsr.h"
++#include "servers/rendering/renderer_rd/effects/lens_flare.h"
+ #include "servers/rendering/renderer_rd/effects/luminance.h"
+ #include "servers/rendering/renderer_rd/effects/motion_blur.h"
+ #include "servers/rendering/renderer_rd/effects/resolve.h"
+@@ -63,6 +64,7 @@ protected:
+ 	RendererRD::ForwardIDStorage *forward_id_storage = nullptr;
+ 	RendererRD::BokehDOF *bokeh_dof = nullptr;
+ 	RendererRD::MotionBlur *motion_blur = nullptr; // Mariner E15a.
++	RendererRD::LensFlare *lens_flare = nullptr; // Mariner E15b.
+ 	RendererRD::CopyEffects *copy_effects = nullptr;
+ 	RendererRD::DebugEffects *debug_effects = nullptr;
+ 	RendererRD::Luminance *luminance = nullptr;
+diff --git a/servers/rendering/renderer_rd/shaders/effects/lens_flare.glsl b/servers/rendering/renderer_rd/shaders/effects/lens_flare.glsl
+new file mode 100644
+index 000000000..982fa6e67
+--- /dev/null
++++ b/servers/rendering/renderer_rd/shaders/effects/lens_flare.glsl
+@@ -0,0 +1,172 @@
++#[compute]
++
++#version 450
++
++#VERSION_DEFINES
++
++// Mariner E15b: lens flare and lens dirt (CameraAttributes.lens_*).
++// Light above a threshold (bright pass at a quarter of the resolution) is mirrored through the center of the image into
++// a row of ghosts and a ring (halo), as the reflections between the elements of a lens do, with a little color
++// fringing; blurred, it is added to the image, more where the lens dirt texture is. The sun (the brightest directional
++// light) adds a starburst and a glare, scaled by how much of its disc is seen (the depth buffer around it).
++
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++layout(set = 0, binding = 0) uniform sampler2D color_source; // HDR color (linear filter).
++layout(set = 0, binding = 1) uniform sampler2D depth_buffer; // Nearest.
++layout(set = 0, binding = 2) uniform sampler2D bright_source; // Quarter, linear.
++layout(set = 0, binding = 3) uniform sampler2D flare_source; // Quarter, linear (blur input / composite).
++layout(set = 0, binding = 4) uniform sampler2D dirt_texture;
++layout(rgba16f, set = 0, binding = 5) uniform restrict image2D dest;
++layout(set = 0, binding = 6, std430) restrict buffer SunVisibility {
++	float data[];
++}
++sun_visibility;
++
++layout(set = 0, binding = 7, std140) uniform Params {
++	vec2 dest_size;
++	vec2 source_size;
++	vec2 sun_uv;
++	float sun_in_front;
++	float sun_radius; // In UV (of the height).
++	vec4 sun_color; // Linear, energy and streak intensity included.
++	float intensity;
++	float threshold;
++	float ghost_spacing;
++	float halo_width;
++	float chromatic;
++	float dirt_intensity;
++	float aspect;
++	float streak_count;
++	uint mode;
++	uint ghosts;
++	uint has_dirt;
++	uint pad;
++}
++params;
++
++#define MODE_BRIGHT 0
++#define MODE_FEATURES 1
++#define MODE_BLUR_H 2
++#define MODE_BLUR_V 3
++#define MODE_SUN 4
++#define MODE_COMPOSITE 5
++
++const float PI = 3.14159265359;
++
++vec3 fringe(vec2 uv, vec2 dir) {
++	vec2 o = dir * params.chromatic;
++	return vec3(textureLod(bright_source, uv + o, 0.0).r, textureLod(bright_source, uv, 0.0).g, textureLod(bright_source, uv - o, 0.0).b);
++}
++
++// 1 at the center of the image, 0 at its corners: ghosts and halo fade towards the rim of the lens.
++float center_weight(vec2 uv, float p) {
++	return pow(1.0 - clamp(length(uv - 0.5) / 0.7071, 0.0, 1.0), p);
++}
++
++void main() {
++	ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
++
++	if (params.mode == MODE_SUN) {
++		// One invocation: the visible fraction of the sun's disc (sky in the depth buffer), faded at the image edges.
++		if (pos != ivec2(0)) {
++			return;
++		}
++		float visible = 0.0;
++		if (params.sun_in_front > 0.5) {
++			float seen = 0.0;
++			float total = 0.0;
++			for (int i = 0; i < 32; i++) {
++				float a = float(i) * 2.39996; // Golden angle spiral.
++				float r = sqrt((float(i) + 0.5) / 32.0) * params.sun_radius;
++				vec2 uv = params.sun_uv + vec2(cos(a) * r / params.aspect, sin(a) * r);
++				if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
++					continue;
++				}
++				total += 1.0;
++				if (textureLod(depth_buffer, uv, 0.0).r <= 0.0) { // Reverse Z: the far plane (sky).
++					seen += 1.0;
++				}
++			}
++			vec2 edge = min(params.sun_uv, 1.0 - params.sun_uv);
++			visible = total > 0.0 ? seen / total * smoothstep(-0.05, 0.05, min(edge.x, edge.y)) : 0.0;
++		}
++		sun_visibility.data[0] = visible;
++		return;
++	}
++
++	if (any(greaterThanEqual(pos, ivec2(params.dest_size)))) {
++		return;
++	}
++	vec2 uv = (vec2(pos) + 0.5) / params.dest_size;
++
++	if (params.mode == MODE_BRIGHT) {
++		// Average of the 4x4 source pixels under this quarter pixel (four bilinear taps), above the threshold.
++		vec2 o = 1.0 / params.source_size;
++		vec3 c = textureLod(color_source, uv + vec2(-o.x, -o.y), 0.0).rgb + textureLod(color_source, uv + vec2(o.x, -o.y), 0.0).rgb + textureLod(color_source, uv + vec2(-o.x, o.y), 0.0).rgb + textureLod(color_source, uv + vec2(o.x, o.y), 0.0).rgb;
++		c *= 0.25;
++		float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
++		float f = max(lum - params.threshold, 0.0) / max(lum, 1e-4);
++		imageStore(dest, pos, vec4(min(c * f, vec3(1e4)), 1.0));
++		return;
++	}
++
++	if (params.mode == MODE_FEATURES) {
++		vec2 flip = vec2(1.0) - uv;
++		vec2 ghost_vec = (vec2(0.5) - flip) * params.ghost_spacing;
++		vec2 dir = length(ghost_vec) > 1e-5 ? normalize(ghost_vec) : vec2(0.0);
++		vec3 result = vec3(0.0);
++		for (uint i = 0u; i < params.ghosts; i++) {
++			vec2 s = fract(flip + ghost_vec * float(i));
++			// Warmer near the center, colder towards the rim (coatings).
++			vec3 tint = mix(vec3(1.0, 0.8, 0.6), vec3(0.6, 0.8, 1.0), clamp(length(s - 0.5) * 2.0, 0.0, 1.0));
++			result += fringe(s, dir) * tint * center_weight(s, 10.0);
++		}
++		if (params.halo_width > 0.0) {
++			// The ring: at a fixed distance from the center (round in the image, not stretched by the aspect).
++			vec2 d = (flip - 0.5) * vec2(params.aspect, 1.0);
++			vec2 hd = length(d) > 1e-5 ? normalize(d) * params.halo_width : vec2(0.0);
++			vec2 h = flip + vec2(hd.x / params.aspect, hd.y);
++			result += fringe(h, dir) * center_weight(h, 5.0) * 0.5;
++		}
++		imageStore(dest, pos, vec4(result, 1.0));
++		return;
++	}
++
++	if (params.mode == MODE_BLUR_H || params.mode == MODE_BLUR_V) {
++		vec2 step = params.mode == MODE_BLUR_H ? vec2(1.0 / params.dest_size.x, 0.0) : vec2(0.0, 1.0 / params.dest_size.y);
++		const float w[5] = float[](0.2270, 0.1945, 0.1216, 0.0540, 0.0162);
++		vec3 sum = textureLod(flare_source, uv, 0.0).rgb * w[0];
++		for (int i = 1; i < 5; i++) {
++			sum += (textureLod(flare_source, uv + step * float(i) * 1.5, 0.0).rgb + textureLod(flare_source, uv - step * float(i) * 1.5, 0.0).rgb) * w[i];
++		}
++		imageStore(dest, pos, vec4(sum, 1.0));
++		return;
++	}
++
++	// MODE_COMPOSITE (full resolution, in place).
++	vec4 color = imageLoad(dest, pos);
++	vec3 dirt = params.has_dirt != 0u ? textureLod(dirt_texture, uv, 0.0).rgb * params.dirt_intensity : vec3(0.0);
++	vec3 lens = textureLod(flare_source, uv, 0.0).rgb * params.intensity * (1.0 + dirt);
++
++	float visible = sun_visibility.data[0];
++	if (visible > 0.0) {
++		vec2 d = (uv - params.sun_uv) * vec2(params.aspect, 1.0);
++		float r = length(d);
++		// Starburst: rays from the edges of the aperture blades, fixed in the image (the aperture turns with the camera).
++		float star = 0.0;
++		float lines = max(1.0, floor(params.streak_count * 0.5));
++		for (float k = 0.0; k < lines; k += 1.0) {
++			float a = PI * k / lines + 0.35;
++			vec2 axis = vec2(cos(a), sin(a));
++			float along = abs(dot(d, axis));
++			float across = abs(d.x * axis.y - d.y * axis.x);
++			star += exp(-across * 400.0) * exp(-along * 12.0);
++		}
++		float glare = exp(-r * 40.0) * 0.5 + exp(-r * 6.0) * 0.04;
++		vec3 sun = params.sun_color.rgb * visible;
++		// The dirt on the lens lights up around the sun.
++		lens += sun * (star * 0.5 + glare + dirt * exp(-r * 3.0) * 0.05);
++	}
++	imageStore(dest, pos, vec4(color.rgb + lens, color.a));
++}
+diff --git a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+index 4e9f550fa..9311bfe33 100644
+--- a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+@@ -466,6 +466,16 @@ float LightStorage::light_directional_get_contact_shadow(RID p_light) const {
+ 	return light->directional_contact_shadow_length;
+ }
+ 
++bool LightStorage::get_frame_sun(Vector3 &r_direction, Color &r_color, float &r_angular_diameter) const {
++	if (!frame_sun.active) {
++		return false;
++	}
++	r_direction = frame_sun.direction;
++	r_color = frame_sun.color;
++	r_angular_diameter = frame_sun.angular_diameter;
++	return true;
++}
++
+ bool LightStorage::get_directional_contact_shadow(Vector3 &r_direction, float &r_length) const {
+ 	if (!directional_contact_shadow.active) {
+ 		return false;
+@@ -813,6 +823,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
+ 
+ 	r_directional_light_count = 0;
+ 	directional_contact_shadow.active = false; // Mariner E11: chosen below.
++	frame_sun.active = false; // Mariner E15b: chosen below.
+ 	r_positional_light_count = 0;
+ 
+ 	omni_light_count = 0;
+@@ -986,6 +997,18 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
+ 					light_data.contact_shadow_params[0] = 1.0;
+ 				}
+ 
++				{
++					// Mariner E15b: the brightest directional light is the sun of the lens flare.
++					const Color sun = linear_col * MAX(light_data.energy, 0.0f);
++					const float strength = MAX(sun.r, MAX(sun.g, sun.b));
++					if (strength > 0.0f && (!frame_sun.active || strength > MAX(frame_sun.color.r, MAX(frame_sun.color.g, frame_sun.color.b)))) {
++						frame_sun.active = true;
++						frame_sun.direction = direction;
++						frame_sun.color = sun;
++						frame_sun.angular_diameter = angular_diameter;
++					}
++				}
++
+ 				r_directional_light_count++;
+ 			} break;
+ 			case RSE::LIGHT_OMNI: {
+diff --git a/servers/rendering/renderer_rd/storage_rd/light_storage.h b/servers/rendering/renderer_rd/storage_rd/light_storage.h
+index 0c2b3d6ff..8318eca62 100644
+--- a/servers/rendering/renderer_rd/storage_rd/light_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/light_storage.h
+@@ -544,6 +544,8 @@ public:
+ 	// The directional light with contact shadows chosen by the last update_light_buffers() (the first with shadows
+ 	// and a ray length): view space direction towards the light and the length. False if none.
+ 	bool get_directional_contact_shadow(Vector3 &r_direction, float &r_length) const;
++	// Mariner E15b: the brightest directional light of the frame (lens flare of the sun). View space direction.
++	bool get_frame_sun(Vector3 &r_direction, Color &r_color, float &r_angular_diameter) const;
+ 	bool light_instance_has_directional_object_shadow(RID p_light_instance) const;
+ 	// The object shadow map (one, for the first light that uses it), created at the requested size.
+ 	RID directional_object_shadow_get_texture(int p_size);
+@@ -1228,6 +1230,13 @@ private:
+ 		float length = 0.0;
+ 	} directional_contact_shadow; // Mariner E11.
+ 
++	struct {
++		bool active = false;
++		Vector3 direction; // View space, towards the light.
++		Color color; // Linear color x energy (exposure normalized).
++		float angular_diameter = 0.0; // Degrees.
++	} frame_sun; // Mariner E15b: the brightest directional light of the last light update.
++
+ public:
+ 	_FORCE_INLINE_ void directional_shadow_increase_current_light() {
+ 		directional_shadow.current_light++;
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index c900b40f6..76cad334b 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -3224,6 +3224,8 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("camera_attributes_set_dof_blur_quality", "quality", "use_jitter"), &RenderingServer::camera_attributes_set_dof_blur_quality);
+ 	ClassDB::bind_method(D_METHOD("camera_attributes_set_dof_blur_bokeh_shape", "shape"), &RenderingServer::camera_attributes_set_dof_blur_bokeh_shape);
+ 
++	ClassDB::bind_method(D_METHOD("camera_attributes_set_lens_flare", "camera_attributes", "enable", "intensity", "threshold", "ghosts", "ghost_spacing", "halo_width", "chromatic", "sun_streaks", "streak_count"), &RenderingServer::camera_attributes_set_lens_flare);
++	ClassDB::bind_method(D_METHOD("camera_attributes_set_lens_dirt", "camera_attributes", "texture", "intensity"), &RenderingServer::camera_attributes_set_lens_dirt);
+ 	ClassDB::bind_method(D_METHOD("camera_attributes_set_motion_blur", "camera_attributes", "enable", "intensity", "camera_motion", "max_length"), &RenderingServer::camera_attributes_set_motion_blur);
+ 	ClassDB::bind_method(D_METHOD("camera_attributes_set_dof_blur", "camera_attributes", "far_enable", "far_distance", "far_transition", "near_enable", "near_distance", "near_transition", "amount"), &RenderingServer::camera_attributes_set_dof_blur);
+ 	ClassDB::bind_method(D_METHOD("camera_attributes_set_exposure", "camera_attributes", "multiplier", "normalization"), &RenderingServer::camera_attributes_set_exposure);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index b987ffdc4..47850d542 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -731,6 +731,8 @@ public:
+ 	virtual void camera_attributes_set_dof_blur_bokeh_shape(RSE::DOFBokehShape p_shape) = 0;
+ 
+ 	virtual void camera_attributes_set_dof_blur(RID p_camera_attributes, bool p_far_enable, float p_far_distance, float p_far_transition, bool p_near_enable, float p_near_distance, float p_near_transition, float p_amount) = 0;
++	virtual void camera_attributes_set_lens_flare(RID p_camera_attributes, bool p_enable, float p_intensity, float p_threshold, int p_ghosts, float p_ghost_spacing, float p_halo_width, float p_chromatic, float p_sun_streaks, int p_streak_count) = 0; // Mariner E15b.
++	virtual void camera_attributes_set_lens_dirt(RID p_camera_attributes, RID p_texture, float p_intensity) = 0;
+ 	virtual void camera_attributes_set_motion_blur(RID p_camera_attributes, bool p_enable, float p_intensity, float p_camera_motion, float p_max_length) = 0; // Mariner E15a.
+ 	virtual void camera_attributes_set_exposure(RID p_camera_attributes, float p_multiplier, float p_exposure_normalization) = 0;
+ 	virtual void camera_attributes_set_auto_exposure(RID p_camera_attributes, bool p_enable, float p_min_sensitivity, float p_max_sensitivity, float p_speed, float p_scale) = 0;
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index bca5b90c7..01aae0773 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -934,6 +934,8 @@ public:
+ 
+ 	FUNC8(camera_attributes_set_dof_blur, RID, bool, float, float, bool, float, float, float)
+ 	FUNC5(camera_attributes_set_motion_blur, RID, bool, float, float, float)
++	FUNC10(camera_attributes_set_lens_flare, RID, bool, float, float, int, float, float, float, float, int)
++	FUNC3(camera_attributes_set_lens_dirt, RID, RID, float)
+ 	FUNC3(camera_attributes_set_exposure, RID, float, float)
+ 	FUNC6(camera_attributes_set_auto_exposure, RID, bool, float, float, float, float)
+ 
+diff --git a/servers/rendering/storage/camera_attributes_storage.cpp b/servers/rendering/storage/camera_attributes_storage.cpp
+index ab51b9d6a..57d070b31 100644
+--- a/servers/rendering/storage/camera_attributes_storage.cpp
++++ b/servers/rendering/storage/camera_attributes_storage.cpp
+@@ -112,6 +112,45 @@ float RendererCameraAttributes::camera_attributes_get_motion_blur_max_length(RID
+ 	return cam_attributes->motion_blur_max_length;
+ }
+ 
++void RendererCameraAttributes::camera_attributes_set_lens_flare(RID p_camera_attributes, bool p_enable, float p_intensity, float p_threshold, int p_ghosts, float p_ghost_spacing, float p_halo_width, float p_chromatic, float p_sun_streaks, int p_streak_count) {
++	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
++	ERR_FAIL_NULL(cam_attributes);
++	cam_attributes->lens_flare_enabled = p_enable;
++	cam_attributes->lens_flare_intensity = MAX(p_intensity, 0.0f);
++	cam_attributes->lens_flare_threshold = MAX(p_threshold, 0.0f);
++	cam_attributes->lens_flare_ghosts = CLAMP(p_ghosts, 0, 8);
++	cam_attributes->lens_flare_ghost_spacing = CLAMP(p_ghost_spacing, 0.0f, 1.0f);
++	cam_attributes->lens_flare_halo_width = CLAMP(p_halo_width, 0.0f, 1.0f);
++	cam_attributes->lens_flare_chromatic = CLAMP(p_chromatic, 0.0f, 0.1f);
++	cam_attributes->lens_flare_sun_streaks = MAX(p_sun_streaks, 0.0f);
++	cam_attributes->lens_flare_streak_count = CLAMP(p_streak_count, 2, 16);
++}
++
++void RendererCameraAttributes::camera_attributes_set_lens_dirt(RID p_camera_attributes, RID p_texture, float p_intensity) {
++	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
++	ERR_FAIL_NULL(cam_attributes);
++	cam_attributes->lens_dirt_texture = p_texture;
++	cam_attributes->lens_dirt_intensity = MAX(p_intensity, 0.0f);
++}
++
++bool RendererCameraAttributes::camera_attributes_get_lens_flare(RID p_camera_attributes, LensFlare &r_lens_flare) {
++	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
++	if (!cam_attributes || !cam_attributes->lens_flare_enabled) {
++		return false;
++	}
++	r_lens_flare.intensity = cam_attributes->lens_flare_intensity;
++	r_lens_flare.threshold = cam_attributes->lens_flare_threshold;
++	r_lens_flare.ghosts = cam_attributes->lens_flare_ghosts;
++	r_lens_flare.ghost_spacing = cam_attributes->lens_flare_ghost_spacing;
++	r_lens_flare.halo_width = cam_attributes->lens_flare_halo_width;
++	r_lens_flare.chromatic = cam_attributes->lens_flare_chromatic;
++	r_lens_flare.sun_streaks = cam_attributes->lens_flare_sun_streaks;
++	r_lens_flare.streak_count = cam_attributes->lens_flare_streak_count;
++	r_lens_flare.dirt_texture = cam_attributes->lens_dirt_texture;
++	r_lens_flare.dirt_intensity = cam_attributes->lens_dirt_intensity;
++	return r_lens_flare.intensity > 0.0f || r_lens_flare.sun_streaks > 0.0f;
++}
++
+ bool RendererCameraAttributes::camera_attributes_get_dof_far_enabled(RID p_camera_attributes) {
+ 	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
+ 	ERR_FAIL_NULL_V(cam_attributes, false);
+diff --git a/servers/rendering/storage/camera_attributes_storage.h b/servers/rendering/storage/camera_attributes_storage.h
+index b02926045..b7d7b47be 100644
+--- a/servers/rendering/storage/camera_attributes_storage.h
++++ b/servers/rendering/storage/camera_attributes_storage.h
+@@ -62,6 +62,19 @@ private:
+ 		float motion_blur_intensity = 0.5; // Fraction of the motion of one frame (shutter angle / 360).
+ 		float motion_blur_camera_motion = 1.0; // Weight of the camera's own motion (0: objects only).
+ 		float motion_blur_max_length = 0.04; // Longest blur, fraction of the view height.
++
++		// Mariner E15b: lens flare and lens dirt.
++		bool lens_flare_enabled = false;
++		float lens_flare_intensity = 0.02; // Of the light above the threshold, for the ghosts and the halo.
++		float lens_flare_threshold = 4.0; // Luminance (scene linear) where the flare starts.
++		int lens_flare_ghosts = 4;
++		float lens_flare_ghost_spacing = 0.35;
++		float lens_flare_halo_width = 0.45;
++		float lens_flare_chromatic = 0.006;
++		float lens_flare_sun_streaks = 1.0; // Starburst of the sun.
++		int lens_flare_streak_count = 6;
++		RID lens_dirt_texture;
++		float lens_dirt_intensity = 1.0;
+ 	};
+ 
+ 	RSE::DOFBlurQuality dof_blur_quality = RSE::DOF_BLUR_QUALITY_MEDIUM;
+@@ -72,6 +85,20 @@ private:
+ 	mutable RID_Owner<CameraAttributes, true> camera_attributes_owner;
+ 
+ public:
++	// Mariner E15b: lens flare settings of a camera attributes.
++	struct LensFlare {
++		float intensity;
++		float threshold;
++		int ghosts;
++		float ghost_spacing;
++		float halo_width;
++		float chromatic;
++		float sun_streaks;
++		int streak_count;
++		RID dirt_texture;
++		float dirt_intensity;
++	};
++
+ 	static RendererCameraAttributes *get_singleton() { return singleton; }
+ 
+ 	RendererCameraAttributes();
+@@ -106,6 +133,11 @@ public:
+ 		return cam_attributes && cam_attributes->motion_blur_enabled && cam_attributes->motion_blur_intensity > 0.0 && cam_attributes->motion_blur_max_length > 0.0;
+ 	}
+ 
++	// Mariner E15b.
++	void camera_attributes_set_lens_flare(RID p_camera_attributes, bool p_enable, float p_intensity, float p_threshold, int p_ghosts, float p_ghost_spacing, float p_halo_width, float p_chromatic, float p_sun_streaks, int p_streak_count);
++	void camera_attributes_set_lens_dirt(RID p_camera_attributes, RID p_texture, float p_intensity);
++	bool camera_attributes_get_lens_flare(RID p_camera_attributes, LensFlare &r_lens_flare);
++
+ 	_FORCE_INLINE_ bool camera_attributes_uses_dof(RID p_camera_attributes) {
+ 		CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
+ 
+diff --git a/tests/mariner/test_mariner_e15.cpp b/tests/mariner/test_mariner_e15.cpp
+index 2b9f832c9..dd848e6c2 100644
+--- a/tests/mariner/test_mariner_e15.cpp
++++ b/tests/mariner/test_mariner_e15.cpp
+@@ -41,7 +41,8 @@ TEST_FORCE_LINK(test_mariner_e15)
+ 
+ // Mariner engine patch E15a: motion blur by the motion vectors (CameraAttributes.motion_blur_*). Here: the API, the
+ // defaults and the clamping; the blur itself (moving object, still background, camera motion weight) on lavapipe by
+-// engine/tests/e15/motion_blur.gd.
++// engine/tests/e15/motion_blur.gd. E15b: lens flare and lens dirt (CameraAttributes.lens_*), the image by
++// engine/tests/e15/lens_flare.gd.
+ 
+ namespace TestMarinerE15 {
+ 
+@@ -97,4 +98,68 @@ TEST_CASE("[Mariner][E15a] Motion blur API and settings") {
+ 	CHECK_FALSE(storage->camera_attributes_uses_motion_blur(rid)); // Zero intensity: off.
+ }
+ 
++TEST_CASE("[Mariner][E15b] Lens flare API and settings") {
++	struct Prop {
++		const char *name;
++		Variant::Type type;
++		Variant value;
++	};
++	const Prop props[] = {
++		{ "lens_flare_enabled", Variant::BOOL, false },
++		{ "lens_flare_intensity", Variant::FLOAT, 0.02 },
++		{ "lens_flare_threshold", Variant::FLOAT, 4.0 },
++		{ "lens_flare_ghosts", Variant::INT, 4 },
++		{ "lens_flare_ghost_spacing", Variant::FLOAT, 0.35 },
++		{ "lens_flare_halo_width", Variant::FLOAT, 0.45 },
++		{ "lens_flare_chromatic", Variant::FLOAT, 0.006 },
++		{ "lens_flare_sun_streaks", Variant::FLOAT, 1.0 },
++		{ "lens_flare_streak_count", Variant::INT, 6 },
++		{ "lens_dirt_intensity", Variant::FLOAT, 1.0 },
++	};
++	for (const char *cls : { "CameraAttributesPractical", "CameraAttributesPhysical" }) {
++		for (const Prop &p : props) {
++			PropertyInfo pi;
++			REQUIRE_MESSAGE(ClassDB::get_property_info(cls, p.name, &pi), p.name);
++			CHECK_MESSAGE(pi.type == p.type, p.name);
++			bool valid = false;
++			Variant def = ClassDB::class_get_default_property_value(cls, p.name, &valid);
++			CHECK_MESSAGE(valid, p.name);
++			if (p.type == Variant::FLOAT) {
++				CHECK_MESSAGE(double(def) == doctest::Approx(double(p.value)), p.name);
++			} else {
++				CHECK_MESSAGE(def == p.value, p.name);
++			}
++		}
++		PropertyInfo pi;
++		CHECK(ClassDB::get_property_info(cls, "lens_dirt_texture", &pi));
++		CHECK(pi.type == Variant::OBJECT);
++	}
++	MethodBind *m = ClassDB::get_method("RenderingServer", "camera_attributes_set_lens_flare");
++	REQUIRE(m != nullptr);
++	CHECK(m->get_argument_count() == 10);
++	m = ClassDB::get_method("RenderingServer", "camera_attributes_set_lens_dirt");
++	REQUIRE(m != nullptr);
++	CHECK(m->get_argument_count() == 3);
++
++	Ref<CameraAttributesPractical> attributes;
++	attributes.instantiate();
++	RendererCameraAttributes *storage = RendererCameraAttributes::get_singleton();
++	REQUIRE(storage != nullptr);
++	const RID rid = attributes->get_rid();
++	RendererCameraAttributes::LensFlare lf;
++	CHECK_FALSE(storage->camera_attributes_get_lens_flare(rid, lf));
++	attributes->set_lens_flare_enabled(true);
++	attributes->set_lens_flare_ghosts(20);
++	attributes->set_lens_flare_streak_count(1);
++	attributes->set_lens_flare_threshold(-1.0);
++	REQUIRE(storage->camera_attributes_get_lens_flare(rid, lf));
++	CHECK(lf.ghosts == 8);
++	CHECK(lf.streak_count == 2);
++	CHECK(lf.threshold == 0.0);
++	CHECK(lf.dirt_texture.is_null());
++	attributes->set_lens_flare_intensity(0.0);
++	attributes->set_lens_flare_sun_streaks(0.0);
++	CHECK_FALSE(storage->camera_attributes_get_lens_flare(rid, lf)); // Nothing to add: off.
++}
++
+ } // namespace TestMarinerE15
+-- 
+2.43.0
+

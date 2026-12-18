@@ -1,0 +1,250 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 13 Nov 2026 18:29:04 +0000
+Subject: [PATCH 083/119] AA3: wire antialiasing
+ (BaseMaterial3D.wire_antialiasing)
+
+BaseMaterial3D.wire_antialiasing (with TRANSPARENCY_ALPHA): a cylinder
+along local Y (rigging, rails, wires, antennas) is drawn as a phone wire
+after Emil Persson. The vertex shader measures the radius in pixels at
+the vertex distance; under half a pixel the wire is drawn half a pixel
+wide and the missing thickness goes to alpha (wire_fade = real radius /
+drawn radius), so the energy across the section is kept and the wire no
+longer breaks into dots. The section turns to the camera and widens by
+0.75 px; the fragment shader takes the analytic pixel coverage from the
+screen distance to the axis: clamp(r - |u| + 0.5, 0, 1). Shadows use the
+original geometry; orthographic cameras are supported. Forward+, Mobile
+and Compatibility.
+
+MaterialKey: the bit fields' first word is full - the new bit goes after
+`flags`, the key is 24 bytes (static_assert).
+
+AA bench, scene 3 (wires 0.2..3 px, PC 1080p), edge coverage error:
+no AA 0.302, TAA 0.206, FSR 3.1 0.115, DLAA 0.054, MSAA x8 0.057,
+Persson wires 0.042 (flicker 0.39).
+
+Tests: tests/mariner/test_mariner_aa1.cpp ([Mariner][AA3]),
+engine/tests/aa/wires.gd.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/BaseMaterial3D.xml     |  3 ++
+ scene/resources/material.cpp       | 66 +++++++++++++++++++++++++++++-
+ scene/resources/material.h         |  9 ++++
+ tests/mariner/test_mariner_aa1.cpp | 23 +++++++++++
+ 4 files changed, 100 insertions(+), 1 deletion(-)
+
+diff --git a/doc/classes/BaseMaterial3D.xml b/doc/classes/BaseMaterial3D.xml
+index 66cf2d00e7..88d972189d 100644
+--- a/doc/classes/BaseMaterial3D.xml
++++ b/doc/classes/BaseMaterial3D.xml
+@@ -682,6 +682,9 @@
+ 		<member name="wetness_puddles" type="float" setter="set_wetness_puddles" getter="get_wetness_puddles" default="0.0">
+ 			The water level for puddles on the height map ([code]0.0[/code]: none; [code]0.5[/code]: the lower half of the height map is under water when fully wet; rises with the wetness). Puddles are smooth (roughness [code]0.02[/code]), flatten the normal map, and are not metallic. Needs [member heightmap_enabled] (not triplanar).
+ 		</member>
++		<member name="wire_antialiasing" type="bool" setter="set_wire_antialiasing" getter="is_wire_antialiasing" default="false">
++			Antialiasing of thin tubes - wires, cables, rigging, thin branches - whose axis is the mesh's local Y axis (a [CylinderMesh], or a tube modelled along Y; the radius is each vertex's distance from the axis, so tapered tubes work). Needs [constant TRANSPARENCY_ALPHA]. The tube is widened in the vertex shader to at least a pixel (plus 0.75 pixel for the edge) and faded by its true width, and its edge is computed from the screen distance to the axis (Persson's wire antialiasing): a wire thinner than a pixel stays a continuous line of the right brightness instead of breaking into dashes, without MSAA or temporal history (TAA erases wires below half a pixel). Shadow passes keep the true tube. Uniform scale only. Not compatible with billboards or [member grow].
++		</member>
+ 		<member name="z_clip_scale" type="float" setter="set_z_clip_scale" getter="get_z_clip_scale" default="1.0">
+ 			Scales the object being rendered towards the camera to avoid clipping into things like walls. This is intended to be used for objects that are fixed with respect to the camera like player arms, tools, etc. Lighting and shadows will continue to work correctly when this setting is adjusted, but screen-space effects like SSAO and SSR may break with lower scales. Therefore, try to keep this setting as close to [code]1.0[/code] as possible.
+ 		</member>
+diff --git a/scene/resources/material.cpp b/scene/resources/material.cpp
+index 0ec833c87f..b8b2201f4c 100644
+--- a/scene/resources/material.cpp
++++ b/scene/resources/material.cpp
+@@ -1344,6 +1344,16 @@ uniform vec3 uv2_offset;
+ 		code += "uniform float fov_override : hint_range(1.0, 179.0, 0.1);\n";
+ 	}
+ 
++	const bool wire_aa = wire_antialiasing && transparency == TRANSPARENCY_ALPHA; // Mariner AA3.
++	if (wire_aa) {
++		code += R"(
++// Mariner AA3: wire antialiasing (Persson) - widened to at least a pixel, faded by the true width.
++varying float wire_fade;
++varying float wire_r_px;
++varying float wire_u_px;
++)";
++	}
++
+ 	// Generate vertex shader.
+ 	code += R"(
+ void vertex() {)";
+@@ -1622,6 +1632,37 @@ void vertex() {)";
+ )";
+ 	}
+ 
++	if (wire_aa) {
++		// Mariner AA3: the tube's axis is the local Y axis, its radius the vertex's distance from it (tapers work). The
++		// tube is widened to at least a pixel plus 0.75 pixel for the edge, its alpha faded by the true width; the
++		// edge is the screen distance from the axis (u, along the direction perpendicular to the axis and the view:
++		// linear in the position, so exact once interpolated). Shadows keep the true tube.
++		code += R"(
++	// Wire Antialiasing: Enabled
++	wire_fade = 1.0;
++	wire_r_px = 1.0e6;
++	wire_u_px = 0.0;
++	float wire_r = length(VERTEX.xz);
++	if (!IN_SHADOW_PASS && wire_r > 1.0e-7) {
++		vec3 wire_radial = vec3(VERTEX.x, 0.0, VERTEX.z) / wire_r;
++		vec3 wire_c = vec3(0.0, VERTEX.y, 0.0);
++		vec4 wire_vc = MODELVIEW_MATRIX * vec4(wire_c, 1.0);
++		float wire_scale = length(MODELVIEW_MATRIX[0].xyz);
++		bool wire_ortho = PROJECTION_MATRIX[3][3] != 0.0;
++		float wire_px = 2.0 * (wire_ortho ? 1.0 : -wire_vc.z) / (abs(PROJECTION_MATRIX[1][1]) * VIEWPORT_SIZE.y); // World size of a pixel.
++		float wire_rp = wire_r * wire_scale / wire_px;
++		wire_r_px = max(wire_rp, 0.5);
++		wire_fade = wire_rp / wire_r_px;
++		float wire_geo_px = wire_r_px + 0.75;
++		mat4 wire_inv_model = inverse(MODEL_MATRIX);
++		vec3 wire_eye = wire_ortho ? -(wire_inv_model * vec4(INV_VIEW_MATRIX[2].xyz, 0.0)).xyz * 1.0e6 : (wire_inv_model * vec4(CAMERA_POSITION_WORLD, 1.0)).xyz;
++		vec3 wire_perp = normalize(cross(vec3(0.0, 1.0, 0.0), wire_eye - wire_c));
++		wire_u_px = dot(wire_radial, wire_perp) * wire_geo_px;
++		VERTEX = wire_c + wire_radial * (wire_geo_px * wire_px / wire_scale);
++	}
++)";
++	}
++
+ 	if (flags[FLAG_USE_Z_CLIP_SCALE]) {
+ 		code += R"(
+ 	Z_CLIP_SCALE = z_clip_scale;
+@@ -2319,6 +2360,10 @@ void fragment() {)";
+ 		code += "	ALPHA_TEXTURE_COORDINATE = UV * vec2(albedo_texture_size);\n";
+ 	}
+ 
++	if (wire_aa) {
++		code += "	ALPHA *= clamp(wire_r_px - abs(wire_u_px) + 0.5, 0.0, 1.0) * wire_fade; // Mariner AA3: wire antialiasing.\n";
++	}
++
+ 	if (proximity_fade_enabled) {
+ 		// Invert proximity fade direction if using inverted depth. Otherwise, the material is never visible with proximity fade enabled.
+ 		code += vformat(R"(
+@@ -3375,6 +3420,10 @@ void BaseMaterial3D::_validate_property(PropertyInfo &p_property) const {
+ 	}
+ 
+ 	// we can't choose an antialiasing mode if alpha isn't possible
++	if (p_property.name == "wire_antialiasing" && transparency != TRANSPARENCY_ALPHA) {
++		p_property.usage = PROPERTY_USAGE_NO_EDITOR; // Mariner AA3: needs alpha blending.
++	}
++
+ 	if (p_property.name == "alpha_antialiasing_edge" && !alpha_aa_enabled) {
+ 		p_property.usage = PROPERTY_USAGE_NONE;
+ 	}
+@@ -4069,6 +4118,18 @@ bool BaseMaterial3D::get_heightmap_deep_parallax_flip_binormal() const {
+ 	return heightmap_parallax_flip_binormal;
+ }
+ 
++void BaseMaterial3D::set_wire_antialiasing(bool p_enable) {
++	if (wire_antialiasing == p_enable) {
++		return;
++	}
++	wire_antialiasing = p_enable;
++	_queue_shader_change();
++}
++
++bool BaseMaterial3D::is_wire_antialiasing() const {
++	return wire_antialiasing;
++}
++
+ void BaseMaterial3D::set_grow_enabled(bool p_enable) {
+ 	grow_enabled = p_enable;
+ 	_queue_shader_change();
+@@ -4518,7 +4579,7 @@ Shader::Mode BaseMaterial3D::get_shader_mode() const {
+ }
+ 
+ void BaseMaterial3D::_bind_methods() {
+-	static_assert(sizeof(MaterialKey) == 16, "MaterialKey should be 16 bytes");
++	static_assert(sizeof(MaterialKey) == 24, "MaterialKey should be 24 bytes"); // Mariner AA3: was 16.
+ 
+ 	ClassDB::bind_method(D_METHOD("set_albedo", "albedo"), &BaseMaterial3D::set_albedo);
+ 	ClassDB::bind_method(D_METHOD("get_albedo"), &BaseMaterial3D::get_albedo);
+@@ -4781,6 +4842,8 @@ void BaseMaterial3D::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("set_alpha_hash_scale", "threshold"), &BaseMaterial3D::set_alpha_hash_scale);
+ 	ClassDB::bind_method(D_METHOD("get_alpha_hash_scale"), &BaseMaterial3D::get_alpha_hash_scale);
+ 
++	ClassDB::bind_method(D_METHOD("set_wire_antialiasing", "enable"), &BaseMaterial3D::set_wire_antialiasing);
++	ClassDB::bind_method(D_METHOD("is_wire_antialiasing"), &BaseMaterial3D::is_wire_antialiasing);
+ 	ClassDB::bind_method(D_METHOD("set_grow_enabled", "enable"), &BaseMaterial3D::set_grow_enabled);
+ 	ClassDB::bind_method(D_METHOD("is_grow_enabled"), &BaseMaterial3D::is_grow_enabled);
+ 
+@@ -4849,6 +4912,7 @@ void BaseMaterial3D::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "alpha_mask_mode", PROPERTY_HINT_ENUM, "Albedo Alpha,SDF,MSDF"), "set_alpha_mask_mode", "get_alpha_mask_mode");
+ 	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "alpha_mask_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_ALPHA_MASK);
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "alpha_antialiasing_edge", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_alpha_antialiasing_edge", "get_alpha_antialiasing_edge");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "wire_antialiasing"), "set_wire_antialiasing", "is_wire_antialiasing");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "blend_mode", PROPERTY_HINT_ENUM, "Mix,Add,Subtract,Multiply,Premultiplied Alpha"), "set_blend_mode", "get_blend_mode");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "cull_mode", PROPERTY_HINT_ENUM, "Back,Front,Disabled"), "set_cull_mode", "get_cull_mode");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "depth_draw_mode", PROPERTY_HINT_ENUM, "Opaque Only,Always,Never"), "set_depth_draw_mode", "get_depth_draw_mode");
+diff --git a/scene/resources/material.h b/scene/resources/material.h
+index 47326fbb38..267c0a7e75 100644
+--- a/scene/resources/material.h
++++ b/scene/resources/material.h
+@@ -442,6 +442,9 @@ private:
+ 		uint32_t feature_mask;
+ 		uint32_t flags;
+ 
++		// Mariner AA3: the first word of bit fields is full (24 bytes; hashed and compared as bytes, zeroed by memset).
++		uint64_t wire_antialiasing : 1;
++
+ 		MaterialKey() {
+ 			memset(this, 0, sizeof(MaterialKey));
+ 		}
+@@ -486,6 +489,7 @@ private:
+ 		mk.billboard_mode = billboard_mode;
+ 		mk.deep_parallax = deep_parallax;
+ 		mk.grow = grow_enabled;
++		mk.wire_antialiasing = wire_antialiasing;
+ 		mk.proximity_fade = proximity_fade_enabled;
+ 		mk.distance_fade = distance_fade;
+ 		mk.emission_op = emission_op;
+@@ -657,6 +661,7 @@ private:
+ 	float alpha_hash_scale = 0.0f;
+ 	float alpha_antialiasing_edge = 0.0f;
+ 	bool grow_enabled = false;
++	bool wire_antialiasing = false; // Mariner AA3.
+ 	float ao_light_affect = 0.0f;
+ 	float grow = 0.0f;
+ 	int particles_anim_h_frames = 0;
+@@ -1052,6 +1057,10 @@ public:
+ 	void set_grow_enabled(bool p_enable);
+ 	bool is_grow_enabled() const;
+ 
++	// Mariner AA3: thin tubes (wires, cables, thin branches) along the local Y axis, at least a pixel wide.
++	void set_wire_antialiasing(bool p_enable);
++	bool is_wire_antialiasing() const;
++
+ 	void set_grow(float p_grow);
+ 	float get_grow() const;
+ 
+diff --git a/tests/mariner/test_mariner_aa1.cpp b/tests/mariner/test_mariner_aa1.cpp
+index 03eeb473e7..2cca7a36de 100644
+--- a/tests/mariner/test_mariner_aa1.cpp
++++ b/tests/mariner/test_mariner_aa1.cpp
+@@ -243,4 +243,27 @@ TEST_CASE("[Mariner][AA2] BaseMaterial3D.alpha_mask_mode: the generated shader")
+ 	CHECK_FALSE(code.contains("texture_alpha_mask"));
+ }
+ 
++// Mariner AA3: wire antialiasing (Persson) - BaseMaterial3D.wire_antialiasing.
++TEST_CASE("[Mariner][AA3] BaseMaterial3D.wire_antialiasing: the generated shader") {
++	Ref<StandardMaterial3D> material;
++	material.instantiate();
++	material->set_wire_antialiasing(true);
++	String code = material_code(material);
++	CHECK_FALSE(code.contains("wire_fade")); // Needs alpha blending.
++
++	material->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA);
++	code = material_code(material);
++	CHECK(code.contains("varying float wire_fade;"));
++	CHECK(code.contains("if (!IN_SHADOW_PASS && wire_r > 1.0e-7) {")); // Shadows keep the true tube.
++	CHECK(code.contains("wire_r_px = max(wire_rp, 0.5);")); // At least a pixel wide.
++	CHECK(code.contains("abs(PROJECTION_MATRIX[1][1])")); // RD projections carry a Y flip.
++	CHECK(code.contains("ALPHA *= clamp(wire_r_px - abs(wire_u_px) + 0.5, 0.0, 1.0) * wire_fade;"));
++	String error;
++	CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
++
++	material->set_wire_antialiasing(false);
++	code = material_code(material);
++	CHECK_FALSE(code.contains("wire_fade"));
++}
++
+ } // namespace TestMarinerAA1

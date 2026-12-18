@@ -1,0 +1,2401 @@
+From af19c236a2e6ab1f81fe63b03309fa6df3e9572b Mon Sep 17 00:00:00 2001
+From: Mariner <mariner@local>
+Date: Fri, 23 Oct 2026 01:31:31 +0000
+Subject: [PATCH] Mariner E3: DLSS Frame Generation + Reflex + PCL via NVIDIA
+ Streamline
+
+Port of the frame generation / Reflex work of NVIDIA's Godot fork
+(https://github.com/NVIDIA-RTX/godot, branch worktree-dlss-fg-reflex,
+e1157bf + 60c9f97, cherry-picked by hand onto E2), plus a HUD-less colour
+buffer so the 2D UI is not interpolated.
+
+Ported:
+- Streamline loads PCL, Reflex and DLSS-G for the running game only (not
+  the editor / project manager); capabilities DLSS_G, REFLEX and PCL are
+  real now.
+- Viewport.frame_generation, RenderingServer.viewport_set_frame_generation,
+  RenderSceneBuffersConfiguration/RenderSceneBuffersRD frame generation
+  flag, DLSS pass parameter.
+- Project settings rendering/streamline/reflex_mode and
+  reflex_frame_limit_us.
+- PCL markers: simulation (Main::iteration), render submit
+  (RendererCompositorRD begin/end frame), present (D3D12 and Vulkan).
+- DLSS-G off while the swap chain is resized; slReflexSleep every frame;
+  no optical flow queue on Vulkan; PCL ping (F13) in the Windows display
+  server and DisplayServer.WINDOW_EVENT_PCL_PING.
+- Fixes of the branch: Reflex forced to low latency while DLSS-G runs,
+  DLSS-G only enabled once Reflex options were applied, DLSS-G status
+  reported in the log.
+
+Added:
+- HUD-less colour: right after the 3D scene of a frame generation viewport
+  is final (end of RendererViewport::_draw_3d, before its canvases), the
+  render target is blitted with the screen blit (same rect, colour space,
+  HDR scaling, debanding) into a texture of the swap chain's size and
+  format and tagged as kBufferTypeHUDLessColor.
+- Multi frame generation: rendering/streamline/frame_generation_frames /
+  STREAMLINE_PARAM_DLSS_G_FRAMES (1-3), clamped to numFramesToGenerateMax.
+- DLSS-G is turned off before present when its viewport was not evaluated
+  by DLSS in that frame, and when its DLSS context is freed; it is not
+  enabled with FP16 (scRGB) HDR output.
+- Streamline.get_parameter(), get_reflex_mode(),
+  is_frame_generation_active(), get_frame_generation_max_frames(),
+  get_frame_generation_status(); StreamlineReflexMode enum.
+- RenderingDevice::screen_get_data_format() (not bound).
+- Doctests: tests/mariner/test_mariner_framegen.cpp.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018unTHXASa3zttA9z3y8xHn
+---
+ doc/classes/DisplayServer.xml                 |   3 +
+ doc/classes/ProjectSettings.xml               |  10 +
+ doc/classes/RenderingServer.xml               |   8 +
+ doc/classes/Streamline.xml                    |  67 +++-
+ doc/classes/Viewport.xml                      |   5 +
+ .../d3d12/rendering_device_driver_d3d12.cpp   |  14 +
+ drivers/streamline/streamline.cpp             | 225 ++++++++++++--
+ drivers/streamline/streamline.h               |  22 +-
+ drivers/streamline/streamline_context.cpp     | 281 ++++++++++++++++-
+ drivers/streamline/streamline_context.h       |  56 ++++
+ drivers/streamline/streamline_data.h          |  44 +++
+ .../vulkan/rendering_device_driver_vulkan.cpp |  23 ++
+ main/main.cpp                                 |  10 +
+ platform/windows/display_server_windows.cpp   |   9 +
+ scene/main/viewport.cpp                       |  19 ++
+ scene/main/viewport.h                         |   4 +
+ scene/main/window.cpp                         |   3 +
+ servers/display/display_server.cpp            |   1 +
+ servers/display/display_server_enums.h        |   1 +
+ servers/rendering/renderer_compositor.h       |   4 +
+ .../rendering/renderer_rd/effects/dlss.cpp    | 112 +++++--
+ servers/rendering/renderer_rd/effects/dlss.h  |  14 +-
+ .../render_forward_clustered.cpp              |   1 +
+ .../renderer_rd/renderer_compositor_rd.cpp    | 185 ++++++++---
+ .../renderer_rd/renderer_compositor_rd.h      |  13 +
+ .../storage_rd/render_scene_buffers_rd.cpp    |   2 +
+ .../storage_rd/render_scene_buffers_rd.h      |   2 +
+ servers/rendering/renderer_viewport.cpp       |  51 +++
+ servers/rendering/renderer_viewport.h         |   5 +
+ servers/rendering/rendering_device.cpp        |  10 +
+ servers/rendering/rendering_device.h          |   2 +
+ servers/rendering/rendering_server.cpp        |   1 +
+ servers/rendering/rendering_server.h          |   1 +
+ servers/rendering/rendering_server_default.h  |   1 +
+ .../rendering/storage/render_scene_buffers.h  |   4 +
+ tests/mariner/test_mariner_framegen.cpp       | 294 ++++++++++++++++++
+ 36 files changed, 1389 insertions(+), 118 deletions(-)
+ create mode 100644 tests/mariner/test_mariner_framegen.cpp
+
+diff --git a/doc/classes/DisplayServer.xml b/doc/classes/DisplayServer.xml
+index 52657f7..0795f8e 100644
+--- a/doc/classes/DisplayServer.xml
++++ b/doc/classes/DisplayServer.xml
+@@ -3396,6 +3396,9 @@
+ 			Sent when the output max linear value returned by [method Window.get_output_max_linear_value] has changed.
+ 			This occurs when HDR output is enabled or disabled and when any HDR output luminance values of the window have changed, such as when the player adjusts their screen brightness setting or moves the window to a different screen.
+ 		</constant>
++		<constant name="WINDOW_EVENT_PCL_PING" value="10" enum="WindowEvent">
++			Sent when an NVIDIA PC Latency (PCL) ping is received (the F13 key press sent by NVIDIA Reflex latency tools, Windows only). The ping has already been forwarded to NVIDIA Streamline; windows ignore it.
++		</constant>
+ 		<constant name="WINDOW_EDGE_TOP_LEFT" value="0" enum="WindowResizeEdge">
+ 			Top-left edge of a window.
+ 		</constant>
+diff --git a/doc/classes/ProjectSettings.xml b/doc/classes/ProjectSettings.xml
+index 79c1d7c..e086fa5 100644
+--- a/doc/classes/ProjectSettings.xml
++++ b/doc/classes/ProjectSettings.xml
+@@ -3457,6 +3457,16 @@
+ 		<member name="rendering/streamline/dlss_preset" type="String" setter="" getter="" default="&quot;?&quot;">
+ 			The default NVIDIA DLSS Super Resolution preset to use. [code]?[/code] lets the DLSS runtime choose (recommended); [code]K[/code] and [code]J[/code] are the transformer models, [code]F[/code] the convolutional model intended for Ultra Performance and DLAA.
+ 		</member>
++		<member name="rendering/streamline/frame_generation_frames" type="int" setter="" getter="" default="1">
++			Number of frames NVIDIA DLSS Frame Generation generates per rendered frame when [member Viewport.frame_generation] is enabled: [code]1[/code] doubles the frame rate (2x, RTX 40 series and newer), [code]2[/code] and [code]3[/code] are DLSS Multi Frame Generation (3x and 4x, RTX 50 series). The value is clamped to what the GPU supports, see [method Streamline.get_frame_generation_max_frames]. Can be changed at run time with [constant Streamline.STREAMLINE_PARAM_DLSS_G_FRAMES].
++		</member>
++		<member name="rendering/streamline/reflex_frame_limit_us" type="int" setter="" getter="" default="0">
++			If not [code]0[/code], enables the NVIDIA Reflex frame rate limiter, which reduces the frame rate while keeping latency as low as possible. The value is the frame time in microseconds, e.g. [code]16667[/code] for 60 FPS. Can be changed at run time with [constant Streamline.STREAMLINE_PARAM_REFLEX_FRAME_LIMIT_US].
++		</member>
++		<member name="rendering/streamline/reflex_mode" type="int" setter="" getter="" default="0">
++			NVIDIA Reflex mode of the running project: [code]0[/code] off, [code]1[/code] low latency (the CPU waits so that frames are rendered just in time), [code]2[/code] low latency with boost (also keeps GPU clocks high). Can be changed at run time with [constant Streamline.STREAMLINE_PARAM_REFLEX_MODE]. Reflex is never enabled in the editor.
++			[b]Note:[/b] Reflex is required by DLSS Frame Generation. When [member Viewport.frame_generation] is active and this setting is [code]0[/code], Reflex is automatically turned on in low latency mode.
++		</member>
+ 		<member name="rendering/streamline/streamline_log" type="bool" setter="" getter="" default="false">
+ 			If [code]true[/code], enables NVIDIA Streamline verbose logging in a separate console window. Useful for debugging purposes.
+ 			[b]Note:[/b] Changing this property requires a restart to take effect.
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index f6b9f7f..c777703 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -4267,6 +4267,14 @@
+ 				Sets the viewport's environment mode which allows enabling or disabling rendering of 3D environment over 2D canvas. When disabled, 2D will not be affected by the environment. When enabled, 2D will be affected by the environment if the environment background mode is [constant ENV_BG_CANVAS]. The default behavior is to inherit the setting from the viewport's parent. If the topmost parent is also set to [constant VIEWPORT_ENVIRONMENT_INHERIT], then the behavior will be the same as if it was set to [constant VIEWPORT_ENVIRONMENT_ENABLED].
+ 			</description>
+ 		</method>
++		<method name="viewport_set_frame_generation">
++			<return type="void" />
++			<param index="0" name="viewport" type="RID" />
++			<param index="1" name="frame_generation" type="bool" />
++			<description>
++				Toggles NVIDIA DLSS Frame Generation on a viewport. See [member Viewport.frame_generation].
++			</description>
++		</method>
+ 		<method name="viewport_set_fsr_sharpness">
+ 			<return type="void" />
+ 			<param index="0" name="viewport" type="RID" />
+diff --git a/doc/classes/Streamline.xml b/doc/classes/Streamline.xml
+index 906bf2b..38bb21c 100644
+--- a/doc/classes/Streamline.xml
++++ b/doc/classes/Streamline.xml
+@@ -1,17 +1,19 @@
+ <?xml version="1.0" encoding="UTF-8" ?>
+ <class name="Streamline" inherits="Object" api_type="core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../class.xsd">
+ 	<brief_description>
+-		NVIDIA Streamline interface (DLSS).
++		NVIDIA Streamline interface (DLSS, DLSS Frame Generation, Reflex).
+ 	</brief_description>
+ 	<description>
+-		Global NVIDIA Streamline interface. Streamline is used to provide NVIDIA DLSS Super Resolution and DLAA through [constant Viewport.SCALING_3D_MODE_DLSS].
+-		Streamline is only compiled into Windows builds ([code]use_streamline=yes[/code], the default) and is only initialized for the D3D12 and Vulkan rendering drivers. It needs [code]sl.interposer.dll[/code], [code]sl.common.dll[/code], [code]sl.dlss.dll[/code] and [code]nvngx_dlss.dll[/code] from the NVIDIA Streamline SDK next to the executable. In every other case, all capabilities are reported as unavailable.
++		Global NVIDIA Streamline interface. Streamline provides NVIDIA DLSS Super Resolution and DLAA through [constant Viewport.SCALING_3D_MODE_DLSS], DLSS Frame Generation through [member Viewport.frame_generation], and NVIDIA Reflex low latency mode with PC Latency (PCL) markers.
++		Streamline is only compiled into Windows builds ([code]use_streamline=yes[/code], the default) and is only initialized for the D3D12 and Vulkan rendering drivers. DLSS needs [code]sl.interposer.dll[/code], [code]sl.common.dll[/code], [code]sl.dlss.dll[/code] and [code]nvngx_dlss.dll[/code] from the NVIDIA Streamline SDK next to the executable; Frame Generation and Reflex also need [code]sl.dlss_g.dll[/code], [code]nvngx_dlssg.dll[/code], [code]sl.reflex.dll[/code] and [code]sl.pcl.dll[/code]. Frame Generation, Reflex and PCL are only loaded for the running project, never in the editor or project manager. In every other case, all capabilities are reported as unavailable.
+ 		[codeblock]
+-		var dlss_available = Engine.has_singleton("Streamline") and Engine.get_singleton("Streamline").get_capability(0) # STREAMLINE_CAPABILITY_DLSS
+-		if dlss_available:
++		var sl = Engine.get_singleton("Streamline") if Engine.has_singleton("Streamline") else null
++		if sl and sl.get_capability(0): # STREAMLINE_CAPABILITY_DLSS
+ 		    get_viewport().scaling_3d_mode = Viewport.SCALING_3D_MODE_DLSS
++		    if sl.get_capability(1): # STREAMLINE_CAPABILITY_DLSS_G
++		        get_viewport().frame_generation = true
+ 		[/codeblock]
+-		[b]Note:[/b] This build only integrates DLSS Super Resolution / DLAA. Frame Generation, Reflex, PCL, Ray Reconstruction and NIS capabilities are always reported as unavailable and their parameters are ignored.
++		[b]Note:[/b] Ray Reconstruction and NIS are not part of this build; their capabilities are always reported as unavailable.
+ 	</description>
+ 	<tutorials>
+ 	</tutorials>
+@@ -23,6 +25,37 @@
+ 				Returns [code]true[/code] if Streamline reports the capability as supported on the current rendering device. See [enum StreamlineCapabilityType] for types. The value is known once the rendering device is created (i.e. from any script's [code]_ready()[/code]).
+ 			</description>
+ 		</method>
++		<method name="get_frame_generation_max_frames" qualifiers="const">
++			<return type="int" />
++			<description>
++				Returns the maximum number of frames DLSS Frame Generation can generate per rendered frame on this GPU: [code]1[/code] (2x, RTX 40 series) or [code]3[/code] (up to 4x, DLSS Multi Frame Generation on RTX 50 series). Returns [code]0[/code] if frame generation is unavailable or has not been started yet (the value is queried when frame generation is first enabled).
++			</description>
++		</method>
++		<method name="get_frame_generation_status" qualifiers="const">
++			<return type="int" />
++			<description>
++				Returns the last DLSS Frame Generation status reported by Streamline while frame generation was active, as a bitmask of [code]sl::DLSSGStatus[/code] failure flags: [code]1[/code] resolution too low, [code]2[/code] Reflex not running, [code]4[/code] unsupported back buffer format, [code]8[/code] invalid constants. [code]0[/code] means everything works (or frame generation never ran). Failures are also printed as errors.
++			</description>
++		</method>
++		<method name="get_parameter" qualifiers="const">
++			<return type="Variant" />
++			<param index="0" name="parameter_type" type="int" enum="StreamlineParameterType" />
++			<description>
++				Returns the value requested with [method set_parameter] (or from the project settings once the rendering device is created). [constant STREAMLINE_PARAM_DLSS_RR_PRESET] returns [code]null[/code].
++			</description>
++		</method>
++		<method name="get_reflex_mode" qualifiers="const">
++			<return type="int" />
++			<description>
++				Returns the NVIDIA Reflex mode actually applied, see [enum StreamlineReflexMode]. It can be higher than the requested [constant STREAMLINE_PARAM_REFLEX_MODE], since DLSS Frame Generation forces low latency mode while it is active. Returns [constant STREAMLINE_REFLEX_MODE_OFF] when Reflex is unavailable.
++			</description>
++		</method>
++		<method name="is_frame_generation_active" qualifiers="const">
++			<return type="bool" />
++			<description>
++				Returns [code]true[/code] while DLSS Frame Generation is enabled on a viewport. Frame generation starts a few frames after [member Viewport.frame_generation] is set (once Reflex runs), and is turned off temporarily while the window is resized and when the viewport is not rendered with DLSS.
++			</description>
++		</method>
+ 		<method name="set_parameter">
+ 			<return type="void" />
+ 			<param index="0" name="parameter_type" type="int" enum="StreamlineParameterType" />
+@@ -34,10 +67,10 @@
+ 	</methods>
+ 	<constants>
+ 		<constant name="STREAMLINE_PARAM_REFLEX_MODE" value="0" enum="StreamlineParameterType">
+-			Enable/Disable NVIDIA Reflex. Set parameter to 0.0 to disable, 1.0 to enable, 2.0 to enable with low latency boost. Not supported in this build (ignored).
++			NVIDIA Reflex mode: [code]0.0[/code] off, [code]1.0[/code] low latency, [code]2.0[/code] low latency with boost (see [enum StreamlineReflexMode]). Overrides [member ProjectSettings.rendering/streamline/reflex_mode].
+ 		</constant>
+ 		<constant name="STREAMLINE_PARAM_REFLEX_FRAME_LIMIT_US" value="1" enum="StreamlineParameterType">
+-			Do frame limiting using Streamline Reflex, in microseconds. Not supported in this build (ignored).
++			Frame rate limit done by NVIDIA Reflex, as a frame time in microseconds ([code]0[/code] = no limit). Overrides [member ProjectSettings.rendering/streamline/reflex_frame_limit_us].
+ 		</constant>
+ 		<constant name="STREAMLINE_PARAM_DLSS_PRESET" value="2" enum="StreamlineParameterType">
+ 			The default DLSS preset to use, as a one-letter [String]. Overrides [member ProjectSettings.rendering/streamline/dlss_preset].
+@@ -46,11 +79,14 @@
+ 		<constant name="STREAMLINE_PARAM_DLSS_RR_PRESET" value="3" enum="StreamlineParameterType">
+ 			The default DLSS Ray Reconstruction preset to use. Not supported in this build (ignored).
+ 		</constant>
++		<constant name="STREAMLINE_PARAM_DLSS_G_FRAMES" value="4" enum="StreamlineParameterType">
++			Number of frames DLSS Frame Generation generates per rendered frame, [code]1[/code] to [code]3[/code] (2x to 4x). Values above [method get_frame_generation_max_frames] are clamped. Overrides [member ProjectSettings.rendering/streamline/frame_generation_frames].
++		</constant>
+ 		<constant name="STREAMLINE_CAPABILITY_DLSS" value="0" enum="StreamlineCapabilityType">
+ 			Whether Streamline reports that NVIDIA DLSS Super Resolution / DLAA is supported.
+ 		</constant>
+ 		<constant name="STREAMLINE_CAPABILITY_DLSS_G" value="1" enum="StreamlineCapabilityType">
+-			Whether Streamline reports that NVIDIA DLSS Frame Generation is supported. Always [code]false[/code] in this build.
++			Whether NVIDIA DLSS Frame Generation can be used: Streamline reports it as supported (RTX 40 series or newer, hardware-accelerated GPU scheduling enabled, recent driver) and Reflex and PCL are available too. Always [code]false[/code] in the editor.
+ 		</constant>
+ 		<constant name="STREAMLINE_CAPABILITY_DLSS_RR" value="2" enum="StreamlineCapabilityType">
+ 			Whether Streamline reports that NVIDIA DLSS Ray Reconstruction is supported. Always [code]false[/code] in this build.
+@@ -59,10 +95,19 @@
+ 			Whether Streamline reports that NVIDIA Image Scaling is supported. Always [code]false[/code] in this build.
+ 		</constant>
+ 		<constant name="STREAMLINE_CAPABILITY_REFLEX" value="3" enum="StreamlineCapabilityType">
+-			Whether Streamline reports that NVIDIA Reflex is supported. Always [code]false[/code] in this build.
++			Whether Streamline reports that NVIDIA Reflex low latency mode is supported. Always [code]false[/code] in the editor.
+ 		</constant>
+ 		<constant name="STREAMLINE_CAPABILITY_PCL" value="4" enum="StreamlineCapabilityType">
+-			Whether Streamline reports that PCL metrics are supported. Always [code]false[/code] in this build.
++			Whether Streamline reports that PC Latency (PCL) markers are supported. Always [code]false[/code] in the editor.
++		</constant>
++		<constant name="STREAMLINE_REFLEX_MODE_OFF" value="0" enum="StreamlineReflexMode">
++			NVIDIA Reflex is off.
++		</constant>
++		<constant name="STREAMLINE_REFLEX_MODE_LOW_LATENCY" value="1" enum="StreamlineReflexMode">
++			NVIDIA Reflex low latency mode.
++		</constant>
++		<constant name="STREAMLINE_REFLEX_MODE_LOW_LATENCY_WITH_BOOST" value="2" enum="StreamlineReflexMode">
++			NVIDIA Reflex low latency mode with boost (keeps GPU clocks high).
+ 		</constant>
+ 	</constants>
+ </class>
+diff --git a/doc/classes/Viewport.xml b/doc/classes/Viewport.xml
+index 2f0fd12..5222ea0 100644
+--- a/doc/classes/Viewport.xml
++++ b/doc/classes/Viewport.xml
+@@ -344,6 +344,11 @@
+ 		<member name="disable_3d" type="bool" setter="set_disable_3d" getter="is_3d_disabled" default="false">
+ 			Disable 3D rendering (but keep 2D rendering).
+ 		</member>
++		<member name="frame_generation" type="bool" setter="set_frame_generation" getter="get_frame_generation" default="false">
++			If [code]true[/code], NVIDIA DLSS Frame Generation generates frames between the rendered frames of this viewport (Windows, NVIDIA RTX 40 series or newer, Streamline DLLs next to the executable; see [Streamline]). Only used together with [constant SCALING_3D_MODE_DLSS] (DLSS Super Resolution or DLAA), on the viewport that is drawn to a window, and only in the running project (never in the editor). Check [code]Streamline.get_capability(Streamline.STREAMLINE_CAPABILITY_DLSS_G)[/code] first.
++			The 3D image of the viewport is passed to DLSS Frame Generation as the HUD-less color before its 2D canvases (including [CanvasLayer] user interfaces) are drawn, so the user interface is not interpolated.
++			[b]Note:[/b] DLSS Frame Generation requires NVIDIA Reflex to be running. If [member ProjectSettings.rendering/streamline/reflex_mode] is [code]0[/code], Reflex is automatically enabled in low latency mode for as long as frame generation is active. The number of generated frames is set by [member ProjectSettings.rendering/streamline/frame_generation_frames].
++		</member>
+ 		<member name="fsr_sharpness" type="float" setter="set_fsr_sharpness" getter="get_fsr_sharpness" default="0.2">
+ 			Determines how sharp the upscaled image will be when using the FSR upscaling mode. Sharpness halves with every whole number. Values go from 0.0 (sharpest) to 2.0. Values above 2.0 won't make a visible difference.
+ 			To control this property on the root viewport, set the [member ProjectSettings.rendering/scaling_3d/fsr_sharpness] project setting.
+diff --git a/drivers/d3d12/rendering_device_driver_d3d12.cpp b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+index 2598ee6..a2beead 100644
+--- a/drivers/d3d12/rendering_device_driver_d3d12.cpp
++++ b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+@@ -2503,6 +2503,11 @@ Error RenderingDeviceDriverD3D12::command_queue_execute_and_present(CommandQueue
+ 		}
+ 	}
+ 
++	// NVIDIA PCL / Reflex present markers (DLSS Frame Generation also presents its generated frames from here).
++	if (Streamline::get_singleton() && p_swap_chains.size() > 0) {
++		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_BEGIN_PRESENT);
++	}
++
+ 	HRESULT res;
+ 	bool any_present_failed = false;
+ 	for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
+@@ -2518,6 +2523,10 @@ Error RenderingDeviceDriverD3D12::command_queue_execute_and_present(CommandQueue
+ 		}
+ 	}
+ 
++	if (Streamline::get_singleton() && p_swap_chains.size() > 0) {
++		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_END_PRESENT);
++	}
++
+ 	return any_present_failed ? FAILED : OK;
+ }
+ 
+@@ -2754,6 +2763,11 @@ Error RenderingDeviceDriverD3D12::swap_chain_resize(CommandQueueID p_cmd_queue,
+ 		return ERR_SKIP;
+ 	}
+ 
++	// DLSS Frame Generation presents from its own thread and must be off while the swap chain changes.
++	if (Streamline::get_singleton()) {
++		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_MODIFY_SWAPCHAIN);
++	}
++
+ 	HRESULT res;
+ 	const bool is_tearing_supported = context_driver->get_tearing_supported();
+ 	UINT sync_interval = 0;
+diff --git a/drivers/streamline/streamline.cpp b/drivers/streamline/streamline.cpp
+index f2d35d9..2a91ec0 100644
+--- a/drivers/streamline/streamline.cpp
++++ b/drivers/streamline/streamline.cpp
+@@ -27,7 +27,6 @@
+ /* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+ /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+ /**************************************************************************/
+-
+ #include "streamline.h"
+ 
+ #include "core/config/engine.h"
+@@ -41,12 +40,18 @@ Streamline *Streamline::singleton = nullptr;
+ 
+ void Streamline::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("set_parameter", "parameter_type", "value"), &Streamline::set_parameter);
++	ClassDB::bind_method(D_METHOD("get_parameter", "parameter_type"), &Streamline::get_parameter);
+ 	ClassDB::bind_method(D_METHOD("get_capability", "capability_type"), &Streamline::get_capability);
++	ClassDB::bind_method(D_METHOD("get_reflex_mode"), &Streamline::get_reflex_mode);
++	ClassDB::bind_method(D_METHOD("is_frame_generation_active"), &Streamline::is_frame_generation_active);
++	ClassDB::bind_method(D_METHOD("get_frame_generation_max_frames"), &Streamline::get_frame_generation_max_frames);
++	ClassDB::bind_method(D_METHOD("get_frame_generation_status"), &Streamline::get_frame_generation_status);
+ 
+ 	BIND_ENUM_CONSTANT(STREAMLINE_PARAM_REFLEX_MODE);
+ 	BIND_ENUM_CONSTANT(STREAMLINE_PARAM_REFLEX_FRAME_LIMIT_US);
+ 	BIND_ENUM_CONSTANT(STREAMLINE_PARAM_DLSS_PRESET);
+ 	BIND_ENUM_CONSTANT(STREAMLINE_PARAM_DLSS_RR_PRESET);
++	BIND_ENUM_CONSTANT(STREAMLINE_PARAM_DLSS_G_FRAMES);
+ 
+ 	BIND_ENUM_CONSTANT(STREAMLINE_CAPABILITY_DLSS);
+ 	BIND_ENUM_CONSTANT(STREAMLINE_CAPABILITY_DLSS_G);
+@@ -54,6 +59,10 @@ void Streamline::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(STREAMLINE_CAPABILITY_NIS);
+ 	BIND_ENUM_CONSTANT(STREAMLINE_CAPABILITY_REFLEX);
+ 	BIND_ENUM_CONSTANT(STREAMLINE_CAPABILITY_PCL);
++
++	BIND_ENUM_CONSTANT(STREAMLINE_REFLEX_MODE_OFF);
++	BIND_ENUM_CONSTANT(STREAMLINE_REFLEX_MODE_LOW_LATENCY);
++	BIND_ENUM_CONSTANT(STREAMLINE_REFLEX_MODE_LOW_LATENCY_WITH_BOOST);
+ }
+ 
+ void Streamline::register_singleton() {
+@@ -62,6 +71,11 @@ void Streamline::register_singleton() {
+ 
+ 	GLOBAL_DEF("rendering/streamline/streamline_log", false);
+ 	GLOBAL_DEF(PropertyInfo(Variant::STRING, "rendering/streamline/dlss_preset", PROPERTY_HINT_ENUM, "?,F,G,H,I,J,K,L,M,N,O"), "?");
++	// Mariner E3 (DLSS Frame Generation + Reflex, from NVIDIA's fork). Reflex, PCL and DLSS-G are only loaded for the
++	// running game, never in the editor or project manager.
++	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/streamline/reflex_mode", PROPERTY_HINT_ENUM, "Off,Low Latency,Low Latency + Boost"), 0);
++	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/streamline/reflex_frame_limit_us", PROPERTY_HINT_RANGE, "0,1000000,1,suffix:us"), 0);
++	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/streamline/frame_generation_frames", PROPERTY_HINT_RANGE, "1,3,1"), 1);
+ }
+ 
+ Streamline *Streamline::get_singleton() {
+@@ -77,9 +91,10 @@ Streamline::~Streamline() {
+ }
+ 
+ void Streamline::update_project_settings() {
+-#ifdef STREAMLINE_ENABLED
++	set_parameter(STREAMLINE_PARAM_REFLEX_MODE, (double)GLOBAL_GET("rendering/streamline/reflex_mode"));
++	set_parameter(STREAMLINE_PARAM_REFLEX_FRAME_LIMIT_US, (double)GLOBAL_GET("rendering/streamline/reflex_frame_limit_us"));
+ 	set_parameter(STREAMLINE_PARAM_DLSS_PRESET, GLOBAL_GET("rendering/streamline/dlss_preset"));
+-#endif
++	set_parameter(STREAMLINE_PARAM_DLSS_G_FRAMES, GLOBAL_GET("rendering/streamline/frame_generation_frames"));
+ }
+ 
+ void Streamline::emit_marker(StreamlineMarkerType p_marker) {
+@@ -92,37 +107,115 @@ void Streamline::emit_marker(StreamlineMarkerType p_marker) {
+ 			sl_context.initialize(p_marker == StreamlineMarkerType::STREAMLINE_MARKER_INITIALIZE_D3D12);
+ 			return;
+ 		case StreamlineMarkerType::STREAMLINE_MARKER_AFTER_DEVICE_CREATION:
+-			if (!sl_context.initialized || sl_context.slDLSSSetOptions != nullptr) {
++			if (!sl_context.initialized || sl_context.post_init_done) {
+ 				return; // Not initialized, or already done for the main device.
+ 			}
++			sl_context.post_init_done = true;
+ 			sl_context.load_functions_post_init();
+ 			print_verbose(vformat("Streamline: NVIDIA DLSS is %s on this device.", sl_context.streamline_capabilities.dlss_available ? "available" : "not available"));
++			if (sl_context.is_game) {
++				print_verbose(vformat("Streamline: DLSS Frame Generation %s, Reflex %s, PCL %s.",
++						sl_context.streamline_capabilities.dlss_g_available ? "available" : "not available",
++						sl_context.streamline_capabilities.reflex_available ? "available" : "not available",
++						sl_context.streamline_capabilities.pcl_available ? "available" : "not available"));
++			}
+ 
+-			// Load initial project settings.
++			if (sl_context.streamline_capabilities.pcl_available) {
++				sl::PCLOptions pcl_options = {};
++				// Latency pings arrive as F13 key presses (handled by the Windows display server).
++				pcl_options.virtualKey = sl::PCLHotKey::eVK_F13;
++				pcl_options.idThread = 0;
++				sl_context.pcl_set_options(pcl_options);
++			}
++			if (sl_context.streamline_capabilities.reflex_available) {
++				sl::ReflexOptions reflex_options = {};
++				reflex_options.frameLimitUs = 0;
++				reflex_options.virtualKey = (uint16_t)sl::PCLHotKey::eVK_F13;
++				reflex_options.mode = sl::ReflexMode::eOff;
++				reflex_options.useMarkersToOptimize = false;
++				reflex_options.idThread = 0;
++				sl_context.reflex_set_options(reflex_options);
++			}
++
++			// Load initial project settings (Reflex mode and frame limit are applied with the next frame).
+ 			update_project_settings();
+ 			return;
+ 		case StreamlineMarkerType::STREAMLINE_MARKER_BEFORE_DEVICE_DESTROY:
++			sl_context.dlssg_disable("the rendering device is destroyed");
+ 			if (sl_context.initialized && sl_context.slShutdown) {
+ 				sl_context.slShutdown();
+ 				sl_context.slShutdown = nullptr;
+ 			}
+-			sl_context.initialized = false;
+-			sl_context.registered_device = nullptr;
+-			sl_context.streamline_capabilities = StreamlineCapabilities();
+-			sl_context.slDLSSGetOptimalSettings = nullptr;
+-			sl_context.slDLSSGetState = nullptr;
+-			sl_context.slDLSSSetOptions = nullptr;
+-			sl_context.last_token = nullptr;
++			sl_context.reset_after_shutdown();
+ 			return;
++		default:
++			break;
++	}
++
++	if (!sl_context.initialized) {
++		return;
++	}
++
++	if (!sl_context.is_game || !sl_context.streamline_capabilities.reflex_available) {
++		// Without Reflex (editor, unsupported GPU) only the frame tokens are needed (DLSS).
++		if (p_marker == StreamlineMarkerType::STREAMLINE_MARKER_BEFORE_MESSAGE_LOOP) {
++			sl_context.get_new_frame_token();
++		}
++		return;
++	}
++
++	sl::PCLMarker sl_marker = sl::PCLMarker::eMaximum;
++	switch (p_marker) {
++		case StreamlineMarkerType::STREAMLINE_MARKER_MODIFY_SWAPCHAIN:
++			sl_context.dlssg_disable("the swap chain is resized or recreated");
++			break;
+ 		case StreamlineMarkerType::STREAMLINE_MARKER_BEFORE_MESSAGE_LOOP:
+-			// A new frame token per engine iteration, needed for DLSS.
+-			// (Reflex sleep and PCL latency markers of NVIDIA's fork are part of the later Frame Generation/Reflex patch.)
+-			if (sl_context.initialized) {
+-				sl_context.get_new_frame_token();
++			if (sl_context.dlssg_delay > 0) {
++				--sl_context.dlssg_delay;
+ 			}
+-			return;
++			if (sl_context.pcl_options_dirty) {
++				sl_context.pcl_set_options(sl_context.pcl_options);
++			}
++			if (sl_context.reflex_options_dirty) {
++				sl_context.reflex_set_options(sl_context.reflex_options);
++			}
++
++			sl_context.get_new_frame_token();
++			// DLSS-G requires slReflexSleep to be called every frame while it is active.
++			if (sl_context.reflex_is_active() || sl_context.reflex_options.frameLimitUs > 0 || sl_context.dlssg_active()) {
++				sl_context.reflex_sleep(sl_context.last_token);
++			}
++			break;
++		case StreamlineMarkerType::STREAMLINE_MARKER_BEGIN_RENDER:
++			sl_marker = sl::PCLMarker::eRenderSubmitStart;
++			break;
++		case StreamlineMarkerType::STREAMLINE_MARKER_END_RENDER:
++			sl_marker = sl::PCLMarker::eRenderSubmitEnd;
++			break;
++		case StreamlineMarkerType::STREAMLINE_MARKER_BEGIN_SIMULATION:
++			sl_marker = sl::PCLMarker::eSimulationStart;
++			break;
++		case StreamlineMarkerType::STREAMLINE_MARKER_END_SIMULATION:
++			sl_marker = sl::PCLMarker::eSimulationEnd;
++			break;
++		case StreamlineMarkerType::STREAMLINE_MARKER_BEGIN_PRESENT:
++			// Mariner: frame generation must not keep interpolating with stale tags when the viewport that enabled it
++			// was not evaluated by DLSS this frame (no camera, upscaler switched, DLSS warming up).
++			sl_context.dlssg_check_evaluated_before_present();
++			sl_marker = sl::PCLMarker::ePresentStart;
++			break;
++		case StreamlineMarkerType::STREAMLINE_MARKER_END_PRESENT:
++			sl_marker = sl::PCLMarker::ePresentEnd;
++			break;
++		case StreamlineMarkerType::STREAMLINE_MARKER_PC_PING:
++			sl_marker = sl::PCLMarker::ePCLatencyPing;
++			break;
+ 		default:
+-			return;
++			break;
++	}
++
++	if (sl_context.last_token && sl_marker != sl::PCLMarker::eMaximum && sl_context.streamline_capabilities.pcl_available) {
++		sl_context.pcl_marker(sl_context.last_token, sl_marker);
+ 	}
+ #endif
+ }
+@@ -130,45 +223,125 @@ void Streamline::emit_marker(StreamlineMarkerType p_marker) {
+ void Streamline::set_parameter(StreamlineParameterType p_parameter_type, const Variant &p_value) {
+ 	_THREAD_SAFE_METHOD_
+ 	switch (p_parameter_type) {
++		case StreamlineParameterType::STREAMLINE_PARAM_REFLEX_MODE: {
++			reflex_mode = streamline_reflex_mode_from_value((double)p_value);
++#ifdef STREAMLINE_ENABLED
++			StreamlineContext::get().reflex_request_mode((sl::ReflexMode)(int)reflex_mode);
++#endif
++			break;
++		}
++		case StreamlineParameterType::STREAMLINE_PARAM_REFLEX_FRAME_LIMIT_US: {
++			double value = p_value;
++			reflex_frame_limit_us = value > 0.0 ? (uint32_t)MIN(value, 10000000.0) : 0;
+ #ifdef STREAMLINE_ENABLED
++			StreamlineContext &sl_context = StreamlineContext::get();
++			if (sl_context.reflex_options.frameLimitUs != reflex_frame_limit_us) {
++				sl_context.reflex_options.frameLimitUs = reflex_frame_limit_us;
++				sl_context.reflex_options_dirty = true;
++			}
++#endif
++			break;
++		}
+ 		case StreamlineParameterType::STREAMLINE_PARAM_DLSS_PRESET: {
+ 			if (p_value.is_string()) {
+ 				String preset = p_value;
+ 				if (preset.length() == 1) {
++					dlss_preset = preset;
++#ifdef STREAMLINE_ENABLED
+ 					StreamlineContext::get().dlss_default_preset = (char)preset.get(0);
++#endif
+ 				}
+ 			}
+ 			break;
+ 		}
++		case StreamlineParameterType::STREAMLINE_PARAM_DLSS_G_FRAMES: {
++			frame_generation_frames = CLAMP((int)p_value, 1, STREAMLINE_DLSS_G_MAX_GENERATED_FRAMES);
++#ifdef STREAMLINE_ENABLED
++			StreamlineContext::get().dlssg_requested_frames = frame_generation_frames;
+ #endif
++			break;
++		}
+ 		default:
+-			// Reflex and Ray Reconstruction parameters are accepted for API compatibility with NVIDIA's fork, but
+-			// those features are not part of this build.
++			// The Ray Reconstruction preset is accepted for API compatibility with NVIDIA's fork, but Ray
++			// Reconstruction is not part of this build.
+ 			break;
+ 	}
+ }
+ 
++Variant Streamline::get_parameter(StreamlineParameterType p_parameter_type) const {
++	switch (p_parameter_type) {
++		case StreamlineParameterType::STREAMLINE_PARAM_REFLEX_MODE:
++			return (int)reflex_mode;
++		case StreamlineParameterType::STREAMLINE_PARAM_REFLEX_FRAME_LIMIT_US:
++			return (int64_t)reflex_frame_limit_us;
++		case StreamlineParameterType::STREAMLINE_PARAM_DLSS_PRESET:
++			return dlss_preset;
++		case StreamlineParameterType::STREAMLINE_PARAM_DLSS_G_FRAMES:
++			return frame_generation_frames;
++		default:
++			return Variant();
++	}
++}
++
+ bool Streamline::get_capability(StreamlineCapabilityType p_capability_type) {
+ #ifdef STREAMLINE_ENABLED
+ 	_THREAD_SAFE_METHOD_
++	const StreamlineContext &sl_context = StreamlineContext::get();
+ 	switch (p_capability_type) {
+ 		case STREAMLINE_CAPABILITY_DLSS:
+-			return StreamlineContext::get().streamline_capabilities.dlss_available;
++			return sl_context.streamline_capabilities.dlss_available;
+ 		case STREAMLINE_CAPABILITY_DLSS_G:
+-			return StreamlineContext::get().streamline_capabilities.dlss_g_available;
++			// DLSS-G only works together with Reflex and its PCL markers (magenta frames otherwise).
++			return sl_context.streamline_capabilities.dlss_g_available && sl_context.streamline_capabilities.reflex_available && sl_context.streamline_capabilities.pcl_available;
+ 		case STREAMLINE_CAPABILITY_DLSS_RR:
+-			return StreamlineContext::get().streamline_capabilities.dlss_rr_available;
++			return sl_context.streamline_capabilities.dlss_rr_available;
+ 		case STREAMLINE_CAPABILITY_NIS:
+-			return StreamlineContext::get().streamline_capabilities.nis_available;
++			return sl_context.streamline_capabilities.nis_available;
+ 		case STREAMLINE_CAPABILITY_REFLEX:
+-			return StreamlineContext::get().streamline_capabilities.reflex_available;
++			return sl_context.streamline_capabilities.reflex_available;
+ 		case STREAMLINE_CAPABILITY_PCL:
+-			return StreamlineContext::get().streamline_capabilities.pcl_available;
++			return sl_context.streamline_capabilities.pcl_available;
+ 	}
+ #endif
+ 	return false;
+ }
+ 
++int Streamline::get_reflex_mode() const {
++#ifdef STREAMLINE_ENABLED
++	const StreamlineContext &sl_context = StreamlineContext::get();
++	if (sl_context.is_game && sl_context.streamline_capabilities.reflex_available) {
++		return (int)sl_context.reflex_options.mode;
++	}
++#endif
++	return STREAMLINE_REFLEX_MODE_OFF;
++}
++
++bool Streamline::is_frame_generation_active() const {
++#ifdef STREAMLINE_ENABLED
++	return StreamlineContext::get().dlssg_active();
++#else
++	return false;
++#endif
++}
++
++int Streamline::get_frame_generation_max_frames() const {
++#ifdef STREAMLINE_ENABLED
++	const StreamlineContext &sl_context = StreamlineContext::get();
++	if (sl_context.is_game && sl_context.streamline_capabilities.dlss_g_available) {
++		return sl_context.dlssg_max_frames;
++	}
++#endif
++	return 0;
++}
++
++int Streamline::get_frame_generation_status() const {
++#ifdef STREAMLINE_ENABLED
++	return (int)StreamlineContext::get().dlssg_last_status;
++#else
++	return 0;
++#endif
++}
++
+ void Streamline::set_internal_parameter(const char *p_key, void *p_value) {
+ #ifdef STREAMLINE_ENABLED
+ 	_THREAD_SAFE_METHOD_
+diff --git a/drivers/streamline/streamline.h b/drivers/streamline/streamline.h
+index 71f33ee..f4a4d06 100644
+--- a/drivers/streamline/streamline.h
++++ b/drivers/streamline/streamline.h
+@@ -37,8 +37,9 @@
+ #include "core/variant/variant.h"
+ #include "drivers/streamline/streamline_data.h"
+ 
+-// NVIDIA Streamline integration (ported from NVIDIA's Godot fork, DLSS Super Resolution / DLAA only).
+-// The singleton is always registered; on builds or systems without Streamline every capability reports false.
++// NVIDIA Streamline integration (ported from NVIDIA's Godot fork): DLSS Super Resolution / DLAA (E2), DLSS Frame
++// Generation, Reflex and PCL latency markers (E3, game only). The singleton is always registered; on builds or
++// systems without Streamline every capability reports false.
+ class Streamline : public Object {
+ 	GDCLASS(Streamline, Object);
+ 	_THREAD_SAFE_CLASS_
+@@ -46,14 +47,30 @@ protected:
+ 	static void _bind_methods();
+ 	static Streamline *singleton;
+ 
++	// Requested values, kept on every platform so scripts can read them back (applied when Streamline runs).
++	StreamlineReflexMode reflex_mode = STREAMLINE_REFLEX_MODE_OFF;
++	uint32_t reflex_frame_limit_us = 0;
++	String dlss_preset = "?";
++	int frame_generation_frames = 1;
++
+ public:
+ 	static Streamline *get_singleton();
+ 	static void register_singleton();
+ 
+ 	void emit_marker(StreamlineMarkerType p_marker);
+ 	void set_parameter(StreamlineParameterType p_parameter_type, const Variant &p_value);
++	Variant get_parameter(StreamlineParameterType p_parameter_type) const;
+ 	bool get_capability(StreamlineCapabilityType p_capability_type);
+ 
++	// Reflex mode actually applied (can be higher than requested: DLSS-G forces low latency). Off without Reflex.
++	int get_reflex_mode() const;
++	// DLSS Frame Generation is enabled on a viewport right now.
++	bool is_frame_generation_active() const;
++	// DLSSGState::numFramesToGenerateMax: 0 = unknown / unavailable, 1 = 2x only, 3 = up to 4x (multi frame generation).
++	int get_frame_generation_max_frames() const;
++	// Last DLSSGStatus bitmask reported while frame generation was active (0 = OK).
++	int get_frame_generation_status() const;
++
+ 	void set_internal_parameter(const char *p_key, void *p_value);
+ 	void *get_internal_parameter(StreamlineInternalParameterType p_internal_parameter_type);
+ 
+@@ -65,3 +82,4 @@ public:
+ 
+ VARIANT_ENUM_CAST(StreamlineParameterType);
+ VARIANT_ENUM_CAST(StreamlineCapabilityType);
++VARIANT_ENUM_CAST(StreamlineReflexMode);
+diff --git a/drivers/streamline/streamline_context.cpp b/drivers/streamline/streamline_context.cpp
+index 3d8b01d..eceee04 100644
+--- a/drivers/streamline/streamline_context.cpp
++++ b/drivers/streamline/streamline_context.cpp
+@@ -133,13 +133,36 @@ void StreamlineContext::load_functions_post_init() {
+ 		slGetFeatureFunction(sl::kFeatureDLSS, "slDLSSGetOptimalSettings", (void *&)this->slDLSSGetOptimalSettings);
+ 		slGetFeatureFunction(sl::kFeatureDLSS, "slDLSSGetState", (void *&)this->slDLSSGetState);
+ 		slGetFeatureFunction(sl::kFeatureDLSS, "slDLSSSetOptions", (void *&)this->slDLSSSetOptions);
++
++		// E3: Reflex, PCL and DLSS Frame Generation are only loaded for the running game (see initialize()).
++		if (is_game) {
++			if (streamline_capabilities.reflex_available) {
++				slGetFeatureFunction(sl::kFeatureReflex, "slReflexSetOptions", (void *&)this->slReflexSetOptions);
++				slGetFeatureFunction(sl::kFeatureReflex, "slReflexSleep", (void *&)this->slReflexSleep);
++				slGetFeatureFunction(sl::kFeatureReflex, "slReflexGetState", (void *&)this->slReflexGetState);
++			}
++			if (streamline_capabilities.pcl_available) {
++				slGetFeatureFunction(sl::kFeaturePCL, "slPCLSetMarker", (void *&)this->slPCLSetMarker);
++				slGetFeatureFunction(sl::kFeaturePCL, "slPCLSetOptions", (void *&)this->slPCLSetOptions);
++			}
++			if (streamline_capabilities.dlss_g_available) {
++				slGetFeatureFunction(sl::kFeatureDLSS_G, "slDLSSGGetState", (void *&)this->slDLSSGGetState);
++				slGetFeatureFunction(sl::kFeatureDLSS_G, "slDLSSGSetOptions", (void *&)this->slDLSSGSetOptions);
++			}
++		}
+ 	}
+ }
+ 
+ static void _enumerate_support(StreamlineContext *self, sl::AdapterInfo &adapterInfo, StreamlineCapabilities &outSupport) {
+ 	if (self->slIsFeatureSupported) {
+-		// Only DLSS Super Resolution is loaded in this port; the other capabilities stay false.
++		// DLSS Super Resolution (E2) everywhere; Reflex, PCL and DLSS-G (E3) only for the game. DLSS-RR and NIS of
++		// NVIDIA's fork are not loaded and stay false.
+ 		outSupport.dlss_available = self->slIsFeatureSupported(sl::kFeatureDLSS, adapterInfo) == sl::Result::eOk;
++		if (self->is_game) {
++			outSupport.dlss_g_available = self->slIsFeatureSupported(sl::kFeatureDLSS_G, adapterInfo) == sl::Result::eOk;
++			outSupport.reflex_available = self->slIsFeatureSupported(sl::kFeatureReflex, adapterInfo) == sl::Result::eOk;
++			outSupport.pcl_available = self->slIsFeatureSupported(sl::kFeaturePCL, adapterInfo) == sl::Result::eOk;
++		}
+ 	}
+ }
+ 
+@@ -172,6 +195,253 @@ void StreamlineContext::init_device_d3d12(void *d3d12_device) {
+ }
+ #endif
+ 
++#define STREAMLINE_GAME_ONLY \
++	if (!is_game) \
++		return;
++
++// Recomputes the Reflex mode that is actually applied. DLSS-G only works while Reflex is running, so frame
++// generation promotes an "off" request to low latency instead (streamline_effective_reflex_mode()).
++static sl::ReflexMode _effective_reflex_mode(sl::ReflexMode p_requested, bool p_required_by_dlssg) {
++	return (sl::ReflexMode)(int)streamline_effective_reflex_mode((StreamlineReflexMode)(int)p_requested, p_required_by_dlssg);
++}
++
++void StreamlineContext::reflex_set_options(const sl::ReflexOptions &p_options) {
++	STREAMLINE_GAME_ONLY; // No Reflex for the editor or project manager.
++
++	reflex_options = p_options;
++	reflex_options_dirty = false;
++	sl::Result result = this->slReflexSetOptions ? this->slReflexSetOptions(p_options) : sl::Result::eOk;
++	ERR_FAIL_COND_MSG(result != sl::Result::eOk, StreamlineContext::result_to_string(result));
++}
++
++void StreamlineContext::reflex_request_mode(sl::ReflexMode p_mode) {
++	reflex_requested_mode = p_mode;
++
++	sl::ReflexMode effective = _effective_reflex_mode(reflex_requested_mode, reflex_required_by_dlssg);
++	if (reflex_options.mode != effective) {
++		reflex_options.mode = effective;
++		reflex_options_dirty = true;
++	}
++}
++
++void StreamlineContext::reflex_set_required_by_dlssg(bool p_required) {
++	if (reflex_required_by_dlssg == p_required) {
++		return;
++	}
++	reflex_required_by_dlssg = p_required;
++
++	sl::ReflexMode effective = _effective_reflex_mode(reflex_requested_mode, reflex_required_by_dlssg);
++	if (reflex_options.mode != effective) {
++		if (p_required) {
++			print_verbose("Streamline: enabling Reflex low latency mode, required by DLSS Frame Generation.");
++		}
++		reflex_options.mode = effective;
++		// The options are applied on the main thread in STREAMLINE_MARKER_BEFORE_MESSAGE_LOOP, since this can be
++		// called from the rendering thread.
++		reflex_options_dirty = true;
++	}
++}
++
++void StreamlineContext::reflex_sleep(sl::FrameToken *p_frame_token) {
++	STREAMLINE_GAME_ONLY;
++
++	if (p_frame_token == nullptr || this->slReflexSleep == nullptr) {
++		return;
++	}
++	sl::Result result = this->slReflexSleep(*p_frame_token);
++	ERR_FAIL_COND_MSG(result != sl::Result::eOk, StreamlineContext::result_to_string(result));
++}
++
++void StreamlineContext::pcl_set_options(const sl::PCLOptions &p_options) {
++	STREAMLINE_GAME_ONLY;
++
++	pcl_options = p_options;
++	pcl_options_dirty = false;
++	sl::Result result = this->slPCLSetOptions ? this->slPCLSetOptions(p_options) : sl::Result::eOk;
++	ERR_FAIL_COND_MSG(result != sl::Result::eOk, StreamlineContext::result_to_string(result));
++}
++
++void StreamlineContext::pcl_marker(sl::FrameToken *p_frame_token, sl::PCLMarker p_marker) {
++	STREAMLINE_GAME_ONLY;
++
++	if (p_frame_token == nullptr || this->slPCLSetMarker == nullptr) {
++		return;
++	}
++	sl::Result result = this->slPCLSetMarker(p_marker, *p_frame_token);
++	ERR_FAIL_COND_MSG(result != sl::Result::eOk, StreamlineContext::result_to_string(result));
++}
++
++void StreamlineContext::dlssg_query_max_frames(const sl::ViewportHandle &p_viewport) {
++	if (dlssg_max_frames > 0 || slDLSSGGetState == nullptr) {
++		return;
++	}
++	sl::DLSSGState state{};
++	if (slDLSSGGetState(p_viewport, state, nullptr) == sl::Result::eOk && state.numFramesToGenerateMax >= 1) {
++		dlssg_max_frames = MIN((int)state.numFramesToGenerateMax, STREAMLINE_DLSS_G_MAX_GENERATED_FRAMES);
++		print_verbose(vformat("Streamline: DLSS Frame Generation supports up to %d generated frame(s) per rendered frame (%dx).", dlssg_max_frames, dlssg_max_frames + 1));
++	}
++}
++
++void StreamlineContext::dlssg_evaluate(const sl::ViewportHandle &p_viewport, bool p_want) {
++	STREAMLINE_GAME_ONLY; // Frame generation only for the running game.
++
++	if (slDLSSGSetOptions == nullptr || !streamline_capabilities.dlss_g_available) {
++		return;
++	}
++
++	bool want = p_want;
++	// DLSS-G presents magenta frames unless Reflex is running alongside it, so it needs both Reflex and PCL (which
++	// provides the latency markers Reflex consumes) to be available.
++	if (want && !(streamline_capabilities.reflex_available && streamline_capabilities.pcl_available)) {
++		WARN_PRINT_ONCE("DLSS Frame Generation was requested but Reflex is not available on this system. Frame generation requires Reflex and has been disabled.");
++		want = false;
++	}
++
++	// Reflex has to be turned on before frame generation starts, and stays on for as long as it runs.
++	reflex_set_required_by_dlssg(want);
++	if (want) {
++		dlssg_query_max_frames(p_viewport);
++	}
++
++	// Disable the previous DLSS-G viewport if needed.
++	if (dlssg_active() && ((!want && dlssg_viewport == p_viewport) || (want && dlssg_viewport != p_viewport))) {
++		print_verbose(vformat("Streamline: disabling DLSS Frame Generation on viewport %d.", (uint32_t)dlssg_viewport));
++		sl::DLSSGOptions options{};
++		options.mode = sl::DLSSGMode::eOff;
++		sl::Result result = slDLSSGSetOptions(dlssg_viewport, options);
++		dlssg_viewport = sl::ViewportHandle(-1);
++		dlssg_active_frames = 0;
++		dlssg_last_status = 0;
++		ERR_FAIL_COND_MSG(result != sl::Result::eOk, "Failed to call streamline slDLSSGSetOptions. Result: " + String(StreamlineContext::result_to_string(result)));
++	}
++
++	// Wait for Reflex to be running before starting frame generation, otherwise the first frames are presented as
++	// magenta. This costs at most one frame.
++	const bool can_activate = dlssg_delay == 0 && reflex_is_running();
++	const int frames = streamline_clamp_generated_frames(dlssg_requested_frames, dlssg_max_frames);
++
++	// Enable DLSS-G on this viewport, or change the number of generated frames (multi frame generation).
++	if (want && can_activate && (dlssg_viewport != p_viewport || dlssg_active_frames != frames)) {
++		sl::DLSSGOptions options{};
++		options.mode = sl::DLSSGMode::eOn;
++		options.numFramesToGenerate = (uint32_t)frames;
++		sl::Result result = slDLSSGSetOptions(p_viewport, options);
++		ERR_FAIL_COND_MSG(result != sl::Result::eOk, "Failed to call streamline slDLSSGSetOptions. Result: " + String(StreamlineContext::result_to_string(result)));
++
++		print_verbose(vformat("Streamline: DLSS Frame Generation on viewport %d, %d generated frame(s) per rendered frame.", (uint32_t)p_viewport, frames));
++		dlssg_viewport = p_viewport;
++		dlssg_active_frames = frames;
++	}
++
++	if (dlssg_active() && dlssg_viewport == p_viewport) {
++		dlssg_evaluated = true;
++		// Report why frame generation is failing instead of silently presenting magenta frames.
++		dlssg_report_status(p_viewport);
++	}
++}
++
++void StreamlineContext::dlssg_disable(const char *p_reason) {
++	STREAMLINE_GAME_ONLY;
++
++	dlssg_delay = 10;
++	dlssg_last_status = 0;
++	dlssg_evaluated = false;
++	reflex_set_required_by_dlssg(false);
++
++	if (slDLSSGSetOptions && dlssg_active()) {
++		print_verbose(vformat("Streamline: DLSS Frame Generation turned off on viewport %d (%s).", (uint32_t)dlssg_viewport, p_reason));
++
++		sl::DLSSGOptions options{};
++		options.mode = sl::DLSSGMode::eOff;
++		slDLSSGSetOptions(dlssg_viewport, options);
++	}
++	dlssg_viewport = sl::ViewportHandle(-1);
++	dlssg_active_frames = 0;
++}
++
++void StreamlineContext::dlssg_check_evaluated_before_present() {
++	if (dlssg_active() && !dlssg_evaluated) {
++		// The tags (depth, motion vectors, HUD-less colour) would be stale: interpolating them shows the last 3D
++		// frame through menus or after the upscaler was switched off.
++		dlssg_disable("its viewport was not evaluated by DLSS this frame");
++	}
++	dlssg_evaluated = false;
++}
++
++void StreamlineContext::dlssg_report_status(const sl::ViewportHandle &p_viewport) {
++	if (slDLSSGGetState == nullptr) {
++		return;
++	}
++
++	sl::DLSSGState state{};
++	if (slDLSSGGetState(p_viewport, state, nullptr) != sl::Result::eOk) {
++		return;
++	}
++	if (state.numFramesToGenerateMax >= 1) {
++		dlssg_max_frames = MIN((int)state.numFramesToGenerateMax, STREAMLINE_DLSS_G_MAX_GENERATED_FRAMES);
++	}
++
++	uint32_t status = (uint32_t)state.status;
++	if (status == dlssg_last_status) {
++		return; // Only report changes, this is polled every frame.
++	}
++	dlssg_last_status = status;
++
++	if (status == (uint32_t)sl::DLSSGStatus::eOk) {
++		return;
++	}
++
++	// DLSS-G presents magenta frames when any of these are set, so make the reason visible.
++	String reasons;
++	if (status & (uint32_t)sl::DLSSGStatus::eFailResolutionTooLow) {
++		reasons += "\n- Output resolution is too low (minimum " + itos(state.minWidthOrHeight) + " px).";
++	}
++	if (status & (uint32_t)sl::DLSSGStatus::eFailReflexNotDetectedAtRuntime) {
++		reasons += "\n- Reflex is not running. Reflex must be active while DLSS Frame Generation is on.";
++	}
++	if (status & (uint32_t)sl::DLSSGStatus::eFailHDRFormatNotSupported) {
++		reasons += "\n- The swap chain back buffer format is not supported (DLSS-G does not support FP16/scRGB HDR output).";
++	}
++	if (status & (uint32_t)sl::DLSSGStatus::eFailCommonConstantsInvalid) {
++		reasons += "\n- Invalid common constants were provided (camera matrices, jitter or motion vectors).";
++	}
++	if (status & (uint32_t)sl::DLSSGStatus::eFailGetCurrentBackBufferIndexNotCalled) {
++		reasons += "\n- IDXGISwapChain3::GetCurrentBackBufferIndex was not called before presenting.";
++	}
++	if (reasons.is_empty()) {
++		reasons = "\n- Unknown status: " + itos(status) + ".";
++	}
++
++	ERR_PRINT("DLSS Frame Generation is not working and will present corrupted (magenta) frames:" + reasons);
++}
++
++void StreamlineContext::reset_after_shutdown() {
++	initialized = false;
++	post_init_done = false;
++	registered_device = nullptr;
++	streamline_capabilities = StreamlineCapabilities();
++	slDLSSGetOptimalSettings = nullptr;
++	slDLSSGetState = nullptr;
++	slDLSSSetOptions = nullptr;
++	slReflexGetState = nullptr;
++	slReflexSetOptions = nullptr;
++	slReflexSleep = nullptr;
++	slPCLSetMarker = nullptr;
++	slPCLSetOptions = nullptr;
++	slDLSSGGetState = nullptr;
++	slDLSSGSetOptions = nullptr;
++	reflex_options = sl::ReflexOptions();
++	reflex_options_dirty = true;
++	reflex_required_by_dlssg = false;
++	pcl_options_dirty = true;
++	dlssg_viewport = sl::ViewportHandle(-1);
++	dlssg_active_frames = 0;
++	dlssg_max_frames = 0;
++	dlssg_last_status = 0;
++	dlssg_evaluated = false;
++	last_token = nullptr;
++}
++
+ sl::FrameToken *StreamlineContext::get_new_frame_token() {
+ 	if (!initialized || this->slGetNewFrameToken == nullptr) {
+ 		return nullptr;
+@@ -286,9 +556,14 @@ void StreamlineContext::initialize(bool d3d12) {
+ 
+ 	sl::Preferences pref;
+ 
+-	// E2 (Mariner): only DLSS Super Resolution / DLAA. NVIDIA's fork also loads Reflex, PCL, DLSS-G (games only),
+-	// DLSS-RR and NIS here.
++	// DLSS Super Resolution / DLAA (E2) always; PCL, Reflex and DLSS Frame Generation (E3) only for the running game,
++	// like NVIDIA's fork. DLSS-RR, NIS and the ImGui plugin of the fork are not loaded.
+ 	Vector<sl::Feature> featuresToLoad;
++	if (ctx.is_game) {
++		featuresToLoad.push_back(sl::kFeaturePCL);
++		featuresToLoad.push_back(sl::kFeatureReflex);
++		featuresToLoad.push_back(sl::kFeatureDLSS_G);
++	}
+ 	featuresToLoad.push_back(sl::kFeatureDLSS);
+ 
+ 	pref.featuresToLoad = featuresToLoad.ptr();
+diff --git a/drivers/streamline/streamline_context.h b/drivers/streamline/streamline_context.h
+index 4c5d13c..8e1b34e 100644
+--- a/drivers/streamline/streamline_context.h
++++ b/drivers/streamline/streamline_context.h
+@@ -51,6 +51,27 @@ public:
+ 	PFun_slSetFeatureLoaded *slSetFeatureLoaded = nullptr;
+ 	PFun_slSetD3DDevice *slSetD3DDevice = nullptr;
+ 
++	// Reflex (E3, game only).
++	sl::ReflexOptions reflex_options;
++	bool reflex_options_dirty = true;
++	// Mode requested through project settings / the Streamline singleton. The mode actually applied to Reflex can be
++	// higher than this, since DLSS-G requires Reflex to be active.
++	sl::ReflexMode reflex_requested_mode = sl::ReflexMode::eOff;
++	bool reflex_required_by_dlssg = false;
++	PFun_slReflexGetState *slReflexGetState = nullptr;
++	PFun_slReflexSetOptions *slReflexSetOptions = nullptr;
++	PFun_slReflexSleep *slReflexSleep = nullptr;
++
++	// PCL latency markers (E3, game only).
++	sl::PCLOptions pcl_options;
++	bool pcl_options_dirty = true;
++	PFun_slPCLSetMarker *slPCLSetMarker = nullptr;
++	PFun_slPCLSetOptions *slPCLSetOptions = nullptr;
++
++	// DLSS Frame Generation (E3, game only).
++	PFun_slDLSSGGetState *slDLSSGGetState = nullptr;
++	PFun_slDLSSGSetOptions *slDLSSGSetOptions = nullptr;
++
+ 	// DLSS Super Resolution
+ 	PFun_slDLSSGetOptimalSettings *slDLSSGetOptimalSettings = nullptr;
+ 	PFun_slDLSSGetState *slDLSSGetState = nullptr;
+@@ -72,8 +93,39 @@ public:
+ 	void load_functions_post_init();
+ 	static const char *result_to_string(sl::Result result);
+ 
++	void reflex_set_options(const sl::ReflexOptions &p_options);
++	void reflex_request_mode(sl::ReflexMode p_mode);
++	// DLSS-G renders magenta frames when Reflex is not running (DLSSGStatus::eFailReflexNotDetectedAtRuntime),
++	// so Reflex is forced on for as long as frame generation is wanted.
++	void reflex_set_required_by_dlssg(bool p_required);
++	bool reflex_is_active() const { return reflex_options.mode != sl::ReflexMode::eOff; }
++	// True once the active Reflex options have actually been submitted to Streamline, which happens on the main
++	// thread. DLSS-G must not be enabled before that.
++	bool reflex_is_running() const { return reflex_is_active() && !reflex_options_dirty; }
++	void reflex_sleep(sl::FrameToken *p_frame_token);
++	void pcl_set_options(const sl::PCLOptions &p_options);
++	void pcl_marker(sl::FrameToken *p_frame_token, sl::PCLMarker p_marker);
++
+ 	sl::FrameToken *get_new_frame_token();
+ 
++	// DLSS Frame Generation state. Only one viewport (the one with Viewport.frame_generation, evaluated by DLSS) can
++	// have it, since all viewports present into the same swap chain.
++	sl::ViewportHandle dlssg_viewport;
++	int dlssg_delay = 0; // Frames to wait before (re-)enabling, after a swap chain change.
++	int dlssg_requested_frames = 1; // Frames to generate per rendered frame (STREAMLINE_PARAM_DLSS_G_FRAMES).
++	int dlssg_active_frames = 0; // numFramesToGenerate currently set (0 = off).
++	int dlssg_max_frames = 0; // DLSSGState::numFramesToGenerateMax, 0 = not queried yet.
++	uint32_t dlssg_last_status = 0; // Last reported DLSSGStatus bitmask, only status changes are logged.
++	bool dlssg_evaluated = false; // The frame generation viewport was evaluated (tagged) since the last present.
++	bool dlssg_hudless_reported = false;
++	bool dlssg_active() const { return (uint32_t)dlssg_viewport != UINT_MAX; }
++	// Called from the DLSS evaluation of p_viewport (render graph callback, render thread).
++	void dlssg_evaluate(const sl::ViewportHandle &p_viewport, bool p_want);
++	void dlssg_disable(const char *p_reason);
++	void dlssg_check_evaluated_before_present();
++	void dlssg_report_status(const sl::ViewportHandle &p_viewport);
++	void dlssg_query_max_frames(const sl::ViewportHandle &p_viewport);
++
+ 	static void initialize(bool d3d12);
+ 
+ 	static StreamlineContext &get();
+@@ -88,6 +140,10 @@ public:
+ 
+ 	sl::FrameToken *last_token = nullptr;
+ 	bool is_game = false;
++	bool post_init_done = false; // Feature functions loaded and options set for the main device.
++
++	// Clears everything that refers to the Streamline instance after slShutdown().
++	void reset_after_shutdown();
+ 
+ #if STREAMLINE_ENABLED_VULKAN
+ 	StreamlineCapabilities enumerate_support_vulkan(void *vk_physical_device);
+diff --git a/drivers/streamline/streamline_data.h b/drivers/streamline/streamline_data.h
+index 48be1fe..6ecff63 100644
+--- a/drivers/streamline/streamline_data.h
++++ b/drivers/streamline/streamline_data.h
+@@ -79,5 +79,49 @@ enum StreamlineParameterType {
+ 	STREAMLINE_PARAM_REFLEX_FRAME_LIMIT_US, // [double] frame limit in microseconds
+ 	STREAMLINE_PARAM_DLSS_PRESET, // [string] DLSS preset. Defaults to "?" (auto). Can be overridden to "J" or "K" for transformer models.
+ 	STREAMLINE_PARAM_DLSS_RR_PRESET, // [string] DLSS RR preset. Defaults to "?" (auto). Can be overridden to "D" or "E" for transformer models.
++	STREAMLINE_PARAM_DLSS_G_FRAMES, // [int] Mariner: frames DLSS-G generates per rendered frame (1 = 2x, 2 = 3x, 3 = 4x multi frame generation).
+ 	STREAMLINE_PARAM_COUNT,
+ };
++
++// Reflex modes as exposed to scripts and the rendering/streamline/reflex_mode project setting
++// (same values as sl::ReflexMode: off, low latency, low latency with boost).
++enum StreamlineReflexMode {
++	STREAMLINE_REFLEX_MODE_OFF = 0,
++	STREAMLINE_REFLEX_MODE_LOW_LATENCY = 1,
++	STREAMLINE_REFLEX_MODE_LOW_LATENCY_WITH_BOOST = 2,
++};
++
++// Upper bound of DLSSGOptions::numFramesToGenerate in the Streamline SDK (4x frame multiplier, RTX 50 series).
++static constexpr int STREAMLINE_DLSS_G_MAX_GENERATED_FRAMES = 3;
++
++// Mariner E3: platform independent rules shared by the Streamline integration and its tests.
++
++// STREAMLINE_PARAM_REFLEX_MODE value (a double, like NVIDIA's fork) to a Reflex mode.
++inline StreamlineReflexMode streamline_reflex_mode_from_value(double p_value) {
++	if (p_value > 1.0) {
++		return STREAMLINE_REFLEX_MODE_LOW_LATENCY_WITH_BOOST;
++	}
++	if (p_value > 0.0) {
++		return STREAMLINE_REFLEX_MODE_LOW_LATENCY;
++	}
++	return STREAMLINE_REFLEX_MODE_OFF;
++}
++
++// DLSS-G presents magenta frames unless Reflex is running (DLSSGStatus::eFailReflexNotDetectedAtRuntime), so while
++// frame generation is wanted an "off" request is promoted to low latency. Boost is kept.
++inline StreamlineReflexMode streamline_effective_reflex_mode(StreamlineReflexMode p_requested, bool p_required_by_frame_generation) {
++	if (p_required_by_frame_generation && p_requested == STREAMLINE_REFLEX_MODE_OFF) {
++		return STREAMLINE_REFLEX_MODE_LOW_LATENCY;
++	}
++	return p_requested;
++}
++
++// Frames to generate per rendered frame: the request clamped to [1, what the GPU supports]. p_max_supported is
++// DLSSGState::numFramesToGenerateMax (1 = 2x only, 3 = up to 4x on RTX 50); 0 means not known yet (treated as 1).
++inline int streamline_clamp_generated_frames(int p_requested, int p_max_supported) {
++	int max_frames = p_max_supported < 1 ? 1 : (p_max_supported > STREAMLINE_DLSS_G_MAX_GENERATED_FRAMES ? STREAMLINE_DLSS_G_MAX_GENERATED_FRAMES : p_max_supported);
++	if (p_requested < 1) {
++		return 1;
++	}
++	return p_requested > max_frames ? max_frames : p_requested;
++}
+diff --git a/drivers/vulkan/rendering_device_driver_vulkan.cpp b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+index 2a5d6b5..5fc3cba 100644
+--- a/drivers/vulkan/rendering_device_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+@@ -1335,6 +1335,15 @@ Error RenderingDeviceDriverVulkan::_add_queue_create_info(LocalVector<VkDeviceQu
+ 	const uint32_t max_queue_count_per_family = 1;
+ 	static const float queue_priorities[max_queue_count_per_family] = {};
+ 	for (uint32_t i = 0; i < queue_family_count; i++) {
++#ifdef STREAMLINE_ENABLED
++		if (queue_family_properties[i].queueCount == 1 &&
++				(queue_family_properties[i].queueFlags & VK_QUEUE_OPTICAL_FLOW_BIT_NV) != 0 &&
++				(queue_family_properties[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0) {
++			// DLSS Frame Generation (Streamline) needs this optical flow queue for itself; creating it here makes
++			// Streamline fail to enable frame generation (as in NVIDIA's Godot fork).
++			continue;
++		}
++#endif
+ 		if ((queue_family_properties[i].queueFlags & queue_flags_mask) == 0) {
+ 			// We ignore creating queues in families that don't support any of the operations we require.
+ 			continue;
+@@ -3375,6 +3384,11 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
+ 		present_info.pImageIndices = image_indices.ptr();
+ 		present_info.pResults = results.ptr();
+ 
++		// NVIDIA PCL / Reflex present markers (DLSS Frame Generation also presents its generated frames from here).
++		if (Streamline::get_singleton()) {
++			Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_BEGIN_PRESENT);
++		}
++
+ 		device_queue.submit_mutex.lock();
+ #if defined(SWAPPY_FRAME_PACING_ENABLED)
+ 		if (swappy_frame_pacer_enable) {
+@@ -3388,6 +3402,10 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
+ 
+ 		device_queue.submit_mutex.unlock();
+ 
++		if (Streamline::get_singleton()) {
++			Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_END_PRESENT);
++		}
++
+ 		// Set the index to an invalid value. If any of the swap chains returned out of date, indicate it should be resized the next time it's acquired.
+ 		bool any_result_is_out_of_date = false;
+ 		for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
+@@ -3739,6 +3757,11 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
+ 	CommandQueue *command_queue = (CommandQueue *)(p_cmd_queue.id);
+ 	SwapChain *swap_chain = (SwapChain *)(p_swap_chain.id);
+ 
++	// DLSS Frame Generation presents on its own and must be off while the swap chain is recreated.
++	if (Streamline::get_singleton()) {
++		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_MODIFY_SWAPCHAIN);
++	}
++
+ 	// Release all current contents of the swap chain.
+ 	_swap_chain_release(swap_chain);
+ 
+diff --git a/main/main.cpp b/main/main.cpp
+index 6d49d04..54936f6 100644
+--- a/main/main.cpp
++++ b/main/main.cpp
+@@ -4959,6 +4959,12 @@ static uint64_t navigation_process_max = 0;
+ bool Main::iteration() {
+ 	GodotProfileZone("Main::iteration");
+ 	GodotProfileZoneGroupedFirst(_profile_zone, "prepare");
++
++	// NVIDIA PCL (Reflex latency markers): the simulation part of the frame starts here.
++	if (Streamline::get_singleton()) {
++		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_BEGIN_SIMULATION);
++	}
++
+ 	iterating++;
+ 
+ 	const uint64_t ticks = OS::get_singleton()->get_ticks_usec();
+@@ -5111,6 +5117,10 @@ bool Main::iteration() {
+ 	NavigationServer3D::get_singleton()->process(process_step * time_scale);
+ #endif // NAVIGATION_3D_DISABLED
+ 
++	if (Streamline::get_singleton()) {
++		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_END_SIMULATION);
++	}
++
+ 	GodotProfileZoneGrouped(_profile_zone, "RenderingServer::sync");
+ 	RenderingServer::get_singleton()->sync(); //sync if still drawing from previous frames.
+ 
+diff --git a/platform/windows/display_server_windows.cpp b/platform/windows/display_server_windows.cpp
+index e821786..8039cc7 100644
+--- a/platform/windows/display_server_windows.cpp
++++ b/platform/windows/display_server_windows.cpp
+@@ -50,6 +50,7 @@
+ #include "core/os/os.h"
+ #include "core/version.h"
+ #include "drivers/png/png_driver_common.h"
++#include "drivers/streamline/streamline.h"
+ #include "main/main.h"
+ #include "scene/resources/texture.h"
+ #include "servers/display/accessibility_server.h"
+@@ -6781,6 +6782,14 @@ LRESULT DisplayServerWindows::WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
+ 			[[fallthrough]];
+ 		case WM_SYSKEYDOWN:
+ 		case WM_KEYDOWN: {
++			if (wParam == VK_F13 && (uMsg == WM_KEYDOWN || uMsg == WM_SYSKEYDOWN) && !(lParam & (1 << 30))) {
++				// NVIDIA PCL latency ping: Reflex / PCL send F13 (PCLOptions::virtualKey, see drivers/streamline).
++				// The key is still delivered as a normal input event.
++				if (Streamline::get_singleton()) {
++					Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_PC_PING);
++				}
++				_send_window_event(windows[window_id], DisplayServerEnums::WINDOW_EVENT_PCL_PING);
++			}
+ 			if (windows[window_id].ime_suppress_next_keyup && (uMsg == WM_KEYUP || uMsg == WM_SYSKEYUP)) {
+ 				windows[window_id].ime_suppress_next_keyup = false;
+ 				break;
+diff --git a/scene/main/viewport.cpp b/scene/main/viewport.cpp
+index 1044ece..416feeb 100644
+--- a/scene/main/viewport.cpp
++++ b/scene/main/viewport.cpp
+@@ -5095,6 +5095,21 @@ Viewport::Scaling3DMode Viewport::get_scaling_3d_mode() const {
+ 	return scaling_3d_mode;
+ }
+ 
++void Viewport::set_frame_generation(bool p_frame_generation) {
++	ERR_MAIN_THREAD_GUARD;
++	if (frame_generation == p_frame_generation) {
++		return;
++	}
++
++	frame_generation = p_frame_generation;
++	RS::get_singleton()->viewport_set_frame_generation(viewport, p_frame_generation);
++}
++
++bool Viewport::get_frame_generation() const {
++	ERR_READ_THREAD_GUARD_V(false);
++	return frame_generation;
++}
++
+ void Viewport::set_scaling_3d_scale(float p_scaling_3d_scale) {
+ 	ERR_MAIN_THREAD_GUARD;
+ 	// Clamp to reasonable values that are actually useful.
+@@ -5362,6 +5377,9 @@ void Viewport::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("set_scaling_3d_mode", "scaling_3d_mode"), &Viewport::set_scaling_3d_mode);
+ 	ClassDB::bind_method(D_METHOD("get_scaling_3d_mode"), &Viewport::get_scaling_3d_mode);
+ 
++	ClassDB::bind_method(D_METHOD("set_frame_generation", "frame_generation"), &Viewport::set_frame_generation);
++	ClassDB::bind_method(D_METHOD("get_frame_generation"), &Viewport::get_frame_generation);
++
+ 	ClassDB::bind_method(D_METHOD("set_scaling_3d_scale", "scale"), &Viewport::set_scaling_3d_scale);
+ 	ClassDB::bind_method(D_METHOD("get_scaling_3d_scale"), &Viewport::get_scaling_3d_scale);
+ 
+@@ -5413,6 +5431,7 @@ void Viewport::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "texture_mipmap_bias", PROPERTY_HINT_RANGE, "-2,2,0.001"), "set_texture_mipmap_bias", "get_texture_mipmap_bias");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "anisotropic_filtering_level", PROPERTY_HINT_ENUM, String::utf8("Disabled (Fastest),2× (Faster),4× (Fast),8× (Average),16x (Slow)")), "set_anisotropic_filtering_level", "get_anisotropic_filtering_level");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "fsr_sharpness", PROPERTY_HINT_RANGE, "0,2,0.01"), "set_fsr_sharpness", "get_fsr_sharpness");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "frame_generation"), "set_frame_generation", "get_frame_generation");
+ 	ADD_GROUP("Raytracing Scene", "raytracing_scene_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "raytracing_scene_enabled"), "set_raytracing_scene", "is_raytracing_scene_enabled");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "raytracing_scene_cull_mask", PROPERTY_HINT_LAYERS_3D_RENDER), "set_raytracing_scene_cull_mask", "get_raytracing_scene_cull_mask");
+diff --git a/scene/main/viewport.h b/scene/main/viewport.h
+index 5a39cc6..aebc9a3 100644
+--- a/scene/main/viewport.h
++++ b/scene/main/viewport.h
+@@ -329,6 +329,7 @@ private:
+ 	bool use_debanding = false;
+ 	float mesh_lod_threshold = 1.0;
+ 	bool use_occlusion_culling = false;
++	bool frame_generation = false;
+ 	bool raytracing_scene = false;
+ 	uint32_t raytracing_scene_cull_mask = 0xFFFFF;
+ 	float raytracing_scene_distance = 0.0;
+@@ -608,6 +609,9 @@ public:
+ 	void set_scaling_3d_mode(Scaling3DMode p_scaling_3d_mode);
+ 	Scaling3DMode get_scaling_3d_mode() const;
+ 
++	void set_frame_generation(bool p_frame_generation);
++	bool get_frame_generation() const;
++
+ 	void set_scaling_3d_scale(float p_scaling_3d_scale);
+ 	float get_scaling_3d_scale() const;
+ 
+diff --git a/scene/main/window.cpp b/scene/main/window.cpp
+index bc56ddb..e66e85d 100644
+--- a/scene/main/window.cpp
++++ b/scene/main/window.cpp
+@@ -929,6 +929,9 @@ void Window::_event_callback(DisplayServerEnums::WindowEvent p_event) {
+ 			_propagate_window_notification(this, NOTIFICATION_WM_OUTPUT_MAX_LINEAR_VALUE_CHANGED);
+ 			emit_signal(SNAME("output_max_linear_value_changed"), get_output_max_linear_value());
+ 		} break;
++		case DisplayServerEnums::WINDOW_EVENT_PCL_PING: {
++			// NVIDIA PCL latency ping: the display server already forwarded it to Streamline.
++		} break;
+ 	}
+ }
+ 
+diff --git a/servers/display/display_server.cpp b/servers/display/display_server.cpp
+index 1c7cefb..3558f5e 100644
+--- a/servers/display/display_server.cpp
++++ b/servers/display/display_server.cpp
+@@ -1969,6 +1969,7 @@ void DisplayServer::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(DisplayServerEnums::WINDOW_EVENT_TITLEBAR_CHANGE);
+ 	BIND_ENUM_CONSTANT(DisplayServerEnums::WINDOW_EVENT_FORCE_CLOSE);
+ 	BIND_ENUM_CONSTANT(DisplayServerEnums::WINDOW_EVENT_OUTPUT_MAX_LINEAR_VALUE_CHANGED);
++	BIND_ENUM_CONSTANT(DisplayServerEnums::WINDOW_EVENT_PCL_PING);
+ 
+ 	BIND_ENUM_CONSTANT(DisplayServerEnums::WINDOW_EDGE_TOP_LEFT);
+ 	BIND_ENUM_CONSTANT(DisplayServerEnums::WINDOW_EDGE_TOP);
+diff --git a/servers/display/display_server_enums.h b/servers/display/display_server_enums.h
+index 5c8b7e9..650f322 100644
+--- a/servers/display/display_server_enums.h
++++ b/servers/display/display_server_enums.h
+@@ -246,6 +246,7 @@ enum WindowEvent {
+ 	WINDOW_EVENT_TITLEBAR_CHANGE,
+ 	WINDOW_EVENT_FORCE_CLOSE,
+ 	WINDOW_EVENT_OUTPUT_MAX_LINEAR_VALUE_CHANGED,
++	WINDOW_EVENT_PCL_PING, // NVIDIA PCL latency ping (Reflex), see drivers/streamline.
+ };
+ 
+ enum WindowResizeEdge {
+diff --git a/servers/rendering/renderer_compositor.h b/servers/rendering/renderer_compositor.h
+index 418cad2..e9e20d6 100644
+--- a/servers/rendering/renderer_compositor.h
++++ b/servers/rendering/renderer_compositor.h
+@@ -80,6 +80,10 @@ public:
+ 	virtual void begin_frame(double frame_step) = 0;
+ 
+ 	virtual void blit_render_targets_to_screen(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen *p_render_targets, int p_amount) = 0;
++	// Mariner E3: DLSS Frame Generation HUD-less colour. Called right after the 3D scene of a frame generation viewport
++	// is final, before its 2D canvases are drawn; p_blit is the blit that will put the viewport on screen. Renderers
++	// without frame generation ignore it.
++	virtual void frame_generation_capture_hudless(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen &p_blit) {}
+ 
+ 	virtual bool is_opengl() = 0;
+ 	virtual void gl_end_frame(bool p_swap_buffers) = 0;
+diff --git a/servers/rendering/renderer_rd/effects/dlss.cpp b/servers/rendering/renderer_rd/effects/dlss.cpp
+index 8dd14ec..17f3902 100644
+--- a/servers/rendering/renderer_rd/effects/dlss.cpp
++++ b/servers/rendering/renderer_rd/effects/dlss.cpp
+@@ -119,9 +119,38 @@ static Vector<unsigned int> g_dlss_freeViewportIndices;
+ static unsigned int g_dlss_viewportIndex = 1;
+ 
+ DLSSContextInner::~DLSSContextInner() {
++	// Frame generation must not keep running on a Streamline viewport whose tags are gone (resize, upscaler change).
++	if (StreamlineContext::get().dlssg_active() && (uint32_t)StreamlineContext::get().dlssg_viewport == (uint32_t)viewport) {
++		StreamlineContext::get().dlssg_disable("its DLSS context was freed");
++	}
+ 	g_dlss_freeViewportIndices.push_back((unsigned int)viewport);
+ }
+ 
++// Fills an sl::Resource for a Godot texture that the render graph has put into the shader-read state (driver
++// callbacks declared with CALLBACK_RESOURCE_USAGE_TEXTURE_SAMPLE).
++static void _sl_resource_from_texture(RID p_texture, bool p_is_d3d12, sl::Resource &r_resource) {
++	RD::TextureFormat texture_format = RD::get_singleton()->texture_get_format(p_texture);
++	uint64_t texture_image = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE, p_texture);
++	uint64_t texture_view = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_VIEW, p_texture);
++	uint64_t texture_device_memory = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_DEVICE_MEMORY, p_texture);
++	uint64_t texture_state = p_is_d3d12 ? DLSS_D3D12_RESOURCE_STATE_NON_PIXEL_SR : DLSS_VK_IMAGE_LAYOUT_SHADER_READ_ONLY;
++	uint64_t texture_native_format = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_DATA_FORMAT, p_texture);
++	uint64_t texture_usage_flags = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_USAGE_FLAGS, p_texture);
++	if (p_is_d3d12) {
++		// On D3D12, Godot's "texture view" handle is the ID3D12Resource.
++		r_resource = sl::Resource(sl::ResourceType::eTex2d, (void *)texture_view, texture_state);
++	} else {
++		r_resource = sl::Resource(sl::ResourceType::eTex2d, (void *)texture_image, (void *)texture_device_memory, (void *)texture_view, texture_state);
++	}
++	r_resource.width = texture_format.width;
++	r_resource.height = texture_format.height;
++	r_resource.nativeFormat = texture_native_format;
++	r_resource.arrayLayers = texture_format.array_layers;
++	r_resource.flags = 0;
++	r_resource.mipLevels = texture_format.mipmaps;
++	r_resource.usage = texture_usage_flags;
++}
++
+ DLSSContextInner::DLSSContextInner() {
+ 	if (g_dlss_freeViewportIndices.size() == 0) {
+ 		g_dlss_freeViewportIndices.push_back(g_dlss_viewportIndex++);
+@@ -273,32 +302,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
+ 		if (!textureRID.is_valid() || textureRID.is_null()) {
+ 			return;
+ 		}
+-
+-		RD::TextureFormat texture_format = RD::get_singleton()->texture_get_format(textureRID);
+-		uint64_t texture_image = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE, textureRID);
+-		uint64_t texture_view = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_VIEW, textureRID);
+-		uint64_t texture_device_memory = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_DEVICE_MEMORY, textureRID);
+-		uint64_t texture_state = DLSS_VK_IMAGE_LAYOUT_SHADER_READ_ONLY;
+-		if (context->is_d3d12) {
+-			texture_state = DLSS_D3D12_RESOURCE_STATE_NON_PIXEL_SR;
+-		}
+-		uint64_t texture_native_format = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_DATA_FORMAT, textureRID);
+-		uint64_t texture_usage_flags = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_USAGE_FLAGS, textureRID);
+-		sl::Resource &destinationResource = resources[numResources];
+-		if (context->is_d3d12) {
+-			// On D3D12, Godot's "texture view" handle is the ID3D12Resource.
+-			destinationResource = sl::Resource(sl::ResourceType::eTex2d, (void *)texture_view, texture_state);
+-		} else {
+-			destinationResource = sl::Resource(sl::ResourceType::eTex2d, (void *)texture_image, (void *)texture_device_memory, (void *)texture_view, texture_state);
+-		}
+-		destinationResource.width = texture_format.width;
+-		destinationResource.height = texture_format.height;
+-		destinationResource.nativeFormat = texture_native_format;
+-		destinationResource.arrayLayers = texture_format.array_layers;
+-		destinationResource.flags = 0;
+-		destinationResource.mipLevels = texture_format.mipmaps;
+-		destinationResource.usage = texture_usage_flags;
+-
++		_sl_resource_from_texture(textureRID, context->is_d3d12, resources[numResources]);
+ 		resourceTags[numResources] = sl::ResourceTag(resources + numResources, bufferType, lifecycle, nullptr);
+ 		++numResources;
+ 	};
+@@ -382,6 +386,16 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
+ 		}
+ 	}
+ 
++	// DLSS Frame Generation (E3, game only). It uses the depth and motion vectors tagged above (valid until present)
++	// and the HUD-less colour tagged by RendererCompositorRD after the 3D scene, before the 2D canvases.
++	bool want_dlssg = p_params.dlss_g;
++	if (want_dlssg && RD::get_singleton()->screen_get_data_format(DisplayServerEnums::MAIN_WINDOW_ID) == RD::DATA_FORMAT_R16G16B16A16_SFLOAT) {
++		// Godot's HDR output is FP16 scRGB, which DLSS-G does not support (DLSSGStatus::eFailHDRFormatNotSupported).
++		WARN_PRINT_ONCE("DLSS Frame Generation does not support FP16 (scRGB) HDR output. Frame generation stays off while HDR output is enabled.");
++		want_dlssg = false;
++	}
++	sl_context.dlssg_evaluate(context->viewport, want_dlssg);
++
+ 	// Evaluate DLSS Super Resolution / DLAA.
+ 	if (context->currentDlssOptions.mode != sl::DLSSMode::eOff && sl_context.slEvaluateFeature != nullptr) {
+ 		const sl::BaseStructure *inputs[] = { &context->viewport };
+@@ -397,6 +411,47 @@ void RendererRD::DLSSEffect::_upscale_internal_graph_callback(RenderingDeviceDri
+ 	self->last_effect->_upscale_internal(p_command_buffer, self->last_parameters);
+ }
+ 
++bool DLSSEffect::frame_generation_supported() {
++	const StreamlineContext &sl_context = StreamlineContext::get();
++	return sl_context.is_game && sl_context.slDLSSGSetOptions != nullptr && sl_context.streamline_capabilities.dlss_g_available && sl_context.streamline_capabilities.reflex_available && sl_context.streamline_capabilities.pcl_available;
++}
++
++static RID g_dlssg_hudless_texture;
++
++void DLSSEffect::frame_generation_tag_hudless(RID p_texture) {
++	if (!frame_generation_supported() || p_texture.is_null()) {
++		return;
++	}
++	g_dlssg_hudless_texture = p_texture;
++	RD::CallbackResource res;
++	res.rid = p_texture;
++	res.usage = RD::CALLBACK_RESOURCE_USAGE_TEXTURE_SAMPLE;
++	RD::get_singleton()->driver_callback_add((RDD::DriverCallback)DLSSEffect::_tag_hudless_graph_callback, nullptr, VectorView<RD::CallbackResource>(&res, 1));
++}
++
++void DLSSEffect::_tag_hudless_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata) {
++	StreamlineContext &sl_context = StreamlineContext::get();
++	// Only while frame generation runs, on the viewport it runs on (the tag goes with that viewport's depth and
++	// motion vectors). In the first frame after enabling, DLSS may be evaluated after this callback: that frame
++	// is interpolated without the HUD-less colour.
++	if (!sl_context.dlssg_active() || sl_context.last_token == nullptr || sl_context.slSetTag == nullptr || g_dlssg_hudless_texture.is_null()) {
++		return;
++	}
++	void *native_cmdlist = RD::get_singleton()->get_device_driver()->command_buffer_get_native_handle(p_command_buffer);
++	ERR_FAIL_NULL(native_cmdlist);
++
++	const bool is_d3d12 = RD::get_singleton()->get_device_api_name().to_lower() == "d3d12";
++	sl::Resource resource;
++	_sl_resource_from_texture(g_dlssg_hudless_texture, is_d3d12, resource);
++	sl::ResourceTag tag(&resource, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent, nullptr);
++	sl::Result result = sl_context.slSetTag(sl_context.dlssg_viewport, &tag, 1, native_cmdlist);
++	ERR_FAIL_COND_MSG(result != sl::Result::eOk, "Failed to tag the HUD-less colour for DLSS Frame Generation. Result: " + String(StreamlineContext::result_to_string(result)));
++	if (!sl_context.dlssg_hudless_reported) {
++		sl_context.dlssg_hudless_reported = true;
++		print_verbose(vformat("Streamline: HUD-less colour (%dx%d) tagged for DLSS Frame Generation.", resource.width, resource.height));
++	}
++}
++
+ bool DLSSEffect::is_ready(DLSSContext *p_context) {
+ 	DLSSContextInner *context = (DLSSContextInner *)p_context;
+ 	if (context == nullptr) {
+@@ -422,4 +477,9 @@ bool DLSSEffect::is_ready(DLSSContext *p_context) {
+ }
+ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSSContext::Parameters &p_params) {}
+ void DLSSEffect::_upscale_internal_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata) {}
++bool DLSSEffect::frame_generation_supported() {
++	return false;
++}
++void DLSSEffect::frame_generation_tag_hudless(RID p_texture) {}
++void DLSSEffect::_tag_hudless_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata) {}
+ #endif
+diff --git a/servers/rendering/renderer_rd/effects/dlss.h b/servers/rendering/renderer_rd/effects/dlss.h
+index ec17438..2cb7ccd 100644
+--- a/servers/rendering/renderer_rd/effects/dlss.h
++++ b/servers/rendering/renderer_rd/effects/dlss.h
+@@ -35,9 +35,9 @@
+ #include "servers/rendering/renderer_rd/shaders/effects/motion_vector_decode.glsl.gen.h"
+ #include "servers/rendering/rendering_device.h"
+ 
+-// NVIDIA DLSS Super Resolution / DLAA through NVIDIA Streamline.
+-// Ported from NVIDIA's Godot fork (https://github.com/NVIDIA-RTX/godot, branch nvidia-pt-dlss).
+-// Ray Reconstruction, Frame Generation and NIS sharpening of that fork are not included here.
++// NVIDIA DLSS Super Resolution / DLAA (E2) and DLSS Frame Generation (E3) through NVIDIA Streamline.
++// Ported from NVIDIA's Godot fork (https://github.com/NVIDIA-RTX/godot, branches nvidia-pt-dlss and
++// worktree-dlss-fg-reflex). Ray Reconstruction and NIS sharpening of that fork are not included here.
+ 
+ namespace RendererRD {
+ 
+@@ -62,6 +62,7 @@ public:
+ 		float sharpness = 0.0f;
+ 		char preset = '?';
+ 		bool reset_accumulation = false;
++		bool dlss_g = false; // Frame generation requested for this viewport (Viewport.frame_generation).
+ 		Projection reprojection;
+ 		Projection cam_projection;
+ 		Transform3D cam_transform;
+@@ -87,9 +88,16 @@ public:
+ 	void upscale(const DLSSContext::Parameters &p_params);
+ 	bool is_ready(DLSSContext *p_context);
+ 
++	// DLSS Frame Generation can run (game, DLSS-G + Reflex + PCL available and loaded).
++	static bool frame_generation_supported();
++	// Tags p_texture (the final 3D image without 2D/UI, same size and colour space as the swap chain) as the
++	// HUD-less colour of the frame generation viewport, in render graph order.
++	static void frame_generation_tag_hudless(RID p_texture);
++
+ private:
+ 	void _upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSSContext::Parameters &p_params);
+ 	static void _upscale_internal_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata);
++	static void _tag_hudless_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata);
+ };
+ 
+ } // namespace RendererRD
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 6f3ddfa..e9c325d 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -2628,6 +2628,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 				params.exposure = exposure;
+ 				params.output = rb->get_upscaled_texture(v);
+ 				params.preset = '?'; // Default preset from the "rendering/streamline/dlss_preset" project setting.
++				params.dlss_g = rb->get_frame_generation();
+ 				params.z_near = p_render_data->scene_data->z_near;
+ 				params.z_far = p_render_data->scene_data->z_far;
+ 				params.fovy = fovy;
+diff --git a/servers/rendering/renderer_rd/renderer_compositor_rd.cpp b/servers/rendering/renderer_rd/renderer_compositor_rd.cpp
+index 06535cf..2e8d658 100644
+--- a/servers/rendering/renderer_rd/renderer_compositor_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_compositor_rd.cpp
+@@ -34,11 +34,66 @@
+ #include "core/config/project_settings.h"
+ #include "core/io/dir_access.h"
+ #include "core/os/os.h"
++#include "drivers/streamline/streamline.h"
+ #include "servers/display/display_server.h"
++#include "servers/rendering/renderer_rd/effects/dlss.h"
+ #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
+ #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
+ #include "servers/rendering/rendering_server_types.h"
+ 
++RID RendererCompositorRD::_get_render_target_blit_uniform_set(RID p_rd_texture) {
++	HashMap<RID, RID>::Iterator it = render_target_descriptors.find(p_rd_texture);
++	if (it == render_target_descriptors.end() || !RD::get_singleton()->uniform_set_is_valid(it->value)) {
++		Vector<RD::Uniform> uniforms;
++		RD::Uniform u;
++		u.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
++		u.binding = 0;
++		u.append_id(blit.sampler);
++		u.append_id(p_rd_texture);
++		uniforms.push_back(u);
++		RID uniform_set = RD::get_singleton()->uniform_set_create(uniforms, blit.shader.version_get_shader(blit.shader_version, BLIT_MODE_NORMAL), 0);
++
++		it = render_target_descriptors.insert(p_rd_texture, uniform_set);
++	}
++	return it->value;
++}
++
++RendererCompositorRD::BlitMode RendererCompositorRD::_set_blit_push_constant(const RenderingServerTypes::BlitToScreen &p_blit, Size2 p_screen_size, int p_screen_rotation_degrees, RD::ColorSpace p_color_space, float p_reference_multiplier, float p_output_max_value) {
++	BlitMode mode = p_blit.lens_distortion.apply ? BLIT_MODE_LENS : (p_blit.multi_view.use_layer ? BLIT_MODE_USE_LAYER : BLIT_MODE_NORMAL);
++
++	// We need to invert the phone rotation.
++	const int screen_rotation_degrees = -p_screen_rotation_degrees;
++	float screen_rotation = Math::deg_to_rad((float)screen_rotation_degrees);
++
++	blit.push_constant.rotation_cos = Math::cos(screen_rotation);
++	blit.push_constant.rotation_sin = Math::sin(screen_rotation);
++	// Swap width and height when the orientation is not the native one.
++	if (screen_rotation_degrees % 180 != 0) {
++		SWAP(p_screen_size.width, p_screen_size.height);
++	}
++	blit.push_constant.src_rect[0] = p_blit.src_rect.position.x;
++	blit.push_constant.src_rect[1] = p_blit.src_rect.position.y;
++	blit.push_constant.src_rect[2] = p_blit.src_rect.size.width;
++	blit.push_constant.src_rect[3] = p_blit.src_rect.size.height;
++	blit.push_constant.dst_rect[0] = p_blit.dst_rect.position.x / p_screen_size.width;
++	blit.push_constant.dst_rect[1] = p_blit.dst_rect.position.y / p_screen_size.height;
++	blit.push_constant.dst_rect[2] = p_blit.dst_rect.size.width / p_screen_size.width;
++	blit.push_constant.dst_rect[3] = p_blit.dst_rect.size.height / p_screen_size.height;
++	blit.push_constant.layer = p_blit.multi_view.layer;
++	blit.push_constant.eye_center[0] = p_blit.lens_distortion.eye_center.x;
++	blit.push_constant.eye_center[1] = p_blit.lens_distortion.eye_center.y;
++	blit.push_constant.k1 = p_blit.lens_distortion.k1;
++	blit.push_constant.k2 = p_blit.lens_distortion.k2;
++	blit.push_constant.upscale = p_blit.lens_distortion.upscale;
++	blit.push_constant.aspect_ratio = p_blit.lens_distortion.aspect_ratio;
++	blit.push_constant.source_is_srgb = !texture_storage->render_target_is_using_hdr(p_blit.render_target);
++	blit.push_constant.use_debanding = texture_storage->render_target_is_using_debanding(p_blit.render_target);
++	blit.push_constant.target_color_space = p_color_space;
++	blit.push_constant.reference_multiplier = p_reference_multiplier;
++	blit.push_constant.output_max_value = p_output_max_value;
++	return mode;
++}
++
+ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen *p_render_targets, int p_amount) {
+ 	Error err = RD::get_singleton()->screen_prepare_for_drawing(p_screen);
+ 	if (err != OK) {
+@@ -61,58 +116,14 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
+ 		RID rd_texture = texture_storage->render_target_get_rd_texture(p_render_targets[i].render_target);
+ 		ERR_CONTINUE(rd_texture.is_null());
+ 
+-		HashMap<RID, RID>::Iterator it = render_target_descriptors.find(rd_texture);
+-		if (it == render_target_descriptors.end() || !RD::get_singleton()->uniform_set_is_valid(it->value)) {
+-			Vector<RD::Uniform> uniforms;
+-			RD::Uniform u;
+-			u.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
+-			u.binding = 0;
+-			u.append_id(blit.sampler);
+-			u.append_id(rd_texture);
+-			uniforms.push_back(u);
+-			RID uniform_set = RD::get_singleton()->uniform_set_create(uniforms, blit.shader.version_get_shader(blit.shader_version, BLIT_MODE_NORMAL), 0);
+-
+-			it = render_target_descriptors.insert(rd_texture, uniform_set);
+-		}
++		RID uniform_set = _get_render_target_blit_uniform_set(rd_texture);
+ 
+ 		Size2 screen_size(RD::get_singleton()->screen_get_width(p_screen), RD::get_singleton()->screen_get_height(p_screen));
+-		BlitMode mode = p_render_targets[i].lens_distortion.apply ? BLIT_MODE_LENS : (p_render_targets[i].multi_view.use_layer ? BLIT_MODE_USE_LAYER : BLIT_MODE_NORMAL);
++		BlitMode mode = _set_blit_push_constant(p_render_targets[i], screen_size, RD::get_singleton()->screen_get_pre_rotation_degrees(p_screen), color_space, reference_multiplier, output_max_value);
+ 
+ 		RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, blit_pipelines.pipelines[mode]);
+ 		RD::get_singleton()->draw_list_bind_index_array(draw_list, blit.array);
+-		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, it->value, 0);
+-
+-		// We need to invert the phone rotation.
+-		const int screen_rotation_degrees = -RD::get_singleton()->screen_get_pre_rotation_degrees(p_screen);
+-		float screen_rotation = Math::deg_to_rad((float)screen_rotation_degrees);
+-
+-		blit.push_constant.rotation_cos = Math::cos(screen_rotation);
+-		blit.push_constant.rotation_sin = Math::sin(screen_rotation);
+-		// Swap width and height when the orientation is not the native one.
+-		if (screen_rotation_degrees % 180 != 0) {
+-			SWAP(screen_size.width, screen_size.height);
+-		}
+-		blit.push_constant.src_rect[0] = p_render_targets[i].src_rect.position.x;
+-		blit.push_constant.src_rect[1] = p_render_targets[i].src_rect.position.y;
+-		blit.push_constant.src_rect[2] = p_render_targets[i].src_rect.size.width;
+-		blit.push_constant.src_rect[3] = p_render_targets[i].src_rect.size.height;
+-		blit.push_constant.dst_rect[0] = p_render_targets[i].dst_rect.position.x / screen_size.width;
+-		blit.push_constant.dst_rect[1] = p_render_targets[i].dst_rect.position.y / screen_size.height;
+-		blit.push_constant.dst_rect[2] = p_render_targets[i].dst_rect.size.width / screen_size.width;
+-		blit.push_constant.dst_rect[3] = p_render_targets[i].dst_rect.size.height / screen_size.height;
+-		blit.push_constant.layer = p_render_targets[i].multi_view.layer;
+-		blit.push_constant.eye_center[0] = p_render_targets[i].lens_distortion.eye_center.x;
+-		blit.push_constant.eye_center[1] = p_render_targets[i].lens_distortion.eye_center.y;
+-		blit.push_constant.k1 = p_render_targets[i].lens_distortion.k1;
+-		blit.push_constant.k2 = p_render_targets[i].lens_distortion.k2;
+-		blit.push_constant.upscale = p_render_targets[i].lens_distortion.upscale;
+-		blit.push_constant.aspect_ratio = p_render_targets[i].lens_distortion.aspect_ratio;
+-		blit.push_constant.source_is_srgb = !texture_storage->render_target_is_using_hdr(p_render_targets[i].render_target);
+-		blit.push_constant.use_debanding = texture_storage->render_target_is_using_debanding(p_render_targets[i].render_target);
+-		blit.push_constant.target_color_space = color_space;
+-		blit.push_constant.reference_multiplier = reference_multiplier;
+-		blit.push_constant.output_max_value = output_max_value;
+-
++		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set, 0);
+ 		RD::get_singleton()->draw_list_set_push_constant(draw_list, &blit.push_constant, sizeof(BlitPushConstant));
+ 		RD::get_singleton()->draw_list_draw(draw_list, true);
+ 	}
+@@ -120,6 +131,71 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
+ 	RD::get_singleton()->draw_list_end();
+ }
+ 
++void RendererCompositorRD::frame_generation_capture_hudless(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen &p_blit) {
++	// See RendererViewport::_capture_frame_generation_hudless(). The render target holds the final 3D image (no 2D
++	// yet); it is blitted exactly like blit_render_targets_to_screen() will blit the finished frame (same rect, colour
++	// space conversion, HDR scaling, debanding), into a texture with the swap chain's size and format. DLSS-G needs
++	// the HUD-less colour to match the back buffer in everything but the UI.
++	if (!RendererRD::DLSSEffect::frame_generation_supported()) {
++		return;
++	}
++	RenderingDevice *rd = RD::get_singleton();
++	const RD::DataFormat format = rd->screen_get_data_format(p_screen);
++	if (format == RD::DATA_FORMAT_MAX) {
++		return; // The swap chain does not exist yet (first frame) or the window is minimized.
++	}
++	const Size2i screen_size(rd->screen_get_width(p_screen), rd->screen_get_height(p_screen));
++	if (screen_size.width <= 0 || screen_size.height <= 0) {
++		return;
++	}
++	RID rd_texture = texture_storage->render_target_get_rd_texture(p_blit.render_target);
++	ERR_FAIL_COND(rd_texture.is_null());
++
++	FrameGenerationHudless &hudless = frame_generation_hudless[p_screen];
++	if (hudless.texture.is_null() || hudless.size != screen_size || hudless.format != format) {
++		if (hudless.texture.is_valid()) {
++			rd->free_rid(hudless.texture); // Also frees the framebuffer (dependency).
++		}
++		RD::TextureFormat tf;
++		tf.format = format;
++		tf.width = screen_size.width;
++		tf.height = screen_size.height;
++		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
++		hudless.texture = rd->texture_create(tf, RD::TextureView());
++		ERR_FAIL_COND(hudless.texture.is_null());
++		rd->set_resource_name(hudless.texture, "Frame generation HUD-less color");
++		Vector<RID> fb_textures;
++		fb_textures.push_back(hudless.texture);
++		hudless.framebuffer = rd->framebuffer_create(fb_textures);
++		hudless.size = screen_size;
++		hudless.format = format;
++	}
++
++	const RD::ColorSpace color_space = rd->screen_get_color_space(p_screen);
++	const float reference_luminance = rd->get_context_driver()->window_get_hdr_output_reference_luminance(p_screen);
++	const float linear_luminance_scale = rd->get_context_driver()->window_get_hdr_output_linear_luminance_scale(p_screen);
++	const float output_max_value = rd->get_context_driver()->window_get_output_max_linear_value(p_screen);
++	const float reference_multiplier = _compute_reference_multiplier(color_space, reference_luminance, linear_luminance_scale);
++
++	BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(rd->framebuffer_get_format(hudless.framebuffer));
++	RID uniform_set = _get_render_target_blit_uniform_set(rd_texture);
++	BlitMode mode = _set_blit_push_constant(p_blit, Size2(screen_size), rd->screen_get_pre_rotation_degrees(p_screen), color_space, reference_multiplier, output_max_value);
++
++	rd->draw_command_begin_label("Frame Generation HUD-less Color");
++	// Cleared like the screen (draw_list_begin_for_screen() clears to opaque black).
++	Color clear_color(0, 0, 0, 1);
++	RD::DrawListID draw_list = rd->draw_list_begin(hudless.framebuffer, RD::DRAW_CLEAR_COLOR_0, VectorView<Color>(&clear_color, 1));
++	rd->draw_list_bind_render_pipeline(draw_list, blit_pipelines.pipelines[mode]);
++	rd->draw_list_bind_index_array(draw_list, blit.array);
++	rd->draw_list_bind_uniform_set(draw_list, uniform_set, 0);
++	rd->draw_list_set_push_constant(draw_list, &blit.push_constant, sizeof(BlitPushConstant));
++	rd->draw_list_draw(draw_list, true);
++	rd->draw_list_end();
++	rd->draw_command_end_label();
++
++	RendererRD::DLSSEffect::frame_generation_tag_hudless(hudless.texture);
++}
++
+ void RendererCompositorRD::begin_frame(double frame_step) {
+ 	frame++;
+ 	delta = frame_step;
+@@ -130,9 +206,17 @@ void RendererCompositorRD::begin_frame(double frame_step) {
+ 
+ 	canvas->set_time(time);
+ 	scene->set_time(time, frame_step);
++
++	// NVIDIA PCL (Reflex latency markers): render submission of this frame starts.
++	if (Streamline::get_singleton()) {
++		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_BEGIN_RENDER);
++	}
+ }
+ 
+ void RendererCompositorRD::end_frame(bool p_present) {
++	if (Streamline::get_singleton()) {
++		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_END_RENDER);
++	}
+ 	RD::get_singleton()->swap_buffers(p_present);
+ }
+ 
+@@ -171,6 +255,13 @@ void RendererCompositorRD::initialize() {
+ uint64_t RendererCompositorRD::frame = 1;
+ 
+ void RendererCompositorRD::finalize() {
++	for (KeyValue<DisplayServerEnums::WindowID, FrameGenerationHudless> &E : frame_generation_hudless) {
++		if (E.value.texture.is_valid()) {
++			RD::get_singleton()->free_rid(E.value.texture);
++		}
++	}
++	frame_generation_hudless.clear();
++
+ 	texture_storage->_tex_blit_shader_free();
+ 	memdelete(scene);
+ 	memdelete(canvas);
+diff --git a/servers/rendering/renderer_rd/renderer_compositor_rd.h b/servers/rendering/renderer_rd/renderer_compositor_rd.h
+index 5061909..05a311e 100644
+--- a/servers/rendering/renderer_rd/renderer_compositor_rd.h
++++ b/servers/rendering/renderer_rd/renderer_compositor_rd.h
+@@ -108,6 +108,18 @@ protected:
+ 
+ 	HashMap<RID, RID> render_target_descriptors;
+ 
++	// Mariner E3: DLSS Frame Generation HUD-less colour, per screen (same size and format as its swap chain).
++	struct FrameGenerationHudless {
++		RID texture;
++		RID framebuffer;
++		Size2i size;
++		RD::DataFormat format = RD::DATA_FORMAT_MAX;
++	};
++	HashMap<DisplayServerEnums::WindowID, FrameGenerationHudless> frame_generation_hudless;
++
++	RID _get_render_target_blit_uniform_set(RID p_rd_texture);
++	BlitMode _set_blit_push_constant(const RenderingServerTypes::BlitToScreen &p_blit, Size2 p_screen_size, int p_screen_rotation_degrees, RD::ColorSpace p_color_space, float p_reference_multiplier, float p_output_max_value);
++
+ 	double time = 0.0;
+ 	double delta = 0.0;
+ 
+@@ -137,6 +149,7 @@ public:
+ 	virtual void initialize() override;
+ 	virtual void begin_frame(double frame_step) override;
+ 	virtual void blit_render_targets_to_screen(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen *p_render_targets, int p_amount) override;
++	virtual void frame_generation_capture_hudless(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen &p_blit) override;
+ 
+ 	virtual bool is_opengl() override { return false; }
+ 	virtual void gl_end_frame(bool p_swap_buffers) override {}
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+index 6b32c32..00a7568 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+@@ -307,6 +307,7 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
+ 	anisotropic_filtering_level = p_config->get_anisotropic_filtering_level();
+ 	use_taa = p_config->get_use_taa();
+ 	use_debanding = p_config->get_use_debanding();
++	frame_generation = p_config->get_use_frame_generation();
+ 
+ 	ERR_FAIL_COND_MSG(view_count == 0, "Must have at least 1 view");
+ 
+@@ -361,6 +362,7 @@ void RenderSceneBuffersRD::configure_for_reflections(const Size2i p_reflection_s
+ 	screen_space_aa = RSE::VIEWPORT_SCREEN_SPACE_AA_DISABLED;
+ 	use_taa = false;
+ 	use_debanding = false;
++	frame_generation = false;
+ 	view_count = 1;
+ 
+ 	// cleanout any old buffers we had.
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+index 838cb2f..13a2777 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+@@ -103,6 +103,7 @@ private:
+ 	RSE::ViewportScreenSpaceAA screen_space_aa = RSE::VIEWPORT_SCREEN_SPACE_AA_DISABLED;
+ 	bool use_taa = false;
+ 	bool use_debanding = false;
++	bool frame_generation = false; // Mariner E3: DLSS Frame Generation requested for this viewport.
+ 	RD::TextureSamples texture_samples = RD::TEXTURE_SAMPLES_1;
+ 
+ 	// Named Textures
+@@ -252,6 +253,7 @@ public:
+ 	_FORCE_INLINE_ RSE::ViewportScreenSpaceAA get_screen_space_aa() const { return screen_space_aa; }
+ 	_FORCE_INLINE_ bool get_use_taa() const { return use_taa; }
+ 	_FORCE_INLINE_ bool get_use_debanding() const { return use_debanding; }
++	_FORCE_INLINE_ bool get_frame_generation() const { return frame_generation; }
+ 
+ 	uint64_t get_auto_exposure_version() const { return auto_exposure_version; }
+ 	void set_auto_exposure_version(const uint64_t p_auto_exposure_version) { auto_exposure_version = p_auto_exposure_version; }
+diff --git a/servers/rendering/renderer_viewport.cpp b/servers/rendering/renderer_viewport.cpp
+index 637e935..6415035 100644
+--- a/servers/rendering/renderer_viewport.cpp
++++ b/servers/rendering/renderer_viewport.cpp
+@@ -142,6 +142,36 @@ bool RendererViewport::_is_dlss_available() {
+ 	return streamline != nullptr && streamline->get_capability(STREAMLINE_CAPABILITY_DLSS);
+ }
+ 
++bool RendererViewport::_is_frame_generation_available() {
++	if (OS::get_singleton()->get_current_rendering_method() != "forward_plus") {
++		return false;
++	}
++	Streamline *streamline = Streamline::get_singleton();
++	return streamline != nullptr && streamline->get_capability(STREAMLINE_CAPABILITY_DLSS_G);
++}
++
++void RendererViewport::_capture_frame_generation_hudless(Viewport *p_viewport) {
++	// Mariner E3: DLSS Frame Generation interpolates the whole swap chain image. Godot draws the 2D canvases (HUD,
++	// menus) into the same render target as the 3D scene, so the 3D result is copied here, after the scene is final
++	// (tonemapped, post-processed) and before any canvas on top of it is drawn, with the same blit that later puts the
++	// render target on screen. DLSS-G gets it as the HUD-less colour and keeps the UI out of the interpolation.
++	if (!p_viewport->frame_generation || p_viewport->viewport_to_screen == DisplayServerEnums::INVALID_WINDOW_ID || p_viewport->use_xr) {
++		return;
++	}
++	if (p_viewport->scaling_3d_mode != RSE::VIEWPORT_SCALING_3D_MODE_DLSS || !p_viewport->dlss_enabled || !_is_frame_generation_available()) {
++		return; // Frame generation runs with DLSS / DLAA only.
++	}
++	RenderingServerTypes::BlitToScreen blit;
++	blit.render_target = p_viewport->render_target;
++	if (p_viewport->viewport_to_screen_rect != Rect2()) {
++		blit.dst_rect = p_viewport->viewport_to_screen_rect;
++	} else {
++		blit.dst_rect.position = Vector2();
++		blit.dst_rect.size = p_viewport->size;
++	}
++	RSG::rasterizer->frame_generation_capture_hudless(p_viewport->viewport_to_screen, blit);
++}
++
+ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
+ 	if (p_viewport->render_buffers.is_valid()) {
+ 		if (p_viewport->size.width == 0 || p_viewport->size.height == 0) {
+@@ -315,6 +345,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
+ 			rb_config.set_anisotropic_filtering_level(p_viewport->anisotropic_filtering_level);
+ 			rb_config.set_use_taa(use_taa);
+ 			rb_config.set_use_debanding(p_viewport->use_debanding);
++			rb_config.set_use_frame_generation(p_viewport->frame_generation && scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS);
+ 
+ 			p_viewport->render_buffers->configure(&rb_config);
+ 		}
+@@ -350,6 +381,10 @@ void RendererViewport::_draw_3d(Viewport *p_viewport) {
+ 	float screen_mesh_lod_threshold = p_viewport->mesh_lod_threshold / float(p_viewport->size.width);
+ 	RSG::scene->render_camera(p_viewport->render_buffers, p_viewport->camera, p_viewport->scenario, p_viewport->self, p_viewport->internal_size, p_viewport->jitter_phase_count, screen_mesh_lod_threshold, p_viewport->shadow_atlas, xr_interface, p_viewport->window_output_max_value, &p_viewport->render_info);
+ 
++	if (xr_interface.is_null()) {
++		_capture_frame_generation_hudless(p_viewport);
++	}
++
+ 	RENDER_TIMESTAMP("< Render 3D Scene");
+ #endif // _3D_DISABLED
+ }
+@@ -1039,6 +1074,22 @@ void RendererViewport::viewport_set_use_xr(RID p_viewport, bool p_use_xr) {
+ }
+ #endif // !XR_DISABLED
+ 
++void RendererViewport::viewport_set_frame_generation(RID p_viewport, bool p_frame_generation) {
++	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
++	ERR_FAIL_NULL(viewport);
++
++	if (viewport->frame_generation == p_frame_generation) {
++		return;
++	}
++	viewport->frame_generation = p_frame_generation;
++	_configure_3d_render_buffers(viewport);
++}
++
++bool RendererViewport::viewport_get_frame_generation(RID p_viewport) const {
++	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
++	return viewport != nullptr && viewport->frame_generation;
++}
++
+ void RendererViewport::viewport_set_scaling_3d_mode(RID p_viewport, RSE::ViewportScaling3DMode p_mode) {
+ 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+ 	ERR_FAIL_NULL(viewport);
+diff --git a/servers/rendering/renderer_viewport.h b/servers/rendering/renderer_viewport.h
+index 8987598..023ca71 100644
+--- a/servers/rendering/renderer_viewport.h
++++ b/servers/rendering/renderer_viewport.h
+@@ -62,6 +62,7 @@ public:
+ 		RSE::ViewportAnisotropicFiltering anisotropic_filtering_level = RSE::VIEWPORT_ANISOTROPY_4X;
+ 		bool fsr_enabled = false;
+ 		bool dlss_enabled = false;
++		bool frame_generation = false; // Mariner E3: DLSS Frame Generation (needs the DLSS scaling mode).
+ 		uint32_t jitter_phase_count = 0;
+ 		RSE::ViewportUpdateMode update_mode = RSE::VIEWPORT_UPDATE_WHEN_VISIBLE;
+ 		RID render_target;
+@@ -214,6 +215,8 @@ private:
+ 	bool _viewport_requires_motion_vectors(Viewport *p_viewport);
+ 	void _viewport_set_force_motion_vectors(Viewport *p_viewport, bool p_force_motion_vectors);
+ 	static bool _is_dlss_available();
++	static bool _is_frame_generation_available();
++	void _capture_frame_generation_hudless(Viewport *p_viewport);
+ 	void _configure_3d_render_buffers(Viewport *p_viewport);
+ 	void _draw_3d(Viewport *p_viewport);
+ 	void _draw_viewport(Viewport *p_viewport);
+@@ -240,6 +243,8 @@ public:
+ 	void viewport_set_parent_viewport(RID p_viewport, RID p_parent_viewport);
+ 
+ 	void viewport_set_scaling_3d_mode(RID p_viewport, RSE::ViewportScaling3DMode p_mode);
++	void viewport_set_frame_generation(RID p_viewport, bool p_frame_generation);
++	bool viewport_get_frame_generation(RID p_viewport) const;
+ 	void viewport_set_scaling_3d_scale(RID p_viewport, float p_scaling_3d_scale);
+ 	void viewport_set_fsr_sharpness(RID p_viewport, float p_sharpness);
+ 	void viewport_set_texture_mipmap_bias(RID p_viewport, float p_mipmap_bias);
+diff --git a/servers/rendering/rendering_device.cpp b/servers/rendering/rendering_device.cpp
+index fb21257..0d26889 100644
+--- a/servers/rendering/rendering_device.cpp
++++ b/servers/rendering/rendering_device.cpp
+@@ -5506,6 +5506,16 @@ RenderingDevice::FramebufferFormatID RenderingDevice::screen_get_framebuffer_for
+ 	return const_cast<RenderingDevice *>(this)->framebuffer_format_create(screen_attachment);
+ }
+ 
++RenderingDevice::DataFormat RenderingDevice::screen_get_data_format(DisplayServerEnums::WindowID p_screen) const {
++	_THREAD_SAFE_METHOD_
++
++	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator it = screen_swap_chains.find(p_screen);
++	if (it == screen_swap_chains.end()) {
++		return DATA_FORMAT_MAX;
++	}
++	return driver->swap_chain_get_format(it->value);
++}
++
+ RenderingDevice::ColorSpace RenderingDevice::screen_get_color_space(DisplayServerEnums::WindowID p_screen) const {
+ 	_THREAD_SAFE_METHOD_
+ 
+diff --git a/servers/rendering/rendering_device.h b/servers/rendering/rendering_device.h
+index 0bf5c6f..2299c65 100644
+--- a/servers/rendering/rendering_device.h
++++ b/servers/rendering/rendering_device.h
+@@ -1311,6 +1311,8 @@ public:
+ 	int screen_get_height(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
+ 	int screen_get_pre_rotation_degrees(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
+ 	FramebufferFormatID screen_get_framebuffer_format(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
++	// Format of the screen's swap chain images, DATA_FORMAT_MAX if the screen was never prepared (not bound).
++	DataFormat screen_get_data_format(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
+ 	ColorSpace screen_get_color_space(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
+ 	bool screen_get_hdr_output_supported(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
+ 	Error screen_free(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID);
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index ef9b38a..e248841 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -2860,6 +2860,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("viewport_set_canvas_cull_mask", "viewport", "canvas_cull_mask"), &RenderingServer::viewport_set_canvas_cull_mask);
+ 
+ 	ClassDB::bind_method(D_METHOD("viewport_set_scaling_3d_mode", "viewport", "scaling_3d_mode"), &RenderingServer::viewport_set_scaling_3d_mode);
++	ClassDB::bind_method(D_METHOD("viewport_set_frame_generation", "viewport", "frame_generation"), &RenderingServer::viewport_set_frame_generation);
+ 	ClassDB::bind_method(D_METHOD("viewport_set_scaling_3d_scale", "viewport", "scale"), &RenderingServer::viewport_set_scaling_3d_scale);
+ 	ClassDB::bind_method(D_METHOD("viewport_set_fsr_sharpness", "viewport", "sharpness"), &RenderingServer::viewport_set_fsr_sharpness);
+ 	ClassDB::bind_method(D_METHOD("viewport_set_texture_mipmap_bias", "viewport", "mipmap_bias"), &RenderingServer::viewport_set_texture_mipmap_bias);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 5ff3344..0ff8dc8 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -548,6 +548,7 @@ public:
+ 	virtual void viewport_set_render_direct_to_screen(RID p_viewport, bool p_enable) = 0;
+ 
+ 	virtual void viewport_set_scaling_3d_mode(RID p_viewport, RSE::ViewportScaling3DMode p_scaling_3d_mode) = 0;
++	virtual void viewport_set_frame_generation(RID p_viewport, bool p_frame_generation) = 0;
+ 	virtual void viewport_set_scaling_3d_scale(RID p_viewport, float p_scaling_3d_scale) = 0;
+ 	virtual void viewport_set_fsr_sharpness(RID p_viewport, float p_fsr_sharpness) = 0;
+ 	virtual void viewport_set_texture_mipmap_bias(RID p_viewport, float p_texture_mipmap_bias) = 0;
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index aeaa554..d64a764 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -747,6 +747,7 @@ public:
+ 	FUNC2(viewport_set_render_direct_to_screen, RID, bool)
+ 
+ 	FUNC2(viewport_set_scaling_3d_mode, RID, RSE::ViewportScaling3DMode)
++	FUNC2(viewport_set_frame_generation, RID, bool)
+ 	FUNC2(viewport_set_scaling_3d_scale, RID, float)
+ 	FUNC2(viewport_set_fsr_sharpness, RID, float)
+ 	FUNC2(viewport_set_texture_mipmap_bias, RID, float)
+diff --git a/servers/rendering/storage/render_scene_buffers.h b/servers/rendering/storage/render_scene_buffers.h
+index c67a022..17af505 100644
+--- a/servers/rendering/storage/render_scene_buffers.h
++++ b/servers/rendering/storage/render_scene_buffers.h
+@@ -52,6 +52,7 @@ private:
+ 	float texture_mipmap_bias = 0.0;
+ 	bool use_taa = false;
+ 	bool use_debanding = false;
++	bool use_frame_generation = false; // Mariner E3: DLSS Frame Generation (Viewport.frame_generation).
+ 
+ protected:
+ 	static void _bind_methods();
+@@ -93,6 +94,9 @@ public:
+ 	bool get_use_debanding() const { return use_debanding; }
+ 	void set_use_debanding(bool p_use_debanding) { use_debanding = p_use_debanding; }
+ 
++	bool get_use_frame_generation() const { return use_frame_generation; }
++	void set_use_frame_generation(bool p_use_frame_generation) { use_frame_generation = p_use_frame_generation; }
++
+ 	RenderSceneBuffersConfiguration() {}
+ 	virtual ~RenderSceneBuffersConfiguration() {}
+ };
+diff --git a/tests/mariner/test_mariner_framegen.cpp b/tests/mariner/test_mariner_framegen.cpp
+new file mode 100644
+index 0000000..59b0b5d
+--- /dev/null
++++ b/tests/mariner/test_mariner_framegen.cpp
+@@ -0,0 +1,294 @@
++/**************************************************************************/
++/*  test_mariner_framegen.cpp                                             */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_framegen)
++
++#include "core/config/engine.h"
++#include "core/config/project_settings.h"
++#include "core/object/class_db.h"
++#include "core/object/method_bind.h"
++#include "drivers/streamline/streamline.h"
++#include "scene/main/scene_tree.h"
++#include "scene/main/viewport.h"
++#include "scene/main/window.h"
++#include "servers/display/display_server.h"
++#include "servers/rendering/renderer_compositor.h"
++#include "servers/rendering/renderer_viewport.h"
++#include "servers/rendering/rendering_server.h"
++#include "servers/rendering/rendering_server_globals.h"
++#include "servers/rendering/storage/render_scene_buffers.h"
++
++// Mariner engine patch E3 (DLSS Frame Generation + Reflex + PCL through NVIDIA Streamline): public API, enum values,
++// project settings, the Reflex / frame count rules and the "Streamline not available" fallbacks. Frame generation
++// itself (and the HUD-less colour) needs Windows, an RTX 40/50 GPU and the Streamline DLLs.
++
++namespace TestMarinerFrameGeneration {
++
++static PropertyInfo find_project_setting(const String &p_name) {
++	List<PropertyInfo> list;
++	ProjectSettings::get_singleton()->get_property_list(&list);
++	for (const PropertyInfo &pi : list) {
++		if (pi.name == p_name) {
++			return pi;
++		}
++	}
++	return PropertyInfo();
++}
++
++// In test runs Main::setup() is not called, so the Streamline singleton does not exist yet (see test_mariner_dlss.cpp).
++struct StreamlineScope {
++	Streamline *created = nullptr;
++
++	StreamlineScope() {
++		if (Streamline::get_singleton() == nullptr) {
++			created = memnew(Streamline);
++			Streamline::register_singleton();
++		}
++	}
++	~StreamlineScope() {
++		Streamline *sl = Streamline::get_singleton();
++		if (sl) {
++			// Back to the defaults for other tests.
++			sl->set_parameter(STREAMLINE_PARAM_REFLEX_MODE, 0.0);
++			sl->set_parameter(STREAMLINE_PARAM_REFLEX_FRAME_LIMIT_US, 0.0);
++			sl->set_parameter(STREAMLINE_PARAM_DLSS_G_FRAMES, 1);
++		}
++		if (created) {
++			Engine::get_singleton()->remove_singleton("Streamline");
++			memdelete(created);
++		}
++	}
++};
++
++TEST_SUITE("[Mariner][FrameGeneration]") {
++	TEST_CASE("[Mariner][E3] Reflex mode and generated frame rules") {
++		// STREAMLINE_PARAM_REFLEX_MODE takes a double, like NVIDIA's fork: 0 off, 1 low latency, 2 boost.
++		CHECK(streamline_reflex_mode_from_value(0.0) == STREAMLINE_REFLEX_MODE_OFF);
++		CHECK(streamline_reflex_mode_from_value(-1.0) == STREAMLINE_REFLEX_MODE_OFF);
++		CHECK(streamline_reflex_mode_from_value(0.5) == STREAMLINE_REFLEX_MODE_LOW_LATENCY);
++		CHECK(streamline_reflex_mode_from_value(1.0) == STREAMLINE_REFLEX_MODE_LOW_LATENCY);
++		CHECK(streamline_reflex_mode_from_value(1.5) == STREAMLINE_REFLEX_MODE_LOW_LATENCY_WITH_BOOST);
++		CHECK(streamline_reflex_mode_from_value(2.0) == STREAMLINE_REFLEX_MODE_LOW_LATENCY_WITH_BOOST);
++		CHECK(streamline_reflex_mode_from_value(9.0) == STREAMLINE_REFLEX_MODE_LOW_LATENCY_WITH_BOOST);
++
++		// DLSS-G shows magenta frames without Reflex: "off" becomes low latency while frame generation is wanted,
++		// explicit modes (boost included) are kept, and nothing is forced without frame generation.
++		CHECK(streamline_effective_reflex_mode(STREAMLINE_REFLEX_MODE_OFF, true) == STREAMLINE_REFLEX_MODE_LOW_LATENCY);
++		CHECK(streamline_effective_reflex_mode(STREAMLINE_REFLEX_MODE_LOW_LATENCY, true) == STREAMLINE_REFLEX_MODE_LOW_LATENCY);
++		CHECK(streamline_effective_reflex_mode(STREAMLINE_REFLEX_MODE_LOW_LATENCY_WITH_BOOST, true) == STREAMLINE_REFLEX_MODE_LOW_LATENCY_WITH_BOOST);
++		CHECK(streamline_effective_reflex_mode(STREAMLINE_REFLEX_MODE_OFF, false) == STREAMLINE_REFLEX_MODE_OFF);
++		CHECK(streamline_effective_reflex_mode(STREAMLINE_REFLEX_MODE_LOW_LATENCY_WITH_BOOST, false) == STREAMLINE_REFLEX_MODE_LOW_LATENCY_WITH_BOOST);
++
++		// Generated frames per rendered frame: 1 = 2x, 2 = 3x, 3 = 4x (multi frame generation, RTX 50).
++		CHECK(STREAMLINE_DLSS_G_MAX_GENERATED_FRAMES == 3);
++		CHECK(streamline_clamp_generated_frames(1, 0) == 1); // Max not known yet: 2x.
++		CHECK(streamline_clamp_generated_frames(3, 0) == 1);
++		CHECK(streamline_clamp_generated_frames(3, 1) == 1); // RTX 40: 2x only.
++		CHECK(streamline_clamp_generated_frames(2, 3) == 2);
++		CHECK(streamline_clamp_generated_frames(3, 3) == 3);
++		CHECK(streamline_clamp_generated_frames(5, 3) == 3);
++		CHECK(streamline_clamp_generated_frames(0, 3) == 1);
++		CHECK(streamline_clamp_generated_frames(-2, 3) == 1);
++		CHECK(streamline_clamp_generated_frames(3, 7) == 3); // Never above the SDK limit.
++	}
++
++	TEST_CASE("[Mariner][E3] Streamline singleton: frame generation / Reflex API and project settings") {
++		StreamlineScope scope;
++		Streamline *sl = Streamline::get_singleton();
++		REQUIRE(sl != nullptr);
++
++		for (const char *method : { "get_parameter", "get_reflex_mode", "is_frame_generation_active", "get_frame_generation_max_frames", "get_frame_generation_status" }) {
++			CHECK_MESSAGE(ClassDB::has_method("Streamline", method), method);
++		}
++
++		bool ok = false;
++		// E2 values unchanged, the frame count parameter is appended.
++		CHECK(ClassDB::get_integer_constant("Streamline", "STREAMLINE_PARAM_REFLEX_MODE", &ok) == 0);
++		CHECK(ok);
++		CHECK(ClassDB::get_integer_constant("Streamline", "STREAMLINE_PARAM_REFLEX_FRAME_LIMIT_US", &ok) == 1);
++		CHECK(ClassDB::get_integer_constant("Streamline", "STREAMLINE_PARAM_DLSS_PRESET", &ok) == 2);
++		CHECK(ClassDB::get_integer_constant("Streamline", "STREAMLINE_PARAM_DLSS_RR_PRESET", &ok) == 3);
++		CHECK(ClassDB::get_integer_constant("Streamline", "STREAMLINE_PARAM_DLSS_G_FRAMES", &ok) == 4);
++		CHECK(ok);
++		CHECK(ClassDB::get_integer_constant_enum("Streamline", "STREAMLINE_PARAM_DLSS_G_FRAMES") == StringName("StreamlineParameterType"));
++		CHECK(ClassDB::get_integer_constant("Streamline", "STREAMLINE_CAPABILITY_DLSS_G", &ok) == 1);
++		CHECK(ClassDB::get_integer_constant("Streamline", "STREAMLINE_CAPABILITY_REFLEX", &ok) == 3);
++		CHECK(ClassDB::get_integer_constant("Streamline", "STREAMLINE_CAPABILITY_PCL", &ok) == 4);
++		CHECK(ClassDB::get_integer_constant("Streamline", "STREAMLINE_REFLEX_MODE_OFF", &ok) == 0);
++		CHECK(ok);
++		CHECK(ClassDB::get_integer_constant("Streamline", "STREAMLINE_REFLEX_MODE_LOW_LATENCY", &ok) == 1);
++		CHECK(ClassDB::get_integer_constant("Streamline", "STREAMLINE_REFLEX_MODE_LOW_LATENCY_WITH_BOOST", &ok) == 2);
++		CHECK(ClassDB::get_integer_constant_enum("Streamline", "STREAMLINE_REFLEX_MODE_LOW_LATENCY") == StringName("StreamlineReflexMode"));
++
++		REQUIRE(ProjectSettings::get_singleton()->has_setting("rendering/streamline/reflex_mode"));
++		CHECK(int(ProjectSettings::get_singleton()->property_get_revert("rendering/streamline/reflex_mode")) == 0);
++		const PropertyInfo reflex_mode = find_project_setting("rendering/streamline/reflex_mode");
++		CHECK(reflex_mode.type == Variant::INT);
++		CHECK(reflex_mode.hint == PROPERTY_HINT_ENUM);
++		CHECK(reflex_mode.hint_string == "Off,Low Latency,Low Latency + Boost");
++
++		REQUIRE(ProjectSettings::get_singleton()->has_setting("rendering/streamline/reflex_frame_limit_us"));
++		CHECK(int(ProjectSettings::get_singleton()->property_get_revert("rendering/streamline/reflex_frame_limit_us")) == 0);
++		const PropertyInfo frame_limit = find_project_setting("rendering/streamline/reflex_frame_limit_us");
++		CHECK(frame_limit.hint == PROPERTY_HINT_RANGE);
++		CHECK(frame_limit.hint_string.begins_with("0,1000000,1"));
++
++		REQUIRE(ProjectSettings::get_singleton()->has_setting("rendering/streamline/frame_generation_frames"));
++		CHECK(int(ProjectSettings::get_singleton()->property_get_revert("rendering/streamline/frame_generation_frames")) == 1);
++		const PropertyInfo frames = find_project_setting("rendering/streamline/frame_generation_frames");
++		CHECK(frames.hint == PROPERTY_HINT_RANGE);
++		CHECK(frames.hint_string == "1,3,1");
++	}
++
++	TEST_CASE("[Mariner][E3] Without Streamline: requests are kept, nothing runs, markers are harmless") {
++		StreamlineScope scope;
++		Streamline *sl = Streamline::get_singleton();
++		REQUIRE(sl != nullptr);
++
++		// Nothing is loaded here (Linux, or Windows without the DLLs / before the device exists).
++		CHECK_FALSE(sl->get_capability(STREAMLINE_CAPABILITY_DLSS_G));
++		CHECK_FALSE(sl->get_capability(STREAMLINE_CAPABILITY_REFLEX));
++		CHECK_FALSE(sl->get_capability(STREAMLINE_CAPABILITY_PCL));
++		CHECK_FALSE(sl->is_frame_generation_active());
++		CHECK(sl->get_frame_generation_max_frames() == 0);
++		CHECK(sl->get_frame_generation_status() == 0);
++		CHECK(sl->get_reflex_mode() == STREAMLINE_REFLEX_MODE_OFF);
++
++		// Requested values are stored (and read back) even though Reflex does not run.
++		CHECK(int(sl->get_parameter(STREAMLINE_PARAM_REFLEX_MODE)) == 0);
++		sl->set_parameter(STREAMLINE_PARAM_REFLEX_MODE, 2.0);
++		CHECK(int(sl->get_parameter(STREAMLINE_PARAM_REFLEX_MODE)) == STREAMLINE_REFLEX_MODE_LOW_LATENCY_WITH_BOOST);
++		CHECK(sl->get_reflex_mode() == STREAMLINE_REFLEX_MODE_OFF); // Applied mode: off without Reflex.
++		sl->set_parameter(STREAMLINE_PARAM_REFLEX_MODE, 1);
++		CHECK(int(sl->call("get_parameter", STREAMLINE_PARAM_REFLEX_MODE)) == STREAMLINE_REFLEX_MODE_LOW_LATENCY);
++
++		sl->set_parameter(STREAMLINE_PARAM_REFLEX_FRAME_LIMIT_US, 16667.0);
++		CHECK(int64_t(sl->get_parameter(STREAMLINE_PARAM_REFLEX_FRAME_LIMIT_US)) == 16667);
++		sl->set_parameter(STREAMLINE_PARAM_REFLEX_FRAME_LIMIT_US, -5.0);
++		CHECK(int64_t(sl->get_parameter(STREAMLINE_PARAM_REFLEX_FRAME_LIMIT_US)) == 0);
++
++		CHECK(int(sl->get_parameter(STREAMLINE_PARAM_DLSS_G_FRAMES)) == 1);
++		sl->set_parameter(STREAMLINE_PARAM_DLSS_G_FRAMES, 3);
++		CHECK(int(sl->get_parameter(STREAMLINE_PARAM_DLSS_G_FRAMES)) == 3);
++		sl->set_parameter(STREAMLINE_PARAM_DLSS_G_FRAMES, 7);
++		CHECK(int(sl->get_parameter(STREAMLINE_PARAM_DLSS_G_FRAMES)) == 3);
++		sl->set_parameter(STREAMLINE_PARAM_DLSS_G_FRAMES, 0);
++		CHECK(int(sl->get_parameter(STREAMLINE_PARAM_DLSS_G_FRAMES)) == 1);
++
++		sl->set_parameter(STREAMLINE_PARAM_DLSS_PRESET, "K");
++		CHECK(String(sl->get_parameter(STREAMLINE_PARAM_DLSS_PRESET)) == "K");
++		sl->set_parameter(STREAMLINE_PARAM_DLSS_PRESET, "?");
++		CHECK(sl->get_parameter(STREAMLINE_PARAM_DLSS_RR_PRESET).get_type() == Variant::NIL);
++
++		// Per-frame markers from Main::iteration, the compositor and the drivers, and the PCL ping: no-ops here.
++		for (StreamlineMarkerType marker : { STREAMLINE_MARKER_BEGIN_SIMULATION, STREAMLINE_MARKER_END_SIMULATION, STREAMLINE_MARKER_BEGIN_RENDER, STREAMLINE_MARKER_END_RENDER, STREAMLINE_MARKER_BEGIN_PRESENT, STREAMLINE_MARKER_END_PRESENT, STREAMLINE_MARKER_MODIFY_SWAPCHAIN, STREAMLINE_MARKER_PC_PING, STREAMLINE_MARKER_BEFORE_MESSAGE_LOOP }) {
++			sl->emit_marker(marker);
++		}
++		CHECK_FALSE(sl->is_frame_generation_active());
++		CHECK(sl->get_reflex_mode() == STREAMLINE_REFLEX_MODE_OFF);
++	}
++
++	TEST_CASE("[Mariner][E3][SceneTree] Viewport.frame_generation reaches the RenderingServer viewport") {
++		PropertyInfo pi;
++		REQUIRE(ClassDB::get_property_info("Viewport", "frame_generation", &pi));
++		CHECK(pi.type == Variant::BOOL);
++		CHECK(ClassDB::has_method("Viewport", "set_frame_generation"));
++		CHECK(ClassDB::has_method("Viewport", "get_frame_generation"));
++
++		CHECK_FALSE(SceneTree::get_singleton()->get_root()->get_frame_generation());
++
++		SubViewport *viewport = memnew(SubViewport);
++		SceneTree::get_singleton()->get_root()->add_child(viewport);
++		viewport->set_size(Size2i(64, 64));
++		const RID rid = viewport->get_viewport_rid();
++		REQUIRE(RSG::viewport != nullptr);
++
++		CHECK_FALSE(viewport->get_frame_generation());
++		CHECK_FALSE(RSG::viewport->viewport_get_frame_generation(rid));
++
++		viewport->set_frame_generation(true);
++		CHECK(viewport->get_frame_generation());
++		CHECK(RSG::viewport->viewport_get_frame_generation(rid));
++
++		// Together with the DLSS mode, as the game sets it (no Streamline: DLSS falls back, nothing crashes).
++		ERR_PRINT_OFF;
++		viewport->set_scaling_3d_mode(Viewport::SCALING_3D_MODE_DLSS);
++		ERR_PRINT_ON;
++		CHECK(RSG::viewport->viewport_get_frame_generation(rid));
++
++		viewport->set("frame_generation", false);
++		CHECK_FALSE(bool(viewport->get("frame_generation")));
++		CHECK_FALSE(RSG::viewport->viewport_get_frame_generation(rid));
++
++		RS::get_singleton()->viewport_set_frame_generation(rid, true);
++		CHECK(RSG::viewport->viewport_get_frame_generation(rid));
++		RS::get_singleton()->viewport_set_frame_generation(rid, false);
++		CHECK_FALSE(RSG::viewport->viewport_get_frame_generation(rid));
++
++		// Invalid RID: error, no crash.
++		ERR_PRINT_OFF;
++		RS::get_singleton()->viewport_set_frame_generation(RID(), true);
++		ERR_PRINT_ON;
++		CHECK_FALSE(RSG::viewport->viewport_get_frame_generation(RID()));
++
++		memdelete(viewport);
++	}
++
++	TEST_CASE("[Mariner][E3] RenderingServer binding, render buffers flag, PCL ping window event, renderer fallback") {
++		MethodBind *method = ClassDB::get_method("RenderingServer", "viewport_set_frame_generation");
++		REQUIRE(method != nullptr);
++		CHECK(method->get_argument_count() == 2);
++
++		Ref<RenderSceneBuffersConfiguration> config;
++		config.instantiate();
++		CHECK_FALSE(config->get_use_frame_generation());
++		config->set_use_frame_generation(true);
++		CHECK(config->get_use_frame_generation());
++
++		// Appended at the end of DisplayServer.WindowEvent; upstream values unchanged.
++		CHECK(int(DisplayServerEnums::WINDOW_EVENT_FORCE_CLOSE) == 8);
++		CHECK(int(DisplayServerEnums::WINDOW_EVENT_OUTPUT_MAX_LINEAR_VALUE_CHANGED) == 9);
++		CHECK(int(DisplayServerEnums::WINDOW_EVENT_PCL_PING) == 10);
++		bool ok = false;
++		CHECK(ClassDB::get_integer_constant("DisplayServer", "WINDOW_EVENT_PCL_PING", &ok) == 10);
++		CHECK(ok);
++		CHECK(ClassDB::get_integer_constant_enum("DisplayServer", "WINDOW_EVENT_PCL_PING") == StringName("WindowEvent"));
++
++		// Renderers without frame generation (here: the dummy one) ignore the HUD-less capture request.
++		REQUIRE(RSG::rasterizer != nullptr);
++		RenderingServerTypes::BlitToScreen blit;
++		blit.dst_rect = Rect2i(0, 0, 64, 64);
++		RSG::rasterizer->frame_generation_capture_hudless(DisplayServerEnums::MAIN_WINDOW_ID, blit);
++	}
++}
++
++} // namespace TestMarinerFrameGeneration
+-- 
+2.43.0
+

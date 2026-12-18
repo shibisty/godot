@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mariner <mariner@local>
+Date: Thu, 22 Oct 2026 01:21:52 +0000
+Subject: [PATCH 001/119] Mariner E1: PREVIOUS_FRAME vertex built-in and
+ motion_vectors_transparent render mode
+
+Forward+ already runs the vertex function twice (previous TIME and transform) to build motion vectors,
+but shaders that animate through textures/uniforms (FFT ocean) cannot tell the passes apart, and the
+transparent pass never writes motion vectors. PREVIOUS_FRAME is true in the previous-frame invocation
+(false on Mobile/Compatibility); render_mode motion_vectors_transparent keeps the velocity attachment
+bound in the transparent pass and only opted-in materials write it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018unTHXASa3zttA9z3y8xhn
+---
+ drivers/gles3/storage/material_storage.cpp      |  2 ++
+ .../render_forward_clustered.cpp                | 17 +++++++++++++++--
+ .../scene_shader_forward_clustered.cpp          | 12 ++++++++++++
+ .../scene_shader_forward_clustered.h            |  1 +
+ .../scene_shader_forward_mobile.cpp             |  1 +
+ .../scene_forward_clustered.glsl                |  4 +++-
+ servers/rendering/shader_types.cpp              |  4 ++++
+ 7 files changed, 38 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gles3/storage/material_storage.cpp b/drivers/gles3/storage/material_storage.cpp
+index ec4cfe450e..2a8dfe428e 100644
+--- a/drivers/gles3/storage/material_storage.cpp
++++ b/drivers/gles3/storage/material_storage.cpp
+@@ -1222,6 +1222,7 @@ MaterialStorage::MaterialStorage() {
+ 		actions.renames["POINT_COORD"] = "gl_PointCoord";
+ 		actions.renames["INSTANCE_ID"] = "gl_InstanceID";
+ 		actions.renames["VERTEX_ID"] = "gl_VertexID";
++		actions.renames["PREVIOUS_FRAME"] = "false";
+ 
+ 		actions.renames["CUSTOM0"] = "custom0";
+ 		actions.renames["CUSTOM1"] = "custom1";
+@@ -1288,6 +1289,7 @@ MaterialStorage::MaterialStorage() {
+ 		actions.renames["POINT_SIZE"] = "point_size";
+ 		actions.renames["INSTANCE_ID"] = "gl_InstanceID";
+ 		actions.renames["VERTEX_ID"] = "gl_VertexID";
++		actions.renames["PREVIOUS_FRAME"] = "false";
+ 		actions.renames["Z_CLIP_SCALE"] = "z_clip_scale";
+ 
+ 		actions.renames["ALPHA_SCISSOR_THRESHOLD"] = "alpha_scissor_threshold";
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 028f18de6b..63ee35df02 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -2510,8 +2510,21 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 
+ 	{
+ 		uint32_t transparent_color_pass_flags = (color_pass_flags | uint32_t(COLOR_PASS_FLAG_TRANSPARENT)) & ~uint32_t(COLOR_PASS_FLAG_SEPARATE_SPECULAR);
+-		// Motion vectors should not be overwritten by transparent objects.
+-		transparent_color_pass_flags &= ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS);
++		// Motion vectors should not be overwritten by transparent objects - unless a material opted in
++		// (Mariner: render_mode motion_vectors_transparent, e.g. FFT ocean drawn with depth_draw_always).
++		bool transparent_mv = false;
++		if (transparent_color_pass_flags & COLOR_PASS_FLAG_MOTION_VECTORS) {
++			for (uint32_t i = 0; i < render_list[RENDER_LIST_ALPHA].elements.size(); i++) {
++				const GeometryInstanceSurfaceDataCache *ts = render_list[RENDER_LIST_ALPHA].elements[i];
++				if (ts->shader && ts->shader->uses_transparent_motion_vectors) {
++					transparent_mv = true;
++					break;
++				}
++			}
++		}
++		if (!transparent_mv) {
++			transparent_color_pass_flags &= ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS);
++		}
+ 
+ 		RID alpha_framebuffer = rb_data.is_valid() ? rb_data->get_color_pass_fb(transparent_color_pass_flags) : color_only_framebuffer;
+ 		RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR, transparent_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+index ab3a4a9f4b..0a78e8d258 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+@@ -64,6 +64,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
+ 	uses_alpha_antialiasing = false;
+ 	uses_blend_alpha = false;
+ 	uses_depth_prepass_alpha = false;
++	uses_transparent_motion_vectors = false;
+ 	uses_discard = false;
+ 	uses_roughness = false;
+ 	uses_normal = false;
+@@ -128,6 +129,8 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
+ 	actions.usage_flag_pointers["ALPHA_ANTIALIASING_EDGE"] = &uses_alpha_antialiasing;
+ 	actions.usage_flag_pointers["ALPHA_TEXTURE_COORDINATE"] = &uses_alpha_antialiasing;
+ 	actions.render_mode_flags["depth_prepass_alpha"] = &uses_depth_prepass_alpha;
++	actions.render_mode_flags["motion_vectors_transparent"] = &uses_transparent_motion_vectors;
++	actions.usage_flag_pointers["PREVIOUS_FRAME"] = &uses_time; // animated: include in the motion pass
+ 
+ 	actions.usage_flag_pointers["SSS_STRENGTH"] = &uses_sss;
+ 	actions.usage_flag_pointers["SSS_TRANSMITTANCE_DEPTH"] = &uses_transmittance;
+@@ -442,6 +445,14 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
+ 			}
+ 
+ 			blend_state = blend_state_color_blend;
++			if ((p_pipeline_key.color_pass_flags & PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS) && !uses_transparent_motion_vectors) {
++				// Mariner: transparent pass with motion vectors bound - only materials that opted in write them.
++				RD::PipelineColorBlendState::Attachment &mv = blend_state.attachments.write[2];
++				mv.write_r = false;
++				mv.write_g = false;
++				mv.write_b = false;
++				mv.write_a = false;
++			}
+ 
+ 			if (depth_draw == DEPTH_DRAW_OPAQUE) {
+ 				depth_stencil_state.enable_depth_write = false; //alpha does not draw depth
+@@ -728,6 +739,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
+ 		actions.renames["POINT_SIZE"] = "point_size";
+ 		actions.renames["INSTANCE_ID"] = "INSTANCE_INDEX";
+ 		actions.renames["VERTEX_ID"] = "VERTEX_INDEX";
++		actions.renames["PREVIOUS_FRAME"] = "is_prev_frame";
+ 		actions.renames["Z_CLIP_SCALE"] = "z_clip_scale";
+ 
+ 		actions.renames["ALPHA_SCISSOR_THRESHOLD"] = "alpha_scissor_threshold";
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
+index 7f9a049622..1402c7c640 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
+@@ -265,6 +265,7 @@ public:
+ 		bool uses_depth_texture = false;
+ 		bool uses_normal_texture = false;
+ 		bool uses_time = false;
++		bool uses_transparent_motion_vectors = false; // Mariner: render_mode motion_vectors_transparent
+ 		bool uses_vertex_time = false;
+ 		bool uses_fragment_time = false;
+ 		bool writes_modelview_or_projection = false;
+diff --git a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+index ff40bb5eab..c950a29626 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
++++ b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+@@ -663,6 +663,7 @@ void SceneShaderForwardMobile::init(const String p_defines) {
+ 		actions.renames["POINT_SIZE"] = "point_size";
+ 		actions.renames["INSTANCE_ID"] = "INSTANCE_INDEX";
+ 		actions.renames["VERTEX_ID"] = "VERTEX_INDEX";
++		actions.renames["PREVIOUS_FRAME"] = "false";
+ 		actions.renames["Z_CLIP_SCALE"] = "z_clip_scale";
+ 
+ 		actions.renames["ALPHA_SCISSOR_THRESHOLD"] = "alpha_scissor_threshold_highp";
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index de1cb92e51..714b6f4c7a 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -231,6 +231,7 @@ void vertex_shader(vec3 vertex_input,
+ #ifdef USE_DOUBLE_PRECISION
+ 		in vec3 model_precision,
+ #endif
++		in bool is_prev_frame,
+ 		out vec4 screen_pos) {
+ 	vec4 instance_custom = vec4(0.0);
+ #if defined(COLOR_USED)
+@@ -812,6 +813,7 @@ void main() {
+ #ifdef USE_DOUBLE_PRECISION
+ 			instances.data[instance_index].prev_model_precision.xyz,
+ #endif
++			true,
+ 			prev_screen_position);
+ #else
+ 	// Unused output.
+@@ -855,7 +857,7 @@ void main() {
+ #ifdef USE_DOUBLE_PRECISION
+ 			instances.data[instance_index].model_precision.xyz,
+ #endif
+-
++			false,
+ 			screen_position);
+ }
+ 
+diff --git a/servers/rendering/shader_types.cpp b/servers/rendering/shader_types.cpp
+index 8302569376..c02b05aad4 100644
+--- a/servers/rendering/shader_types.cpp
++++ b/servers/rendering/shader_types.cpp
+@@ -101,6 +101,9 @@ ShaderTypes::ShaderTypes() {
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["vertex"].built_ins["INSTANCE_ID"] = constt(ShaderLanguage::TYPE_INT);
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["vertex"].built_ins["INSTANCE_CUSTOM"] = constt(ShaderLanguage::TYPE_VEC4);
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["vertex"].built_ins["VERTEX_ID"] = constt(ShaderLanguage::TYPE_INT);
++	// Mariner: true while the vertex function runs for the previous frame (motion vectors pass); lets shaders that
++	// animate through textures/uniforms (FFT ocean) reproduce last frame's position.
++	shader_modes[RSE::SHADER_SPATIAL].functions["vertex"].built_ins["PREVIOUS_FRAME"] = constt(ShaderLanguage::TYPE_BOOL);
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["vertex"].built_ins["ROUGHNESS"] = ShaderLanguage::TYPE_FLOAT;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["vertex"].built_ins["BONE_INDICES"] = constt(ShaderLanguage::TYPE_UVEC4);
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["vertex"].built_ins["BONE_WEIGHTS"] = constt(ShaderLanguage::TYPE_VEC4);
+@@ -241,6 +244,7 @@ ShaderTypes::ShaderTypes() {
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("blend"), "mix", "add", "sub", "mul", "premul_alpha" });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("depth_draw"), "opaque", "always", "never" });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("depth_prepass_alpha") });
++		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("motion_vectors_transparent") }); // Mariner: transparent pass writes motion vectors
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("depth_test"), { "default", "disabled", "inverted" } });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("sss_mode_skin") });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("cull"), "back", "front", "disabled" });

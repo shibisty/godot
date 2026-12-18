@@ -1,0 +1,310 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 11 Nov 2026 00:55:47 +0000
+Subject: [PATCH 053/119] Mariner G1b: SKY_OCCLUSION and OVERHEAD_COVER
+ fragment built-ins
+
+Spatial shaders read the overhead map of G1a (Environment.overhead_map_*) in
+fragment():
+* SKY_OCCLUSION - the sky visibility of the point (1 open), as the automatic
+  occlusion of the ambient light (overhead_map_sky_visibility());
+* OVERHEAD_COVER - 1 under a roof, a deck or a bridge, 0 in the open, soft over
+  the edge of the cover (the covered part of a 2 texel footprint): no rain, no
+  snow, dry ground under it.
+Both at the point and its geometry normal before the fragment function, only
+when the shader uses them. Without a map (or on Mobile and Compatibility, where
+they exist for compatibility) 1 and 0. VisualShader inputs sky_occlusion and
+overhead_cover.
+
+engine/tests/g/overhead_builtins.gd: under a canopy cover 1.000, sky 0.451 (the
+automatic occlusion of a lit material there 0.450); open ground cover 0.000;
+across the roof's edge the cover drops from 1 to 0 within 0.4 m; map off 0 / 1.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/Environment.xml                   |  1 +
+ drivers/gles3/shaders/scene.glsl              |  3 ++
+ drivers/gles3/storage/material_storage.cpp    |  4 ++
+ .../editor/visual_shader_editor_plugin.cpp    |  2 +
+ modules/visual_shader/visual_shader.cpp       |  2 +
+ .../scene_shader_forward_clustered.cpp        |  4 ++
+ .../scene_shader_forward_mobile.cpp           |  4 ++
+ .../scene_forward_clustered.glsl              | 13 +++++
+ .../forward_mobile/scene_forward_mobile.glsl  |  3 ++
+ .../renderer_rd/shaders/overhead_map_inc.glsl | 17 ++++++
+ servers/rendering/shader_types.cpp            |  4 ++
+ tests/mariner/test_mariner_g1.cpp             | 53 ++++++++++++++++++-
+ 12 files changed, 109 insertions(+), 1 deletion(-)
+
+diff --git a/doc/classes/Environment.xml b/doc/classes/Environment.xml
+index ca3b661c03..d93e143dd3 100644
+--- a/doc/classes/Environment.xml
++++ b/doc/classes/Environment.xml
+@@ -327,6 +327,7 @@
+ 		<member name="overhead_map_enabled" type="bool" setter="set_overhead_map_enabled" getter="is_overhead_map_enabled" default="false">
+ 			If [code]true[/code], the depth of the scene seen from above is drawn each frame into a map around the camera of each viewport (Mariner G1a), and the sky / color ambient light and the sky reflection are darkened by the sky occlusion computed from it: under roofs, decks and bridges, between walls, in streets and valleys (as CryEngine's height map ambient occlusion). Not where SDFGI, VoxelGI, lightmaps or DDGI apply: they see the occluders themselves; reflection probes replace the sky reflection where they apply.
+ 			The map is a height field: under a cover, the sky is seen from below the elevation of the cover's edge; next to a wall, above the wall's top. Glass and other transparent surfaces are not drawn into it.
++			Spatial shaders read the map in [code]fragment()[/code] through the built-ins [code]SKY_OCCLUSION[/code] (the sky visibility of the point, [code]1.0[/code] open, with [member overhead_map_sky_occlusion] applied) and [code]OVERHEAD_COVER[/code] ([code]1.0[/code] under a roof, a deck or a bridge, [code]0.0[/code] in the open, soft over the edge of the cover: no rain, no snow, dry ground under it); without a map they are [code]1.0[/code] and [code]0.0[/code]. Also the VisualShader inputs [code]sky_occlusion[/code] and [code]overhead_cover[/code].
+ 			[b]Note:[/b] Only supported in the Forward+ rendering method.
+ 		</member>
+ 		<member name="overhead_map_height" type="float" setter="set_overhead_map_height" getter="get_overhead_map_height" default="256.0">
+diff --git a/drivers/gles3/shaders/scene.glsl b/drivers/gles3/shaders/scene.glsl
+index 7a06d415c5..bdefc9d383 100644
+--- a/drivers/gles3/shaders/scene.glsl
++++ b/drivers/gles3/shaders/scene.glsl
+@@ -2242,6 +2242,9 @@ void main() {
+ 	highp mat4 model_matrix = world_transform;
+ 	vec3 albedo = vec3(1.0);
+ 	vec3 backlight = vec3(0.0);
++	// Mariner G1b: SKY_OCCLUSION / OVERHEAD_COVER exist for compatibility (no overhead map in this renderer).
++	float sky_occlusion_builtin = 1.0;
++	float overhead_cover_builtin = 0.0;
+ 	// Mariner E16: MAIN_LIGHT_DIRECTION / MAIN_LIGHT_SHADOW exist for compatibility (not applied by this renderer).
+ 	vec3 main_light_direction = vec3(0.0, 0.0, 1.0);
+ 	float main_light_shadow = 1.0;
+diff --git a/drivers/gles3/storage/material_storage.cpp b/drivers/gles3/storage/material_storage.cpp
+index d4d68915c6..5172cf75f0 100644
+--- a/drivers/gles3/storage/material_storage.cpp
++++ b/drivers/gles3/storage/material_storage.cpp
+@@ -1339,6 +1339,8 @@ MaterialStorage::MaterialStorage() {
+ 		actions.renames["BACKLIGHT"] = "backlight";
+ 		actions.renames["MAIN_LIGHT_DIRECTION"] = "main_light_direction"; // Mariner E16.
+ 		actions.renames["MAIN_LIGHT_SHADOW"] = "main_light_shadow";
++		actions.renames["SKY_OCCLUSION"] = "sky_occlusion_builtin"; // Mariner G1b.
++		actions.renames["OVERHEAD_COVER"] = "overhead_cover_builtin";
+ 		actions.renames["AO"] = "ao";
+ 		actions.renames["AO_LIGHT_AFFECT"] = "ao_light_affect";
+ 		actions.renames["EMISSION"] = "emission";
+@@ -1429,6 +1431,8 @@ MaterialStorage::MaterialStorage() {
+ 		actions.usage_defines["SSS_TRANSMITTANCE_DEPTH"] = "#define ENABLE_TRANSMITTANCE\n";
+ 		actions.usage_defines["BACKLIGHT"] = "#define LIGHT_BACKLIGHT_USED\n";
+ 		actions.usage_defines["MAIN_LIGHT_SHADOW"] = "#define MAIN_LIGHT_SHADOW_USED\n"; // Mariner E16.
++		actions.usage_defines["SKY_OCCLUSION"] = "#define SKY_OCCLUSION_USED\n#define NORMAL_USED\n"; // Mariner G1b.
++		actions.usage_defines["OVERHEAD_COVER"] = "#define OVERHEAD_COVER_USED\n#define NORMAL_USED\n";
+ 		actions.usage_defines["SCREEN_UV"] = "#define SCREEN_UV_USED\n";
+ 
+ 		actions.usage_defines["FOG"] = "#define CUSTOM_FOG_USED\n";
+diff --git a/modules/visual_shader/editor/visual_shader_editor_plugin.cpp b/modules/visual_shader/editor/visual_shader_editor_plugin.cpp
+index 90b0f07372..28f731f30c 100644
+--- a/modules/visual_shader/editor/visual_shader_editor_plugin.cpp
++++ b/modules/visual_shader/editor/visual_shader_editor_plugin.cpp
+@@ -8509,6 +8509,8 @@ VisualShaderEditor::VisualShaderEditor() {
+ 	add_options.push_back(AddOption("EyeOffset", "Input/Fragment", "VisualShaderNodeInput", vformat(input_param_for_vertex_and_fragment_shader_modes, "eye_offset", "EYE_OFFSET"), { "eye_offset" }, VisualShaderNode::PORT_TYPE_VECTOR_3D, TYPE_FLAGS_FRAGMENT, Shader::MODE_SPATIAL));
+ 	add_options.push_back(AddOption("FragCoord", "Input/Fragment", "VisualShaderNodeInput", vformat(input_param_for_fragment_and_light_shader_modes, "fragcoord", "FRAGCOORD"), { "fragcoord" }, VisualShaderNode::PORT_TYPE_VECTOR_4D, TYPE_FLAGS_FRAGMENT, Shader::MODE_SPATIAL));
+ 	add_options.push_back(AddOption("FrontFacing", "Input/Fragment", "VisualShaderNodeInput", vformat(input_param_for_fragment_shader_mode, "front_facing", "FRONT_FACING"), { "front_facing" }, VisualShaderNode::PORT_TYPE_BOOLEAN, TYPE_FLAGS_FRAGMENT, Shader::MODE_SPATIAL));
++	add_options.push_back(AddOption("OverheadCover", "Input/Fragment", "VisualShaderNodeInput", vformat(input_param_for_fragment_shader_mode, "overhead_cover", "OVERHEAD_COVER"), { "overhead_cover" }, VisualShaderNode::PORT_TYPE_SCALAR, TYPE_FLAGS_FRAGMENT, Shader::MODE_SPATIAL)); // Mariner G1b.
++	add_options.push_back(AddOption("SkyOcclusion", "Input/Fragment", "VisualShaderNodeInput", vformat(input_param_for_fragment_shader_mode, "sky_occlusion", "SKY_OCCLUSION"), { "sky_occlusion" }, VisualShaderNode::PORT_TYPE_SCALAR, TYPE_FLAGS_FRAGMENT, Shader::MODE_SPATIAL));
+ 	add_options.push_back(AddOption("NodePositionView", "Input/Fragment", "VisualShaderNodeInput", vformat(input_param_for_vertex_and_fragment_shader_modes, "node_position_view", "NODE_POSITION_VIEW"), { "node_position_view" }, VisualShaderNode::PORT_TYPE_VECTOR_3D, TYPE_FLAGS_FRAGMENT, Shader::MODE_SPATIAL));
+ 	add_options.push_back(AddOption("NodePositionWorld", "Input/Fragment", "VisualShaderNodeInput", vformat(input_param_for_vertex_and_fragment_shader_modes, "node_position_world", "NODE_POSITION_WORLD"), { "node_position_world" }, VisualShaderNode::PORT_TYPE_VECTOR_3D, TYPE_FLAGS_FRAGMENT, Shader::MODE_SPATIAL));
+ 	add_options.push_back(AddOption("PointCoord", "Input/Fragment", "VisualShaderNodeInput", vformat(input_param_for_fragment_shader_mode, "point_coord", "POINT_COORD"), { "point_coord" }, VisualShaderNode::PORT_TYPE_VECTOR_2D, TYPE_FLAGS_FRAGMENT, Shader::MODE_SPATIAL));
+diff --git a/modules/visual_shader/visual_shader.cpp b/modules/visual_shader/visual_shader.cpp
+index ce92aecfaa..942b039341 100644
+--- a/modules/visual_shader/visual_shader.cpp
++++ b/modules/visual_shader/visual_shader.cpp
+@@ -2486,8 +2486,10 @@ const VisualShaderNodeInput::Port VisualShaderNodeInput::ports[] = {
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_VECTOR_3D, "normal", "NORMAL" },
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_BOOLEAN, "output_is_srgb", "OUTPUT_IS_SRGB" },
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_VECTOR_2D, "point_coord", "POINT_COORD" },
++	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_SCALAR, "overhead_cover", "OVERHEAD_COVER" }, // Mariner G1b.
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_TRANSFORM, "projection_matrix", "PROJECTION_MATRIX" },
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_VECTOR_2D, "screen_uv", "SCREEN_UV" },
++	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_SCALAR, "sky_occlusion", "SKY_OCCLUSION" }, // Mariner G1b.
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_VECTOR_3D, "tangent", "TANGENT" },
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_SCALAR, "time", "TIME" },
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_VECTOR_2D, "uv", "UV" },
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+index 952b836096..0d69ddfbf3 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+@@ -795,6 +795,8 @@ void SceneShaderForwardClustered::init(const String p_defines) {
+ 		actions.renames["BACKLIGHT"] = "backlight";
+ 		actions.renames["MAIN_LIGHT_DIRECTION"] = "main_light_direction"; // Mariner E16.
+ 		actions.renames["MAIN_LIGHT_SHADOW"] = "main_light_shadow";
++		actions.renames["SKY_OCCLUSION"] = "sky_occlusion_builtin"; // Mariner G1b.
++		actions.renames["OVERHEAD_COVER"] = "overhead_cover_builtin";
+ 		actions.renames["AO"] = "ao";
+ 		actions.renames["AO_LIGHT_AFFECT"] = "ao_light_affect";
+ 		actions.renames["EMISSION"] = "emission";
+@@ -884,6 +886,8 @@ void SceneShaderForwardClustered::init(const String p_defines) {
+ 		actions.usage_defines["SSS_TRANSMITTANCE_DEPTH"] = "#define ENABLE_TRANSMITTANCE\n";
+ 		actions.usage_defines["BACKLIGHT"] = "#define LIGHT_BACKLIGHT_USED\n";
+ 		actions.usage_defines["MAIN_LIGHT_SHADOW"] = "#define MAIN_LIGHT_SHADOW_USED\n"; // Mariner E16.
++		actions.usage_defines["SKY_OCCLUSION"] = "#define SKY_OCCLUSION_USED\n#define NORMAL_USED\n"; // Mariner G1b.
++		actions.usage_defines["OVERHEAD_COVER"] = "#define OVERHEAD_COVER_USED\n#define NORMAL_USED\n";
+ 		actions.usage_defines["SCREEN_UV"] = "#define SCREEN_UV_USED\n";
+ 
+ 		actions.usage_defines["FOG"] = "#define CUSTOM_FOG_USED\n";
+diff --git a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+index 0db595aff4..671b294000 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
++++ b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+@@ -717,6 +717,8 @@ void SceneShaderForwardMobile::init(const String p_defines) {
+ 		actions.renames["BACKLIGHT"] = "backlight_highp";
+ 		actions.renames["MAIN_LIGHT_DIRECTION"] = "main_light_direction"; // Mariner E16.
+ 		actions.renames["MAIN_LIGHT_SHADOW"] = "main_light_shadow";
++		actions.renames["SKY_OCCLUSION"] = "sky_occlusion_builtin"; // Mariner G1b.
++		actions.renames["OVERHEAD_COVER"] = "overhead_cover_builtin";
+ 		actions.renames["AO"] = "ao_highp";
+ 		actions.renames["AO_LIGHT_AFFECT"] = "ao_light_affect_highp";
+ 		actions.renames["EMISSION"] = "emission_highp";
+@@ -806,6 +808,8 @@ void SceneShaderForwardMobile::init(const String p_defines) {
+ 		actions.usage_defines["SSS_TRANSMITTANCE_DEPTH"] = "#define ENABLE_TRANSMITTANCE\n";
+ 		actions.usage_defines["BACKLIGHT"] = "#define LIGHT_BACKLIGHT_USED\n";
+ 		actions.usage_defines["MAIN_LIGHT_SHADOW"] = "#define MAIN_LIGHT_SHADOW_USED\n"; // Mariner E16.
++		actions.usage_defines["SKY_OCCLUSION"] = "#define SKY_OCCLUSION_USED\n#define NORMAL_USED\n"; // Mariner G1b.
++		actions.usage_defines["OVERHEAD_COVER"] = "#define OVERHEAD_COVER_USED\n#define NORMAL_USED\n";
+ 		actions.usage_defines["SCREEN_UV"] = "#define SCREEN_UV_USED\n";
+ 
+ 		actions.usage_defines["FOG"] = "#define CUSTOM_FOG_USED\n";
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index 2cfe2fb9bb..733b2a8d34 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -1339,6 +1339,19 @@ void fragment_shader(in SceneData scene_data) {
+ #endif
+ #endif
+ 
++	// Mariner G1b: SKY_OCCLUSION / OVERHEAD_COVER from the overhead map (1 / 0 without one), at the point and its
++	// geometry normal before the fragment function.
++#if defined(SKY_OCCLUSION_USED) || defined(OVERHEAD_COVER_USED)
++	vec3 overhead_builtin_position = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
++	vec3 overhead_builtin_normal = normalize(mat3(inv_view_matrix) * normal_highp);
++#endif
++#ifdef SKY_OCCLUSION_USED
++	float sky_occlusion_builtin = overhead_map_sky_visibility(overhead_builtin_position, overhead_builtin_normal);
++#endif
++#ifdef OVERHEAD_COVER_USED
++	float overhead_cover_builtin = overhead_map_cover(overhead_builtin_position, overhead_builtin_normal);
++#endif
++
+ 	{
+ #CODE : FRAGMENT
+ 	}
+diff --git a/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl b/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
+index 35ececd822..7e8d2597b5 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
+@@ -1125,6 +1125,9 @@ void main() {
+ #endif
+ 	vec3 albedo_highp = vec3(1.0);
+ 	vec3 backlight_highp = vec3(0.0);
++	// Mariner G1b: SKY_OCCLUSION / OVERHEAD_COVER exist for compatibility (no overhead map in this renderer).
++	float sky_occlusion_builtin = 1.0;
++	float overhead_cover_builtin = 0.0;
+ 	// Mariner E16: MAIN_LIGHT_DIRECTION / MAIN_LIGHT_SHADOW of the fragment function: the first directional light.
+ 	vec3 main_light_direction = scene_data.directional_light_count > 0 ? directional_lights.data[0].direction : vec3(0.0, 0.0, 1.0);
+ 	float main_light_shadow = 1.0;
+diff --git a/servers/rendering/renderer_rd/shaders/overhead_map_inc.glsl b/servers/rendering/renderer_rd/shaders/overhead_map_inc.glsl
+index 66c1305fb6..c2da594976 100644
+--- a/servers/rendering/renderer_rd/shaders/overhead_map_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/overhead_map_inc.glsl
+@@ -89,3 +89,20 @@ float overhead_map_sky_visibility(vec3 p_world, vec3 p_normal) {
+ 	visible /= float(DIRECTIONS);
+ 	return mix(1.0, visible, OVERHEAD_MAP.params.x);
+ }
++
++// Cover from above (0 open, 1 under a roof, a deck, a bridge: no rain, no snow), soft over the edge of the cover (a
++// footprint of 2 texels). The point is moved off its surface as for the sky visibility; a cover is higher than the bias
++// over it.
++float overhead_map_cover(vec3 p_world, vec3 p_normal) {
++	float texel = OVERHEAD_MAP.box_min.w;
++	vec3 p = p_world + p_normal * (OVERHEAD_MAP.params.z + texel * 1.5);
++	if (!overhead_map_inside(p)) {
++		return 0.0;
++	}
++	float cover = overhead_map_heights(p.xz, 0.0).y - p.y;
++	if (cover <= max(OVERHEAD_MAP.params.z, 0.05)) {
++		return 0.0;
++	}
++	float covered_part = clamp((overhead_map_heights(p.xz, min(1.0, OVERHEAD_MAP.params2.x - 1.0)).x - p.y) / cover, 0.0, 1.0);
++	return smoothstep(0.3, 0.7, covered_part);
++}
+diff --git a/servers/rendering/shader_types.cpp b/servers/rendering/shader_types.cpp
+index 7788303174..16ebc9c9fc 100644
+--- a/servers/rendering/shader_types.cpp
++++ b/servers/rendering/shader_types.cpp
+@@ -177,6 +177,10 @@ ShaderTypes::ShaderTypes() {
+ 	// Mariner E16: the first directional light (view space, towards the light) and a shadow factor for it alone.
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["MAIN_LIGHT_DIRECTION"] = constt(ShaderLanguage::TYPE_VEC3);
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["MAIN_LIGHT_SHADOW"] = ShaderLanguage::TYPE_FLOAT;
++	// Mariner G1b: from the overhead map (Environment.overhead_map_*): the sky visibility (1 open) and the cover from
++	// above (1 under a roof: no rain, no snow).
++	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["SKY_OCCLUSION"] = constt(ShaderLanguage::TYPE_FLOAT);
++	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["OVERHEAD_COVER"] = constt(ShaderLanguage::TYPE_FLOAT);
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["AO"] = ShaderLanguage::TYPE_FLOAT;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["AO_LIGHT_AFFECT"] = ShaderLanguage::TYPE_FLOAT;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["EMISSION"] = ShaderLanguage::TYPE_VEC3;
+diff --git a/tests/mariner/test_mariner_g1.cpp b/tests/mariner/test_mariner_g1.cpp
+index e0da9e3805..ba530a4baf 100644
+--- a/tests/mariner/test_mariner_g1.cpp
++++ b/tests/mariner/test_mariner_g1.cpp
+@@ -36,11 +36,20 @@ TEST_FORCE_LINK(test_mariner_g1)
+ #include "scene/resources/environment.h"
+ #include "servers/rendering/renderer_rd/effects/overhead_map.h"
+ #include "servers/rendering/rendering_server.h"
++#include "servers/rendering/shader_language.h"
++#include "servers/rendering/shader_types.h"
+ #include "servers/rendering/storage/environment_storage.h"
+ 
++#include "modules/modules_enabled.gen.h" // For visual_shader.
++
++#ifdef MODULE_VISUAL_SHADER_ENABLED
++#include "modules/visual_shader/visual_shader.h"
++#endif
++
+ // Mariner engine patch G1a: the overhead map (Environment.overhead_map_*) - the depth of the scene from above around
+ // the camera - and the sky occlusion of the ambient light and the sky reflection from it (Forward+; images on
+-// lavapipe: engine/tests/g/overhead_map.gd).
++// lavapipe: engine/tests/g/overhead_map.gd). G1b: the fragment built-ins SKY_OCCLUSION and OVERHEAD_COVER from the map
++// (and their VisualShader inputs).
+ 
+ namespace TestMarinerG1 {
+ 
+@@ -118,4 +127,46 @@ TEST_CASE("[Mariner][G1a] Overhead map camera and uniform block") {
+ 	CHECK(sizeof(RendererRD::OverheadMap::UBO) == 64);
+ }
+ 
++static Error compile_spatial(const String &p_code, String *r_error) {
++	ShaderLanguage sl;
++	ShaderLanguage::ShaderCompileInfo info;
++	info.functions = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL);
++	info.render_modes = ShaderTypes::get_singleton()->get_modes(RSE::SHADER_SPATIAL);
++	info.stencil_modes = ShaderTypes::get_singleton()->get_stencil_modes(RSE::SHADER_SPATIAL);
++	info.shader_types = ShaderTypes::get_singleton()->get_types();
++	ERR_PRINT_OFF;
++	const Error err = sl.compile(p_code, info);
++	ERR_PRINT_ON;
++	*r_error = sl.get_error_text();
++	return err;
++}
++
++TEST_CASE("[Mariner][G1b] Fragment built-ins SKY_OCCLUSION and OVERHEAD_COVER") {
++	const ShaderLanguage::FunctionInfo &fragment = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL)["fragment"];
++	for (const char *name : { "SKY_OCCLUSION", "OVERHEAD_COVER" }) {
++		REQUIRE_MESSAGE(fragment.built_ins.has(name), name);
++		CHECK(fragment.built_ins[name].type == ShaderLanguage::TYPE_FLOAT);
++		CHECK(fragment.built_ins[name].constant);
++	}
++	String error;
++	CHECK_MESSAGE(compile_spatial("shader_type spatial;\nvoid fragment() { ALBEDO = vec3(OVERHEAD_COVER, SKY_OCCLUSION, 0.0); AO = SKY_OCCLUSION; }\n", &error) == OK, error);
++	CHECK(compile_spatial("shader_type spatial;\nvoid fragment() { SKY_OCCLUSION = 0.5; }\n", &error) != OK); // Read only.
++	CHECK(compile_spatial("shader_type spatial;\nvoid vertex() { float c = OVERHEAD_COVER; }\n", &error) != OK); // Fragment only.
++}
++
++#ifdef MODULE_VISUAL_SHADER_ENABLED
++TEST_CASE("[Mariner][G1b] VisualShader inputs sky_occlusion and overhead_cover") {
++	Ref<VisualShaderNodeInput> input;
++	input.instantiate();
++	input->set_shader_mode(Shader::MODE_SPATIAL);
++	input->set_shader_type(VisualShader::TYPE_FRAGMENT);
++	input->set_input_name("sky_occlusion");
++	CHECK(input->get_input_real_name() == "SKY_OCCLUSION");
++	CHECK(input->get_input_type_by_name("sky_occlusion") == VisualShaderNode::PORT_TYPE_SCALAR);
++	input->set_input_name("overhead_cover");
++	CHECK(input->get_input_real_name() == "OVERHEAD_COVER");
++	CHECK(input->get_input_type_by_name("overhead_cover") == VisualShaderNode::PORT_TYPE_SCALAR);
++}
++#endif
++
+ } // namespace TestMarinerG1

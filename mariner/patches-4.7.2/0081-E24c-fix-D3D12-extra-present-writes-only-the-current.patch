@@ -1,0 +1,263 @@
+From 5ae593795ee346649a402255a600f6413db16ac5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 13 Nov 2026 00:52:16 +0000
+Subject: [PATCH] E24c fix: D3D12 extra present writes only the current back
+ buffer
+
+On the PC (RTX 2070) FSR 3 frame generation lost the device after a few
+seconds (0x887A0005; no Aftermath dump, nothing from the debug layer, and
+with the debug layer the test passed: a race). The frame itself was drawn
+into the next back buffer, which may still be on screen or queued: DXGI
+only orders GPU writes to the current back buffer.
+
+Now the frame is drawn into an intermediate texture of the swap chain
+(its framebuffer is swapped in for the current back buffer's), the
+generated image into the current back buffer; after the first Present()
+a small command list (own allocators and fence) copies the intermediate
+into the new current back buffer, then it is presented.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ .../d3d12/rendering_device_driver_d3d12.cpp   | 149 +++++++++++++++---
+ drivers/d3d12/rendering_device_driver_d3d12.h |  23 ++-
+ 2 files changed, 148 insertions(+), 24 deletions(-)
+
+diff --git a/drivers/d3d12/rendering_device_driver_d3d12.cpp b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+index d412b8b39..fca307a4f 100644
+--- a/drivers/d3d12/rendering_device_driver_d3d12.cpp
++++ b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+@@ -2572,14 +2572,16 @@ Error RenderingDeviceDriverD3D12::command_queue_execute_and_present(CommandQueue
+ 	bool any_present_failed = false;
+ 	for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
+ 		SwapChain *swap_chain = (SwapChain *)(p_swap_chains[i].id);
+-		if (swap_chain->extra_current != UINT32_MAX) {
+-			// Mariner E24c: the extra image (current back buffer) first, then the frame's own (the next one).
+-			DEV_ASSERT(swap_chain->d3d_swap_chain->GetCurrentBackBufferIndex() == swap_chain->extra_current);
++		if (swap_chain->extra_active) {
++			// Mariner E24c: the extra image (in the current back buffer) first, then the frame's own (in the
++			// intermediate texture), copied into the back buffer that is current after that.
++			DEV_ASSERT(swap_chain->d3d_swap_chain->GetCurrentBackBufferIndex() == swap_chain->extra_back_buffer);
+ 			res = swap_chain->d3d_swap_chain->Present(swap_chain->sync_interval, swap_chain->present_flags);
+ 			if (!SUCCEEDED(res)) {
+ 				print_verbose(vformat("D3D12: Presenting the extra image failed with error 0x%08ux.", (uint64_t)res));
+ 			}
+ 			_swap_chain_extra_restore(swap_chain);
++			_swap_chain_extra_copy(swap_chain, command_queue->d3d_queue.Get());
+ 		}
+ 		res = swap_chain->d3d_swap_chain->Present(swap_chain->sync_interval, swap_chain->present_flags);
+ 		if (!SUCCEEDED(res)) {
+@@ -2819,7 +2821,7 @@ void RenderingDeviceDriverD3D12::_swap_chain_release(SwapChain *p_swap_chain) {
+ }
+ 
+ void RenderingDeviceDriverD3D12::_swap_chain_release_buffers(SwapChain *p_swap_chain) {
+-	_swap_chain_extra_restore(p_swap_chain);
++	_swap_chain_extra_release(p_swap_chain);
+ 	for (ID3D12Resource *render_target : p_swap_chain->render_targets) {
+ 		render_target->Release();
+ 	}
+@@ -3103,34 +3105,140 @@ RDD::FramebufferID RenderingDeviceDriverD3D12::swap_chain_acquire_framebuffer(Co
+ RDD::FramebufferID RenderingDeviceDriverD3D12::swap_chain_acquire_extra_framebuffer(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain) {
+ 	DEV_ASSERT(p_swap_chain.id != 0);
+ 	SwapChain *swap_chain = (SwapChain *)(p_swap_chain.id);
+-	if (swap_chain->d3d_swap_chain == nullptr || swap_chain->extra_current != UINT32_MAX || context_driver->surface_get_needs_resize(swap_chain->surface)) {
++	if (swap_chain->d3d_swap_chain == nullptr || swap_chain->extra_active || context_driver->surface_get_needs_resize(swap_chain->surface)) {
+ 		return FramebufferID(); // Only one extra image per frame.
+ 	}
+-	const uint32_t count = swap_chain->framebuffers.size();
+-	if (count < 3) {
+-		return FramebufferID(); // The frame's image and the extra one, while another may still be shown.
++	if (swap_chain->framebuffers.size() < 3) {
++		return FramebufferID(); // The two images of this frame, while another may still be shown.
++	}
++	if (!_swap_chain_extra_prepare(swap_chain)) {
++		return FramebufferID();
+ 	}
+-	// The frame's framebuffer (already given to RenderingDevice) now draws the next back buffer, the one presented
+-	// after the extra image; the extra image is drawn into the current back buffer, presented first.
++	// The frame's framebuffer (already given to RenderingDevice) now draws the intermediate texture; the extra image
++	// is drawn into the current back buffer, presented first.
+ 	const uint32_t current = swap_chain->d3d_swap_chain->GetCurrentBackBufferIndex();
+-	const uint32_t next = (current + 1) % count;
+ 	FramebufferInfo *frame_fb = (FramebufferInfo *)swap_chain->framebuffers[current].id;
+-	FramebufferInfo *extra_fb = (FramebufferInfo *)swap_chain->framebuffers[next].id;
++	FramebufferInfo *extra_fb = (FramebufferInfo *)swap_chain->extra_framebuffer.id;
+ 	SWAP(*frame_fb, *extra_fb);
+-	swap_chain->extra_current = current;
+-	swap_chain->extra_next = next;
+-	return swap_chain->framebuffers[next];
++	swap_chain->extra_active = true;
++	swap_chain->extra_back_buffer = current;
++	return swap_chain->extra_framebuffer;
+ }
+ 
+ void RenderingDeviceDriverD3D12::_swap_chain_extra_restore(SwapChain *p_swap_chain) {
+-	if (p_swap_chain->extra_current == UINT32_MAX) {
++	if (!p_swap_chain->extra_active) {
+ 		return;
+ 	}
+-	FramebufferInfo *a = (FramebufferInfo *)p_swap_chain->framebuffers[p_swap_chain->extra_current].id;
+-	FramebufferInfo *b = (FramebufferInfo *)p_swap_chain->framebuffers[p_swap_chain->extra_next].id;
++	FramebufferInfo *a = (FramebufferInfo *)p_swap_chain->framebuffers[p_swap_chain->extra_back_buffer].id;
++	FramebufferInfo *b = (FramebufferInfo *)p_swap_chain->extra_framebuffer.id;
+ 	SWAP(*a, *b);
+-	p_swap_chain->extra_current = UINT32_MAX;
+-	p_swap_chain->extra_next = UINT32_MAX;
++	p_swap_chain->extra_active = false;
++	p_swap_chain->extra_back_buffer = UINT32_MAX;
++}
++
++bool RenderingDeviceDriverD3D12::_swap_chain_extra_prepare(SwapChain *p_swap_chain) {
++	HRESULT res;
++	if (p_swap_chain->extra_fence == nullptr) {
++		res = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(p_swap_chain->extra_fence.GetAddressOf()));
++		ERR_FAIL_COND_V_MSG(!SUCCEEDED(res), false, vformat("D3D12: CreateFence (extra present) failed with error 0x%08ux.", (uint64_t)res));
++	}
++	if (p_swap_chain->extra_allocators.is_empty()) {
++		// One per frame in flight, plus one: an allocator is only reset once the GPU is done with its copy.
++		const uint32_t count = frames.size() + 1;
++		p_swap_chain->extra_allocators.resize(count);
++		p_swap_chain->extra_allocator_values.resize(count);
++		for (uint32_t i = 0; i < count; i++) {
++			res = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(p_swap_chain->extra_allocators[i].GetAddressOf()));
++			ERR_FAIL_COND_V_MSG(!SUCCEEDED(res), false, vformat("D3D12: CreateCommandAllocator (extra present) failed with error 0x%08ux.", (uint64_t)res));
++			p_swap_chain->extra_allocator_values[i] = 0;
++		}
++		res = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, p_swap_chain->extra_allocators[0].Get(), nullptr, IID_PPV_ARGS(p_swap_chain->extra_cmd_list.GetAddressOf()));
++		ERR_FAIL_COND_V_MSG(!SUCCEEDED(res), false, vformat("D3D12: CreateCommandList (extra present) failed with error 0x%08ux.", (uint64_t)res));
++		p_swap_chain->extra_cmd_list->Close();
++	}
++	if (p_swap_chain->extra_resource != nullptr) {
++		return true;
++	}
++
++	// The intermediate texture: a copy of the back buffers' description, so it can be copied into them as is.
++	D3D12_RESOURCE_DESC desc = p_swap_chain->render_targets_info[0].desc;
++	desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++	const D3D12_HEAP_PROPERTIES heap_properties = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
++	res = device->CreateCommittedResource(&heap_properties, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_PRESENT, nullptr, IID_PPV_ARGS(&p_swap_chain->extra_resource));
++	ERR_FAIL_COND_V_MSG(!SUCCEEDED(res), false, vformat("D3D12: CreateCommittedResource (extra present) failed with error 0x%08ux.", (uint64_t)res));
++
++	TextureInfo &texture_info = p_swap_chain->extra_texture_info;
++	texture_info = p_swap_chain->render_targets_info[0];
++	texture_info.owner_info.states.subresource_states.clear();
++	texture_info.owner_info.states.subresource_states.push_back(D3D12_RESOURCE_STATE_PRESENT);
++	texture_info.states_ptr = &texture_info.owner_info.states;
++	texture_info.desc = CD3DX12_RESOURCE_DESC(desc);
++	texture_info.resource = p_swap_chain->extra_resource;
++
++	const Size2i size(desc.Width, desc.Height);
++	p_swap_chain->extra_framebuffer = _framebuffer_create(p_swap_chain->render_pass, TextureID(&p_swap_chain->extra_texture_info), size.width, size.height, true);
++	if (!p_swap_chain->extra_framebuffer) {
++		p_swap_chain->extra_resource->Release();
++		p_swap_chain->extra_resource = nullptr;
++		ERR_FAIL_V_MSG(false, "D3D12: Can't create the framebuffer of the extra present.");
++	}
++	return true;
++}
++
++void RenderingDeviceDriverD3D12::_swap_chain_extra_wait_idle(SwapChain *p_swap_chain) {
++	if (p_swap_chain->extra_fence != nullptr && p_swap_chain->extra_fence->GetCompletedValue() < p_swap_chain->extra_fence_value) {
++		p_swap_chain->extra_fence->SetEventOnCompletion(p_swap_chain->extra_fence_value, nullptr); // Blocks.
++	}
++}
++
++void RenderingDeviceDriverD3D12::_swap_chain_extra_release(SwapChain *p_swap_chain) {
++	_swap_chain_extra_restore(p_swap_chain);
++	_swap_chain_extra_wait_idle(p_swap_chain);
++	if (p_swap_chain->extra_framebuffer) {
++		framebuffer_free(p_swap_chain->extra_framebuffer);
++		p_swap_chain->extra_framebuffer = FramebufferID();
++	}
++	if (p_swap_chain->extra_resource != nullptr) {
++		p_swap_chain->extra_resource->Release();
++		p_swap_chain->extra_resource = nullptr;
++	}
++}
++
++void RenderingDeviceDriverD3D12::_swap_chain_extra_copy(SwapChain *p_swap_chain, ID3D12CommandQueue *p_queue) {
++	// After the first Present(): the intermediate texture into the new current back buffer, on the queue presenting
++	// it (DXGI orders the GPU's writes to the current back buffer after the image it held left the screen).
++	const uint32_t back_buffer = p_swap_chain->d3d_swap_chain->GetCurrentBackBufferIndex();
++	ERR_FAIL_UNSIGNED_INDEX(back_buffer, p_swap_chain->render_targets.size());
++
++	const uint32_t index = p_swap_chain->extra_allocator_index;
++	p_swap_chain->extra_allocator_index = (index + 1) % p_swap_chain->extra_allocators.size();
++	ID3D12Fence *fence = p_swap_chain->extra_fence.Get();
++	if (fence->GetCompletedValue() < p_swap_chain->extra_allocator_values[index]) {
++		fence->SetEventOnCompletion(p_swap_chain->extra_allocator_values[index], nullptr); // Blocks.
++	}
++	ID3D12CommandAllocator *allocator = p_swap_chain->extra_allocators[index].Get();
++	allocator->Reset();
++	ID3D12GraphicsCommandList *cmd_list = p_swap_chain->extra_cmd_list.Get();
++	cmd_list->Reset(allocator, nullptr);
++
++	ID3D12Resource *src = p_swap_chain->extra_resource;
++	ID3D12Resource *dst = p_swap_chain->render_targets[back_buffer];
++	D3D12_RESOURCE_BARRIER barriers[2] = {
++		CD3DX12_RESOURCE_BARRIER::Transition(src, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
++		CD3DX12_RESOURCE_BARRIER::Transition(dst, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
++	};
++	cmd_list->ResourceBarrier(2, barriers);
++	cmd_list->CopyResource(dst, src);
++	barriers[0] = CD3DX12_RESOURCE_BARRIER::Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
++	barriers[1] = CD3DX12_RESOURCE_BARRIER::Transition(dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
++	cmd_list->ResourceBarrier(2, barriers);
++	cmd_list->Close();
++
++	ID3D12CommandList *lists[1] = { cmd_list };
++	p_queue->ExecuteCommandLists(1, lists);
++	p_swap_chain->extra_fence_value++;
++	p_queue->Signal(fence, p_swap_chain->extra_fence_value);
++	p_swap_chain->extra_allocator_values[index] = p_swap_chain->extra_fence_value;
+ }
+ 
+ RDD::RenderPassID RenderingDeviceDriverD3D12::swap_chain_get_render_pass(SwapChainID p_swap_chain) {
+@@ -3156,6 +3264,7 @@ bool RenderingDeviceDriverD3D12::swap_chain_get_hdr_output_supported(SwapChainID
+ void RenderingDeviceDriverD3D12::swap_chain_free(SwapChainID p_swap_chain) {
+ 	SwapChain *swap_chain = (SwapChain *)(p_swap_chain.id);
+ 	_swap_chain_release(swap_chain);
++	_swap_chain_extra_wait_idle(swap_chain);
+ 	memdelete(swap_chain);
+ }
+ 
+diff --git a/drivers/d3d12/rendering_device_driver_d3d12.h b/drivers/d3d12/rendering_device_driver_d3d12.h
+index b464349a2..2103053c7 100644
+--- a/drivers/d3d12/rendering_device_driver_d3d12.h
++++ b/drivers/d3d12/rendering_device_driver_d3d12.h
+@@ -577,13 +577,28 @@ private:
+ 		RDD::DataFormat data_format = DATA_FORMAT_MAX;
+ 		RDD::ColorSpace color_space = COLOR_SPACE_MAX;
+ 		// Mariner E24c: an extra image presented before the frame's own (FSR 3 frame generation). DXGI presents the
+-		// current back buffer, so the extra image takes the current one and the frame's framebuffer is pointed at the
+-		// next one until both are presented (the two framebuffers' contents are swapped meanwhile).
+-		uint32_t extra_current = UINT32_MAX;
+-		uint32_t extra_next = UINT32_MAX;
++		// current back buffer and only the current one may be written by the GPU, so the extra image is drawn into
++		// the current back buffer and the frame itself into an intermediate texture (the two framebuffers' contents
++		// are swapped meanwhile); after the first Present() the intermediate is copied into the new current back
++		// buffer and presented.
++		bool extra_active = false;
++		uint32_t extra_back_buffer = UINT32_MAX;
++		ID3D12Resource *extra_resource = nullptr;
++		TextureInfo extra_texture_info;
++		FramebufferID extra_framebuffer;
++		TightLocalVector<Microsoft::WRL::ComPtr<ID3D12CommandAllocator>> extra_allocators;
++		TightLocalVector<uint64_t> extra_allocator_values;
++		uint32_t extra_allocator_index = 0;
++		Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> extra_cmd_list;
++		Microsoft::WRL::ComPtr<ID3D12Fence> extra_fence;
++		uint64_t extra_fence_value = 0;
+ 	};
+ 
+ 	void _swap_chain_extra_restore(SwapChain *p_swap_chain);
++	bool _swap_chain_extra_prepare(SwapChain *p_swap_chain);
++	void _swap_chain_extra_wait_idle(SwapChain *p_swap_chain);
++	void _swap_chain_extra_release(SwapChain *p_swap_chain);
++	void _swap_chain_extra_copy(SwapChain *p_swap_chain, ID3D12CommandQueue *p_queue);
+ 	void _swap_chain_release(SwapChain *p_swap_chain);
+ 	void _swap_chain_release_buffers(SwapChain *p_swap_chain);
+ 	RenderPassID _swap_chain_create_render_pass(RDD::DataFormat p_format);
+-- 
+2.43.0
+

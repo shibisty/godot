@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 5 Nov 2026 16:02:20 +0000
+Subject: [PATCH 038/119] Mariner fixes: material keeps drawing when the RD
+ texture under a texture was freed
+
+A texture made with texture_rd_create() (Texture2DRD and similar) is a view
+of a RenderingDevice texture owned by the script. When the script frees that
+RD texture before unbinding it (for example a screen-sized target recreated on
+a resize), the view goes with it: the material's uniform set could not be
+created ("Texture (binding: N) is not a valid texture", "Parameter "us" is
+null") and every draw of that material failed ("Uniforms were never supplied
+for set (3)"), so the object disappeared. Rebinding a new RD texture did not
+bring it back (nothing invalidated the missing uniform set) and the
+replacement tried to free the gone view ("Attempted to free invalid ID").
+
+Now the material stands in a view of the default texture (with a warning that
+names the uniform), which is a texture of its own: replacing the texture frees
+it, that invalidates the uniform set and the material picks up the new
+texture. texture_replace() frees the old RD textures only if they still exist,
+as Texture::cleanup() already does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ .../renderer_rd/storage_rd/material_storage.cpp       | 11 +++++++++++
+ .../renderer_rd/storage_rd/texture_storage.cpp        |  8 ++++++--
+ 2 files changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/servers/rendering/renderer_rd/storage_rd/material_storage.cpp b/servers/rendering/renderer_rd/storage_rd/material_storage.cpp
+index 7f5679f86d..9d3dccfaa4 100644
+--- a/servers/rendering/renderer_rd/storage_rd/material_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/material_storage.cpp
+@@ -997,6 +997,17 @@ void MaterialStorage::MaterialData::update_textures(const HashMap<StringName, Va
+ 				RID rd_texture;
+ 
+ 				if (tex) {
++					if (tex->rd_texture.is_valid() && !RD::get_singleton()->texture_is_valid(tex->rd_texture)) {
++						// The RenderingDevice texture under this texture was freed while still in use (a Texture2DRD
++						// and similar whose RD texture was freed before being unbound): the uniform set could not be
++						// created and the material would not be drawn at all. Stand in a view of the default texture;
++						// it is a texture of its own, so replacing the texture (rebinding the Texture2DRD) frees it and
++						// that invalidates this uniform set again, which picks up the new texture.
++						WARN_PRINT(vformat("Shader uniform '%s' uses a texture whose RenderingDevice texture was freed while still in use (unbind or rebind a Texture2DRD before freeing its RD texture). Using the default texture until the texture is replaced.", String(p_texture_uniforms[i].name)));
++						RID fallback = get_default_texture_id(p_texture_uniforms[i].type, p_texture_uniforms[i].hint);
++						tex->rd_texture = RD::get_singleton()->texture_create_shared(RD::TextureView(), fallback);
++						tex->rd_texture_srgb = RID();
++					}
+ 					rd_texture = (srgb && tex->rd_texture_srgb.is_valid()) ? tex->rd_texture_srgb : tex->rd_texture;
+ 					if (tex->streaming_state.is_valid()) {
+ 						material_feedback_textures.push_back(tex->streaming_state);
+diff --git a/servers/rendering/renderer_rd/storage_rd/texture_storage.cpp b/servers/rendering/renderer_rd/storage_rd/texture_storage.cpp
+index a5157cbe50..2122fe00c3 100644
+--- a/servers/rendering/renderer_rd/storage_rd/texture_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/texture_storage.cpp
+@@ -2061,10 +2061,14 @@ void TextureStorage::texture_replace(RID p_texture, RID p_by_texture) {
+ 		return;
+ 	}
+ 
+-	if (tex->rd_texture_srgb.is_valid()) {
++	// As in Texture::cleanup(): the RD texture may be gone already (a texture made with texture_rd_create() is a view
++	// of an RD texture owned by the caller, and freeing that frees the view too).
++	if (RD::get_singleton()->texture_is_valid(tex->rd_texture_srgb)) {
+ 		RD::get_singleton()->free_rid(tex->rd_texture_srgb);
+ 	}
+-	RD::get_singleton()->free_rid(tex->rd_texture);
++	if (RD::get_singleton()->texture_is_valid(tex->rd_texture)) {
++		RD::get_singleton()->free_rid(tex->rd_texture);
++	}
+ 
+ 	if (tex->canvas_texture) {
+ 		memdelete(tex->canvas_texture);

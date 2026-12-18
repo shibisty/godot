@@ -1,0 +1,999 @@
+From fd812cc872de29b12e74ee271c6136ed0bb354e2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 4 Nov 2026 01:59:15 +0000
+Subject: [PATCH] Mariner E15a: motion blur by the motion vectors
+
+CameraAttributes.motion_blur_enabled / _intensity (fraction of a frame's
+motion, like the shutter angle) / _camera_motion (weight of the camera's
+own motion, 0: objects only) / _max_length (fraction of the view height),
+RenderingServer.camera_attributes_set_motion_blur, project setting
+rendering/camera/motion_blur/samples. Forward+ post process before DOF on
+the (upscaled) HDR color: velocity in pixels with the camera motion
+weighted and view distance, tile max, neighbor max, gather along the
+motion weighted by depth (in front: its blur reaches here; behind: seen
+through this pixel's blur), after McGuire et al. 2012. Motion vectors are
+rendered when motion blur is on; RenderingServer.viewport_set_force_motion_vectors
+is bound for scripts (objects' own motion without TAA / DLSS).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/CameraAttributes.xml              |  12 ++
+ doc/classes/ProjectSettings.xml               |   3 +
+ doc/classes/RenderingServer.xml               |  19 ++
+ scene/resources/camera_attributes.cpp         |  61 ++++++
+ scene/resources/camera_attributes.h           |  16 ++
+ .../renderer_rd/effects/motion_blur.cpp       | 147 +++++++++++++++
+ .../renderer_rd/effects/motion_blur.h         |  80 ++++++++
+ .../render_forward_clustered.cpp              |   8 +-
+ .../renderer_rd/renderer_scene_render_rd.cpp  |  32 ++++
+ .../renderer_rd/renderer_scene_render_rd.h    |   2 +
+ .../shaders/effects/motion_blur.glsl          | 175 ++++++++++++++++++
+ servers/rendering/rendering_server.cpp        |   3 +
+ servers/rendering/rendering_server.h          |   1 +
+ servers/rendering/rendering_server_default.h  |   1 +
+ .../storage/camera_attributes_storage.cpp     |  27 +++
+ .../storage/camera_attributes_storage.h       |  16 ++
+ tests/mariner/test_mariner_e15.cpp            | 100 ++++++++++
+ 17 files changed, 702 insertions(+), 1 deletion(-)
+ create mode 100644 servers/rendering/renderer_rd/effects/motion_blur.cpp
+ create mode 100644 servers/rendering/renderer_rd/effects/motion_blur.h
+ create mode 100644 servers/rendering/renderer_rd/shaders/effects/motion_blur.glsl
+ create mode 100644 tests/mariner/test_mariner_e15.cpp
+
+diff --git a/doc/classes/CameraAttributes.xml b/doc/classes/CameraAttributes.xml
+index 917345f1a..17dcf4fa6 100644
+--- a/doc/classes/CameraAttributes.xml
++++ b/doc/classes/CameraAttributes.xml
+@@ -30,5 +30,17 @@
+ 			If [member auto_exposure_enabled] is [code]true[/code], this can be used as a method of exposure compensation, doubling the value will increase the exposure value (measured in EV100) by 1 stop.
+ 			[b]Note:[/b] Only available when [member ProjectSettings.rendering/lights_and_shadows/use_physical_light_units] is enabled.
+ 		</member>
++		<member name="motion_blur_camera_motion" type="float" setter="set_motion_blur_camera_motion" getter="get_motion_blur_camera_motion" default="1.0">
++			How much the camera's own motion (turning, moving, rolling with a ship) blurs the image. [code]0.0[/code]: only objects moving relative to the world blur; [code]1.0[/code]: the full motion relative to the camera, as a real camera sees it. Geometry moving with the camera (the deck of a ship the camera is on) never blurs from the camera's motion.
++		</member>
++		<member name="motion_blur_enabled" type="bool" setter="set_motion_blur_enabled" getter="is_motion_blur_enabled" default="false">
++			If [code]true[/code], the image is blurred along the motion of each pixel during the frame, from the motion vectors of the viewport (Forward+ only, one view). The viewport needs motion vectors: TAA, FSR 2 or DLSS, or [code]RenderingServer.viewport_set_force_motion_vectors(get_viewport().get_viewport_rid(), true)[/code]. Objects moving in front of others smear over them, and the background shows through the blur of fast objects. The number of samples per pixel is [member ProjectSettings.rendering/camera/motion_blur/samples]. Mariner engine patch E15a.
++		</member>
++		<member name="motion_blur_intensity" type="float" setter="set_motion_blur_intensity" getter="get_motion_blur_intensity" default="0.5">
++			Length of the blur as a fraction of the motion during one frame, like the shutter angle of a film camera divided by 360 degrees ([code]0.5[/code]: 180 degrees). The blur gets longer at lower frame rates, as with a real shutter.
++		</member>
++		<member name="motion_blur_max_length" type="float" setter="set_motion_blur_max_length" getter="get_motion_blur_max_length" default="0.04">
++			Longest blur, as a fraction of the view's height ([code]0.04[/code]: 43 pixels at 1080p). Longer blur costs more (larger tiles to search).
++		</member>
+ 	</members>
+ </class>
+diff --git a/doc/classes/ProjectSettings.xml b/doc/classes/ProjectSettings.xml
+index 8887fe281..648ea97e9 100644
+--- a/doc/classes/ProjectSettings.xml
++++ b/doc/classes/ProjectSettings.xml
+@@ -2906,6 +2906,9 @@
+ 		<member name="rendering/camera/depth_of_field/depth_of_field_use_jitter" type="bool" setter="" getter="" default="false">
+ 			If [code]true[/code], jitters DOF samples to make effect slightly blurrier and hide lines created from low sample rates. This can result in a slightly grainy appearance when used with a low number of samples.
+ 		</member>
++		<member name="rendering/camera/motion_blur/samples" type="int" setter="" getter="" default="12">
++			Samples per pixel of the motion blur ([member CameraAttributes.motion_blur_enabled]). Fewer are faster and noisier (TAA / DLSS smooth the noise, the sample positions change every frame). Mariner engine patch E15a.
++		</member>
+ 		<member name="rendering/driver/depth_prepass/disable_for_vendors" type="String" setter="" getter="" default="&quot;PowerVR,Mali,Adreno,Apple&quot;">
+ 			Disables [member rendering/driver/depth_prepass/enable] conditionally for certain vendors. By default, disables the depth prepass for mobile devices as mobile devices do not benefit from the depth prepass due to their unique architecture.
+ 		</member>
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index ad4acb313..e28e41bcb 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -111,6 +111,17 @@
+ 				[/codeblock]
+ 			</description>
+ 		</method>
++		<method name="camera_attributes_set_motion_blur">
++			<return type="void" />
++			<param index="0" name="camera_attributes" type="RID" />
++			<param index="1" name="enable" type="bool" />
++			<param index="2" name="intensity" type="float" />
++			<param index="3" name="camera_motion" type="float" />
++			<param index="4" name="max_length" type="float" />
++			<description>
++				Sets the motion blur of the camera attributes, see [member CameraAttributes.motion_blur_enabled], [member CameraAttributes.motion_blur_intensity], [member CameraAttributes.motion_blur_camera_motion] and [member CameraAttributes.motion_blur_max_length].
++			</description>
++		</method>
+ 		<method name="camera_create">
+ 			<return type="RID" />
+ 			<description>
+@@ -4450,6 +4461,14 @@
+ 				Sets the viewport's environment mode which allows enabling or disabling rendering of 3D environment over 2D canvas. When disabled, 2D will not be affected by the environment. When enabled, 2D will be affected by the environment if the environment background mode is [constant ENV_BG_CANVAS]. The default behavior is to inherit the setting from the viewport's parent. If the topmost parent is also set to [constant VIEWPORT_ENVIRONMENT_INHERIT], then the behavior will be the same as if it was set to [constant VIEWPORT_ENVIRONMENT_ENABLED].
+ 			</description>
+ 		</method>
++		<method name="viewport_set_force_motion_vectors">
++			<return type="void" />
++			<param index="0" name="viewport" type="RID" />
++			<param index="1" name="force_motion_vectors" type="bool" />
++			<description>
++				If [code]true[/code], the viewport renders motion vectors even without TAA, FSR 2 or DLSS, for [member CameraAttributes.motion_blur_enabled] (Mariner engine patch E15a: bound for scripts).
++			</description>
++		</method>
+ 		<method name="viewport_set_frame_generation">
+ 			<return type="void" />
+ 			<param index="0" name="viewport" type="RID" />
+diff --git a/scene/resources/camera_attributes.cpp b/scene/resources/camera_attributes.cpp
+index c94df3135..c17fa997a 100644
+--- a/scene/resources/camera_attributes.cpp
++++ b/scene/resources/camera_attributes.cpp
+@@ -98,6 +98,47 @@ RID CameraAttributes::get_rid() const {
+ 	return camera_attributes;
+ }
+ 
++void CameraAttributes::_update_motion_blur() {
++	RS::get_singleton()->camera_attributes_set_motion_blur(get_rid(), motion_blur_enabled, motion_blur_intensity, motion_blur_camera_motion, motion_blur_max_length);
++}
++
++void CameraAttributes::set_motion_blur_enabled(bool p_enabled) {
++	motion_blur_enabled = p_enabled;
++	_update_motion_blur();
++	notify_property_list_changed();
++}
++
++bool CameraAttributes::is_motion_blur_enabled() const {
++	return motion_blur_enabled;
++}
++
++void CameraAttributes::set_motion_blur_intensity(float p_intensity) {
++	motion_blur_intensity = CLAMP(p_intensity, 0.0f, 4.0f);
++	_update_motion_blur();
++}
++
++float CameraAttributes::get_motion_blur_intensity() const {
++	return motion_blur_intensity;
++}
++
++void CameraAttributes::set_motion_blur_camera_motion(float p_amount) {
++	motion_blur_camera_motion = CLAMP(p_amount, 0.0f, 1.0f);
++	_update_motion_blur();
++}
++
++float CameraAttributes::get_motion_blur_camera_motion() const {
++	return motion_blur_camera_motion;
++}
++
++void CameraAttributes::set_motion_blur_max_length(float p_length) {
++	motion_blur_max_length = CLAMP(p_length, 0.0f, 0.25f);
++	_update_motion_blur();
++}
++
++float CameraAttributes::get_motion_blur_max_length() const {
++	return motion_blur_max_length;
++}
++
+ void CameraAttributes::_validate_property(PropertyInfo &p_property) const {
+ 	if (!Engine::get_singleton()->is_editor_hint()) {
+ 		return;
+@@ -107,6 +148,11 @@ void CameraAttributes::_validate_property(PropertyInfo &p_property) const {
+ 		return;
+ 	}
+ 
++	if (p_property.name.begins_with("motion_blur_") && p_property.name != "motion_blur_enabled" && !motion_blur_enabled) {
++		p_property.usage = PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL;
++		return;
++	}
++
+ 	if (p_property.name.begins_with("auto_exposure_") && p_property.name != "auto_exposure_enabled" && !auto_exposure_enabled) {
+ 		p_property.usage = PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL;
+ 		return;
+@@ -134,6 +180,21 @@ void CameraAttributes::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "auto_exposure_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_auto_exposure_enabled", "is_auto_exposure_enabled");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "auto_exposure_scale", PROPERTY_HINT_RANGE, "0.01,64,0.01"), "set_auto_exposure_scale", "get_auto_exposure_scale");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "auto_exposure_speed", PROPERTY_HINT_RANGE, "0.01,64,0.01"), "set_auto_exposure_speed", "get_auto_exposure_speed");
++
++	ClassDB::bind_method(D_METHOD("set_motion_blur_enabled", "enabled"), &CameraAttributes::set_motion_blur_enabled);
++	ClassDB::bind_method(D_METHOD("is_motion_blur_enabled"), &CameraAttributes::is_motion_blur_enabled);
++	ClassDB::bind_method(D_METHOD("set_motion_blur_intensity", "intensity"), &CameraAttributes::set_motion_blur_intensity);
++	ClassDB::bind_method(D_METHOD("get_motion_blur_intensity"), &CameraAttributes::get_motion_blur_intensity);
++	ClassDB::bind_method(D_METHOD("set_motion_blur_camera_motion", "amount"), &CameraAttributes::set_motion_blur_camera_motion);
++	ClassDB::bind_method(D_METHOD("get_motion_blur_camera_motion"), &CameraAttributes::get_motion_blur_camera_motion);
++	ClassDB::bind_method(D_METHOD("set_motion_blur_max_length", "length"), &CameraAttributes::set_motion_blur_max_length);
++	ClassDB::bind_method(D_METHOD("get_motion_blur_max_length"), &CameraAttributes::get_motion_blur_max_length);
++
++	ADD_GROUP("Motion Blur", "motion_blur_");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "motion_blur_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_motion_blur_enabled", "is_motion_blur_enabled");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_intensity", PROPERTY_HINT_RANGE, "0,2,0.01,or_greater"), "set_motion_blur_intensity", "get_motion_blur_intensity");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_camera_motion", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_motion_blur_camera_motion", "get_motion_blur_camera_motion");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_max_length", PROPERTY_HINT_RANGE, "0,0.25,0.001"), "set_motion_blur_max_length", "get_motion_blur_max_length");
+ }
+ 
+ CameraAttributes::CameraAttributes() {
+diff --git a/scene/resources/camera_attributes.h b/scene/resources/camera_attributes.h
+index 1dc70f152..813f47635 100644
+--- a/scene/resources/camera_attributes.h
++++ b/scene/resources/camera_attributes.h
+@@ -54,6 +54,13 @@ protected:
+ 	float auto_exposure_scale = 0.4;
+ 	virtual void _update_auto_exposure() {}
+ 
++	// Mariner E15a: motion blur.
++	bool motion_blur_enabled = false;
++	float motion_blur_intensity = 0.5;
++	float motion_blur_camera_motion = 1.0;
++	float motion_blur_max_length = 0.04;
++	void _update_motion_blur();
++
+ public:
+ 	virtual RID get_rid() const override;
+ 	virtual float calculate_exposure_normalization() const { return 1.0; }
+@@ -70,6 +77,15 @@ public:
+ 	void set_auto_exposure_scale(float p_auto_exposure_scale);
+ 	float get_auto_exposure_scale() const;
+ 
++	void set_motion_blur_enabled(bool p_enabled);
++	bool is_motion_blur_enabled() const;
++	void set_motion_blur_intensity(float p_intensity);
++	float get_motion_blur_intensity() const;
++	void set_motion_blur_camera_motion(float p_amount);
++	float get_motion_blur_camera_motion() const;
++	void set_motion_blur_max_length(float p_length);
++	float get_motion_blur_max_length() const;
++
+ 	CameraAttributes();
+ 	~CameraAttributes();
+ };
+diff --git a/servers/rendering/renderer_rd/effects/motion_blur.cpp b/servers/rendering/renderer_rd/effects/motion_blur.cpp
+new file mode 100644
+index 000000000..55d7572f7
+--- /dev/null
++++ b/servers/rendering/renderer_rd/effects/motion_blur.cpp
+@@ -0,0 +1,147 @@
++/**************************************************************************/
++/*  motion_blur.cpp                                                       */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++
++#include "motion_blur.h"
++
++#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
++#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
++#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
++
++using namespace RendererRD;
++
++MotionBlur::MotionBlur() {
++	Vector<String> modes;
++	modes.push_back("");
++	shader.initialize(modes);
++	shader_version = shader.version_create();
++	pipeline = RD::get_singleton()->compute_pipeline_create(shader.version_get_shader(shader_version, 0));
++	for (RID &buffer : params_buffers) {
++		buffer = RD::get_singleton()->uniform_buffer_create(sizeof(Params));
++	}
++}
++
++MotionBlur::~MotionBlur() {
++	for (RID &buffer : params_buffers) {
++		RD::get_singleton()->free_rid(buffer);
++	}
++	shader.version_free(shader_version);
++}
++
++void MotionBlur::process(RenderSceneBuffersRD *p_buffers, RID p_color, const Size2i &p_color_size, RID p_velocity, RID p_depth, const Settings &p_settings) {
++	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
++	ERR_FAIL_NULL(uniform_set_cache);
++	MaterialStorage *material_storage = MaterialStorage::get_singleton();
++	ERR_FAIL_NULL(material_storage);
++	RD *rd = RD::get_singleton();
++
++	// Longest blur in pixels; the tiles are as large (a pixel's blur reaches at most into the neighbor tiles).
++	const float max_length = MAX(1.0f, p_settings.max_length * p_color_size.height);
++	const int tile_size = CLAMP(int(Math::ceil(max_length)), 8, 128);
++	const Size2i tiles((p_color_size.width + tile_size - 1) / tile_size, (p_color_size.height + tile_size - 1) / tile_size);
++
++	// Working textures, sized with the view.
++	const StringName scope = SNAME("mariner_motion_blur");
++	const StringName n_prepared = SNAME("prepared");
++	const StringName n_tile = SNAME("tile_max");
++	const StringName n_neighbor = SNAME("neighbor_max");
++	const StringName n_source = SNAME("source");
++	if (p_buffers->has_texture(scope, n_prepared) && (p_buffers->get_texture_format(scope, n_prepared).width != uint32_t(p_color_size.width) || p_buffers->get_texture_format(scope, n_prepared).height != uint32_t(p_color_size.height) || p_buffers->get_texture_format(scope, n_tile).width != uint32_t(tiles.width) || p_buffers->get_texture_format(scope, n_tile).height != uint32_t(tiles.height))) {
++		p_buffers->clear_context(scope);
++	}
++	if (!p_buffers->has_texture(scope, n_prepared)) {
++		const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
++		p_buffers->create_texture(scope, n_prepared, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, p_color_size);
++		p_buffers->create_texture(scope, n_source, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, p_color_size);
++		p_buffers->create_texture(scope, n_tile, RD::DATA_FORMAT_R16G16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tiles);
++		p_buffers->create_texture(scope, n_neighbor, RD::DATA_FORMAT_R16G16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tiles);
++	}
++	const RID prepared = p_buffers->get_texture(scope, n_prepared);
++	const RID source = p_buffers->get_texture(scope, n_source);
++	const RID tile_max = p_buffers->get_texture(scope, n_tile);
++	const RID neighbor_max = p_buffers->get_texture(scope, n_neighbor);
++
++	Params params = {};
++	MaterialStorage::store_camera(p_settings.reprojection, params.reprojection);
++	MaterialStorage::store_camera(p_settings.projection.inverse(), params.inv_projection);
++	params.color_size[0] = p_color_size.width;
++	params.color_size[1] = p_color_size.height;
++	params.tile_count[0] = tiles.width;
++	params.tile_count[1] = tiles.height;
++	params.intensity = p_settings.intensity;
++	params.camera_motion = p_settings.camera_motion;
++	params.max_length = max_length;
++	params.tile_size = tile_size;
++	params.samples = CLAMP(p_settings.samples, 4, 32);
++	params.frame = uint32_t(p_settings.frame);
++
++	const RID shader_rd = shader.version_get_shader(shader_version, 0);
++	ERR_FAIL_COND(shader_rd.is_null());
++	const RID nearest = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
++	RD::Uniform u_velocity(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_velocity }));
++	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, p_depth }));
++	RD::Uniform u_prepared(RD::UNIFORM_TYPE_IMAGE, 3, prepared);
++	RD::Uniform u_tile(RD::UNIFORM_TYPE_IMAGE, 4, tile_max);
++	RD::Uniform u_neighbor(RD::UNIFORM_TYPE_IMAGE, 5, neighbor_max);
++	// Copy pass: color -> source; the others: source -> color.
++	RD::Uniform u_color_as_source(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest, p_color }));
++	RD::Uniform u_source_as_dest(RD::UNIFORM_TYPE_IMAGE, 6, source);
++	RD::Uniform u_source(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest, source }));
++	RD::Uniform u_color_as_dest(RD::UNIFORM_TYPE_IMAGE, 6, p_color);
++
++	struct Pass {
++		uint32_t mode;
++		Size2i size;
++		bool copy_set;
++	};
++	const Pass passes[5] = {
++		{ 4, p_color_size, true }, // Copy.
++		{ 0, p_color_size, false }, // Velocity.
++		{ 1, tiles, false }, // Tile max.
++		{ 2, tiles, false }, // Neighbor max.
++		{ 3, p_color_size, false }, // Gather.
++	};
++	for (uint32_t i = 0; i < 5; i++) {
++		const Pass &pass = passes[i];
++		params.mode = pass.mode;
++		const RID buffer = params_buffers[i];
++		rd->buffer_update(buffer, 0, sizeof(Params), &params);
++		RD::Uniform u_params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, buffer);
++		RID uniform_set;
++		if (pass.copy_set) {
++			uniform_set = uniform_set_cache->get_cache(shader_rd, 0, u_velocity, u_depth, u_color_as_source, u_prepared, u_tile, u_neighbor, u_source_as_dest, u_params);
++		} else {
++			uniform_set = uniform_set_cache->get_cache(shader_rd, 0, u_velocity, u_depth, u_source, u_prepared, u_tile, u_neighbor, u_color_as_dest, u_params);
++		}
++		RD::ComputeListID compute_list = rd->compute_list_begin();
++		rd->compute_list_bind_compute_pipeline(compute_list, pipeline);
++		rd->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
++		rd->compute_list_dispatch_threads(compute_list, pass.size.width, pass.size.height, 1);
++		rd->compute_list_end();
++	}
++}
+diff --git a/servers/rendering/renderer_rd/effects/motion_blur.h b/servers/rendering/renderer_rd/effects/motion_blur.h
+new file mode 100644
+index 000000000..96f8c869a
+--- /dev/null
++++ b/servers/rendering/renderer_rd/effects/motion_blur.h
+@@ -0,0 +1,80 @@
++/**************************************************************************/
++/*  motion_blur.h                                                         */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++
++#pragma once
++
++#include "servers/rendering/renderer_rd/shaders/effects/motion_blur.glsl.gen.h"
++#include "servers/rendering/rendering_device.h"
++
++class RenderSceneBuffersRD;
++
++namespace RendererRD {
++
++// Mariner E15a: motion blur by the motion vectors (CameraAttributes.motion_blur_*).
++class MotionBlur {
++	struct Params {
++		float reprojection[16];
++		float inv_projection[16];
++		float color_size[2];
++		float tile_count[2];
++		float intensity;
++		float camera_motion;
++		float max_length;
++		float tile_size;
++		uint32_t mode;
++		uint32_t samples;
++		uint32_t frame;
++		uint32_t pad;
++	};
++	static_assert(sizeof(Params) == 176);
++
++	MotionBlurShaderRD shader;
++	RID shader_version;
++	RID pipeline;
++	RID params_buffers[5]; // One per pass (the passes are recorded before the GPU runs them).
++
++public:
++	struct Settings {
++		Projection projection; // Current, as rendered (depth correction, jitter).
++		Projection reprojection; // Current clip -> previous clip (static world).
++		float intensity = 0.5;
++		float camera_motion = 1.0;
++		float max_length = 0.04; // Fraction of the view height.
++		int samples = 12;
++		uint64_t frame = 0;
++	};
++
++	MotionBlur();
++	~MotionBlur();
++
++	// Blurs p_color (storage, RGBA16F, p_color_size) in place by p_velocity / p_depth (internal size).
++	void process(RenderSceneBuffersRD *p_buffers, RID p_color, const Size2i &p_color_size, RID p_velocity, RID p_depth, const Settings &p_settings);
++};
++
++} // namespace RendererRD
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index d2f5b95a0..0af44392e 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -1865,6 +1865,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 
+ 	bool using_upscaling = scale_type != SCALE_NONE;
+ 
++	// Mariner E15a: motion blur reads the motion vectors (objects' own motion needs the viewport to track it: TAA,
++	// a temporal upscaler or RenderingServer.viewport_set_force_motion_vectors).
++	const bool using_motion_blur = rb.is_valid() && rb->get_view_count() == 1 && RSG::camera_attributes->camera_attributes_uses_motion_blur(p_render_data->camera_attributes);
++
+ 	// check if we need motion vectors
+ 	bool motion_vectors_required;
+ 	if (using_debug_mvs) {
+@@ -1875,6 +1879,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 		motion_vectors_required = true;
+ 	} else if (!is_reflection_probe && using_upscaling) {
+ 		motion_vectors_required = true;
++	} else if (!is_reflection_probe && using_motion_blur) {
++		motion_vectors_required = true; // Mariner E15a.
+ 	} else {
+ 		motion_vectors_required = false;
+ 	}
+@@ -2714,7 +2720,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 	RD::get_singleton()->draw_command_begin_label("Resolve");
+ 
+ 	if (rb_data.is_valid() && use_msaa) {
+-		bool resolve_velocity_buffer = (using_taa || using_upscaling || ce_needs_motion_vectors) && rb->has_velocity_buffer(true);
++		bool resolve_velocity_buffer = (using_taa || using_upscaling || ce_needs_motion_vectors || using_motion_blur) && rb->has_velocity_buffer(true);
+ 		for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+ 			RD::get_singleton()->texture_resolve_multisample(rb->get_color_msaa(v), rb->get_internal_texture(v));
+ 			resolve_effects->resolve_depth(rb->get_depth_msaa(v), rb->get_depth_texture(v), rb->get_internal_size(), texture_multisamples[msaa]);
+diff --git a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+index 6038cafb5..9657aa148 100644
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+@@ -497,6 +497,31 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
+ 
+ 	bool dest_is_msaa_2d = rb->get_view_count() == 1 && texture_storage->render_target_get_msaa(render_target) != RSE::VIEWPORT_MSAA_DISABLED;
+ 
++	// Mariner E15a: motion blur by the motion vectors, on the (upscaled) HDR color, before depth of field.
++	if (can_use_effects && can_use_storage && motion_blur && rb->get_view_count() == 1 && RSG::camera_attributes->camera_attributes_uses_motion_blur(p_render_data->camera_attributes)) {
++		RID velocity = _render_buffers_get_velocity_texture(rb);
++		if (velocity.is_null()) {
++			WARN_PRINT_ONCE("Motion blur needs motion vectors: enable TAA, FSR 2 or DLSS, or call RenderingServer.viewport_set_force_motion_vectors(viewport_rid, true).");
++		} else {
++			RENDER_TIMESTAMP("Motion Blur");
++			RD::get_singleton()->draw_command_begin_label("Motion Blur");
++			const RID cam_attributes = p_render_data->camera_attributes;
++			const RenderSceneDataRD *scene_data = p_render_data->scene_data;
++			RendererRD::MotionBlur::Settings settings;
++			settings.projection = scene_data->get_cam_projection();
++			Projection correction;
++			correction.set_depth_correction(true, true, false);
++			settings.reprojection = (correction * scene_data->prev_cam_projection) * Projection(scene_data->prev_cam_transform.affine_inverse() * scene_data->cam_transform) * (correction * scene_data->cam_projection).inverse();
++			settings.intensity = RSG::camera_attributes->camera_attributes_get_motion_blur_intensity(cam_attributes);
++			settings.camera_motion = RSG::camera_attributes->camera_attributes_get_motion_blur_camera_motion(cam_attributes);
++			settings.max_length = RSG::camera_attributes->camera_attributes_get_motion_blur_max_length(cam_attributes);
++			settings.samples = GLOBAL_GET_CACHED(int, "rendering/camera/motion_blur/samples");
++			settings.frame = RSG::rasterizer->get_frame_number();
++			motion_blur->process(rb.ptr(), color_texture, color_size, velocity, rb->get_depth_texture(), settings);
++			RD::get_singleton()->draw_command_end_label();
++		}
++	}
++
+ 	bool using_dof = RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
+ 
+ 	if (using_dof && p_render_data->transparent_bg) {
+@@ -1874,6 +1899,9 @@ void RendererSceneRenderRD::init() {
+ 	}
+ 
+ 	bokeh_dof = memnew(RendererRD::BokehDOF(!can_use_storage));
++	if (can_use_storage) {
++		motion_blur = memnew(RendererRD::MotionBlur); // Mariner E15a.
++	}
+ 	copy_effects = memnew(RendererRD::CopyEffects(raster_effects));
+ 	debug_effects = memnew(RendererRD::DebugEffects);
+ 	luminance = memnew(RendererRD::Luminance(!can_use_storage));
+@@ -1896,6 +1924,10 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
+ 		memdelete(forward_id_storage);
+ 	}
+ 
++	if (motion_blur) {
++		memdelete(motion_blur); // Mariner E15a.
++		motion_blur = nullptr;
++	}
+ 	if (bokeh_dof) {
+ 		memdelete(bokeh_dof);
+ 	}
+diff --git a/servers/rendering/renderer_rd/renderer_scene_render_rd.h b/servers/rendering/renderer_rd/renderer_scene_render_rd.h
+index 5c1398431..18e5e6c61 100644
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.h
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.h
+@@ -36,6 +36,7 @@
+ #include "servers/rendering/renderer_rd/effects/debug_effects.h"
+ #include "servers/rendering/renderer_rd/effects/fsr.h"
+ #include "servers/rendering/renderer_rd/effects/luminance.h"
++#include "servers/rendering/renderer_rd/effects/motion_blur.h"
+ #include "servers/rendering/renderer_rd/effects/resolve.h"
+ #include "servers/rendering/renderer_rd/effects/smaa.h"
+ #include "servers/rendering/renderer_rd/effects/tone_mapper.h"
+@@ -61,6 +62,7 @@ class RendererSceneRenderRD : public RendererSceneRender, public RenderingShader
+ protected:
+ 	RendererRD::ForwardIDStorage *forward_id_storage = nullptr;
+ 	RendererRD::BokehDOF *bokeh_dof = nullptr;
++	RendererRD::MotionBlur *motion_blur = nullptr; // Mariner E15a.
+ 	RendererRD::CopyEffects *copy_effects = nullptr;
+ 	RendererRD::DebugEffects *debug_effects = nullptr;
+ 	RendererRD::Luminance *luminance = nullptr;
+diff --git a/servers/rendering/renderer_rd/shaders/effects/motion_blur.glsl b/servers/rendering/renderer_rd/shaders/effects/motion_blur.glsl
+new file mode 100644
+index 000000000..478896716
+--- /dev/null
++++ b/servers/rendering/renderer_rd/shaders/effects/motion_blur.glsl
+@@ -0,0 +1,175 @@
++#[compute]
++
++#version 450
++
++#VERSION_DEFINES
++
++// Mariner E15a: motion blur by the motion vectors of the frame (camera attributes motion_blur_*).
++// After the idea of McGuire et al., "A Reconstruction Filter for Plausible Motion Blur" (I3D 2012): the largest motion
++// of each tile of pixels and of its neighbor tiles bounds how far a pixel can be smeared; every pixel then gathers
++// samples along that motion, weighted by whether the sampled pixel is in front (its blur reaches here) or behind
++// (seen through this pixel's own blur). Four passes: velocity (pixels, camera motion weighted, depth), tile max,
++// neighbor max, gather (from a copy of the color).
++
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++layout(set = 0, binding = 0) uniform sampler2D velocity_buffer; // prev_uv - uv (internal size).
++layout(set = 0, binding = 1) uniform sampler2D depth_buffer; // Internal size.
++layout(set = 0, binding = 2) uniform sampler2D color_source; // Copy of the color (color size).
++layout(rgba16f, set = 0, binding = 3) uniform restrict image2D prepared; // xy: velocity (px), z: view distance.
++layout(rg16f, set = 0, binding = 4) uniform restrict image2D tile_max;
++layout(rg16f, set = 0, binding = 5) uniform restrict image2D neighbor_max;
++layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D color_dest;
++
++layout(set = 0, binding = 7, std140) uniform Params {
++	mat4 reprojection; // Current clip (depth from the buffer) -> previous clip, static world.
++	mat4 inv_projection; // Current clip -> view.
++	vec2 color_size;
++	vec2 tile_count;
++	float intensity; // Fraction of one frame's motion.
++	float camera_motion; // Weight of the camera's own motion.
++	float max_length; // Pixels.
++	float tile_size; // Pixels.
++	uint mode;
++	uint samples;
++	uint frame;
++	uint pad;
++}
++params;
++
++#define MODE_VELOCITY 0
++#define MODE_TILE_MAX 1
++#define MODE_NEIGHBOR_MAX 2
++#define MODE_GATHER 3
++#define MODE_COPY 4 // color_source -> color_dest (the color as source of the gather).
++
++vec2 camera_velocity(vec2 uv, float depth) {
++	vec4 prev = params.reprojection * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
++	return 0.5 + (prev.xy / prev.w) * 0.5 - uv;
++}
++
++// The longer of two velocities.
++vec2 vmax(vec2 a, vec2 b) {
++	return dot(a, a) >= dot(b, b) ? a : b;
++}
++
++// 1 where a is in front of (or at) b, fading out over a soft extent behind it.
++float closer(float a, float b) {
++	float extent = max(0.05, 0.01 * min(a, b));
++	return clamp(1.0 - (a - b) / extent, 0.0, 1.0);
++}
++
++float cone(float dist, float len) {
++	return clamp(1.0 - dist / max(len, 0.5), 0.0, 1.0);
++}
++
++float cylinder(float dist, float len) {
++	return 1.0 - smoothstep(0.95 * len, 1.05 * len + 0.01, dist);
++}
++
++void main() {
++	ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
++
++	if (params.mode == MODE_VELOCITY) {
++		if (any(greaterThanEqual(pos, ivec2(params.color_size)))) {
++			return;
++		}
++		vec2 uv = (vec2(pos) + 0.5) / params.color_size;
++		vec2 v = textureLod(velocity_buffer, uv, 0.0).xy;
++		float depth = textureLod(depth_buffer, uv, 0.0).r;
++		vec2 v_camera = camera_velocity(uv, depth);
++		if (all(lessThanEqual(v, vec2(-1.0)))) {
++			v = v_camera; // No motion vector written (sky): the camera's motion at that depth.
++		}
++		// Objects' own motion, plus the camera's own motion weighted.
++		v = (v - v_camera) + v_camera * params.camera_motion;
++		vec2 v_px = v * params.color_size * params.intensity;
++		float len = length(v_px);
++		if (len > params.max_length) {
++			v_px *= params.max_length / len;
++		}
++		vec4 view = params.inv_projection * vec4(uv * 2.0 - 1.0, depth, 1.0);
++		float dist = depth <= 0.0 ? 1e6 : length(view.xyz / view.w);
++		imageStore(prepared, pos, vec4(v_px, dist, 0.0));
++		return;
++	}
++
++	if (params.mode == MODE_TILE_MAX) {
++		if (any(greaterThanEqual(pos, ivec2(params.tile_count)))) {
++			return;
++		}
++		int ts = int(params.tile_size);
++		ivec2 from = pos * ts;
++		ivec2 to = min(from + ts, ivec2(params.color_size));
++		vec2 m = vec2(0.0);
++		for (int y = from.y; y < to.y; y++) {
++			for (int x = from.x; x < to.x; x++) {
++				m = vmax(m, imageLoad(prepared, ivec2(x, y)).xy);
++			}
++		}
++		imageStore(tile_max, pos, vec4(m, 0.0, 0.0));
++		return;
++	}
++
++	if (params.mode == MODE_NEIGHBOR_MAX) {
++		if (any(greaterThanEqual(pos, ivec2(params.tile_count)))) {
++			return;
++		}
++		vec2 m = vec2(0.0);
++		for (int y = -1; y <= 1; y++) {
++			for (int x = -1; x <= 1; x++) {
++				ivec2 t = clamp(pos + ivec2(x, y), ivec2(0), ivec2(params.tile_count) - 1);
++				m = vmax(m, imageLoad(tile_max, t).xy);
++			}
++		}
++		imageStore(neighbor_max, pos, vec4(m, 0.0, 0.0));
++		return;
++	}
++
++	if (any(greaterThanEqual(pos, ivec2(params.color_size)))) {
++		return;
++	}
++	if (params.mode == MODE_COPY) {
++		imageStore(color_dest, pos, texelFetch(color_source, pos, 0));
++		return;
++	}
++
++	// MODE_GATHER.
++	vec3 center_color = texelFetch(color_source, pos, 0).rgb;
++	ivec2 tile = min(pos / int(params.tile_size), ivec2(params.tile_count) - 1);
++	vec2 vn = imageLoad(neighbor_max, tile).xy;
++	float vn_len = length(vn);
++	if (vn_len < 0.5) {
++		imageStore(color_dest, pos, vec4(center_color, 1.0));
++		return;
++	}
++	vec4 c = imageLoad(prepared, pos);
++	vec2 vc = c.xy;
++	float vc_len = length(vc);
++	float zc = c.z;
++
++	// Interleaved gradient noise, changing every frame (TAA / upscalers average the steps).
++	float noise = fract(52.9829189 * fract(dot(vec2(pos) + float(params.frame % 64u) * 5.588238, vec2(0.06711056, 0.00583715))));
++
++	float weight = 1.0 / max(vc_len, 1.0);
++	vec3 sum = center_color * weight;
++	float weight_sum = weight;
++	int samples = int(params.samples);
++	for (int i = 0; i < samples; i++) {
++		// Symmetric steps over [-1, 1], jittered; every other along the pixel's own motion where it is long enough
++		// (keeps the blur of thin moving objects inside a fast moving neighborhood).
++		float t = mix(-1.0, 1.0, (float(i) + noise) / float(samples));
++		vec2 dir = ((i & 1) == 1 && vc_len > 0.5) ? vc : vn;
++		vec2 offset = dir * t;
++		ivec2 p = clamp(ivec2(vec2(pos) + 0.5 + offset), ivec2(0), ivec2(params.color_size) - 1);
++		vec4 s = imageLoad(prepared, p);
++		float vs_len = length(s.xy);
++		float dist = length(offset);
++		float front = closer(s.z, zc); // The sample is in front: its blur reaches here.
++		float back = closer(zc, s.z); // The sample is behind: seen through this pixel's blur.
++		float w = front * cone(dist, vs_len) + back * cone(dist, vc_len) + cylinder(dist, vs_len) * cylinder(dist, vc_len) * 2.0;
++		sum += texelFetch(color_source, p, 0).rgb * w;
++		weight_sum += w;
++	}
++	imageStore(color_dest, pos, vec4(sum / weight_sum, 1.0));
++}
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index ef854b239..c900b40f6 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -2919,6 +2919,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("viewport_set_use_debanding", "viewport", "enable"), &RenderingServer::viewport_set_use_debanding);
+ 	ClassDB::bind_method(D_METHOD("viewport_set_use_occlusion_culling", "viewport", "enable"), &RenderingServer::viewport_set_use_occlusion_culling);
+ 	ClassDB::bind_method(D_METHOD("viewport_set_use_hiz_occlusion_culling", "viewport", "enable"), &RenderingServer::viewport_set_use_hiz_occlusion_culling);
++	ClassDB::bind_method(D_METHOD("viewport_set_force_motion_vectors", "viewport", "force_motion_vectors"), &RenderingServer::viewport_set_force_motion_vectors); // Mariner E15a: motion blur without TAA / DLSS.
+ 	ClassDB::bind_method(D_METHOD("viewport_set_hiz_occlusion_reference", "viewport", "reference", "radius"), &RenderingServer::viewport_set_hiz_occlusion_reference);
+ 	ClassDB::bind_method(D_METHOD("viewport_set_raytracing_scene", "viewport", "enable", "cull_mask", "distance"), &RenderingServer::viewport_set_raytracing_scene, DEFVAL(0xFFFFF), DEFVAL(0.0));
+ 	ClassDB::bind_method(D_METHOD("viewport_get_pathtracing_sample_count", "viewport"), &RenderingServer::viewport_get_pathtracing_sample_count);
+@@ -3223,6 +3224,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("camera_attributes_set_dof_blur_quality", "quality", "use_jitter"), &RenderingServer::camera_attributes_set_dof_blur_quality);
+ 	ClassDB::bind_method(D_METHOD("camera_attributes_set_dof_blur_bokeh_shape", "shape"), &RenderingServer::camera_attributes_set_dof_blur_bokeh_shape);
+ 
++	ClassDB::bind_method(D_METHOD("camera_attributes_set_motion_blur", "camera_attributes", "enable", "intensity", "camera_motion", "max_length"), &RenderingServer::camera_attributes_set_motion_blur);
+ 	ClassDB::bind_method(D_METHOD("camera_attributes_set_dof_blur", "camera_attributes", "far_enable", "far_distance", "far_transition", "near_enable", "near_distance", "near_transition", "amount"), &RenderingServer::camera_attributes_set_dof_blur);
+ 	ClassDB::bind_method(D_METHOD("camera_attributes_set_exposure", "camera_attributes", "multiplier", "normalization"), &RenderingServer::camera_attributes_set_exposure);
+ 	ClassDB::bind_method(D_METHOD("camera_attributes_set_auto_exposure", "camera_attributes", "enable", "min_sensitivity", "max_sensitivity", "speed", "scale"), &RenderingServer::camera_attributes_set_auto_exposure);
+@@ -3840,6 +3842,7 @@ void RenderingServer::init() {
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/textures/light_projectors/filter", PROPERTY_HINT_ENUM, "Nearest (Fast),Linear (Fast),Nearest Mipmap (Fast),Linear Mipmap (Fast),Nearest Mipmap Anisotropic (Average),Linear Mipmap Anisotropic (Average)"), RSE::LIGHT_PROJECTOR_FILTER_LINEAR_MIPMAPS);
+ 
+ 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/occlusion_culling/occlusion_rays_per_thread", PROPERTY_HINT_RANGE, "1,2048,1,or_greater"), 512);
++	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/camera/motion_blur/samples", PROPERTY_HINT_RANGE, "4,32,1"), 12); // Mariner E15a.
+ 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/occlusion_culling/hiz_buffer_width", PROPERTY_HINT_RANGE, "32,1024,1"), 256); // Mariner E13.
+ 
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/environment/glow/upscale_mode", PROPERTY_HINT_ENUM, "Linear (Fast),Bicubic (Slow)"), 1);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 385f13f8f..b987ffdc4 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -731,6 +731,7 @@ public:
+ 	virtual void camera_attributes_set_dof_blur_bokeh_shape(RSE::DOFBokehShape p_shape) = 0;
+ 
+ 	virtual void camera_attributes_set_dof_blur(RID p_camera_attributes, bool p_far_enable, float p_far_distance, float p_far_transition, bool p_near_enable, float p_near_distance, float p_near_transition, float p_amount) = 0;
++	virtual void camera_attributes_set_motion_blur(RID p_camera_attributes, bool p_enable, float p_intensity, float p_camera_motion, float p_max_length) = 0; // Mariner E15a.
+ 	virtual void camera_attributes_set_exposure(RID p_camera_attributes, float p_multiplier, float p_exposure_normalization) = 0;
+ 	virtual void camera_attributes_set_auto_exposure(RID p_camera_attributes, bool p_enable, float p_min_sensitivity, float p_max_sensitivity, float p_speed, float p_scale) = 0;
+ 
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 721ae77f9..bca5b90c7 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -933,6 +933,7 @@ public:
+ 	FUNC1(camera_attributes_set_dof_blur_bokeh_shape, RSE::DOFBokehShape)
+ 
+ 	FUNC8(camera_attributes_set_dof_blur, RID, bool, float, float, bool, float, float, float)
++	FUNC5(camera_attributes_set_motion_blur, RID, bool, float, float, float)
+ 	FUNC3(camera_attributes_set_exposure, RID, float, float)
+ 	FUNC6(camera_attributes_set_auto_exposure, RID, bool, float, float, float, float)
+ 
+diff --git a/servers/rendering/storage/camera_attributes_storage.cpp b/servers/rendering/storage/camera_attributes_storage.cpp
+index a8f005723..ab51b9d6a 100644
+--- a/servers/rendering/storage/camera_attributes_storage.cpp
++++ b/servers/rendering/storage/camera_attributes_storage.cpp
+@@ -85,6 +85,33 @@ void RendererCameraAttributes::camera_attributes_set_dof_blur(RID p_camera_attri
+ 	cam_attributes->dof_blur_amount = p_amount;
+ }
+ 
++void RendererCameraAttributes::camera_attributes_set_motion_blur(RID p_camera_attributes, bool p_enable, float p_intensity, float p_camera_motion, float p_max_length) {
++	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
++	ERR_FAIL_NULL(cam_attributes);
++	cam_attributes->motion_blur_enabled = p_enable;
++	cam_attributes->motion_blur_intensity = CLAMP(p_intensity, 0.0f, 4.0f);
++	cam_attributes->motion_blur_camera_motion = CLAMP(p_camera_motion, 0.0f, 1.0f);
++	cam_attributes->motion_blur_max_length = CLAMP(p_max_length, 0.0f, 0.25f);
++}
++
++float RendererCameraAttributes::camera_attributes_get_motion_blur_intensity(RID p_camera_attributes) {
++	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
++	ERR_FAIL_NULL_V(cam_attributes, 0.0);
++	return cam_attributes->motion_blur_intensity;
++}
++
++float RendererCameraAttributes::camera_attributes_get_motion_blur_camera_motion(RID p_camera_attributes) {
++	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
++	ERR_FAIL_NULL_V(cam_attributes, 1.0);
++	return cam_attributes->motion_blur_camera_motion;
++}
++
++float RendererCameraAttributes::camera_attributes_get_motion_blur_max_length(RID p_camera_attributes) {
++	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
++	ERR_FAIL_NULL_V(cam_attributes, 0.0);
++	return cam_attributes->motion_blur_max_length;
++}
++
+ bool RendererCameraAttributes::camera_attributes_get_dof_far_enabled(RID p_camera_attributes) {
+ 	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
+ 	ERR_FAIL_NULL_V(cam_attributes, false);
+diff --git a/servers/rendering/storage/camera_attributes_storage.h b/servers/rendering/storage/camera_attributes_storage.h
+index e8afd9819..b02926045 100644
+--- a/servers/rendering/storage/camera_attributes_storage.h
++++ b/servers/rendering/storage/camera_attributes_storage.h
+@@ -56,6 +56,12 @@ private:
+ 		float dof_blur_near_distance = 2;
+ 		float dof_blur_near_transition = 1;
+ 		float dof_blur_amount = 0.1;
++
++		// Mariner E15a: motion blur.
++		bool motion_blur_enabled = false;
++		float motion_blur_intensity = 0.5; // Fraction of the motion of one frame (shutter angle / 360).
++		float motion_blur_camera_motion = 1.0; // Weight of the camera's own motion (0: objects only).
++		float motion_blur_max_length = 0.04; // Longest blur, fraction of the view height.
+ 	};
+ 
+ 	RSE::DOFBlurQuality dof_blur_quality = RSE::DOF_BLUR_QUALITY_MEDIUM;
+@@ -90,6 +96,16 @@ public:
+ 	float camera_attributes_get_dof_near_transition(RID p_camera_attributes);
+ 	float camera_attributes_get_dof_blur_amount(RID p_camera_attributes);
+ 
++	// Mariner E15a.
++	void camera_attributes_set_motion_blur(RID p_camera_attributes, bool p_enable, float p_intensity, float p_camera_motion, float p_max_length);
++	float camera_attributes_get_motion_blur_intensity(RID p_camera_attributes);
++	float camera_attributes_get_motion_blur_camera_motion(RID p_camera_attributes);
++	float camera_attributes_get_motion_blur_max_length(RID p_camera_attributes);
++	_FORCE_INLINE_ bool camera_attributes_uses_motion_blur(RID p_camera_attributes) {
++		CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
++		return cam_attributes && cam_attributes->motion_blur_enabled && cam_attributes->motion_blur_intensity > 0.0 && cam_attributes->motion_blur_max_length > 0.0;
++	}
++
+ 	_FORCE_INLINE_ bool camera_attributes_uses_dof(RID p_camera_attributes) {
+ 		CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
+ 
+diff --git a/tests/mariner/test_mariner_e15.cpp b/tests/mariner/test_mariner_e15.cpp
+new file mode 100644
+index 000000000..2b9f832c9
+--- /dev/null
++++ b/tests/mariner/test_mariner_e15.cpp
+@@ -0,0 +1,100 @@
++/**************************************************************************/
++/*  test_mariner_e15.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_e15)
++
++#include "core/config/project_settings.h"
++#include "core/object/class_db.h"
++#include "core/object/method_bind.h"
++#include "scene/resources/camera_attributes.h"
++#include "servers/rendering/rendering_server_globals.h"
++#include "servers/rendering/storage/camera_attributes_storage.h"
++
++// Mariner engine patch E15a: motion blur by the motion vectors (CameraAttributes.motion_blur_*). Here: the API, the
++// defaults and the clamping; the blur itself (moving object, still background, camera motion weight) on lavapipe by
++// engine/tests/e15/motion_blur.gd.
++
++namespace TestMarinerE15 {
++
++TEST_CASE("[Mariner][E15a] Motion blur API and settings") {
++	struct Prop {
++		const char *name;
++		Variant::Type type;
++		Variant value;
++	};
++	const Prop props[] = {
++		{ "motion_blur_enabled", Variant::BOOL, false },
++		{ "motion_blur_intensity", Variant::FLOAT, 0.5 },
++		{ "motion_blur_camera_motion", Variant::FLOAT, 1.0 },
++		{ "motion_blur_max_length", Variant::FLOAT, 0.04 },
++	};
++	for (const char *cls : { "CameraAttributesPractical", "CameraAttributesPhysical" }) {
++		for (const Prop &p : props) {
++			PropertyInfo pi;
++			REQUIRE_MESSAGE(ClassDB::get_property_info(cls, p.name, &pi), p.name);
++			CHECK_MESSAGE(pi.type == p.type, p.name);
++			bool valid = false;
++			Variant def = ClassDB::class_get_default_property_value(cls, p.name, &valid);
++			CHECK_MESSAGE(valid, p.name);
++			if (p.type == Variant::FLOAT) {
++				CHECK_MESSAGE(double(def) == doctest::Approx(double(p.value)), p.name);
++			} else {
++				CHECK_MESSAGE(def == p.value, p.name);
++			}
++		}
++	}
++	MethodBind *m = ClassDB::get_method("RenderingServer", "camera_attributes_set_motion_blur");
++	REQUIRE(m != nullptr);
++	CHECK(m->get_argument_count() == 5);
++	CHECK(ProjectSettings::get_singleton()->has_setting("rendering/camera/motion_blur/samples"));
++	CHECK(int(GLOBAL_GET("rendering/camera/motion_blur/samples")) == 12);
++
++	Ref<CameraAttributesPractical> attributes;
++	attributes.instantiate();
++	RendererCameraAttributes *storage = RendererCameraAttributes::get_singleton();
++	REQUIRE(storage != nullptr);
++	const RID rid = attributes->get_rid();
++	CHECK_FALSE(storage->camera_attributes_uses_motion_blur(rid));
++	attributes->set_motion_blur_enabled(true);
++	CHECK(storage->camera_attributes_uses_motion_blur(rid));
++	attributes->set_motion_blur_intensity(9.0);
++	attributes->set_motion_blur_camera_motion(-1.0);
++	attributes->set_motion_blur_max_length(0.5);
++	CHECK(attributes->get_motion_blur_intensity() == doctest::Approx(4.0));
++	CHECK(storage->camera_attributes_get_motion_blur_intensity(rid) == doctest::Approx(4.0));
++	CHECK(storage->camera_attributes_get_motion_blur_camera_motion(rid) == doctest::Approx(0.0));
++	CHECK(storage->camera_attributes_get_motion_blur_max_length(rid) == doctest::Approx(0.25));
++	attributes->set_motion_blur_intensity(0.0);
++	CHECK_FALSE(storage->camera_attributes_uses_motion_blur(rid)); // Zero intensity: off.
++}
++
++} // namespace TestMarinerE15
+-- 
+2.43.0
+

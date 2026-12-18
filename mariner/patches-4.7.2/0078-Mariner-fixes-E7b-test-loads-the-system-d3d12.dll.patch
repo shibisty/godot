@@ -1,0 +1,37 @@
+From d9ee661810d3ecd7181b60b4cdd1f34b51065ebd Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 12 Nov 2026 21:50:52 +0000
+Subject: [PATCH] Mariner fixes: E7b test loads the system d3d12.dll
+
+OS::open_dynamic_library() on Windows wants an existing path; "d3d12.dll" alone
+fails on a real system (it lives in System32).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ tests/mariner/test_mariner_e7b.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/tests/mariner/test_mariner_e7b.cpp b/tests/mariner/test_mariner_e7b.cpp
+index f76dd21f6..371211548 100644
+--- a/tests/mariner/test_mariner_e7b.cpp
++++ b/tests/mariner/test_mariner_e7b.cpp
+@@ -150,8 +150,14 @@ TEST_CASE("[Mariner][E7b] D3D12 shader container: a mesh pipeline compiled by DX
+ 		MESSAGE("dxcompiler.dll not found next to the executable: skipped.");
+ 		return;
+ 	}
++	// d3d12.dll of the system (open_dynamic_library() wants an existing path), or one next to the executable.
+ 	void *lib_d3d12 = nullptr;
+-	REQUIRE(OS::get_singleton()->open_dynamic_library("d3d12.dll", lib_d3d12) == OK);
++	const String system_d3d12 = OS::get_singleton()->get_environment("WINDIR").path_join("System32").path_join("d3d12.dll");
++	if (OS::get_singleton()->open_dynamic_library(system_d3d12, lib_d3d12) != OK) {
++		const String local_d3d12 = OS::get_singleton()->get_executable_path().get_base_dir().path_join("d3d12.dll");
++		REQUIRE(OS::get_singleton()->open_dynamic_library(local_d3d12, lib_d3d12) == OK);
++	}
++	REQUIRE(lib_d3d12 != nullptr);
+ 
+ 	Vector<RD::ShaderStageSPIRVData> stages;
+ 	const RD::ShaderStage stage_kinds[3] = { RD::SHADER_STAGE_TASK, RD::SHADER_STAGE_MESH, RD::SHADER_STAGE_FRAGMENT };
+-- 
+2.43.0
+

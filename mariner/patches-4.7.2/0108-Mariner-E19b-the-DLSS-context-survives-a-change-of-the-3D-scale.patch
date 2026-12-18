@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 18 Nov 2026 19:40:00 +0000
+Subject: [PATCH] Mariner E19b: the DLSS context survives a change of the 3D
+ scale
+
+A new scaling_3d_scale (the dynamic resolution of E19 steps it) reconfigures
+the render buffers, and their DLSS context was freed with them. The new context
+waits 4 warm-up frames, and for those frames the viewport shows the jittered
+internal image: the whole picture shifts by 1-2 pixels four frames in a row at
+every step (measured on the Terra stand, RTX 2070, DLSS, 0.65 -> 0.60).
+
+The context is now parked for 8 frames instead of freed; render buffers with
+the same target size take it back. DLSS goes on at the new render size: within
+the range of its quality mode without a reset, outside of it with another mode
+but still without the warm-up. With frame generation running on the viewport
+the context is freed as before.
+---
+ servers/rendering/renderer_rd/effects/dlss.cpp     | 56 ++++++++++++++++++++++
+ servers/rendering/renderer_rd/effects/dlss.h       |  8 ++++
+ .../forward_clustered/render_forward_clustered.cpp |  3 +-
+ 3 files changed, 66 insertions(+), 1 deletion(-)
+
+diff --git a/servers/rendering/renderer_rd/effects/dlss.cpp b/servers/rendering/renderer_rd/effects/dlss.cpp
+index 17f390201a..f835b05183 100644
+--- a/servers/rendering/renderer_rd/effects/dlss.cpp
++++ b/servers/rendering/renderer_rd/effects/dlss.cpp
+@@ -169,11 +169,60 @@ DLSSEffect::DLSSEffect() {
+ }
+ 
+ DLSSEffect::~DLSSEffect() {
++	purge_parked(true);
+ 	shaders.mvec_decode_shader.version_free(shaders.mvec_decode_version);
+ }
+ 
++// Mariner E19b: contexts whose render buffers were reconfigured, kept for DLSS_PARK_FRAMES frames.
++static LocalVector<DLSSContext *> g_dlss_parked;
++static constexpr uint64_t DLSS_PARK_FRAMES = 8;
++
++void DLSSEffect::park_context(DLSSContext *p_context) {
++	if (p_context == nullptr) {
++		return;
++	}
++	DLSSContextInner *inner = (DLSSContextInner *)p_context;
++	// With frame generation running on this viewport the old rule stays: its tags are gone, so it must stop now.
++	if (StreamlineContext::get().dlssg_active() && (uint32_t)StreamlineContext::get().dlssg_viewport == (uint32_t)inner->viewport) {
++		memdelete(p_context);
++		return;
++	}
++	p_context->parked_frame = RD::get_singleton()->get_frames_drawn();
++	g_dlss_parked.push_back(p_context);
++}
++
++void DLSSEffect::purge_parked(bool p_all) {
++	const uint64_t frame = RD::get_singleton() ? RD::get_singleton()->get_frames_drawn() : 0;
++	for (uint32_t i = g_dlss_parked.size(); i-- > 0;) {
++		if (p_all || frame - g_dlss_parked[i]->parked_frame > DLSS_PARK_FRAMES) {
++			memdelete(g_dlss_parked[i]);
++			g_dlss_parked.remove_at(i);
++		}
++	}
++}
++
+ DLSSContext *DLSSEffect::create_context(Size2i p_internal_size, Size2i p_target_size) {
++	purge_parked();
++	// Mariner E19b: the render buffers were only resized inside (dynamic resolution, a new scaling_3d_scale): take the
++	// context they had. DLSS accepts a changing render size within the range of its quality mode without a reset.
++	for (uint32_t i = 0; i < g_dlss_parked.size(); i++) {
++		DLSSContextInner *parked = (DLSSContextInner *)g_dlss_parked[i];
++		if (parked->target_size != p_target_size || parked->currentDlssOptions.mode == sl::DLSSMode::eOff) {
++			continue;
++		}
++		g_dlss_parked.remove_at(i);
++		const sl::DLSSOptimalSettings &os = parked->currentOptimalSettings;
++		const bool fits = (uint32_t)p_internal_size.width >= os.renderWidthMin && (uint32_t)p_internal_size.width <= os.renderWidthMax &&
++				(uint32_t)p_internal_size.height >= os.renderHeightMin && (uint32_t)p_internal_size.height <= os.renderHeightMax;
++		if (!fits) {
++			// Out of the mode's range: another quality mode (DLSS resets its history itself), still no warm-up.
++			parked->currentDlssOptions.mode = parked->find_optimal_mode(p_target_size.width, p_target_size.height, p_internal_size.width, p_internal_size.height, parked->currentOptimalSettings);
++		}
++		return parked;
++	}
++
+ 	DLSSContextInner *context = memnew(RendererRD::DLSSContextInner);
++	context->target_size = p_target_size;
+ 
+ 	context->currentDlssOptions.mode = context->find_optimal_mode(p_target_size.width, p_target_size.height, p_internal_size.width, p_internal_size.height, context->currentOptimalSettings);
+ 	context->currentDlssOptions.outputWidth = p_target_size.width;
+@@ -209,6 +258,7 @@ static sl::float3 sl_convert_vector(const Vector3 &vec) {
+ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
+ 	DLSSContextInner *context = (DLSSContextInner *)p_params.context;
+ 	ERR_FAIL_NULL(context);
++	purge_parked(); // Mariner E19b: contexts nobody took back.
+ 
+ 	// Delay enablement.
+ 	if (context->delay > 0) {
+@@ -468,6 +518,12 @@ bool DLSSEffect::is_ready(DLSSContext *p_context) {
+ #else
+ DLSSEffect::DLSSEffect() {}
+ DLSSEffect::~DLSSEffect() {}
++void DLSSEffect::park_context(DLSSContext *p_context) {
++	if (p_context) {
++		memdelete(p_context);
++	}
++}
++void DLSSEffect::purge_parked(bool p_all) {}
+ DLSSContext *DLSSEffect::create_context(Size2i p_internal_size, Size2i p_target_size) {
+ 	return nullptr;
+ }
+diff --git a/servers/rendering/renderer_rd/effects/dlss.h b/servers/rendering/renderer_rd/effects/dlss.h
+index 2cb7ccdb94..6041e59ed5 100644
+--- a/servers/rendering/renderer_rd/effects/dlss.h
++++ b/servers/rendering/renderer_rd/effects/dlss.h
+@@ -70,6 +70,9 @@ public:
+ 	DLSSEffect *last_effect = nullptr;
+ 	bool is_d3d12 = false;
+ 	int delay = 4; // Warmup frames before DLSS evaluates (Vulkan stability workaround).
++	// Mariner E19b: a context outlives its render buffers when only the 3D scale changes (dynamic resolution).
++	Size2i target_size;
++	uint64_t parked_frame = 0;
+ 
+ 	virtual ~DLSSContext() {}
+ };
+@@ -85,6 +88,11 @@ public:
+ 	DLSSEffect();
+ 	~DLSSEffect();
+ 	DLSSContext *create_context(Size2i p_internal_size, Size2i p_target_size);
++	// Mariner E19b: instead of freeing the context with its render buffers, keep it for a few frames: when the
++	// buffers come back with the same target size (the 3D scale changed), create_context() returns it and DLSS goes on
++	// without its warm-up frames (4 frames of the jittered internal image on screen) and with its history.
++	static void park_context(DLSSContext *p_context);
++	static void purge_parked(bool p_all = false);
+ 	void upscale(const DLSSContext::Parameters &p_params);
+ 	bool is_ready(DLSSContext *p_context);
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index fa641fba42..0586cb95ea 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -178,7 +178,8 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
+ 	fsr3_failed = false;
+ 
+ 	if (dlss_context) {
+-		memdelete(dlss_context);
++		// Mariner E19b: kept for a few frames: a change of the 3D scale gets it back (no DLSS warm-up, history kept).
++		RendererRD::DLSSEffect::park_context(dlss_context);
+ 		dlss_context = nullptr;
+ 	}
+ 
+-- 
+2.43.0
+

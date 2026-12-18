@@ -1,0 +1,1767 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 16 Nov 2026 18:22:50 +0000
+Subject: [PATCH 088/119] L1: screen space probes of the DDGI over the hardware
+ raytracing scene
+
+Environment.ddgi_screen_probes_enabled / _size (8 or 16 px) / _hysteresis and
+RenderingServer.environment_set_ddgi_screen_probes(). A probe per pixel tile on
+the visible surface (depth + normals of the prepass, jittered per frame), 8x8
+world octahedral directions per probe traced with ray queries (upper
+hemisphere; ddgi_trace.glsl MODE_SCREEN_PROBES shares the hit shading of the
+DDGI rays through trace_radiance()). Hits that were on screen in the previous
+frame take its lit color (GI-1.0 / Brixelizer GI style radiance cache, MIT),
+the others are shaded as the DDGI rays (direct light with shadow rays + the
+probe grids). Temporal reprojection of each probe's radiance, L1 SH projection,
+a 3x3 plane / normal aware filter; the scene shader blends the SH irradiance of
+the four probes around a pixel over the DDGI result where they lie on the
+pixel's surface (else the grids, as before). Forces the depth prepass with
+normals; single view, Forward+ with ray query.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/Environment.xml                   |   9 +
+ doc/classes/RenderingServer.xml               |  10 +
+ scene/resources/environment.cpp               |  39 +++
+ scene/resources/environment.h                 |   9 +
+ .../forward_clustered/render_ddgi.cpp         | 322 ++++++++++++++++--
+ .../forward_clustered/render_ddgi.h           |  40 +++
+ .../render_forward_clustered.cpp              |  30 +-
+ .../renderer_rd/shaders/ddgi_data_inc.glsl    |  18 +
+ .../scene_forward_clustered.glsl              |   7 +
+ .../scene_forward_clustered_inc.glsl          |  57 ++++
+ .../raytracing/ddgi_screen_probes.glsl        | 315 +++++++++++++++++
+ .../shaders/raytracing/ddgi_trace.glsl        | 184 ++++++++--
+ .../storage_rd/render_scene_buffers_rd.cpp    |  13 +
+ .../storage_rd/render_scene_buffers_rd.h      |  20 ++
+ servers/rendering/renderer_scene_cull.h       |   1 +
+ servers/rendering/renderer_scene_render.cpp   |   4 +
+ servers/rendering/renderer_scene_render.h     |   1 +
+ servers/rendering/rendering_method.h          |   1 +
+ servers/rendering/rendering_server.cpp        |   1 +
+ servers/rendering/rendering_server.h          |   1 +
+ servers/rendering/rendering_server_default.h  |   1 +
+ .../rendering/storage/environment_storage.cpp |  27 ++
+ .../rendering/storage/environment_storage.h   |   7 +
+ tests/mariner/test_mariner_l1.cpp             | 133 ++++++++
+ 24 files changed, 1178 insertions(+), 72 deletions(-)
+ create mode 100644 servers/rendering/renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl
+ create mode 100644 tests/mariner/test_mariner_l1.cpp
+
+diff --git a/doc/classes/Environment.xml b/doc/classes/Environment.xml
+index 326cc17ac2..45c5bd9197 100644
+--- a/doc/classes/Environment.xml
++++ b/doc/classes/Environment.xml
+@@ -194,6 +194,15 @@
+ 		<member name="ddgi_sea_level" type="float" setter="set_ddgi_sea_level" getter="get_ddgi_sea_level" default="0.0">
+ 			Height of the [member ddgi_sea_enabled] sea plane (world Y, meters). Set it to the mean water level; waves are not modeled in the probe rays.
+ 		</member>
++		<member name="ddgi_screen_probes_enabled" type="bool" setter="set_ddgi_screen_probes_enabled" getter="is_ddgi_screen_probes_enabled" default="false">
++			If [code]true[/code], the diffuse indirect light of opaque surfaces comes from probes placed on the visible surfaces every frame (one per [member ddgi_screen_probes_size] pixels, Lumen style), each tracing a hemisphere of rays in the raytracing scene: hits that were on screen last frame take their lit color (bounces of every light, the sky and emission, at screen resolution), the others are shaded like the DDGI probe rays. The probes keep the contact light and shadow that the world grid misses: under a ship's flare, in ruts, between rocks and trees, on the leeward side of a dune. Where no screen probe fits a pixel (edges, transparent surfaces, newly visible surfaces) the DDGI grids apply as before. Needs [member ddgi_enabled], a single view and [member Viewport.raytracing_scene_enabled]; forces the depth prepass with normals. Mariner engine patch L1.
++		</member>
++		<member name="ddgi_screen_probes_hysteresis" type="float" setter="set_ddgi_screen_probes_hysteresis" getter="get_ddgi_screen_probes_hysteresis" default="0.9">
++			How much of the screen probes' light of the previous frame is kept (reprojected to where the probe is now). Higher is smoother and slower to react to moving lights; history is dropped where the surface under a probe changed.
++		</member>
++		<member name="ddgi_screen_probes_size" type="int" setter="set_ddgi_screen_probes_size" getter="get_ddgi_screen_probes_size" default="16">
++			Screen pixels per probe: [code]16[/code] or [code]8[/code] (four times the rays, finer contact light). Each probe traces up to 32 rays per frame (the upper half of an 8x8 octahedral map).
++		</member>
+ 		<member name="ddgi_sky_energy" type="float" setter="set_ddgi_sky_energy" getter="get_ddgi_sky_energy" default="1.0">
+ 			Multiplier of the DDGI sky channel: light that came from the ambient light / sky, with its bounces (and the sky reflection and the ambient light where no probe grid applies). Acts at once, the probes do not need to converge again: for a lightning flash or quick cloud changes set it every frame. Mariner engine patch E12.
+ 		</member>
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index ff6d07fa08..3e10f67a40 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -1549,6 +1549,16 @@
+ 				Sets the endless sea plane seen by the DDGI probe rays, see [member Environment.ddgi_sea_enabled], [member Environment.ddgi_sea_level] and [member Environment.ddgi_sea_color].
+ 			</description>
+ 		</method>
++		<method name="environment_set_ddgi_screen_probes">
++			<return type="void" />
++			<param index="0" name="env" type="RID" />
++			<param index="1" name="enable" type="bool" />
++			<param index="2" name="size" type="int" />
++			<param index="3" name="hysteresis" type="float" />
++			<description>
++				Sets the screen space probes of the DDGI, see [member Environment.ddgi_screen_probes_enabled], [member Environment.ddgi_screen_probes_size] and [member Environment.ddgi_screen_probes_hysteresis].
++			</description>
++		</method>
+ 		<method name="environment_set_ddgi_update">
+ 			<return type="void" />
+ 			<param index="0" name="env" type="RID" />
+diff --git a/scene/resources/environment.cpp b/scene/resources/environment.cpp
+index 39c90b1551..52cc0f0f6a 100644
+--- a/scene/resources/environment.cpp
++++ b/scene/resources/environment.cpp
+@@ -1627,11 +1627,41 @@ Color Environment::get_ddgi_sea_color() const {
+ 	return ddgi_sea_color;
+ }
+ 
++// Screen space probes over the raytracing scene (Mariner L1).
++
++void Environment::set_ddgi_screen_probes_enabled(bool p_enabled) {
++	ddgi_screen_probes_enabled = p_enabled;
++	_update_ddgi();
++}
++
++bool Environment::is_ddgi_screen_probes_enabled() const {
++	return ddgi_screen_probes_enabled;
++}
++
++void Environment::set_ddgi_screen_probes_size(int p_size) {
++	ddgi_screen_probes_size = p_size <= 8 ? 8 : 16;
++	_update_ddgi();
++}
++
++int Environment::get_ddgi_screen_probes_size() const {
++	return ddgi_screen_probes_size;
++}
++
++void Environment::set_ddgi_screen_probes_hysteresis(float p_hysteresis) {
++	ddgi_screen_probes_hysteresis = CLAMP(p_hysteresis, 0.0f, 0.98f);
++	_update_ddgi();
++}
++
++float Environment::get_ddgi_screen_probes_hysteresis() const {
++	return ddgi_screen_probes_hysteresis;
++}
++
+ void Environment::_update_ddgi() {
+ 	RS::get_singleton()->environment_set_ddgi(environment, ddgi_enabled, ddgi_probe_count, ddgi_probe_spacing, ddgi_rays_per_probe, ddgi_hysteresis, ddgi_energy, ddgi_bias, ddgi_specular_occlusion);
+ 	RS::get_singleton()->environment_set_ddgi_update(environment, ddgi_probes_per_frame, ddgi_relocation);
+ 	RS::get_singleton()->environment_set_ddgi_channels(environment, ddgi_sky_energy, ddgi_lights_energy);
+ 	RS::get_singleton()->environment_set_ddgi_sea(environment, ddgi_sea_enabled, ddgi_sea_level, ddgi_sea_color);
++	RS::get_singleton()->environment_set_ddgi_screen_probes(environment, ddgi_screen_probes_enabled, ddgi_screen_probes_size, ddgi_screen_probes_hysteresis);
+ }
+ 
+ // Wetness of the world (Mariner G4).
+@@ -2393,6 +2423,12 @@ void Environment::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_ddgi_sea_level"), &Environment::get_ddgi_sea_level);
+ 	ClassDB::bind_method(D_METHOD("set_ddgi_sea_color", "color"), &Environment::set_ddgi_sea_color);
+ 	ClassDB::bind_method(D_METHOD("get_ddgi_sea_color"), &Environment::get_ddgi_sea_color);
++	ClassDB::bind_method(D_METHOD("set_ddgi_screen_probes_enabled", "enabled"), &Environment::set_ddgi_screen_probes_enabled);
++	ClassDB::bind_method(D_METHOD("is_ddgi_screen_probes_enabled"), &Environment::is_ddgi_screen_probes_enabled);
++	ClassDB::bind_method(D_METHOD("set_ddgi_screen_probes_size", "size"), &Environment::set_ddgi_screen_probes_size);
++	ClassDB::bind_method(D_METHOD("get_ddgi_screen_probes_size"), &Environment::get_ddgi_screen_probes_size);
++	ClassDB::bind_method(D_METHOD("set_ddgi_screen_probes_hysteresis", "hysteresis"), &Environment::set_ddgi_screen_probes_hysteresis);
++	ClassDB::bind_method(D_METHOD("get_ddgi_screen_probes_hysteresis"), &Environment::get_ddgi_screen_probes_hysteresis);
+ 
+ 	ADD_GROUP("DDGI", "ddgi_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ddgi_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_ddgi_enabled", "is_ddgi_enabled");
+@@ -2410,6 +2446,9 @@ void Environment::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ddgi_sea_enabled"), "set_ddgi_sea_enabled", "is_ddgi_sea_enabled");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_sea_level", PROPERTY_HINT_RANGE, "-100,100,0.01,or_less,or_greater,suffix:m"), "set_ddgi_sea_level", "get_ddgi_sea_level");
+ 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "ddgi_sea_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_ddgi_sea_color", "get_ddgi_sea_color");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ddgi_screen_probes_enabled"), "set_ddgi_screen_probes_enabled", "is_ddgi_screen_probes_enabled");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "ddgi_screen_probes_size", PROPERTY_HINT_ENUM, "8 px:8,16 px:16"), "set_ddgi_screen_probes_size", "get_ddgi_screen_probes_size");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_screen_probes_hysteresis", PROPERTY_HINT_RANGE, "0,0.98,0.01"), "set_ddgi_screen_probes_hysteresis", "get_ddgi_screen_probes_hysteresis");
+ 
+ 	// Overhead map (Mariner G1a).
+ 	ClassDB::bind_method(D_METHOD("set_overhead_map_enabled", "enabled"), &Environment::set_overhead_map_enabled);
+diff --git a/scene/resources/environment.h b/scene/resources/environment.h
+index 38c67454ac..da484df790 100644
+--- a/scene/resources/environment.h
++++ b/scene/resources/environment.h
+@@ -320,6 +320,9 @@ private:
+ 	bool ddgi_sea_enabled = false;
+ 	float ddgi_sea_level = 0.0;
+ 	Color ddgi_sea_color = Color(0.02, 0.08, 0.1);
++	bool ddgi_screen_probes_enabled = false; // Mariner L1.
++	int ddgi_screen_probes_size = 16;
++	float ddgi_screen_probes_hysteresis = 0.9;
+ 	void _update_ddgi();
+ 
+ 	// Overhead map (Mariner G1a).
+@@ -679,6 +682,12 @@ public:
+ 	float get_ddgi_sea_level() const;
+ 	void set_ddgi_sea_color(const Color &p_color);
+ 	Color get_ddgi_sea_color() const;
++	void set_ddgi_screen_probes_enabled(bool p_enabled); // Mariner L1.
++	bool is_ddgi_screen_probes_enabled() const;
++	void set_ddgi_screen_probes_size(int p_size);
++	int get_ddgi_screen_probes_size() const;
++	void set_ddgi_screen_probes_hysteresis(float p_hysteresis);
++	float get_ddgi_screen_probes_hysteresis() const;
+ 
+ 	// Wetness of the world (Mariner G4).
+ 	void set_wetness(float p_wetness);
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
+index cd14931357..2f09ba3cc0 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
+@@ -172,6 +172,8 @@ void RenderDDGI::_initialize(RendererSceneRenderRD *p_owner) {
+ 	Vector<String> variants;
+ 	variants.push_back("\n");
+ 	variants.push_back("\n#define USE_RADIANCE_OCTMAP_ARRAY\n");
++	variants.push_back("\n#define MODE_SCREEN_PROBES\n"); // Mariner L1.
++	variants.push_back("\n#define MODE_SCREEN_PROBES\n#define USE_RADIANCE_OCTMAP_ARRAY\n");
+ 	trace_shader.initialize(variants, defines);
+ 	trace_version = trace_shader.version_create();
+ 	for (int i = 0; i < TRACE_MAX; i++) {
+@@ -185,6 +187,19 @@ void RenderDDGI::_initialize(RendererSceneRenderRD *p_owner) {
+ 	update_version = update_shader.version_create();
+ 	update_shader_rd = update_shader.version_get_shader(update_version, 0);
+ 	update_pipeline = update_shader_rd.is_valid() ? rd->compute_pipeline_create(update_shader_rd) : RID();
++
++	// Mariner L1.
++	Vector<String> screen_variants;
++	screen_variants.push_back("\n#define MODE_PLACE\n");
++	screen_variants.push_back("\n#define MODE_INTEGRATE\n");
++	screen_variants.push_back("\n#define MODE_FILTER\n");
++	screen_variants.push_back("\n#define MODE_STORE_COLOR\n");
++	screen_shader.initialize(screen_variants);
++	screen_version = screen_shader.version_create();
++	for (int i = 0; i < SCREEN_MAX; i++) {
++		screen_shader_rd[i] = screen_shader.version_get_shader(screen_version, i);
++		screen_pipeline[i] = screen_shader_rd[i].is_valid() ? rd->compute_pipeline_create(screen_shader_rd[i]) : RID();
++	}
+ }
+ 
+ RID RenderDDGI::get_inactive_params_buffer() {
+@@ -275,9 +290,7 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
+ 
+ 	RD *rd = RD::get_singleton();
+ 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
+-	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
+ 	RendererEnvironmentStorage *env_storage = RendererEnvironmentStorage::get_singleton();
+-	const RenderSceneBuffersRD::RaytracingScene &rts = rb->raytracing_scene;
+ 	const RID env = p_render_data->environment;
+ 
+ 	// What to update: the world grid around the camera (Environment) and the grid of a DDGIVolume3D (the ship).
+@@ -405,15 +418,11 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
+ 	push.ray_length = MAX(p_render_data->scene_data->z_far * 2.0f, 1000.0f);
+ 
+ 	UniformSetCacheRD *cache = UniformSetCacheRD::get_singleton();
+-	RID linear_clamp = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+-	RID linear_repeat = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
+-	RID nearest_repeat = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
+-	const RID black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+-	auto tex = [&](uint32_t p_volume, RID p_texture) -> RID {
+-		return setups[p_volume].enabled && p_texture.is_valid() ? p_texture : black;
+-	};
+-	const RenderSceneBuffersRD::DDGIVolume &w = dd.volumes[RenderSceneBuffersRD::DDGI_VOLUME_WORLD];
+-	const RenderSceneBuffersRD::DDGIVolume &l = dd.volumes[RenderSceneBuffersRD::DDGI_VOLUME_LOCAL];
++	frame_trace.scene_uniform_buffer = p_scene_uniform_buffer;
++	frame_trace.radiance = radiance;
++	frame_trace.light_count = light_count;
++	frame_trace.flags = push.flags;
++	frame_trace.ray_length = push.ray_length;
+ 	RID trace_rd = trace_shader_rd[variant];
+ 	RID trace_set1 = rb->get_raytracing_texture_uniform_set(trace_rd, 1);
+ 
+@@ -422,29 +431,7 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
+ 			continue;
+ 		}
+ 		const RenderSceneBuffersRD::DDGIVolume &v = dd.volumes[vi];
+-		RID trace_set0 = cache->get_cache(trace_rd, 0,
+-				RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, rts.tlas),
+-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, rts.instance_buffer),
+-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, rts.material_buffer),
+-				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 3, p_scene_uniform_buffer),
+-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, dd.light_buffer),
+-				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 5, dd.params_buffer),
+-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, radiance),
+-				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 7, linear_clamp),
+-				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 8, linear_repeat),
+-				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 9, nearest_repeat),
+-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, v.rays),
+-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 11, tex(0, w.irradiance)),
+-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, tex(0, w.distance)),
+-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, tex(0, w.probe_data)),
+-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, v.probe_state),
+-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, v.slot_list),
+-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 16, tex(1, l.irradiance)),
+-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 17, tex(1, l.distance)),
+-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 18, tex(1, l.probe_data)),
+-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 19, tex(0, w.irradiance_lights)),
+-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 20, tex(1, l.irradiance_lights)),
+-				rb->get_raytracing_geometry_buffers_uniform(30)); // Mariner E5d: RT_GEOMETRY_BUFFERS_BINDING.
++		RID trace_set0 = cache->get_cache_vec(trace_rd, 0, _trace_uniforms(rb.ptr(), v.rays, v.probe_state, v.slot_list, false));
+ 		RID update_set = cache->get_cache(update_shader_rd, 0,
+ 				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, dd.params_buffer),
+ 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, v.rays),
+@@ -488,12 +475,279 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
+ 	return true;
+ }
+ 
++LocalVector<RD::Uniform> RenderDDGI::_trace_uniforms(RenderSceneBuffersRD *p_rb, RID p_binding_10, RID p_binding_14, RID p_binding_15, bool p_screen) const {
++	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
++	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
++	const RenderSceneBuffersRD::RaytracingScene &rts = p_rb->raytracing_scene;
++	const RenderSceneBuffersRD::DDGI &dd = p_rb->ddgi;
++	RID linear_clamp = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
++	RID linear_repeat = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
++	RID nearest_repeat = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
++	const RID black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
++	auto tex = [&](RID p_texture) -> RID {
++		return p_texture.is_valid() ? p_texture : black;
++	};
++	const RenderSceneBuffersRD::DDGIVolume &w = dd.volumes[RenderSceneBuffersRD::DDGI_VOLUME_WORLD];
++	const RenderSceneBuffersRD::DDGIVolume &l = dd.volumes[RenderSceneBuffersRD::DDGI_VOLUME_LOCAL];
++	LocalVector<RD::Uniform> u;
++	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, rts.tlas));
++	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, rts.instance_buffer));
++	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, rts.material_buffer));
++	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 3, frame_trace.scene_uniform_buffer));
++	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, dd.light_buffer));
++	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 5, dd.params_buffer));
++	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, frame_trace.radiance));
++	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 7, linear_clamp));
++	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 8, linear_repeat));
++	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 9, nearest_repeat));
++	u.push_back(RD::Uniform(p_screen ? RD::UNIFORM_TYPE_IMAGE : RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, p_binding_10));
++	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 11, tex(w.irradiance)));
++	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, tex(w.distance)));
++	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, tex(w.probe_data)));
++	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, p_binding_14));
++	u.push_back(RD::Uniform(p_screen ? RD::UNIFORM_TYPE_TEXTURE : RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, p_binding_15));
++	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 16, tex(l.irradiance)));
++	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 17, tex(l.distance)));
++	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 18, tex(l.probe_data)));
++	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 19, tex(w.irradiance_lights)));
++	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 20, tex(l.irradiance_lights)));
++	u.push_back(p_rb->get_raytracing_geometry_buffers_uniform(30)); // Mariner E5d: RT_GEOMETRY_BUFFERS_BINDING.
++	return u;
++}
++
++// Mariner L1: screen space probes.
++
++Size2i RenderDDGI::screen_probe_grid(const Size2i &p_internal_size, uint32_t p_tile) {
++	const int tile = int(MAX(p_tile, 1u));
++	return Size2i((p_internal_size.width + tile - 1) / tile, (p_internal_size.height + tile - 1) / tile);
++}
++
++RID RenderDDGI::get_inactive_screen_buffer() {
++	if (inactive_screen_buffer.is_null()) {
++		Vector<uint8_t> data;
++		data.resize(64); // Header (active flag clear) + one SH / one probe.
++		memset(data.ptrw(), 0, data.size());
++		inactive_screen_buffer = RD::get_singleton()->storage_buffer_create(data.size(), data);
++		RD::get_singleton()->set_resource_name(inactive_screen_buffer, "DDGI screen probes (inactive)");
++	}
++	return inactive_screen_buffer;
++}
++
++struct ScreenProbesPushConstant {
++	uint32_t grid_x;
++	uint32_t grid_y;
++	uint32_t tile;
++	uint32_t frame_index;
++	uint32_t width;
++	uint32_t height;
++	float hysteresis;
++	uint32_t has_history;
++};
++
++bool RenderDDGI::update_screen_probes(RendererSceneRenderRD *p_owner, const RenderDataRD *p_render_data, RID p_depth, RID p_normal_roughness) {
++	ERR_FAIL_NULL_V(p_render_data, false);
++	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
++	ERR_FAIL_COND_V(rb.is_null(), false);
++	RenderSceneBuffersRD::DDGIScreenProbes &sp = rb->ddgi_screen;
++	if (!initialized || !rb->ddgi.active || p_depth.is_null() || p_normal_roughness.is_null() || frame_trace.scene_uniform_buffer.is_null()) {
++		return false;
++	}
++	const TraceVariant variant = use_octmap_array ? TRACE_SCREEN_RADIANCE_ARRAY : TRACE_SCREEN_RADIANCE_2D;
++	for (int i = 0; i < SCREEN_MAX; i++) {
++		ERR_FAIL_COND_V(screen_pipeline[i].is_null(), false);
++	}
++	ERR_FAIL_COND_V(trace_pipeline[variant].is_null(), false);
++
++	RD *rd = RD::get_singleton();
++	RendererEnvironmentStorage *env_storage = RendererEnvironmentStorage::get_singleton();
++	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
++	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
++	const RID env = p_render_data->environment;
++	const uint32_t tile = uint32_t(env_storage->environment_get_ddgi_screen_probes_size(env));
++	const Size2i internal_size = rb->get_internal_size();
++	const Size2i grid = screen_probe_grid(internal_size, tile);
++	const uint32_t probe_count = uint32_t(grid.width * grid.height);
++
++	if (sp.trace.is_null() || sp.tile != tile || sp.internal_size != internal_size) {
++		rb->free_ddgi_screen_probes();
++		RD::TextureFormat tf;
++		tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
++		tf.width = grid.width * IRRADIANCE_TEXELS;
++		tf.height = grid.height * IRRADIANCE_TEXELS;
++		tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
++		sp.trace = rd->texture_create(tf, RD::TextureView());
++		rd->set_resource_name(sp.trace, "DDGI screen probes trace");
++		for (int i = 0; i < 2; i++) {
++			sp.radiance[i] = rd->texture_create(tf, RD::TextureView());
++			rd->set_resource_name(sp.radiance[i], "DDGI screen probes radiance");
++			rd->texture_clear(sp.radiance[i], Color(0, 0, 0, 0), 0, 1, 0, 1);
++			sp.probes[i] = rd->storage_buffer_create(probe_count * 32);
++			rd->set_resource_name(sp.probes[i], "DDGI screen probes");
++		}
++		sp.sh = rd->storage_buffer_create(16 + probe_count * 48);
++		rd->set_resource_name(sp.sh, "DDGI screen probes SH");
++		sp.sh_filtered = rd->storage_buffer_create(16 + probe_count * 48);
++		rd->set_resource_name(sp.sh_filtered, "DDGI screen probes SH (filtered)");
++		tf.width = internal_size.width;
++		tf.height = internal_size.height;
++		sp.last_color = rd->texture_create(tf, RD::TextureView());
++		rd->set_resource_name(sp.last_color, "DDGI screen probes last color");
++		rd->texture_clear(sp.last_color, Color(0, 0, 0, 0), 0, 1, 0, 1);
++		sp.tile = tile;
++		sp.internal_size = internal_size;
++		sp.grid = grid;
++		sp.current = 0;
++		sp.has_history = false;
++		sp.has_last_color = false;
++	}
++	// History only from the previous frame (a gap in updates drops it).
++	const uint64_t frame = RSG::rasterizer->get_frame_number();
++	const bool history = sp.has_history && sp.frame + 1 == frame;
++	sp.current ^= 1u;
++	const uint32_t cur = sp.current;
++	const uint32_t prev = cur ^ 1u;
++
++	RD::get_singleton()->draw_command_begin_label("DDGI screen probes (Mariner L1)");
++	UniformSetCacheRD *cache = UniformSetCacheRD::get_singleton();
++	RID nearest = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
++	ScreenProbesPushConstant push = {};
++	push.grid_x = grid.width;
++	push.grid_y = grid.height;
++	push.tile = tile;
++	push.frame_index = sp.frame_index;
++	push.width = internal_size.width;
++	push.height = internal_size.height;
++	push.hysteresis = env_storage->environment_get_ddgi_screen_probes_hysteresis(env);
++	push.has_history = history ? 1 : 0;
++	const RID ubo = frame_trace.scene_uniform_buffer;
++
++	// Placement.
++	{
++		RID set = cache->get_cache(screen_shader_rd[SCREEN_PLACE], 0,
++				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo),
++				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, p_depth),
++				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, p_normal_roughness),
++				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, nearest),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, sp.probes[cur]));
++		RD::ComputeListID cl = rd->compute_list_begin();
++		rd->compute_list_bind_compute_pipeline(cl, screen_pipeline[SCREEN_PLACE]);
++		rd->compute_list_bind_uniform_set(cl, set, 0);
++		rd->compute_list_set_push_constant(cl, &push, sizeof(push));
++		rd->compute_list_dispatch_threads(cl, grid.width, grid.height, 1);
++		rd->compute_list_end();
++	}
++
++	// Rays.
++	{
++		RID trace_rd = trace_shader_rd[variant];
++		const RID black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
++		RID set0 = cache->get_cache_vec(trace_rd, 0, _trace_uniforms(rb.ptr(), sp.trace, sp.probes[cur], sp.has_last_color ? sp.last_color : black, true));
++		RID set1 = rb->get_raytracing_texture_uniform_set(trace_rd, 1);
++		if (set0.is_null() || set1.is_null()) {
++			RD::get_singleton()->draw_command_end_label();
++			ERR_FAIL_V_MSG(false, "DDGI screen probes: could not create the uniform sets.");
++		}
++		struct {
++			uint32_t light_count;
++			uint32_t flags;
++			float ray_length;
++			uint32_t grid_x;
++			uint32_t grid_y;
++			uint32_t frame_index;
++			uint32_t pad[2];
++		} trace_push = {};
++		trace_push.light_count = frame_trace.light_count;
++		trace_push.flags = frame_trace.flags | (sp.has_last_color ? 4u : 0u); // DDGI_TRACE_FLAG_LAST_COLOR.
++		trace_push.ray_length = frame_trace.ray_length;
++		trace_push.grid_x = grid.width;
++		trace_push.grid_y = grid.height;
++		trace_push.frame_index = sp.frame_index;
++		RD::ComputeListID cl = rd->compute_list_begin();
++		rd->compute_list_bind_compute_pipeline(cl, trace_pipeline[variant]);
++		rd->compute_list_bind_uniform_set(cl, set0, 0);
++		rd->compute_list_bind_uniform_set(cl, set1, 1);
++		rd->compute_list_set_push_constant(cl, &trace_push, sizeof(trace_push));
++		rd->compute_list_dispatch_threads(cl, grid.width * IRRADIANCE_TEXELS, grid.height * IRRADIANCE_TEXELS, 1);
++		rd->compute_list_end();
++	}
++
++	// Temporal accumulation and SH, then the spatial filter.
++	{
++		uint32_t header[4] = { uint32_t(grid.width), uint32_t(grid.height), tile, 1 };
++		rd->buffer_update(sp.sh_filtered, 0, sizeof(header), header);
++		RID set = cache->get_cache(screen_shader_rd[SCREEN_INTEGRATE], 0,
++				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, sp.trace),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, sp.radiance[prev]),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, sp.radiance[cur]),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, sp.probes[cur]),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, sp.probes[prev]),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, sp.sh));
++		RID filter_set = cache->get_cache(screen_shader_rd[SCREEN_FILTER], 0,
++				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, sp.probes[cur]),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, sp.sh),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, sp.sh_filtered));
++		RD::ComputeListID cl = rd->compute_list_begin();
++		rd->compute_list_bind_compute_pipeline(cl, screen_pipeline[SCREEN_INTEGRATE]);
++		rd->compute_list_bind_uniform_set(cl, set, 0);
++		rd->compute_list_set_push_constant(cl, &push, sizeof(push));
++		rd->compute_list_dispatch(cl, grid.width, grid.height, 1);
++		rd->compute_list_add_barrier(cl);
++		rd->compute_list_bind_compute_pipeline(cl, screen_pipeline[SCREEN_FILTER]);
++		rd->compute_list_bind_uniform_set(cl, filter_set, 0);
++		rd->compute_list_set_push_constant(cl, &push, sizeof(push));
++		rd->compute_list_dispatch_threads(cl, grid.width, grid.height, 1);
++		rd->compute_list_end();
++	}
++	RD::get_singleton()->draw_command_end_label();
++
++	sp.has_history = true;
++	sp.frame = frame;
++	sp.frame_index++;
++	return true;
++}
++
++void RenderDDGI::store_screen_probes_color(const RenderDataRD *p_render_data, RID p_color, RID p_depth) {
++	ERR_FAIL_NULL(p_render_data);
++	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
++	ERR_FAIL_COND(rb.is_null());
++	RenderSceneBuffersRD::DDGIScreenProbes &sp = rb->ddgi_screen;
++	if (sp.last_color.is_null() || sp.frame != RSG::rasterizer->get_frame_number() || p_color.is_null() || p_depth.is_null()) {
++		return;
++	}
++	RD *rd = RD::get_singleton();
++	RID nearest = RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
++	RID set = UniformSetCacheRD::get_singleton()->get_cache(screen_shader_rd[SCREEN_STORE_COLOR], 0,
++			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, frame_trace.scene_uniform_buffer),
++			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, p_color),
++			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, p_depth),
++			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, nearest),
++			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, sp.last_color));
++	ScreenProbesPushConstant push = {};
++	push.width = sp.internal_size.width;
++	push.height = sp.internal_size.height;
++	RD::get_singleton()->draw_command_begin_label("DDGI screen probes: store color");
++	RD::ComputeListID cl = rd->compute_list_begin();
++	rd->compute_list_bind_compute_pipeline(cl, screen_pipeline[SCREEN_STORE_COLOR]);
++	rd->compute_list_bind_uniform_set(cl, set, 0);
++	rd->compute_list_set_push_constant(cl, &push, sizeof(push));
++	rd->compute_list_dispatch_threads(cl, push.width, push.height, 1);
++	rd->compute_list_end();
++	RD::get_singleton()->draw_command_end_label();
++	sp.has_last_color = true;
++}
++
+ RenderDDGI::~RenderDDGI() {
+ 	if (inactive_params_buffer.is_valid()) {
+ 		RD::get_singleton()->free_rid(inactive_params_buffer);
+ 	}
++	if (inactive_screen_buffer.is_valid()) {
++		RD::get_singleton()->free_rid(inactive_screen_buffer);
++	}
+ 	if (initialized) {
+ 		trace_shader.version_free(trace_version);
+ 		update_shader.version_free(update_version);
++		screen_shader.version_free(screen_version);
+ 	}
+ }
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h
+index 86858ee8bd..59044d47d5 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h
+@@ -41,6 +41,7 @@
+ #include "core/math/basis.h"
+ #include "core/math/vector3i.h"
+ #include "core/templates/local_vector.h"
++#include "servers/rendering/renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl.gen.h"
+ #include "servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl.gen.h"
+ #include "servers/rendering/renderer_rd/shaders/raytracing/ddgi_update.glsl.gen.h"
+ #include "servers/rendering/rendering_device.h"
+@@ -109,9 +110,37 @@ private:
+ 	enum TraceVariant {
+ 		TRACE_RADIANCE_2D,
+ 		TRACE_RADIANCE_ARRAY,
++		TRACE_SCREEN_RADIANCE_2D, // Mariner L1: the rays of the screen space probes.
++		TRACE_SCREEN_RADIANCE_ARRAY,
+ 		TRACE_MAX,
+ 	};
+ 
++	// Mariner L1: the passes of ddgi_screen_probes.glsl.
++	enum ScreenMode {
++		SCREEN_PLACE,
++		SCREEN_INTEGRATE,
++		SCREEN_FILTER,
++		SCREEN_STORE_COLOR,
++		SCREEN_MAX,
++	};
++	DdgiScreenProbesShaderRD screen_shader;
++	RID screen_version;
++	RID screen_shader_rd[SCREEN_MAX];
++	RID screen_pipeline[SCREEN_MAX];
++	RID inactive_screen_buffer; // Header with the active flag clear (scene shader bindings without screen probes).
++
++	// What the trace of the screen probes shares with the DDGI rays of the frame (set by update()).
++	struct FrameTrace {
++		RID scene_uniform_buffer;
++		RID radiance;
++		uint32_t light_count = 0;
++		uint32_t flags = 0;
++		float ray_length = 1000.0f;
++	} frame_trace;
++
++	// The uniforms of set 0 of ddgi_trace.glsl; bindings 10, 14 and 15 differ between the probe and the screen rays.
++	LocalVector<RD::Uniform> _trace_uniforms(RenderSceneBuffersRD *p_rb, RID p_binding_10, RID p_binding_14, RID p_binding_15, bool p_screen) const;
++
+ 	DdgiTraceShaderRD trace_shader;
+ 	RID trace_version;
+ 	RID trace_shader_rd[TRACE_MAX];
+@@ -149,6 +178,17 @@ public:
+ 	// Parameters for the scene shader when a viewport has no DDGI this frame.
+ 	RID get_inactive_params_buffer();
+ 
++	// Mariner L1: the screen space probes of this frame (after update() returned true, the depth prepass with normals
++	// done): placement, rays, temporal accumulation, SH, spatial filter. Returns false when it can't (the scene shader
++	// then uses the DDGI grids alone).
++	bool update_screen_probes(RendererSceneRenderRD *p_owner, const RenderDataRD *p_render_data, RID p_depth, RID p_normal_roughness);
++	// After the frame's color is complete (resolved): keeps it, with its depth, for the hits of the next frame's rays.
++	void store_screen_probes_color(const RenderDataRD *p_render_data, RID p_color, RID p_depth);
++	// Probes of the screen space probes per pixel tile for an internal size (as allocated).
++	static Size2i screen_probe_grid(const Size2i &p_internal_size, uint32_t p_tile);
++	// Storage buffer for the scene shader's screen probe bindings (SH with header, probes) when none are active.
++	RID get_inactive_screen_buffer();
++
+ 	~RenderDDGI();
+ };
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 667a70e874..37606ab703 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -2293,6 +2293,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 	if (!p_render_data->restir_active && !is_reflection_probe && rb.is_valid() && rb->restir.params_buffer.is_valid()) {
+ 		rb->free_restir();
+ 	}
++	// Mariner L1: screen space probes of the DDGI (they need the normals of the prepass and the raytracing scene).
++	const bool using_ddgi_screen_probes = rb.is_valid() && rb_data.is_valid() && !is_reflection_probe && !using_pathtracing && is_environment(p_render_data->environment) && environment_get_ddgi_enabled(p_render_data->environment) && RendererEnvironmentStorage::get_singleton()->environment_get_ddgi_screen_probes(p_render_data->environment) && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED && rb->get_view_count() == 1 && p_render_data->rt_instances && rb->has_raytracing_scene() && RenderDDGI::is_supported();
++	if (!using_ddgi_screen_probes && rb.is_valid() && !is_reflection_probe && rb->ddgi_screen.trace.is_valid()) {
++		rb->free_ddgi_screen_probes();
++	}
+ 	if (using_pathtracing) {
+ 		using_ssr = false;
+ 		using_ssil = false;
+@@ -2342,6 +2347,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 					using_sscs ||
+ 					ce_needs_normal_roughness ||
+ 					p_render_data->restir_active || // Mariner E20: ReSTIR reads the normals and roughness.
++					using_ddgi_screen_probes || // Mariner L1: the probes sit on the surface with its normal.
+ 					get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER ||
+ 					scene_state.used_normal_texture) {
+ 				depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
+@@ -2537,7 +2543,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 
+ 	bool debug_voxelgis = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_ALBEDO || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_LIGHTING || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_EMISSION;
+ 	bool debug_sdfgi_probes = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_SDFGI_PROBES;
+-	bool force_depth_pre_pass = scene_state.used_opaque_stencil || needs_gbuffer; // Mariner GB1: the G-buffer comes from the prepass.
++	bool force_depth_pre_pass = scene_state.used_opaque_stencil || needs_gbuffer || using_ddgi_screen_probes; // Mariner GB1: the G-buffer comes from the prepass; L1: the screen probes from its depth and normals.
+ 	bool depth_pre_pass = (force_depth_pre_pass || bool(GLOBAL_GET_CACHED(bool, "rendering/driver/depth_prepass/enable"))) && depth_framebuffer.is_valid() && !using_pathtracing;
+ 
+ 	SceneShaderForwardClustered::ShaderSpecialization base_specialization = scene_shader.default_specialization;
+@@ -2717,6 +2723,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 			} else {
+ 				RENDER_TIMESTAMP("DDGI");
+ 				ddgi_updated = ddgi->update(this, p_render_data, scene_state.uniform_buffers[depth_prepass_uniform_buffer_index], radiance_texture);
++				if (ddgi_updated && using_ddgi_screen_probes && depth_pre_pass && normal_roughness_views[0].is_valid()) {
++					RENDER_TIMESTAMP("DDGI Screen Probes");
++					ddgi->update_screen_probes(this, p_render_data, rb->get_depth_texture(0), normal_roughness_views[0]);
++				}
+ 			}
+ 		}
+ 		if (!ddgi_updated) {
+@@ -3127,6 +3137,12 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 		RD::get_singleton()->draw_command_end_label();
+ 	}
+ 
++	if (using_ddgi_screen_probes && rb->ddgi_screen.frame == RSG::rasterizer->get_frame_number()) {
++		// Mariner L1: the lit frame for the screen probe rays of the next frame.
++		RENDER_TIMESTAMP("DDGI Screen Probes Color");
++		ddgi->store_screen_probes_color(p_render_data, rb->get_internal_texture(0), rb->get_depth_texture(0));
++	}
++
+ 	RD::get_singleton()->draw_command_begin_label("Copy Framebuffer for SSIL/SSR");
+ 	if (using_ssil || using_ssr) {
+ 		RENDER_TIMESTAMP("Copy Final Framebuffer (SSIL/SSR)");
+@@ -5271,6 +5287,18 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
+ 				uniforms.push_back(tu);
+ 			}
+ 		}
++		// Mariner L1: screen space probes updated this frame (SH with header, probes), else the inactive header.
++		const RenderSceneBuffersRD::DDGIScreenProbes *sp = use_ddgi && rb->ddgi_screen.sh_filtered.is_valid() && rb->ddgi_screen.frame == RSG::rasterizer->get_frame_number() ? &rb->ddgi_screen : nullptr;
++		RD::Uniform su;
++		su.binding = 58;
++		su.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
++		su.append_id(sp ? sp->sh_filtered : ddgi->get_inactive_screen_buffer());
++		uniforms.push_back(su);
++		RD::Uniform pu;
++		pu.binding = 59;
++		pu.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
++		pu.append_id(sp ? sp->probes[sp->current] : ddgi->get_inactive_screen_buffer());
++		uniforms.push_back(pu);
+ 	}
+ 	{
+ 		// Mariner E21: translucent shadow map (colour, distance); not while drawing shadows or the map itself.
+diff --git a/servers/rendering/renderer_rd/shaders/ddgi_data_inc.glsl b/servers/rendering/renderer_rd/shaders/ddgi_data_inc.glsl
+index bd10e9a945..534eb10da3 100644
+--- a/servers/rendering/renderer_rd/shaders/ddgi_data_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/ddgi_data_inc.glsl
+@@ -91,3 +91,21 @@ vec2 ddgi_atlas_uv(ivec3 slot, ivec3 count, vec3 dir, int texels, vec2 inv_atlas
+ 	vec2 px = vec2(ddgi_tile_origin(slot, count, texels) + 1) + oct * float(texels);
+ 	return px * inv_atlas_size;
+ }
++
++// Mariner L1: screen space probes (one per tile of pixels on the visible surface; ddgi_screen_probes.glsl).
++struct DDGIScreenProbe {
++	vec4 position; // xyz: world position, w: linear view depth (0: no probe in this tile).
++	vec4 normal; // xyz: world normal, w: unused.
++};
++
++#define DDGI_SCREEN_PROBE_TEXELS 8 // Octahedral radiance texels per probe side (world directions).
++
++// Irradiance / PI (the ambient light convention) of L1 SH radiance coefficients (L00, L1-1 (y), L10 (z), L11 (x)).
++float ddgi_sh_irradiance(vec4 sh, vec3 n) {
++	return max(0.0, sh.x * 0.282095 + (2.0 / 3.0) * 0.488603 * (sh.y * n.y + sh.z * n.z + sh.w * n.x));
++}
++
++// SceneData stores the view matrices as mat3x4 rows (transposed affine): the full matrix.
++mat4 ddgi_affine_to_mat4(mat3x4 m) {
++	return transpose(mat4(m[0], m[1], m[2], vec4(0.0, 0.0, 0.0, 1.0)));
++}
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index fe870c3d25..e27c3f498c 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -2345,6 +2345,13 @@ void fragment_shader(in SceneData scene_data) {
+ 		}
+ 		indirect_specular_light *= ddgi_channels.x;
+ 		ambient_light = ddgi_sky * ddgi_channels.x + ddgi_lights * ddgi_channels.y;
++#ifndef USE_MULTIVIEW
++		// Mariner L1: the screen space probes over the grids, where one fits this pixel's surface.
++		if (ddgi_screen_sh.header.w != 0u) {
++			vec4 screen_gi = ddgi_screen_probe_irradiance(gl_FragCoord.xy, ddgi_world_pos, ddgi_world_normal, -vertex.z);
++			ambient_light = mix(ambient_light, screen_gi.rgb, screen_gi.a);
++		}
++#endif
+ 	}
+ #endif // !USE_LIGHTMAP
+ 
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+index 13a636703e..867cfde1ac 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+@@ -513,6 +513,63 @@ layout(set = 1, binding = 44) uniform texture2D ddgi_irradiance_local;
+ layout(set = 1, binding = 45) uniform texture2D ddgi_distance_local;
+ layout(set = 1, binding = 46) uniform texture2D ddgi_probe_data_local;
+ layout(set = 1, binding = 47) uniform texture2D ddgi_irradiance_lights_local;
++// Mariner L1: screen space probes (header.w = 0: none this frame).
++layout(set = 1, binding = 58, std430) restrict readonly buffer DDGIScreenProbeSH {
++	uvec4 header; // Probes across, down, pixels per probe, active.
++	vec4 sh[]; // 3 per probe (r, g, b): L1 SH of the radiance.
++}
++ddgi_screen_sh;
++layout(set = 1, binding = 59, std430) restrict readonly buffer DDGIScreenProbes {
++	DDGIScreenProbe probes[];
++}
++ddgi_screen_probes;
++
++// Mariner L1: irradiance / PI (rgb) of the screen probes at a pixel and how much it applies (a): the four probes
++// around the pixel, bilinear, each only as far as it lies on the pixel's surface (plane distance) with a similar
++// normal. a = 0 where none fits (edges, newly visible surfaces, transparent surfaces in front of the probed one).
++vec4 ddgi_screen_probe_irradiance(vec2 p_frag, vec3 p_world, vec3 n_world, float p_depth) {
++	uvec4 header = ddgi_screen_sh.header;
++	if (header.w == 0u) {
++		return vec4(0.0);
++	}
++	ivec2 grid = ivec2(header.xy);
++	vec2 f = p_frag / float(header.z) - 0.5;
++	ivec2 base = ivec2(floor(f));
++	vec2 a = f - vec2(base);
++	float tolerance = 0.02 * p_depth + 0.05;
++	vec4 r = vec4(0.0);
++	vec4 g = vec4(0.0);
++	vec4 b = vec4(0.0);
++	float weight_sum = 0.0;
++	for (int i = 0; i < 4; i++) {
++		ivec2 o = ivec2(i & 1, i >> 1);
++		ivec2 c = clamp(base + o, ivec2(0), grid - 1);
++		uint index = uint(c.y * grid.x + c.x);
++		DDGIScreenProbe sp = ddgi_screen_probes.probes[index];
++		if (sp.position.w <= 0.0) {
++			continue;
++		}
++		vec2 bw = mix(vec2(1.0) - a, a, vec2(o));
++		float plane = abs(dot(sp.position.xyz - p_world, n_world));
++		float wn = max(dot(sp.normal.xyz, n_world), 0.0);
++		float w = bw.x * bw.y * max(0.0, 1.0 - plane / tolerance) * wn * wn;
++		if (w <= 1e-5) {
++			continue;
++		}
++		r += ddgi_screen_sh.sh[index * 3u + 0u] * w;
++		g += ddgi_screen_sh.sh[index * 3u + 1u] * w;
++		b += ddgi_screen_sh.sh[index * 3u + 2u] * w;
++		weight_sum += w;
++	}
++	if (weight_sum < 1e-4) {
++		return vec4(0.0);
++	}
++	r /= weight_sum;
++	g /= weight_sum;
++	b /= weight_sum;
++	vec3 irradiance = vec3(ddgi_sh_irradiance(r, n_world), ddgi_sh_irradiance(g, n_world), ddgi_sh_irradiance(b, n_world));
++	return vec4(irradiance, smoothstep(0.02, 0.25, weight_sum));
++}
+ layout(set = 1, binding = 48) uniform texture2D translucent_shadow_color; // Mariner E21: transmitted colour of the nearest translucent caster.
+ layout(set = 1, binding = 49) uniform texture2D translucent_shadow_distance; // Mariner E21: its distance along the light.
+ layout(set = 1, binding = 50) uniform texture2D restir_diffuse; // Mariner E20: demodulated diffuse light of the ReSTIR lights.
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl
+new file mode 100644
+index 0000000000..47932e1263
+--- /dev/null
++++ b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_screen_probes.glsl
+@@ -0,0 +1,315 @@
++#[compute]
++
++#version 460
++
++#VERSION_DEFINES
++
++// Mariner L1: screen space probes of the DDGI (Environment.ddgi_screen_probes_enabled), in the manner of the screen
++// probes of AMD GI-1.0 / FidelityFX Brixelizer GI (MIT) and Lumen, over the hardware raytracing scene:
++//  MODE_PLACE       one probe per tile of pixels, on a (per frame jittered) pixel of the visible surface;
++//  (ddgi_trace.glsl MODE_SCREEN_PROBES traces 8x8 world octahedral directions per probe, the upper hemisphere)
++//  MODE_INTEGRATE   one work group per probe: the probe of the previous frame at the same surface point (reprojected)
++//                   gives the history of each texel; the blend is projected to L1 spherical harmonics (irradiance);
++//  MODE_FILTER      the SH of each probe averaged with its neighbours on the same surface (plane distance, normal);
++//  MODE_STORE_COLOR the lit color of the frame and its linear depth, for the hits of the next frame's rays.
++
++#define MAX_VIEWS 2
++
++#include "../oct_inc.glsl"
++#include "../scene_data_inc.glsl"
++#include "../ddgi_data_inc.glsl"
++
++layout(set = 0, binding = 0, std140) uniform SceneDataBlock {
++	SceneData data;
++	SceneData prev_data;
++}
++scene_data_block;
++
++layout(push_constant, std430) uniform Params {
++	uint grid_x; // Probes across.
++	uint grid_y; // Probes down.
++	uint tile; // Pixels per probe.
++	uint frame_index;
++	uint width; // Internal size.
++	uint height;
++	float hysteresis;
++	uint has_history;
++}
++params;
++
++// Linear view depth and view position of a pixel from the depth buffer (reverse Z: 0 is the far plane / sky).
++vec3 view_position(vec2 uv, float depth) {
++	vec4 p = scene_data_block.data.inv_projection_matrix * vec4(uv * 2.0 - 1.0, depth, 1.0);
++	return p.xyz / p.w;
++}
++
++uint hash(uint x) {
++	x ^= x >> 16;
++	x *= 0x7feb352du;
++	x ^= x >> 15;
++	x *= 0x846ca68bu;
++	x ^= x >> 16;
++	return x;
++}
++
++#ifdef MODE_PLACE
++
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++layout(set = 0, binding = 1) uniform texture2D depth_buffer;
++layout(set = 0, binding = 2) uniform texture2D normal_roughness_buffer;
++layout(set = 0, binding = 3) uniform sampler nearest_sampler;
++layout(set = 0, binding = 4, std430) restrict writeonly buffer Probes {
++	DDGIScreenProbe probes[];
++}
++probes;
++
++void main() {
++	uvec2 probe = gl_GlobalInvocationID.xy;
++	if (probe.x >= params.grid_x || probe.y >= params.grid_y) {
++		return;
++	}
++	DDGIScreenProbe result;
++	result.position = vec4(0.0);
++	result.normal = vec4(0.0, 1.0, 0.0, 0.0);
++	ivec2 tile_origin = ivec2(probe * params.tile);
++	ivec2 size = ivec2(params.width, params.height);
++	// A random pixel of the tile each frame (the probes cover the tile over the frames, as the rays cover the
++	// texels); up to four tries for a pixel that is not sky.
++	uint h = hash(probe.x * 1973u + probe.y * 9277u + params.frame_index * 26699u);
++	for (int i = 0; i < 4; i++) {
++		h = hash(h + uint(i));
++		ivec2 px = tile_origin + ivec2(h % params.tile, (h >> 8u) % params.tile);
++		if (i == 3) {
++			px = tile_origin + ivec2(params.tile / 2u); // The center, last.
++		}
++		px = min(px, size - 1);
++		float depth = texelFetch(sampler2D(depth_buffer, nearest_sampler), px, 0).r;
++		if (depth <= 0.0) {
++			continue;
++		}
++		vec3 n_raw = texelFetch(sampler2D(normal_roughness_buffer, nearest_sampler), px, 0).xyz * 2.0 - 1.0;
++		if (dot(n_raw, n_raw) < 0.25) {
++			continue; // No normal written (unshaded, or not in the prepass).
++		}
++		vec3 view = view_position((vec2(px) + 0.5) / vec2(size), depth);
++		mat4 inv_view = ddgi_affine_to_mat4(scene_data_block.data.inv_view_matrix);
++		result.position = vec4((inv_view * vec4(view, 1.0)).xyz, -view.z);
++		result.normal = vec4(normalize(mat3(inv_view) * normalize(n_raw)), 0.0);
++		break;
++	}
++	probes.probes[probe.y * params.grid_x + probe.x] = result;
++}
++
++#endif
++
++#ifdef MODE_INTEGRATE
++
++#define TEXELS DDGI_SCREEN_PROBE_TEXELS
++#define TEXEL_COUNT (TEXELS * TEXELS)
++
++layout(local_size_x = TEXELS, local_size_y = TEXELS, local_size_z = 1) in;
++
++layout(set = 0, binding = 1, rgba16f) uniform restrict readonly image2D trace_image;
++layout(set = 0, binding = 2, rgba16f) uniform restrict readonly image2D history_image;
++layout(set = 0, binding = 3, rgba16f) uniform restrict writeonly image2D radiance_image;
++layout(set = 0, binding = 4, std430) restrict readonly buffer Probes {
++	DDGIScreenProbe probes[];
++}
++probes;
++layout(set = 0, binding = 5, std430) restrict readonly buffer PreviousProbes {
++	DDGIScreenProbe probes[];
++}
++previous_probes;
++layout(set = 0, binding = 6, std430) restrict writeonly buffer SH {
++	uvec4 header;
++	vec4 sh[]; // 3 per probe (r, g, b): L00, L1-1, L10, L11.
++}
++sh_buffer;
++
++shared vec4 s_r[TEXEL_COUNT];
++shared vec4 s_g[TEXEL_COUNT];
++shared vec4 s_b[TEXEL_COUNT];
++shared float s_w[TEXEL_COUNT];
++
++void main() {
++	uvec2 probe = gl_WorkGroupID.xy;
++	uvec2 local = gl_LocalInvocationID.xy;
++	uint li = gl_LocalInvocationIndex;
++	uint index = probe.y * params.grid_x + probe.x;
++	ivec2 texel = ivec2(probe * uint(TEXELS) + local);
++	DDGIScreenProbe sp = probes.probes[index];
++
++	vec4 value = vec4(0.0);
++	if (sp.position.w > 0.0) {
++		value = imageLoad(trace_image, texel);
++		// History: the probe of the previous frame closest to this probe's surface point, around where the point was
++		// on screen then. Accepted on the same plane and with a similar normal (else the probe starts over).
++		if (params.has_history != 0u) {
++			vec4 clip = scene_data_block.prev_data.projection_matrix * (ddgi_affine_to_mat4(scene_data_block.prev_data.view_matrix) * vec4(sp.position.xyz, 1.0));
++			if (clip.w > 1e-5) {
++				vec2 px = ((clip.xy / clip.w) * 0.5 + 0.5) * vec2(params.width, params.height);
++				ivec2 center = ivec2(floor(px / float(params.tile)));
++				// About the size of a tile on the surface at this depth.
++				float tile_size = sp.position.w * float(params.tile) * 2.0 / (abs(scene_data_block.data.projection_matrix[1][1]) * float(params.height));
++				float best = 1e20;
++				ivec2 best_probe = ivec2(-1);
++				for (int y = -1; y <= 1; y++) {
++					for (int x = -1; x <= 1; x++) {
++						ivec2 c = center + ivec2(x, y);
++						if (any(lessThan(c, ivec2(0))) || c.x >= int(params.grid_x) || c.y >= int(params.grid_y)) {
++							continue;
++						}
++						DDGIScreenProbe pp = previous_probes.probes[c.y * int(params.grid_x) + c.x];
++						if (pp.position.w <= 0.0 || dot(pp.normal.xyz, sp.normal.xyz) < 0.8) {
++							continue;
++						}
++						vec3 delta = pp.position.xyz - sp.position.xyz;
++						float plane = abs(dot(delta, sp.normal.xyz));
++						float dist = length(delta);
++						if (plane > 0.02 * sp.position.w + 0.05 || dist > tile_size * 2.0 + 0.05) {
++							continue;
++						}
++						if (dist < best) {
++							best = dist;
++							best_probe = c;
++						}
++					}
++				}
++				if (best_probe.x >= 0) {
++					vec4 history = imageLoad(history_image, best_probe * TEXELS + ivec2(local));
++					// Texels below the horizon of the probe have no ray (a = 0): only the traced ones blend.
++					value = value.a > 0.0 ? mix(value, history, params.hysteresis) : vec4(0.0);
++				}
++			}
++		}
++	}
++	imageStore(radiance_image, texel, value);
++
++	// L1 SH projection, weighted by the solid angle of the octahedral texel (dw ~ 1 / |v|^3 for the point v of the
++	// octahedron |x| + |y| + |z| = 1 under the texel).
++	vec2 e = ((vec2(local) + 0.5) / float(TEXELS)) * 2.0 - 1.0;
++	vec3 v = vec3(e, 1.0 - abs(e.x) - abs(e.y));
++	float w = 1.0 / pow(length(v), 3.0);
++	vec3 dir = oct_to_vec3(e);
++	vec4 y = vec4(0.282095, 0.488603 * dir.y, 0.488603 * dir.z, 0.488603 * dir.x) * w;
++	s_r[li] = value.r * y;
++	s_g[li] = value.g * y;
++	s_b[li] = value.b * y;
++	s_w[li] = w;
++	barrier();
++	for (uint stride = TEXEL_COUNT / 2u; stride > 0u; stride >>= 1u) {
++		if (li < stride) {
++			s_r[li] += s_r[li + stride];
++			s_g[li] += s_g[li + stride];
++			s_b[li] += s_b[li + stride];
++			s_w[li] += s_w[li + stride];
++		}
++		barrier();
++	}
++	if (li == 0u) {
++		float norm = sp.position.w > 0.0 ? 4.0 * 3.14159265359 / max(s_w[0], 1e-6) : 0.0;
++		sh_buffer.sh[index * 3u + 0u] = s_r[0] * norm;
++		sh_buffer.sh[index * 3u + 1u] = s_g[0] * norm;
++		sh_buffer.sh[index * 3u + 2u] = s_b[0] * norm;
++	}
++}
++
++#endif
++
++#ifdef MODE_FILTER
++
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++layout(set = 0, binding = 1, std430) restrict readonly buffer Probes {
++	DDGIScreenProbe probes[];
++}
++probes;
++layout(set = 0, binding = 2, std430) restrict readonly buffer SH {
++	uvec4 header;
++	vec4 sh[];
++}
++sh_in;
++layout(set = 0, binding = 3, std430) restrict writeonly buffer SHFiltered {
++	uvec4 header;
++	vec4 sh[];
++}
++sh_out;
++
++void main() {
++	ivec2 probe = ivec2(gl_GlobalInvocationID.xy);
++	if (probe.x >= int(params.grid_x) || probe.y >= int(params.grid_y)) {
++		return;
++	}
++	uint index = uint(probe.y) * params.grid_x + uint(probe.x);
++	DDGIScreenProbe sp = probes.probes[index];
++	vec4 r = vec4(0.0);
++	vec4 g = vec4(0.0);
++	vec4 b = vec4(0.0);
++	if (sp.position.w > 0.0) {
++		float weight_sum = 0.0;
++		float tolerance = 0.02 * sp.position.w + 0.05;
++		for (int y = -1; y <= 1; y++) {
++			for (int x = -1; x <= 1; x++) {
++				ivec2 c = probe + ivec2(x, y);
++				if (any(lessThan(c, ivec2(0))) || c.x >= int(params.grid_x) || c.y >= int(params.grid_y)) {
++					continue;
++				}
++				uint ci = uint(c.y) * params.grid_x + uint(c.x);
++				DDGIScreenProbe cp = probes.probes[ci];
++				if (cp.position.w <= 0.0) {
++					continue;
++				}
++				float plane = abs(dot(cp.position.xyz - sp.position.xyz, sp.normal.xyz));
++				float wn = max(dot(cp.normal.xyz, sp.normal.xyz), 0.0);
++				float w = (x == 0 && y == 0 ? 1.0 : (x == 0 || y == 0 ? 0.5 : 0.25)) * max(0.0, 1.0 - plane / tolerance) * wn * wn;
++				if (w <= 0.0) {
++					continue;
++				}
++				r += sh_in.sh[ci * 3u + 0u] * w;
++				g += sh_in.sh[ci * 3u + 1u] * w;
++				b += sh_in.sh[ci * 3u + 2u] * w;
++				weight_sum += w;
++			}
++		}
++		if (weight_sum > 0.0) {
++			r /= weight_sum;
++			g /= weight_sum;
++			b /= weight_sum;
++		}
++	}
++	sh_out.sh[index * 3u + 0u] = r;
++	sh_out.sh[index * 3u + 1u] = g;
++	sh_out.sh[index * 3u + 2u] = b;
++}
++
++#endif
++
++#ifdef MODE_STORE_COLOR
++
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++layout(set = 0, binding = 1) uniform texture2D color_buffer;
++layout(set = 0, binding = 2) uniform texture2D depth_buffer;
++layout(set = 0, binding = 3) uniform sampler nearest_sampler;
++layout(set = 0, binding = 4, rgba16f) uniform restrict writeonly image2D last_color_image;
++
++void main() {
++	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
++	if (px.x >= int(params.width) || px.y >= int(params.height)) {
++		return;
++	}
++	float depth = texelFetch(sampler2D(depth_buffer, nearest_sampler), px, 0).r;
++	vec4 result = vec4(0.0);
++	if (depth > 0.0) {
++		vec3 color = texelFetch(sampler2D(color_buffer, nearest_sampler), px, 0).rgb;
++		if (any(isnan(color)) || any(isinf(color))) {
++			color = vec3(0.0);
++		}
++		vec3 view = view_position((vec2(px) + 0.5) / vec2(params.width, params.height), depth);
++		result = vec4(clamp(color, vec3(0.0), vec3(65000.0)), -view.z);
++	}
++	imageStore(last_color_image, px, result);
++}
++
++#endif
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl
+index 72720d4a98..2013704ae9 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl
+@@ -21,7 +21,12 @@
+ #define MAX_VIEWS 2
+ #define PT_SCENE_SET 0
+ 
++#ifdef MODE_SCREEN_PROBES
++// Mariner L1: the rays of the screen space probes (x, y: texel of the probe radiance map, 8x8 per probe).
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++#else
+ layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
++#endif
+ 
+ // clang-format off
+ #include "../oct_inc.glsl"
+@@ -53,10 +58,14 @@ layout(set = 0, binding = 7) uniform sampler linear_clamp_sampler;
+ layout(set = 0, binding = 8) uniform sampler material_sampler; // Linear, mipmaps, repeat.
+ layout(set = 0, binding = 9) uniform sampler material_sampler_nearest;
+ 
++#ifdef MODE_SCREEN_PROBES
++layout(set = 0, binding = 10, rgba16f) uniform restrict writeonly image2D trace_image; // Radiance (rgb), traced (a).
++#else
+ layout(set = 0, binding = 10, std430) restrict writeonly buffer RayBuffer {
+ 	uvec4 rays[]; // packHalf2x16: sky radiance rg, (sky b, signed distance), lights radiance rg, (lights b, 0).
+ }
+ ray_buffer;
++#endif
+ 
+ // Both grids (previous frame) for the bounce light at hits.
+ layout(set = 0, binding = 11) uniform texture2D ddgi_irradiance_world;
+@@ -68,6 +77,15 @@ layout(set = 0, binding = 18) uniform texture2D ddgi_probe_data_local;
+ layout(set = 0, binding = 19) uniform texture2D ddgi_irradiance_lights_world;
+ layout(set = 0, binding = 20) uniform texture2D ddgi_irradiance_lights_local;
+ 
++#ifdef MODE_SCREEN_PROBES
++layout(set = 0, binding = 14, std430) restrict readonly buffer ScreenProbes {
++	DDGIScreenProbe probes[];
++}
++screen_probes;
++
++// The lit color of the previous frame (rgb) and its linear depth (a, 0: none), for hits that were on screen.
++layout(set = 0, binding = 15) uniform texture2D last_color;
++#else
+ layout(set = 0, binding = 14, std430) restrict readonly buffer ProbeStateBuffer {
+ 	DDGIProbeState probe_state[];
+ }
+@@ -77,12 +95,27 @@ layout(set = 0, binding = 15, std430) restrict readonly buffer SlotList {
+ 	uint slots[]; // Probe slots updated this frame.
+ }
+ slot_list;
++#endif
+ 
+ layout(set = 1, binding = 0) uniform texture2D rt_textures[];
+ 
+ #define DDGI_TRACE_FLAG_RADIANCE 1u // The radiance map is valid.
+ #define DDGI_TRACE_FLAG_MULTI_BOUNCE 2u // The probes of the previous frame are valid.
++#define DDGI_TRACE_FLAG_LAST_COLOR 4u // Screen probes: last_color holds the previous frame.
+ 
++#ifdef MODE_SCREEN_PROBES
++layout(push_constant, std430) uniform Params {
++	uint light_count;
++	uint flags;
++	float ray_length;
++	uint grid_x; // Probes across.
++	uint grid_y; // Probes down.
++	uint frame_index;
++	uint pad0;
++	uint pad1;
++}
++params;
++#else
+ layout(push_constant, std430) uniform Params {
+ 	uint light_count;
+ 	uint flags;
+@@ -94,6 +127,7 @@ layout(push_constant, std430) uniform Params {
+ 	uint pad2;
+ }
+ params;
++#endif
+ 
+ #define DDGI_VOLUMES ddgi_block.volumes
+ #define DDGI_IRRADIANCE_0 ddgi_irradiance_world
+@@ -278,6 +312,8 @@ float schlick_fresnel(float cos_i, float f0) {
+ // Lambert direct light of the scene lights at a surface point (all directional lights and the positional lights in
+ // range, one shadow ray each; at most 16 lights per point).
+ vec3 direct_diffuse(vec3 p, vec3 n) {
++	// No continue in this loop: vkd3d-proton's DXIL -> SPIR-V made invalid structured control flow of it (D3D12 on
++	// the lavapipe stand). Each light is evaluated under one condition instead.
+ 	vec3 sum = vec3(0.0);
+ 	uint evaluated = 0u;
+ 	uint rng = 0u;
+@@ -287,67 +323,73 @@ vec3 direct_diffuse(vec3 p, vec3 n) {
+ 		vec3 l;
+ 		float atten = 1.0;
+ 		float max_dist = params.ray_length;
++		bool in_range = true;
+ 		if (light.type == RT_LIGHT_TYPE_DIRECTIONAL) {
+ 			l = -normalize(light.position);
+ 		} else {
+ 			vec3 to_light = light.position - p;
+ 			float d2 = dot(to_light, to_light);
+-			if (light.max_range_squared != 0.0 && d2 > light.max_range_squared) {
+-				continue;
+-			}
++			in_range = light.max_range_squared == 0.0 || d2 <= light.max_range_squared;
+ 			float d = sqrt(d2);
+ 			l = to_light / max(d, 1e-4);
+ 			max_dist = d;
+ 			LightSample ls;
+ 			ls.distance_sq = d2;
+-			atten = lights_get_attenuation(ls, light.inv_max_range, light.attenuation);
++			atten = in_range ? lights_get_attenuation(ls, light.inv_max_range, light.attenuation) : 0.0;
+ 			if (light.type == RT_LIGHT_TYPE_SPOT) {
+ 				float scos = dot(-l, light.spot_direction);
+-				if (scos <= light.cos_spot_angle) {
+-					continue;
+-				}
+ 				float spot_rim = max(1e-4, (1.0 - scos) / (1.0 - light.cos_spot_angle));
+-				atten *= 1.0 - pow(spot_rim, light.inv_spot_attenuation);
++				atten = scos <= light.cos_spot_angle ? 0.0 : atten * (1.0 - pow(spot_rim, light.inv_spot_attenuation));
+ 			}
+ 		}
+ 		float ndl = dot(n, l);
+-		if (ndl <= 0.0 || atten <= 0.0) {
+-			continue;
++		if (in_range && ndl > 0.0 && atten > 0.0) {
++			evaluated++;
++			vec3 visibility = lights_trace_shadow_ray(origin, l, max_dist, rng);
++			// Light emission is energy * PI (rasterizer convention), Lambert is albedo / PI.
++			sum += light.emission * light.indirect_energy * (ndl * atten / PI) * visibility;
+ 		}
+-		evaluated++;
+-		vec3 visibility = lights_trace_shadow_ray(origin, l, max_dist, rng);
+-		// Light emission is energy * PI (rasterizer convention), Lambert is albedo / PI.
+-		sum += light.emission * light.indirect_energy * (ndl * atten / PI) * visibility;
+ 	}
+ 	return sum;
+ }
+ 
+-void main() {
+-	const uint ray_index = gl_GlobalInvocationID.x;
+-	if (gl_GlobalInvocationID.y >= params.slot_count) {
+-		return;
++#ifdef MODE_SCREEN_PROBES
++// Mariner L1: a hit that was on screen in the previous frame takes the lit color there (all lights, bounces, the sky
++// and emission as the rasterizer drew them; one more bounce each frame through the probes): the hit point projected
++// into the previous frame, accepted where the depth there is the hit's own (not hidden then, not a different surface).
++bool sp_has_reused = false;
++vec3 sp_reused = vec3(0.0);
++
++bool screen_reuse(vec3 p, vec3 n, vec3 dir) {
++	if ((params.flags & DDGI_TRACE_FLAG_LAST_COLOR) == 0u || dot(n, -dir) <= 0.0) {
++		return false;
+ 	}
+-	const uint slot_index = slot_list.slots[gl_GlobalInvocationID.y];
+-	const DDGIData d = ddgi_block.volumes[params.volume];
+-	const ivec3 count = d.probe_count.xyz;
+-	const uint ray_count = uint(d.probe_count.w);
+-	if (ray_index >= ray_count || slot_index >= uint(count.x * count.y * count.z)) {
+-		return;
++	vec4 view = ddgi_affine_to_mat4(scene_data_block.prev_data.view_matrix) * vec4(p, 1.0);
++	vec4 clip = scene_data_block.prev_data.projection_matrix * view;
++	if (clip.w <= 1e-5) {
++		return false;
+ 	}
++	vec2 ndc = clip.xy / clip.w;
++	if (any(greaterThan(abs(ndc), vec2(0.999)))) {
++		return false;
++	}
++	ivec2 size = textureSize(sampler2D(last_color, material_sampler_nearest), 0);
++	ivec2 px = clamp(ivec2((ndc * 0.5 + 0.5) * vec2(size)), ivec2(0), size - 1);
++	vec4 last = texelFetch(sampler2D(last_color, material_sampler_nearest), px, 0);
++	float depth = -view.z;
++	if (last.a <= 0.0 || abs(last.a - depth) > 0.02 * depth + 0.05) {
++		return false;
++	}
++	sp_reused = last.rgb;
++	sp_has_reused = true;
++	return true;
++}
++#endif
+ 
+-	ivec3 slot = ddgi_slot_from_index(slot_index, count);
+-	ivec3 cell = ddgi_slot_to_cell(slot, d.grid_min.xyz, count);
+-	// The offset of this slot's probe, if the slot still holds this cell (else the probe starts over at the cell).
+-	DDGIProbeState state = probe_buffer.probe_state[slot_index];
+-	vec3 offset = state.cell_age.xyz == cell && (d.grid_min.w & DDGI_FLAG_RELOCATION) != 0 ? state.offset.xyz : vec3(0.0);
+-	// Grid space -> world (the ship's grid moves with the ship; the ray directions of the maps stay in grid space).
+-	vec3 origin = (d.grid_to_world * vec4((vec3(cell) + offset) * d.spacing.xyz, 1.0)).xyz;
+-	vec3 dir = normalize(mat3(d.grid_to_world) * (mat3(d.ray_rotation) * ddgi_ray_direction(ray_index, ray_count)));
+-
+-	vec3 radiance; // Sky channel.
+-	vec3 radiance_lights = vec3(0.0); // Lights channel.
+-	float dist;
+-	pt_transmission_seed = pcg_hash(slot_index * 7919u + ray_index * 104729u + floatBitsToUint(d.ray_rotation[0][0]));
++// The light along a ray (the DDGI probe rays and the screen probe rays): sky channel (r_radiance), lights channel
++// (r_radiance_lights) and the signed hit distance (negative: the inside of closed geometry).
++void trace_radiance(DDGIData d, vec3 origin, vec3 dir, out vec3 radiance, out vec3 radiance_lights, out float dist) {
++	radiance_lights = vec3(0.0);
+ 	RayHit r = trace_closest_two_sided(origin, dir, params.ray_length);
+ 
+ 	// DG4: the sea as an endless plane, where it is closer than the scene's geometry (the ocean mesh, if it is in the
+@@ -448,7 +490,75 @@ void main() {
+ 			dist = r.t;
+ 		}
+ 	}
++}
++
++#ifndef MODE_SCREEN_PROBES
++void main() {
++	const uint ray_index = gl_GlobalInvocationID.x;
++	if (gl_GlobalInvocationID.y >= params.slot_count) {
++		return;
++	}
++	const uint slot_index = slot_list.slots[gl_GlobalInvocationID.y];
++	const DDGIData d = ddgi_block.volumes[params.volume];
++	const ivec3 count = d.probe_count.xyz;
++	const uint ray_count = uint(d.probe_count.w);
++	if (ray_index >= ray_count || slot_index >= uint(count.x * count.y * count.z)) {
++		return;
++	}
++
++	ivec3 slot = ddgi_slot_from_index(slot_index, count);
++	ivec3 cell = ddgi_slot_to_cell(slot, d.grid_min.xyz, count);
++	// The offset of this slot's probe, if the slot still holds this cell (else the probe starts over at the cell).
++	DDGIProbeState state = probe_buffer.probe_state[slot_index];
++	vec3 offset = state.cell_age.xyz == cell && (d.grid_min.w & DDGI_FLAG_RELOCATION) != 0 ? state.offset.xyz : vec3(0.0);
++	// Grid space -> world (the ship's grid moves with the ship; the ray directions of the maps stay in grid space).
++	vec3 origin = (d.grid_to_world * vec4((vec3(cell) + offset) * d.spacing.xyz, 1.0)).xyz;
++	vec3 dir = normalize(mat3(d.grid_to_world) * (mat3(d.ray_rotation) * ddgi_ray_direction(ray_index, ray_count)));
++
++	vec3 radiance; // Sky channel.
++	vec3 radiance_lights; // Lights channel.
++	float dist;
++	pt_transmission_seed = pcg_hash(slot_index * 7919u + ray_index * 104729u + floatBitsToUint(d.ray_rotation[0][0]));
++	trace_radiance(d, origin, dir, radiance, radiance_lights, dist);
+ 	radiance = clamp(radiance, vec3(0.0), vec3(65000.0));
+ 	radiance_lights = clamp(radiance_lights, vec3(0.0), vec3(65000.0));
+ 	ray_buffer.rays[slot_index * ray_count + ray_index] = uvec4(packHalf2x16(radiance.rg), packHalf2x16(vec2(radiance.b, clamp(dist, -65000.0, 65000.0))), packHalf2x16(radiance_lights.rg), packHalf2x16(vec2(radiance_lights.b, 0.0)));
+ }
++#else
++void main() {
++	const uvec2 texel = gl_GlobalInvocationID.xy;
++	const uvec2 probe = texel / uint(DDGI_SCREEN_PROBE_TEXELS);
++	if (probe.x >= params.grid_x || probe.y >= params.grid_y) {
++		return;
++	}
++	const uvec2 local = texel % uint(DDGI_SCREEN_PROBE_TEXELS);
++	DDGIScreenProbe sp = screen_probes.probes[probe.y * params.grid_x + probe.x];
++	vec4 result = vec4(0.0);
++	if (sp.position.w > 0.0) {
++		// A direction in the texel (jittered each frame: the temporal accumulation covers the texel).
++		uint rng = pcg_hash(texel.x * 73856093u ^ texel.y * 19349663u ^ params.frame_index * 83492791u);
++		vec2 uv = (vec2(local) + rand2(rng)) / float(DDGI_SCREEN_PROBE_TEXELS);
++		vec3 dir = oct_to_vec3(uv * 2.0 - 1.0);
++		vec3 n = sp.normal.xyz;
++		if (dot(dir, n) > 0.0) {
++			// Off the surface by a little more far away (depth precision of the reconstructed position).
++			vec3 origin = sp.position.xyz + n * (0.02 + sp.position.w * 0.002);
++			const DDGIData d = ddgi_block.volumes[DDGI_VOLUME_WORLD];
++			pt_transmission_seed = rng;
++			vec3 radiance;
++			vec3 radiance_lights;
++			float dist;
++			trace_radiance(d, origin, dir, radiance, radiance_lights, dist);
++			vec3 total;
++			if (sp_has_reused) {
++				total = sp_reused;
++			} else {
++				// As the scene shader applies the probes: energy x channel multipliers.
++				total = (radiance * d.channels.x + radiance_lights * d.channels.y) * d.spacing.w;
++			}
++			result = vec4(clamp(total, vec3(0.0), vec3(65000.0)), 1.0);
++		}
++	}
++	imageStore(trace_image, ivec2(texel), result);
++}
++#endif
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+index c37752f784..cbf098217b 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+@@ -240,7 +240,20 @@ void RenderSceneBuffersRD::free_hiz_readback() {
+ 	}
+ }
+ 
++void RenderSceneBuffersRD::free_ddgi_screen_probes() {
++	DDGIScreenProbes &s = ddgi_screen;
++	RD *rd = RD::get_singleton();
++	RID *rids[] = { &s.trace, &s.radiance[0], &s.radiance[1], &s.probes[0], &s.probes[1], &s.sh, &s.sh_filtered, &s.last_color };
++	for (RID *r : rids) {
++		if (r->is_valid()) {
++			rd->free_rid(*r);
++		}
++	}
++	s = DDGIScreenProbes();
++}
++
+ void RenderSceneBuffersRD::free_ddgi() {
++	free_ddgi_screen_probes(); // Mariner L1.
+ 	for (uint32_t i = 0; i < DDGI_VOLUME_MAX; i++) {
+ 		free_ddgi_volume(i);
+ 	}
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+index 39804294d9..37cd90d8a8 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+@@ -621,8 +621,28 @@ public:
+ 		bool active = false; // Any volume updated this frame.
+ 	} ddgi;
+ 
++	// Mariner L1: screen space probes (Environment.ddgi_screen_probes_enabled) - a probe per tile of pixels on the
++	// visible surface, tracing a hemisphere in the raytracing scene, temporally reprojected, integrated to L1 SH.
++	struct DDGIScreenProbes {
++		RID trace; // RGBA16F, 8x8 texels per probe: this frame's radiance (world octahedral directions).
++		RID radiance[2]; // RGBA16F, the same layout: temporally accumulated radiance (current, previous).
++		RID probes[2]; // Storage buffer: ScreenProbe (position, linear depth; normal, valid) per probe (current, previous).
++		RID sh; // Storage buffer: header + irradiance SH (3 x vec4) per probe, before the spatial filter.
++		RID sh_filtered; // The same, filtered: what the scene shader reads.
++		RID last_color; // RGBA16F, internal size: the lit color of the previous frame (rgb), linear depth (a).
++		Size2i grid; // Probes across and down.
++		Size2i internal_size;
++		uint32_t tile = 0; // Pixels per probe.
++		uint32_t current = 0; // Index of the current radiance / probes.
++		uint32_t frame_index = 0;
++		bool has_history = false;
++		bool has_last_color = false;
++		uint64_t frame = UINT64_MAX; // Frame the probes were last updated in.
++	} ddgi_screen;
++
+ 	void free_ddgi_volume(uint32_t p_volume);
+ 	void free_ddgi();
++	void free_ddgi_screen_probes(); // Mariner L1.
+ 
+ 	/* Mariner E20: ReSTIR DI state of the viewport (the textures are named textures of the "mariner_restir" context). */
+ 	struct Restir {
+diff --git a/servers/rendering/renderer_scene_cull.h b/servers/rendering/renderer_scene_cull.h
+index d89d7a85cc..8dd13be933 100644
+--- a/servers/rendering/renderer_scene_cull.h
++++ b/servers/rendering/renderer_scene_cull.h
+@@ -1596,6 +1596,7 @@ public:
+ 	PASS3(environment_set_ddgi_update, RID, int, bool)
+ 	PASS3(environment_set_ddgi_channels, RID, float, float)
+ 	PASS4(environment_set_ddgi_sea, RID, bool, float, const Color &)
++	PASS4(environment_set_ddgi_screen_probes, RID, bool, int, float) // Mariner L1.
+ 	PASS9(environment_set_overhead_map, RID, bool, float, float, int, uint32_t, float, float, float) // Mariner G1a.
+ 	PASS2(environment_set_wetness, RID, float) // Mariner G4.
+ 	PASS2(environment_set_snow, RID, float) // Mariner G4b.
+diff --git a/servers/rendering/renderer_scene_render.cpp b/servers/rendering/renderer_scene_render.cpp
+index 48a7e8c10a..08efe19eb5 100644
+--- a/servers/rendering/renderer_scene_render.cpp
++++ b/servers/rendering/renderer_scene_render.cpp
+@@ -680,6 +680,10 @@ void RendererSceneRender::environment_set_ddgi_sea(RID p_env, bool p_enable, flo
+ 	environment_storage.environment_set_ddgi_sea(p_env, p_enable, p_level, p_color);
+ }
+ 
++void RendererSceneRender::environment_set_ddgi_screen_probes(RID p_env, bool p_enable, int p_size, float p_hysteresis) {
++	environment_storage.environment_set_ddgi_screen_probes(p_env, p_enable, p_size, p_hysteresis);
++}
++
+ // Mariner G1a.
+ void RendererSceneRender::environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias) {
+ 	environment_storage.environment_set_overhead_map(p_env, p_enable, p_size, p_height, p_resolution, p_cull_mask, p_sky_occlusion, p_sky_occlusion_radius, p_bias);
+diff --git a/servers/rendering/renderer_scene_render.h b/servers/rendering/renderer_scene_render.h
+index aeba390132..c7df105643 100644
+--- a/servers/rendering/renderer_scene_render.h
++++ b/servers/rendering/renderer_scene_render.h
+@@ -270,6 +270,7 @@ public:
+ 	bool environment_get_ddgi_enabled(RID p_env) const;
+ 	void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy);
+ 	void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color);
++	void environment_set_ddgi_screen_probes(RID p_env, bool p_enable, int p_size, float p_hysteresis); // Mariner L1.
+ 	void environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias); // Mariner G1a.
+ 	RendererEnvironmentStorage::OverheadMapSettings environment_get_overhead_map(RID p_env) const;
+ 	void environment_set_wetness(RID p_env, float p_wetness); // Mariner G4.
+diff --git a/servers/rendering/rendering_method.h b/servers/rendering/rendering_method.h
+index 5f91fce3b9..e23be31b8e 100644
+--- a/servers/rendering/rendering_method.h
++++ b/servers/rendering/rendering_method.h
+@@ -344,6 +344,7 @@ public:
+ 	virtual void environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation) = 0;
+ 	virtual void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy) = 0;
+ 	virtual void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) = 0;
++	virtual void environment_set_ddgi_screen_probes(RID p_env, bool p_enable, int p_size, float p_hysteresis) = 0; // Mariner L1.
+ 	virtual void environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias) = 0; // Mariner G1a.
+ 	virtual void environment_set_wetness(RID p_env, float p_wetness) = 0; // Mariner G4.
+ 	virtual void environment_set_snow(RID p_env, float p_snow) = 0; // Mariner G4b.
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index d6cd6304f1..a803e4fe4d 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -3135,6 +3135,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("environment_set_ddgi_update", "env", "probes_per_frame", "relocation"), &RenderingServer::environment_set_ddgi_update);
+ 	ClassDB::bind_method(D_METHOD("environment_set_ddgi_channels", "env", "sky_energy", "lights_energy"), &RenderingServer::environment_set_ddgi_channels);
+ 	ClassDB::bind_method(D_METHOD("environment_set_ddgi_sea", "env", "enable", "level", "color"), &RenderingServer::environment_set_ddgi_sea);
++	ClassDB::bind_method(D_METHOD("environment_set_ddgi_screen_probes", "env", "enable", "size", "hysteresis"), &RenderingServer::environment_set_ddgi_screen_probes);
+ 	ClassDB::bind_method(D_METHOD("environment_set_overhead_map", "env", "enable", "size", "height", "resolution", "cull_mask", "sky_occlusion", "sky_occlusion_radius", "bias"), &RenderingServer::environment_set_overhead_map); // Mariner G1a.
+ 	ClassDB::bind_method(D_METHOD("environment_set_wetness", "env", "wetness"), &RenderingServer::environment_set_wetness); // Mariner G4.
+ 	ClassDB::bind_method(D_METHOD("environment_set_snow", "env", "snow"), &RenderingServer::environment_set_snow); // Mariner G4b.
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 8b5348b213..576b54b3c0 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -717,6 +717,7 @@ public:
+ 	virtual void environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation) = 0;
+ 	virtual void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy) = 0;
+ 	virtual void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) = 0;
++	virtual void environment_set_ddgi_screen_probes(RID p_env, bool p_enable, int p_size, float p_hysteresis) = 0; // Mariner L1.
+ 	virtual void environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias) = 0; // Mariner G1a.
+ 	virtual void environment_set_wetness(RID p_env, float p_wetness) = 0; // Mariner G4.
+ 	virtual void environment_set_snow(RID p_env, float p_snow) = 0; // Mariner G4b.
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 760c17a329..c49b08d50e 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -915,6 +915,7 @@ public:
+ 	FUNC3(environment_set_ddgi_update, RID, int, bool)
+ 	FUNC3(environment_set_ddgi_channels, RID, float, float)
+ 	FUNC4(environment_set_ddgi_sea, RID, bool, float, const Color &)
++	FUNC4(environment_set_ddgi_screen_probes, RID, bool, int, float) // Mariner L1.
+ 	FUNC9(environment_set_overhead_map, RID, bool, float, float, int, uint32_t, float, float, float) // Mariner G1a.
+ 	FUNC2(environment_set_wetness, RID, float) // Mariner G4.
+ 	FUNC2(environment_set_snow, RID, float) // Mariner G4b.
+diff --git a/servers/rendering/storage/environment_storage.cpp b/servers/rendering/storage/environment_storage.cpp
+index a26a7f1bda..6469aa2d7e 100644
+--- a/servers/rendering/storage/environment_storage.cpp
++++ b/servers/rendering/storage/environment_storage.cpp
+@@ -1178,6 +1178,33 @@ Color RendererEnvironmentStorage::environment_get_ddgi_sea_color(RID p_env) cons
+ 	return env->ddgi_sea_color;
+ }
+ 
++// Mariner L1.
++void RendererEnvironmentStorage::environment_set_ddgi_screen_probes(RID p_env, bool p_enable, int p_size, float p_hysteresis) {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL(env);
++	env->ddgi_screen_probes = p_enable;
++	env->ddgi_screen_probes_size = p_size <= 8 ? 8 : 16;
++	env->ddgi_screen_probes_hysteresis = CLAMP(p_hysteresis, 0.0f, 0.98f);
++}
++
++bool RendererEnvironmentStorage::environment_get_ddgi_screen_probes(RID p_env) const {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL_V(env, false);
++	return env->ddgi_screen_probes;
++}
++
++int RendererEnvironmentStorage::environment_get_ddgi_screen_probes_size(RID p_env) const {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL_V(env, 16);
++	return env->ddgi_screen_probes_size;
++}
++
++float RendererEnvironmentStorage::environment_get_ddgi_screen_probes_hysteresis(RID p_env) const {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL_V(env, 0.9f);
++	return env->ddgi_screen_probes_hysteresis;
++}
++
+ // Mariner E18.
+ void RendererEnvironmentStorage::environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness) {
+ 	Environment *env = environment_owner.get_or_null(p_env);
+diff --git a/servers/rendering/storage/environment_storage.h b/servers/rendering/storage/environment_storage.h
+index f520f2cabb..7a3639e79f 100644
+--- a/servers/rendering/storage/environment_storage.h
++++ b/servers/rendering/storage/environment_storage.h
+@@ -282,6 +282,9 @@ private:
+ 		bool ddgi_sea = false;
+ 		float ddgi_sea_level = 0.0;
+ 		Color ddgi_sea_color = Color(0.02, 0.08, 0.1);
++		bool ddgi_screen_probes = false; // Mariner L1.
++		int ddgi_screen_probes_size = 16;
++		float ddgi_screen_probes_hysteresis = 0.9;
+ 
+ 		// Overhead map (Mariner G1a).
+ 		OverheadMapSettings overhead_map;
+@@ -496,6 +499,10 @@ public:
+ 	bool environment_get_ddgi_sea(RID p_env) const;
+ 	float environment_get_ddgi_sea_level(RID p_env) const;
+ 	Color environment_get_ddgi_sea_color(RID p_env) const;
++	void environment_set_ddgi_screen_probes(RID p_env, bool p_enable, int p_size, float p_hysteresis); // Mariner L1.
++	bool environment_get_ddgi_screen_probes(RID p_env) const;
++	int environment_get_ddgi_screen_probes_size(RID p_env) const;
++	float environment_get_ddgi_screen_probes_hysteresis(RID p_env) const;
+ 
+ 	// Overhead map (Mariner G1a).
+ 	void environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias);
+diff --git a/tests/mariner/test_mariner_l1.cpp b/tests/mariner/test_mariner_l1.cpp
+new file mode 100644
+index 0000000000..fa805aaca8
+--- /dev/null
++++ b/tests/mariner/test_mariner_l1.cpp
+@@ -0,0 +1,133 @@
++/**************************************************************************/
++/*  test_mariner_l1.cpp                                                   */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++
++TEST_FORCE_LINK(test_mariner_l1)
++
++#include "core/object/class_db.h"
++#include "core/object/method_bind.h"
++#include "scene/resources/environment.h"
++#include "servers/rendering/renderer_rd/forward_clustered/render_ddgi.h"
++#include "servers/rendering/rendering_server.h"
++#include "servers/rendering/storage/environment_storage.h"
++
++// Mariner engine patch L1: screen space probes of the DDGI (Lumen / GI-1.0 style probes on the visible surface,
++// traced in the hardware raytracing scene). Here: the Environment API, its snapping / clamping, the RenderingServer
++// method and the probe grid. The light itself (contact bounce, stability, toggling) is checked with a real renderer
++// on lavapipe by engine/tests/e12/screen_probes.gd.
++
++namespace TestMarinerL1 {
++
++using namespace RendererSceneRenderImplementation;
++
++TEST_CASE("[Mariner][L1] Environment screen probe properties and defaults") {
++	Ref<Environment> env;
++	env.instantiate();
++	CHECK_FALSE(env->is_ddgi_screen_probes_enabled());
++	CHECK(env->get_ddgi_screen_probes_size() == 16);
++	CHECK(env->get_ddgi_screen_probes_hysteresis() == doctest::Approx(0.9));
++	List<PropertyInfo> props;
++	ClassDB::get_property_list("Environment", &props);
++	int found = 0;
++	for (const PropertyInfo &p : props) {
++		if (p.name == "ddgi_screen_probes_enabled") {
++			CHECK(p.type == Variant::BOOL);
++			found++;
++		} else if (p.name == "ddgi_screen_probes_size") {
++			CHECK(p.type == Variant::INT);
++			CHECK(p.hint == PROPERTY_HINT_ENUM);
++			found++;
++		} else if (p.name == "ddgi_screen_probes_hysteresis") {
++			CHECK(p.type == Variant::FLOAT);
++			found++;
++		}
++	}
++	CHECK(found == 3);
++	CHECK(ClassDB::has_method("RenderingServer", "environment_set_ddgi_screen_probes"));
++	MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_ddgi_screen_probes");
++	REQUIRE(m != nullptr);
++	CHECK(m->get_argument_count() == 4);
++}
++
++TEST_CASE("[Mariner][L1] Environment screen probe setters snap, clamp and reach the environment storage") {
++	Ref<Environment> env;
++	env.instantiate();
++	RendererEnvironmentStorage *storage = RendererEnvironmentStorage::get_singleton();
++	REQUIRE(storage != nullptr);
++	const RID rid = env->get_rid();
++	CHECK_FALSE(storage->environment_get_ddgi_screen_probes(rid));
++	CHECK(storage->environment_get_ddgi_screen_probes_size(rid) == 16);
++
++	env->set_ddgi_screen_probes_enabled(true);
++	env->set_ddgi_screen_probes_size(8);
++	env->set_ddgi_screen_probes_hysteresis(0.5);
++	CHECK(storage->environment_get_ddgi_screen_probes(rid));
++	CHECK(storage->environment_get_ddgi_screen_probes_size(rid) == 8);
++	CHECK(storage->environment_get_ddgi_screen_probes_hysteresis(rid) == doctest::Approx(0.5));
++
++	// Sizes other than 8 and 16 snap; the hysteresis stays below 1 (the history must fade out).
++	env->set_ddgi_screen_probes_size(3);
++	CHECK(env->get_ddgi_screen_probes_size() == 8);
++	env->set_ddgi_screen_probes_size(12);
++	CHECK(env->get_ddgi_screen_probes_size() == 16);
++	env->set_ddgi_screen_probes_size(64);
++	CHECK(env->get_ddgi_screen_probes_size() == 16);
++	env->set_ddgi_screen_probes_hysteresis(1.0);
++	CHECK(env->get_ddgi_screen_probes_hysteresis() == doctest::Approx(0.98));
++	env->set_ddgi_screen_probes_hysteresis(-1.0);
++	CHECK(env->get_ddgi_screen_probes_hysteresis() == 0.0);
++	CHECK(storage->environment_get_ddgi_screen_probes_hysteresis(rid) == 0.0);
++
++	// Directly through the server: the storage snaps / clamps as well.
++	RS::get_singleton()->environment_set_ddgi_screen_probes(rid, false, 5, 7.0);
++	CHECK_FALSE(storage->environment_get_ddgi_screen_probes(rid));
++	CHECK(storage->environment_get_ddgi_screen_probes_size(rid) == 8);
++	CHECK(storage->environment_get_ddgi_screen_probes_hysteresis(rid) == doctest::Approx(0.98));
++}
++
++TEST_CASE("[Mariner][L1] Screen probe grid covers the internal size") {
++	CHECK(RenderDDGI::screen_probe_grid(Size2i(1920, 1080), 16) == Size2i(120, 68));
++	CHECK(RenderDDGI::screen_probe_grid(Size2i(1920, 1080), 8) == Size2i(240, 135));
++	CHECK(RenderDDGI::screen_probe_grid(Size2i(320, 192), 16) == Size2i(20, 12));
++	CHECK(RenderDDGI::screen_probe_grid(Size2i(1, 1), 16) == Size2i(1, 1));
++	// Every pixel falls into a probe tile of the grid.
++	const Size2i s(1283, 721);
++	for (uint32_t tile : { 8u, 16u }) {
++		const Size2i g = RenderDDGI::screen_probe_grid(s, tile);
++		CHECK(g.width * int(tile) >= s.width);
++		CHECK(g.height * int(tile) >= s.height);
++		CHECK((g.width - 1) * int(tile) < s.width);
++		CHECK((g.height - 1) * int(tile) < s.height);
++	}
++}
++
++} // namespace TestMarinerL1

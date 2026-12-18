@@ -1,0 +1,480 @@
+From 32aa5c0c9546759cf2da950c45d1c252af882c85 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 22 Oct 2026 22:02:50 +0000
+Subject: [PATCH] Mariner E4: late opaque pass (render_mode opaque_late) for
+ Forward+
+
+Materials that read the screen or depth texture are forced into the transparent pass, so effects like
+water with a visible volume (absorption, refraction, seeing the hull below the waterline) lose depth and
+normal-roughness output, motion vectors, the screen copy used by transparent glass and correct sorting
+with particles. render_mode opaque_late keeps such materials opaque: Forward+ draws them in their own
+pass right after the opaque and motion passes. Before it, the scene color and depth are copied to
+"opaque_late_color" / "opaque_late_depth" (render_buffers context), which the late materials read
+through hint_screen_texture / hint_depth_texture. Late surfaces then get a depth (+ normal/roughness)
+pre-pass and a color pass with motion vectors into the regular buffers, so the sky, post-opaque and
+later compositor effects, the transparent pass and its screen copy all see them as opaque geometry.
+
+SSAO/SSIL/SSR are computed before the opaque pass without late surfaces and are not applied to them.
+With 3D MSAA and in reflection probes late surfaces stay in the regular opaque pass (warning once
+with MSAA); Mobile and Compatibility ignore the render mode. Nothing changes without such materials.
+
+API: RenderSceneBuffersRD.has_opaque_late_textures(), get_opaque_late_color(layer),
+get_opaque_late_depth(layer) for compositor effects.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018unTHXASa3zttA9z3y8xHn
+---
+ doc/classes/RenderSceneBuffersRD.xml          |  20 +++
+ .../render_forward_clustered.cpp              | 117 ++++++++++++++++--
+ .../render_forward_clustered.h                |  10 +-
+ .../scene_shader_forward_clustered.cpp        |   4 +-
+ .../scene_shader_forward_clustered.h          |   5 +-
+ .../storage_rd/render_scene_buffers_rd.cpp    |  25 ++++
+ .../storage_rd/render_scene_buffers_rd.h      |  14 +++
+ servers/rendering/shader_types.cpp            |   1 +
+ 8 files changed, 185 insertions(+), 11 deletions(-)
+
+diff --git a/doc/classes/RenderSceneBuffersRD.xml b/doc/classes/RenderSceneBuffersRD.xml
+index 57ce61a..6e9bf68 100644
+--- a/doc/classes/RenderSceneBuffersRD.xml
++++ b/doc/classes/RenderSceneBuffersRD.xml
+@@ -108,6 +108,20 @@
+ 				Returns the applied 3D MSAA mode for this viewport.
+ 			</description>
+ 		</method>
++		<method name="get_opaque_late_color" experimental="Part of the late opaque pass of a custom engine build.">
++			<return type="RID" />
++			<param index="0" name="layer" type="int" />
++			<description>
++				Returns the slice [param layer] of the copy of the scene color made right before the late opaque pass: the opaque and motion passes without surfaces whose shader uses [code]render_mode opaque_late[/code], before the sky is drawn (internal resolution, HDR, one mipmap level, separate specular not merged yet). Late opaque materials read the same texture through [code]hint_screen_texture[/code]. Returns an invalid RID when no late opaque surface was drawn this frame (see [method has_opaque_late_textures]).
++			</description>
++		</method>
++		<method name="get_opaque_late_depth" experimental="Part of the late opaque pass of a custom engine build.">
++			<return type="RID" />
++			<param index="0" name="layer" type="int" />
++			<description>
++				Returns the slice [param layer] of the copy of the depth buffer made right before the late opaque pass ([code]R32_SFLOAT[/code], same values as [method get_depth_layer]), i.e. the depth of the scene without late opaque surfaces. Late opaque materials read the same texture through [code]hint_depth_texture[/code]. Compared with [method get_depth_layer] (which includes them), it gives the thickness of a late surface such as water over what lies behind it. Returns an invalid RID when no late opaque surface was drawn this frame (see [method has_opaque_late_textures]).
++			</description>
++		</method>
+ 		<method name="get_raytracing_instance_buffer" qualifiers="const" experimental="Part of the raytracing scene of a custom engine build.">
+ 			<return type="RID" />
+ 			<description>
+@@ -260,6 +274,12 @@
+ 				Returns the view count for the associated viewport.
+ 			</description>
+ 		</method>
++		<method name="has_opaque_late_textures" qualifiers="const" experimental="Part of the late opaque pass of a custom engine build.">
++			<return type="bool" />
++			<description>
++				Returns [code]true[/code] if the Forward+ renderer drew a late opaque pass for this viewport in the current frame, so [method get_opaque_late_color] and [method get_opaque_late_depth] are valid. Surfaces whose shader uses [code]render_mode opaque_late[/code] are drawn after all other opaque geometry (with a depth and normal-roughness pre-pass and motion vectors), and their [code]hint_screen_texture[/code] / [code]hint_depth_texture[/code] uniforms read the scene drawn before them; such materials stay opaque. Screen-space effects computed before the opaque pass (SSAO, SSIL, SSR) neither include nor shade late surfaces. With MSAA, in reflection probes and on the Mobile and Compatibility renderers there is no late pass: late surfaces are drawn with the other opaque geometry (Forward+) or, on Mobile and Compatibility, as transparent when they read the screen.
++			</description>
++		</method>
+ 		<method name="has_raytracing_scene" qualifiers="const" experimental="Part of the raytracing scene of a custom engine build.">
+ 			<return type="bool" />
+ 			<description>
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index a4261f6..6f3ddfa 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -701,7 +701,7 @@ void RenderForwardClustered::_render_list_with_draw_list(RenderListParameters *p
+ 	RD::get_singleton()->draw_list_end();
+ }
+ 
+-uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers, bool p_apply_alpha_multiplier, bool p_pancake_shadows) {
++uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers, bool p_apply_alpha_multiplier, bool p_pancake_shadows, bool p_no_ss_effects) {
+ 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
+ 
+ 	Ref<RenderSceneBuffersRD> rd = p_render_data->render_buffers;
+@@ -763,7 +763,8 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
+ 		}
+ 	}
+ 
+-	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_UNSHADED) {
++	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_UNSHADED || p_no_ss_effects) {
++		// Mariner: p_no_ss_effects - late opaque pass; SSAO/SSIL/SSR were computed before it without its geometry.
+ 		scene_state.ubo.ss_effects_flags = 0;
+ 	} else if (p_render_data->reflection_probe.is_null() && is_environment(p_render_data->environment)) {
+ 		scene_state.ubo.ssao_ao_affect = environment_get_ssao_ao_channel_affect(p_render_data->environment);
+@@ -942,8 +943,11 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
+ 		scene_state.used_depth_texture = false;
+ 		scene_state.used_lightmap = false;
+ 		scene_state.used_opaque_stencil = false;
++		scene_state.used_opaque_late = false;
++		scene_state.opaque_late_blocked = false;
+ 	}
+ 	uint32_t lightmap_captures_used = 0;
++	bool opaque_late_split = p_render_list == RENDER_LIST_OPAQUE && p_pass_mode == PASS_MODE_COLOR && scene_state.opaque_late_allowed;
+ 
+ 	Plane near_plane = Plane(-p_render_data->scene_data->cam_transform.basis.get_column(Vector3::AXIS_Z), p_render_data->scene_data->cam_transform.origin);
+ 	near_plane.d += p_render_data->scene_data->cam_projection.get_z_near();
+@@ -958,6 +962,7 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
+ 			// Opaque fills motion and alpha lists.
+ 			render_list[RENDER_LIST_MOTION].clear();
+ 			render_list[RENDER_LIST_ALPHA].clear();
++			render_list[RENDER_LIST_OPAQUE_LATE].clear();
+ 		}
+ 	}
+ 
+@@ -1154,11 +1159,24 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
+ 					force_alpha = true;
+ 				}
+ 
++				// Mariner: render_mode opaque_late - own list, drawn after the opaque pass (see _render_scene).
++				bool opaque_late = false;
+ 				if (!force_alpha && (surf->flags & (GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH | GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE))) {
+-					rl->add_element(surf);
++					if (opaque_late_split && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE_LATE)) {
++						opaque_late = true;
++						scene_state.used_opaque_late = true;
++						render_list[RENDER_LIST_OPAQUE_LATE].add_element(surf);
++					} else {
++						rl->add_element(surf);
++						if (p_render_list == RENDER_LIST_OPAQUE && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE_LATE)) {
++							scene_state.opaque_late_blocked = true;
++						}
++					}
+ 				}
+ 
+-				if (force_alpha || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
++				if (opaque_late) {
++					surf->color_pass_inclusion_mask = 0;
++				} else if (force_alpha || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
+ 					surf->color_pass_inclusion_mask = COLOR_PASS_FLAG_TRANSPARENT;
+ 					render_list[RENDER_LIST_ALPHA].add_element(surf);
+ 					if (uses_gi) {
+@@ -1179,13 +1197,13 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
+ 				if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SUBSURFACE_SCATTERING) {
+ 					scene_state.used_sss = true;
+ 				}
+-				if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE) {
++				if (!opaque_late && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE)) {
+ 					scene_state.used_screen_texture = true;
+ 				}
+ 				if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_NORMAL_TEXTURE) {
+ 					scene_state.used_normal_texture = true;
+ 				}
+-				if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DEPTH_TEXTURE) {
++				if (!opaque_late && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DEPTH_TEXTURE)) {
+ 					scene_state.used_depth_texture = true;
+ 				}
+ 				if ((surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_STENCIL) && !force_alpha && (surf->flags & (GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH | GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE))) {
+@@ -1936,15 +1954,24 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 		raytracing->build_scene(p_render_data);
+ 	}
+ 
++	// Mariner: opaque_late surfaces get their own pass after the opaque pass (needs the internal color/depth
++	// textures; with MSAA they stay in the regular opaque pass).
++	scene_state.opaque_late_allowed = rb_data.is_valid() && !is_reflection_probe && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && rb->has_internal_texture() && rb->has_depth_texture();
+ 	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, PASS_MODE_COLOR, using_sdfgi, using_sdfgi || using_voxelgi, using_motion_pass);
+ 	render_list[RENDER_LIST_OPAQUE].sort_by_key();
+ 	render_list[RENDER_LIST_MOTION].sort_by_key();
+ 	render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
++	render_list[RENDER_LIST_OPAQUE_LATE].sort_by_key();
+ 
+ 	int *render_info = p_render_data->render_info ? p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE] : (int *)nullptr;
+ 	_fill_instance_data(RENDER_LIST_OPAQUE, render_info);
+ 	_fill_instance_data(RENDER_LIST_MOTION, render_info);
+ 	_fill_instance_data(RENDER_LIST_ALPHA, render_info);
++	if (scene_state.used_opaque_late) {
++		_fill_instance_data(RENDER_LIST_OPAQUE_LATE, render_info);
++	} else if (scene_state.opaque_late_blocked && !is_reflection_probe && rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
++		WARN_PRINT_ONCE("render_mode opaque_late needs 3D MSAA disabled; late opaque surfaces are drawn in the regular opaque pass and their screen/depth textures are not valid.");
++	}
+ 
+ 	RD::get_singleton()->draw_command_end_label();
+ 
+@@ -2279,6 +2306,35 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 		}
+ 	}
+ 
++	if (scene_state.used_opaque_late) {
++		// Mariner: late opaque pass (render_mode opaque_late). The scene drawn so far (opaque + motion passes, without
++		// late surfaces) is copied to the "opaque_late_color"/"opaque_late_depth" textures, which late materials read
++		// through hint_screen_texture / hint_depth_texture. Late surfaces then get a depth (+ normal/roughness) pre-pass
++		// and a color pass with motion vectors into the regular buffers, so everything after this point (sky,
++		// post-opaque effects, transparent pass, compositor effects) sees them as ordinary opaque geometry.
++		// Screen-space effects computed before the opaque pass (SSAO, SSIL, SSR) do not include them and are not
++		// applied to them.
++		RENDER_TIMESTAMP("Render Late Opaque Pass");
++		RD::get_singleton()->draw_command_begin_label("Render Late Opaque Pass");
++
++		_render_opaque_late_copy(p_render_data);
++
++		RenderList &late_list = render_list[RENDER_LIST_OPAQUE_LATE];
++		bool late_wireframe = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME;
++		if (depth_pre_pass) {
++			RID late_depth_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE_LATE, nullptr, RID(), samplers, depth_prepass_uniform_buffer_index);
++			RenderListParameters late_depth_params(late_list.elements.ptr(), late_list.element_info.ptr(), late_list.elements.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, late_depth_uniform_set, late_wireframe, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
++			_render_list_with_draw_list(&late_depth_params, depth_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
++		}
++
++		uint32_t late_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, true, using_motion_pass, false, true);
++		RID late_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE_LATE, p_render_data, radiance_texture, samplers, late_uniform_buffer_index, true);
++		RenderListParameters late_params(late_list.elements.ptr(), late_list.element_info.ptr(), late_list.elements.size(), reverse_cull, PASS_MODE_COLOR, color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, late_uniform_set, late_wireframe, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
++		_render_list_with_draw_list(&late_params, color_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
++
++		RD::get_singleton()->draw_command_end_label();
++	}
++
+ 	{
+ 		if (ce_post_opaque_resolved_color) {
+ 			for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+@@ -3469,6 +3525,44 @@ void RenderForwardClustered::_update_render_base_uniform_set() {
+ 	}
+ }
+ 
++void RenderForwardClustered::_render_opaque_late_copy(const RenderDataRD *p_render_data) {
++	// Mariner: copy of the scene color and depth drawn before the late opaque pass (render_mode opaque_late).
++	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
++	ERR_FAIL_COND(rb.is_null());
++	if (!rb->has_internal_texture() || !rb->has_depth_texture()) {
++		return;
++	}
++
++	bool can_use_storage = _render_buffers_can_be_storage();
++	if (!rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_OPAQUE_LATE_COLOR)) {
++		uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
++		usage_bits |= can_use_storage ? RD::TEXTURE_USAGE_STORAGE_BIT : RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
++		rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_OPAQUE_LATE_COLOR, rb->get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1);
++	}
++	if (!rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_OPAQUE_LATE_DEPTH)) {
++		uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
++		usage_bits |= can_use_storage ? RD::TEXTURE_USAGE_STORAGE_BIT : RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
++		rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_OPAQUE_LATE_DEPTH, RD::DATA_FORMAT_R32_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1);
++	}
++
++	RD::get_singleton()->draw_command_begin_label("Copy Scene Before Late Opaque Pass");
++	Size2i size = rb->get_internal_size();
++	for (uint32_t v = 0; v < rb->get_view_count(); v++) {
++		RID color_dest = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_OPAQUE_LATE_COLOR, v, 0);
++		RID depth_dest = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_OPAQUE_LATE_DEPTH, v, 0);
++		if (can_use_storage) {
++			copy_effects->copy_to_rect(rb->get_internal_texture(v), color_dest, Rect2i(0, 0, size.x, size.y));
++			copy_effects->copy_to_rect(rb->get_depth_texture(v), depth_dest, Rect2i(0, 0, size.x, size.y));
++		} else {
++			copy_effects->copy_to_fb_rect(rb->get_internal_texture(v), FramebufferCacheRD::get_singleton()->get_cache(color_dest), Rect2i(0, 0, size.x, size.y));
++			copy_effects->copy_to_fb_rect(rb->get_depth_texture(v), FramebufferCacheRD::get_singleton()->get_cache(depth_dest), Rect2i(0, 0, size.x, size.y));
++		}
++	}
++	RD::get_singleton()->draw_command_end_label();
++
++	rb->set_opaque_late_frame(RSG::rasterizer->get_frame_number());
++}
++
+ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, bool p_use_directional_shadow_atlas) {
+ 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
+ 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
+@@ -3698,7 +3792,10 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
+ 		u.binding = 24;
+ 		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+ 		RID texture;
+-		if (rb.is_valid() && rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) {
++		if (p_render_list == RENDER_LIST_OPAQUE_LATE && rb.is_valid() && rb->has_opaque_late_textures()) {
++			// Mariner: late opaque pass reads the depth of the scene drawn before it.
++			texture = rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_OPAQUE_LATE_DEPTH);
++		} else if (rb.is_valid() && rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) {
+ 			texture = rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH);
+ 		} else {
+ 			texture = texture_storage->texture_rd_get_default(is_multiview ? RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_DEPTH : RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_DEPTH);
+@@ -3711,6 +3808,9 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
+ 		u.binding = 25;
+ 		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+ 		RID bbt = rb_data.is_valid() ? rb->get_back_buffer_texture() : RID();
++		if (p_render_list == RENDER_LIST_OPAQUE_LATE && rb_data.is_valid() && rb->has_opaque_late_textures()) {
++			bbt = rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_OPAQUE_LATE_COLOR); // Mariner: color before the late pass
++		}
+ 		RID texture = bbt.is_valid() ? bbt : texture_storage->texture_rd_get_default(is_multiview ? RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+ 		u.append_id(texture);
+ 		uniforms.push_back(u);
+@@ -4289,6 +4389,9 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
+ 		flags |= GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE;
+ 		flags |= GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH;
+ 		flags |= GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW;
++		if (p_material->shader_data->uses_opaque_late) {
++			flags |= GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE_LATE;
++		}
+ 	}
+ 
+ 	if (p_material->shader_data->uses_particle_trails) {
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index aa95a8e..c02da84 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -84,6 +84,7 @@ class RenderForwardClustered : public RendererSceneRenderRD {
+ 		RENDER_LIST_MOTION, //used for opaque objects with motion
+ 		RENDER_LIST_ALPHA, //used for transparent objects
+ 		RENDER_LIST_SECONDARY, //used for shadows and other objects
++		RENDER_LIST_OPAQUE_LATE, // Mariner: opaque objects with render_mode opaque_late, drawn after the opaque pass
+ 		RENDER_LIST_MAX
+ 	};
+ 
+@@ -414,7 +415,7 @@ private:
+ 		uint32_t max_lightmaps;
+ 		RID lightmap_buffer;
+ 
+-		MultiUmaBuffer<1u> instance_buffer[RENDER_LIST_MAX] = { MultiUmaBuffer<1u>("RENDER_LIST_OPAQUE"), MultiUmaBuffer<1u>("RENDER_LIST_MOTION"), MultiUmaBuffer<1u>("RENDER_LIST_ALPHA"), MultiUmaBuffer<1u>("RENDER_LIST_SECONDARY") };
++		MultiUmaBuffer<1u> instance_buffer[RENDER_LIST_MAX] = { MultiUmaBuffer<1u>("RENDER_LIST_OPAQUE"), MultiUmaBuffer<1u>("RENDER_LIST_MOTION"), MultiUmaBuffer<1u>("RENDER_LIST_ALPHA"), MultiUmaBuffer<1u>("RENDER_LIST_SECONDARY"), MultiUmaBuffer<1u>("RENDER_LIST_OPAQUE_LATE") };
+ 		InstanceData *curr_gpu_ptr[RENDER_LIST_MAX] = {};
+ 
+ 		LightmapCaptureData *lightmap_captures = nullptr;
+@@ -430,6 +431,9 @@ private:
+ 		bool used_sss = false;
+ 		bool used_lightmap = false;
+ 		bool used_opaque_stencil = false;
++		bool opaque_late_allowed = false; // Mariner: this render can split opaque_late surfaces into their own pass
++		bool used_opaque_late = false; // Mariner: RENDER_LIST_OPAQUE_LATE is not empty
++		bool opaque_late_blocked = false; // Mariner: opaque_late surfaces went to the regular opaque list
+ 
+ 		struct ShadowPass {
+ 			uint32_t element_from;
+@@ -455,7 +459,8 @@ private:
+ 
+ 	static RenderForwardClustered *singleton;
+ 
+-	uint32_t _setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers = false, bool p_apply_alpha_multiplier = false, bool p_pancake_shadows = false);
++	uint32_t _setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers = false, bool p_apply_alpha_multiplier = false, bool p_pancake_shadows = false, bool p_no_ss_effects = false);
++	void _render_opaque_late_copy(const RenderDataRD *p_render_data); // Mariner: scene color/depth before the late opaque pass
+ 	void _setup_voxelgis(const PagedArray<RID> &p_voxelgis);
+ 	void _setup_lightmaps(const RenderDataRD *p_render_data, const PagedArray<RID> &p_lightmaps, const Transform3D &p_cam_transform);
+ 
+@@ -510,6 +515,7 @@ private:
+ 			FLAG_USES_PARTICLE_TRAILS = 65536,
+ 			FLAG_USES_MOTION_VECTOR = 131072,
+ 			FLAG_USES_STENCIL = 262144,
++			FLAG_PASS_OPAQUE_LATE = 524288, // Mariner: render_mode opaque_late
+ 		};
+ 
+ 		union {
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+index 56e2c04..b3a4e3c 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+@@ -65,6 +65,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
+ 	uses_blend_alpha = false;
+ 	uses_depth_prepass_alpha = false;
+ 	uses_transparent_motion_vectors = false;
++	uses_opaque_late = false;
+ 	uses_discard = false;
+ 	uses_roughness = false;
+ 	uses_normal = false;
+@@ -130,6 +131,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
+ 	actions.usage_flag_pointers["ALPHA_TEXTURE_COORDINATE"] = &uses_alpha_antialiasing;
+ 	actions.render_mode_flags["depth_prepass_alpha"] = &uses_depth_prepass_alpha;
+ 	actions.render_mode_flags["motion_vectors_transparent"] = &uses_transparent_motion_vectors;
++	actions.render_mode_flags["opaque_late"] = &uses_opaque_late;
+ 	actions.usage_flag_pointers["PREVIOUS_FRAME"] = &uses_time; // animated: include in the motion pass
+ 
+ 	actions.usage_flag_pointers["SSS_STRENGTH"] = &uses_sss;
+@@ -255,7 +257,7 @@ bool SceneShaderForwardClustered::ShaderData::is_animated() const {
+ }
+ 
+ bool SceneShaderForwardClustered::ShaderData::casts_shadows() const {
+-	bool has_read_screen_alpha = uses_screen_texture || uses_depth_texture || uses_normal_texture;
++	bool has_read_screen_alpha = !uses_opaque_late && (uses_screen_texture || uses_depth_texture || uses_normal_texture);
+ 	bool has_base_alpha = (uses_alpha && (!uses_alpha_clip || uses_alpha_antialiasing)) || has_read_screen_alpha;
+ 	bool has_alpha = has_base_alpha || uses_blend_alpha;
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
+index 086546e..a5debe8 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
+@@ -264,6 +264,7 @@ public:
+ 		bool uses_normal_texture = false;
+ 		bool uses_time = false;
+ 		bool uses_transparent_motion_vectors = false; // Mariner: render_mode motion_vectors_transparent
++		bool uses_opaque_late = false; // Mariner: render_mode opaque_late
+ 		bool uses_vertex_time = false;
+ 		bool uses_fragment_time = false;
+ 		bool writes_modelview_or_projection = false;
+@@ -281,7 +282,9 @@ public:
+ 		uint32_t index = 0;
+ 
+ 		_FORCE_INLINE_ bool uses_alpha_pass() const {
+-			bool has_read_screen_alpha = uses_screen_texture || uses_depth_texture || uses_normal_texture;
++			// Mariner: opaque_late materials read the screen/depth textures of the opaque scene drawn before them,
++			// so reading them does not make the material transparent.
++			bool has_read_screen_alpha = !uses_opaque_late && (uses_screen_texture || uses_depth_texture || uses_normal_texture);
+ 			bool has_base_alpha = (uses_alpha && (!uses_alpha_clip || uses_alpha_antialiasing)) || has_read_screen_alpha;
+ 			bool has_blend_alpha = uses_blend_alpha;
+ 			bool has_alpha = has_base_alpha || has_blend_alpha;
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+index 22487b1..6b32c32 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+@@ -91,6 +91,31 @@ void RenderSceneBuffersRD::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_raytracing_instance_count"), &RenderSceneBuffersRD::get_raytracing_instance_count);
+ 	ClassDB::bind_method(D_METHOD("get_raytracing_textures"), &RenderSceneBuffersRD::get_raytracing_textures);
+ 	ClassDB::bind_method(D_METHOD("get_raytracing_texture_uniform_set", "shader", "set"), &RenderSceneBuffersRD::get_raytracing_texture_uniform_set);
++
++	// Late opaque pass (render_mode opaque_late).
++	ClassDB::bind_method(D_METHOD("has_opaque_late_textures"), &RenderSceneBuffersRD::has_opaque_late_textures);
++	ClassDB::bind_method(D_METHOD("get_opaque_late_color", "layer"), &RenderSceneBuffersRD::get_opaque_late_color);
++	ClassDB::bind_method(D_METHOD("get_opaque_late_depth", "layer"), &RenderSceneBuffersRD::get_opaque_late_depth);
++}
++
++bool RenderSceneBuffersRD::has_opaque_late_textures() const {
++	return opaque_late_frame == RSG::rasterizer->get_frame_number() && has_texture(RB_SCOPE_BUFFERS, RB_TEX_OPAQUE_LATE_COLOR) && has_texture(RB_SCOPE_BUFFERS, RB_TEX_OPAQUE_LATE_DEPTH);
++}
++
++RID RenderSceneBuffersRD::get_opaque_late_color(uint32_t p_layer) {
++	if (!has_opaque_late_textures()) {
++		return RID();
++	}
++	ERR_FAIL_UNSIGNED_INDEX_V(p_layer, view_count, RID());
++	return get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_OPAQUE_LATE_COLOR, p_layer, 0);
++}
++
++RID RenderSceneBuffersRD::get_opaque_late_depth(uint32_t p_layer) {
++	if (!has_opaque_late_textures()) {
++		return RID();
++	}
++	ERR_FAIL_UNSIGNED_INDEX_V(p_layer, view_count, RID());
++	return get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_OPAQUE_LATE_DEPTH, p_layer, 0);
+ }
+ 
+ void RenderSceneBuffersRD::free_raytracing_scene() {
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+index e7f6d42..838cb2f 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+@@ -65,6 +65,10 @@
+ #define RB_TEX_BACK_COLOR SNAME("back_color")
+ #define RB_TEX_BACK_DEPTH SNAME("back_depth")
+ 
++// Mariner: scene color/depth drawn before the late opaque pass (render_mode opaque_late).
++#define RB_TEX_OPAQUE_LATE_COLOR SNAME("opaque_late_color")
++#define RB_TEX_OPAQUE_LATE_DEPTH SNAME("opaque_late_depth")
++
+ class RenderSceneBuffersRD : public RenderSceneBuffers {
+ 	GDCLASS(RenderSceneBuffersRD, RenderSceneBuffers);
+ 
+@@ -506,4 +510,14 @@ public:
+ 	uint32_t get_raytracing_instance_count() const;
+ 	TypedArray<RID> get_raytracing_textures() const;
+ 	RID get_raytracing_texture_uniform_set(RID p_shader, uint32_t p_set);
++
++	/* Late opaque pass (render_mode opaque_late): copy of the scene color and depth drawn before it, made by the
++	   Forward+ renderer in the frames where late opaque surfaces are visible. Exposed to compositor effects. */
++
++	uint64_t opaque_late_frame = UINT64_MAX; // Frame the copy was last made in.
++
++	void set_opaque_late_frame(uint64_t p_frame) { opaque_late_frame = p_frame; }
++	bool has_opaque_late_textures() const;
++	RID get_opaque_late_color(uint32_t p_layer);
++	RID get_opaque_late_depth(uint32_t p_layer);
+ };
+diff --git a/servers/rendering/shader_types.cpp b/servers/rendering/shader_types.cpp
+index 9dd19a5..d9f2bc5 100644
+--- a/servers/rendering/shader_types.cpp
++++ b/servers/rendering/shader_types.cpp
+@@ -242,6 +242,7 @@ ShaderTypes::ShaderTypes() {
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("depth_draw"), "opaque", "always", "never" });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("depth_prepass_alpha") });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("motion_vectors_transparent") }); // Mariner: transparent pass writes motion vectors
++		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("opaque_late") }); // Mariner: late opaque pass, screen/depth textures = scene before it
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("depth_test"), { "default", "disabled", "inverted" } });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("sss_mode_skin") });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("cull"), "back", "front", "disabled" });
+-- 
+2.43.0
+

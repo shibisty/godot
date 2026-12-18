@@ -1,0 +1,1114 @@
+From d31560a66c2dbc6dff29771f77310ccdb4b0b52d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 12 Nov 2026 11:33:56 +0000
+Subject: [PATCH] Mariner E14c: a second vec4 of custom data per MultiMesh
+ instance
+
+The E14 tail: MultiMesh instances had four floats of custom data.
+
+* MultiMesh.use_custom_data2 (with use_custom_data and 3D transforms),
+  set / get_instance_custom_data2; the vertex built-in INSTANCE_CUSTOM2. In the
+  buffer the instance takes 4 more floats after its custom data (12 + 4 + 4,
+  and 4 for a color).
+* RenderingServer: multimesh_allocate_data(..., use_indirect,
+  custom_data2_format) (the 6-argument form kept for compatibility),
+  multimesh_instance_set / get_custom_data2, multimesh_uses_custom_data2.
+* Forward+ and Mobile: a specialization bit (the multimesh's stride and the
+  read of the second vec4); physics interpolation lerps both vec4s.
+  Compatibility keeps the buffer's layout but has no vertex attribute left:
+  INSTANCE_CUSTOM2 reads vec4(0.0) there.
+* Fix (E10): the shadow cache asked every multimesh for its indirect command
+  buffer, and the Compatibility renderer printed an error for each.
+
+engine/tests/g/custom_data2.gd (all three renderers): three instances, red from
+INSTANCE_CUSTOM, green and blue from INSTANCE_CUSTOM2 - per instance and by the
+buffer; Compatibility: the first custom data right, the second 0, no errors.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/MultiMesh.xml                     |  19 ++++
+ doc/classes/RenderingServer.xml               |  27 ++++-
+ drivers/gles3/storage/material_storage.cpp    |   1 +
+ drivers/gles3/storage/mesh_storage.cpp        |  15 ++-
+ drivers/gles3/storage/mesh_storage.h          |   6 +-
+ scene/resources/multimesh.cpp                 |  31 ++++-
+ scene/resources/multimesh.h                   |   5 +
+ .../rendering/dummy/storage/mesh_storage.h    |   5 +-
+ .../render_forward_clustered.cpp              |   4 +
+ .../render_forward_clustered.h                |   1 +
+ .../scene_shader_forward_clustered.cpp        |   1 +
+ .../scene_shader_forward_clustered.h          |   1 +
+ .../forward_mobile/render_forward_mobile.cpp  |   4 +
+ .../forward_mobile/render_forward_mobile.h    |   1 +
+ .../scene_shader_forward_mobile.cpp           |   1 +
+ .../scene_shader_forward_mobile.h             |   2 +-
+ .../scene_forward_clustered.glsl              |   5 +
+ .../scene_forward_clustered_inc.glsl          |   5 +
+ .../forward_mobile/scene_forward_mobile.glsl  |   5 +
+ .../scene_forward_mobile_inc.glsl             |   5 +
+ .../renderer_rd/storage_rd/mesh_storage.cpp   |  50 +++++++-
+ .../renderer_rd/storage_rd/mesh_storage.h     |   6 +-
+ servers/rendering/renderer_scene_cull.cpp     |   4 +-
+ servers/rendering/rendering_server.compat.inc |   5 +
+ servers/rendering/rendering_server.cpp        |   5 +-
+ servers/rendering/rendering_server.h          |   7 +-
+ servers/rendering/rendering_server_default.h  |   5 +-
+ servers/rendering/shader_types.cpp            |   1 +
+ servers/rendering/storage/mesh_storage.cpp    |  59 ++++++----
+ servers/rendering/storage/mesh_storage.h      |  11 +-
+ tests/mariner/test_mariner_e14c.cpp           | 107 ++++++++++++++++++
+ 31 files changed, 365 insertions(+), 39 deletions(-)
+ create mode 100644 tests/mariner/test_mariner_e14c.cpp
+
+diff --git a/doc/classes/MultiMesh.xml b/doc/classes/MultiMesh.xml
+index 4786457e8..015410e2a 100644
+--- a/doc/classes/MultiMesh.xml
++++ b/doc/classes/MultiMesh.xml
+@@ -37,6 +37,13 @@
+ 				Returns the custom data that has been set for a specific instance.
+ 			</description>
+ 		</method>
++		<method name="get_instance_custom_data2" qualifiers="const">
++			<return type="Color" />
++			<param index="0" name="instance" type="int" />
++			<description>
++				Returns the second custom data of the instance (Mariner E14c). See [member use_custom_data2].
++			</description>
++		</method>
+ 		<method name="get_instance_transform" qualifiers="const">
+ 			<return type="Transform3D" />
+ 			<param index="0" name="instance" type="int" />
+@@ -97,6 +104,14 @@
+ 				This custom instance data has to be manually accessed in your custom shader using [code]INSTANCE_CUSTOM[/code].
+ 			</description>
+ 		</method>
++		<method name="set_instance_custom_data2">
++			<return type="void" />
++			<param index="0" name="instance" type="int" />
++			<param index="1" name="custom_data" type="Color" />
++			<description>
++				Sets the second custom data of the instance (Mariner E14c), read in the vertex shader as [code]INSTANCE_CUSTOM2[/code]. See [member use_custom_data2].
++			</description>
++		</method>
+ 		<method name="set_instance_transform">
+ 			<return type="void" />
+ 			<param index="0" name="instance" type="int" />
+@@ -154,6 +169,10 @@
+ 		<member name="use_custom_data" type="bool" setter="set_use_custom_data" getter="is_using_custom_data" default="false">
+ 			If [code]true[/code], the [MultiMesh] will use custom data (see [method set_instance_custom_data]). Can only be set when [member instance_count] is [code]0[/code] or less. This means that you need to call this method before setting the instance count, or temporarily reset it to [code]0[/code].
+ 		</member>
++		<member name="use_custom_data2" type="bool" setter="set_use_custom_data2" getter="is_using_custom_data2" default="false">
++			If [code]true[/code], each instance has a second [Color] of custom data after the first (Mariner E14c): eight floats per instance in all, the second four read in the vertex shader as [code]INSTANCE_CUSTOM2[/code]. Needs [member use_custom_data] and [constant TRANSFORM_3D]; in [member buffer] the instance takes 4 more floats after its custom data. Like [member use_custom_data], it can only be changed while [member instance_count] is [code]0[/code].
++			[b]Note:[/b] Forward+ and Mobile only: the Compatibility renderer keeps the buffer's layout but has no vertex attribute left for it, [code]INSTANCE_CUSTOM2[/code] reads [code]vec4(0.0)[/code] there.
++		</member>
+ 		<member name="visible_instance_count" type="int" setter="set_visible_instance_count" getter="get_visible_instance_count" default="-1">
+ 			Limits the number of instances drawn, -1 draws all instances. Changing this does not change the sizes of the buffers.
+ 		</member>
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index 9e633052b..d7f2d9374 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -3092,8 +3092,9 @@
+ 			<param index="3" name="color_format" type="bool" default="false" />
+ 			<param index="4" name="custom_data_format" type="bool" default="false" />
+ 			<param index="5" name="use_indirect" type="bool" default="false" />
++			<param index="6" name="custom_data2_format" type="bool" default="false" />
+ 			<description>
+-				Sets up the multimesh using the specified data. The number of instances is set by [param instances]. The format of the instance transforms is set by [param transform_format], which should be set according to whether the multimesh is meant to be rendered in 2D or 3D. If [param color_format] is [code]true[/code], each instance will have a color associated with it. If [param custom_data_format] is [code]true[/code], each instance will have a custom data vector associated with it. If [param use_indirect] is [code]true[/code], an indirect command buffer will be created for this multimesh, allowing the instance count to be modified directly on the GPU. See also [method multimesh_get_command_buffer_rd_rid].
++				Sets up the multimesh using the specified data. The number of instances is set by [param instances]. The format of the instance transforms is set by [param transform_format], which should be set according to whether the multimesh is meant to be rendered in 2D or 3D. If [param color_format] is [code]true[/code], each instance will have a color associated with it. If [param custom_data_format] is [code]true[/code], each instance will have a custom data vector associated with it. If [param use_indirect] is [code]true[/code], an indirect command buffer will be created for this multimesh, allowing the instance count to be modified directly on the GPU. See also [method multimesh_get_command_buffer_rd_rid]. If [param custom_data2_format] is [code]true[/code] (with [param custom_data_format] and 3D transforms), each instance has a second custom data vector after the first, [code]INSTANCE_CUSTOM2[/code] in the vertex shader (Mariner E14c).
+ 			</description>
+ 		</method>
+ 		<method name="multimesh_create">
+@@ -3209,6 +3210,14 @@
+ 				Returns the custom data associated with the specified instance.
+ 			</description>
+ 		</method>
++		<method name="multimesh_instance_get_custom_data2" qualifiers="const">
++			<return type="Color" />
++			<param index="0" name="multimesh" type="RID" />
++			<param index="1" name="index" type="int" />
++			<description>
++				Returns the second custom data of the instance (Mariner E14c). See [member MultiMesh.use_custom_data2].
++			</description>
++		</method>
+ 		<method name="multimesh_instance_get_transform" qualifiers="const">
+ 			<return type="Transform3D" />
+ 			<param index="0" name="multimesh" type="RID" />
+@@ -3252,6 +3261,15 @@
+ 				Sets the custom data for this instance. Custom data is passed as a [Color], but is interpreted as a [code]vec4[/code] in the shader. Equivalent to [method MultiMesh.set_instance_custom_data].
+ 			</description>
+ 		</method>
++		<method name="multimesh_instance_set_custom_data2">
++			<return type="void" />
++			<param index="0" name="multimesh" type="RID" />
++			<param index="1" name="index" type="int" />
++			<param index="2" name="custom_data" type="Color" />
++			<description>
++				Sets the second custom data of the instance, [code]INSTANCE_CUSTOM2[/code] in the vertex shader (Mariner E14c). See [member MultiMesh.use_custom_data2].
++			</description>
++		</method>
+ 		<method name="multimesh_instance_set_transform">
+ 			<return type="void" />
+ 			<param index="0" name="multimesh" type="RID" />
+@@ -3372,6 +3390,13 @@
+ 				Sets the number of instances visible at a given time. If -1, all instances that have been allocated are drawn. Equivalent to [member MultiMesh.visible_instance_count].
+ 			</description>
+ 		</method>
++		<method name="multimesh_uses_custom_data2" qualifiers="const">
++			<return type="bool" />
++			<param index="0" name="multimesh" type="RID" />
++			<description>
++				Returns [code]true[/code] if the multimesh was allocated with a second custom data per instance (Mariner E14c).
++			</description>
++		</method>
+ 		<method name="occluder_create">
+ 			<return type="RID" />
+ 			<description>
+diff --git a/drivers/gles3/storage/material_storage.cpp b/drivers/gles3/storage/material_storage.cpp
+index 5fb687603..cbad0f2ab 100644
+--- a/drivers/gles3/storage/material_storage.cpp
++++ b/drivers/gles3/storage/material_storage.cpp
+@@ -1338,6 +1338,7 @@ MaterialStorage::MaterialStorage() {
+ 		actions.renames["EMISSION"] = "emission";
+ 		actions.renames["POINT_COORD"] = "gl_PointCoord";
+ 		actions.renames["INSTANCE_CUSTOM"] = "instance_custom";
++		actions.renames["INSTANCE_CUSTOM2"] = "vec4(0.0)"; // Mariner E14c: not in this renderer (no vertex attribute left).
+ 		actions.renames["SCREEN_UV"] = "screen_uv";
+ 		actions.renames["DEPTH"] = "gl_FragDepth";
+ 		actions.renames["FOG"] = "fog";
+diff --git a/drivers/gles3/storage/mesh_storage.cpp b/drivers/gles3/storage/mesh_storage.cpp
+index 094bd1c99..96b9ac16d 100644
+--- a/drivers/gles3/storage/mesh_storage.cpp
++++ b/drivers/gles3/storage/mesh_storage.cpp
+@@ -1597,11 +1597,11 @@ void MeshStorage::_multimesh_free(RID p_rid) {
+ 	multimesh_owner.free(p_rid);
+ }
+ 
+-void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors, bool p_use_custom_data, bool p_use_indirect) {
++void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors, bool p_use_custom_data, bool p_use_indirect, bool p_use_custom_data2) {
+ 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+ 	ERR_FAIL_NULL(multimesh);
+ 
+-	if (multimesh->instances == p_instances && multimesh->xform_format == p_transform_format && multimesh->uses_colors == p_use_colors && multimesh->uses_custom_data == p_use_custom_data) {
++	if (multimesh->instances == p_instances && multimesh->xform_format == p_transform_format && multimesh->uses_colors == p_use_colors && multimesh->uses_custom_data == p_use_custom_data && multimesh->uses_custom_data2 == (p_use_custom_data && p_use_custom_data2)) {
+ 		return;
+ 	}
+ 
+@@ -1627,6 +1627,7 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
+ 	multimesh->uses_colors = p_use_colors;
+ 	multimesh->color_offset_cache = p_transform_format == RSE::MULTIMESH_TRANSFORM_2D ? 8 : 12;
+ 	multimesh->uses_custom_data = p_use_custom_data;
++	multimesh->uses_custom_data2 = p_use_custom_data && p_use_custom_data2; // Mariner E14c.
+ 	multimesh->custom_data_offset_cache = multimesh->color_offset_cache + color_and_custom_strides;
+ 	multimesh->stride_cache = multimesh->custom_data_offset_cache + color_and_custom_strides;
+ 	multimesh->buffer_set = false;
+@@ -2049,6 +2050,7 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
+ 		uint32_t old_stride = multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_2D ? 8 : 12;
+ 		old_stride += multimesh->uses_colors ? 4 : 0;
+ 		old_stride += multimesh->uses_custom_data ? 4 : 0;
++		old_stride += multimesh->uses_custom_data2 ? 4 : 0; // Mariner E14c: skipped.
+ 		ERR_FAIL_COND(p_buffer.size() != (multimesh->instances * (int)old_stride));
+ 
+ 		multimesh->data_cache = p_buffer;
+@@ -2134,6 +2136,12 @@ RID MeshStorage::_multimesh_get_buffer_rd_rid(RID p_multimesh) const {
+ 	ERR_FAIL_V_MSG(RID(), "GLES3 does not contain a Rid for the multimesh buffer.");
+ }
+ 
++bool MeshStorage::_multimesh_uses_custom_data2(RID p_multimesh) const {
++	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
++	ERR_FAIL_NULL_V(multimesh, false);
++	return multimesh->uses_custom_data2;
++}
++
+ Vector<float> MeshStorage::_multimesh_get_buffer(RID p_multimesh) const {
+ 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+ 	ERR_FAIL_NULL_V(multimesh, Vector<float>());
+@@ -2158,9 +2166,10 @@ Vector<float> MeshStorage::_multimesh_get_buffer(RID p_multimesh) const {
+ 		uint32_t new_stride = multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_2D ? 8 : 12;
+ 		new_stride += multimesh->uses_colors ? 4 : 0;
+ 		new_stride += multimesh->uses_custom_data ? 4 : 0;
++		new_stride += multimesh->uses_custom_data2 ? 4 : 0; // Mariner E14c: zeros.
+ 
+ 		Vector<float> decompressed;
+-		decompressed.resize(multimesh->instances * (int)new_stride);
++		decompressed.resize_initialized(multimesh->instances * (int)new_stride);
+ 		float *w = decompressed.ptrw();
+ 		const float *r = ret.ptr();
+ 
+diff --git a/drivers/gles3/storage/mesh_storage.h b/drivers/gles3/storage/mesh_storage.h
+index 2968439ce..33aafb8d7 100644
+--- a/drivers/gles3/storage/mesh_storage.h
++++ b/drivers/gles3/storage/mesh_storage.h
+@@ -198,6 +198,7 @@ struct MultiMesh {
+ 	RSE::MultimeshTransformFormat xform_format = RSE::MULTIMESH_TRANSFORM_3D;
+ 	bool uses_colors = false;
+ 	bool uses_custom_data = false;
++	bool uses_custom_data2 = false; // Mariner E14c: accepted in the buffer, not kept (no vertex attribute left).
+ 	int visible_instances = -1;
+ 	AABB aabb;
+ 	AABB custom_aabb;
+@@ -529,7 +530,7 @@ public:
+ 	virtual RID _multimesh_allocate() override;
+ 	virtual void _multimesh_initialize(RID p_rid) override;
+ 	virtual void _multimesh_free(RID p_rid) override;
+-	virtual void _multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors = false, bool p_use_custom_data = false, bool p_use_indirect = false) override;
++	virtual void _multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors = false, bool p_use_custom_data = false, bool p_use_indirect = false, bool p_use_custom_data2 = false) override;
+ 	virtual int _multimesh_get_instance_count(RID p_multimesh) const override;
+ 
+ 	virtual void _multimesh_set_mesh(RID p_multimesh, RID p_mesh) override;
+@@ -547,6 +548,9 @@ public:
+ 	virtual Transform2D _multimesh_instance_get_transform_2d(RID p_multimesh, int p_index) const override;
+ 	virtual Color _multimesh_instance_get_color(RID p_multimesh, int p_index) const override;
+ 	virtual Color _multimesh_instance_get_custom_data(RID p_multimesh, int p_index) const override;
++	virtual void _multimesh_instance_set_custom_data2(RID p_multimesh, int p_index, const Color &p_color) override {} // Mariner E14c: not kept here.
++	virtual Color _multimesh_instance_get_custom_data2(RID p_multimesh, int p_index) const override { return Color(); }
++	virtual bool _multimesh_uses_custom_data2(RID p_multimesh) const override;
+ 	virtual void _multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_buffer) override;
+ 	virtual RID _multimesh_get_command_buffer_rd_rid(RID p_multimesh) const override;
+ 	virtual RID _multimesh_get_buffer_rd_rid(RID p_multimesh) const override;
+diff --git a/scene/resources/multimesh.cpp b/scene/resources/multimesh.cpp
+index b5629523a..8bc163bbb 100644
+--- a/scene/resources/multimesh.cpp
++++ b/scene/resources/multimesh.cpp
+@@ -203,6 +203,7 @@ void MultiMesh::set_buffer(const Vector<float> &p_buffer) {
+ 	uint32_t stride = transform_format == TRANSFORM_2D ? 8 : 12;
+ 	stride += use_colors ? 4 : 0;
+ 	stride += use_custom_data ? 4 : 0;
++	stride += use_custom_data2 ? 4 : 0; // Mariner E14c.
+ 	ERR_FAIL_COND_MSG(stride * instance_count != p_buffer.size(), "Cannot set a buffer on a Multimesh that is a different size from the Multimesh's existing buffer.");
+ 
+ 	RS::get_singleton()->multimesh_set_buffer(multimesh, p_buffer);
+@@ -231,7 +232,7 @@ Ref<Mesh> MultiMesh::get_mesh() const {
+ 
+ void MultiMesh::set_instance_count(int p_count) {
+ 	ERR_FAIL_COND(p_count < 0);
+-	RenderingServer::get_singleton()->multimesh_allocate_data(multimesh, p_count, RSE::MultimeshTransformFormat(transform_format), use_colors, use_custom_data);
++	RenderingServer::get_singleton()->multimesh_allocate_data(multimesh, p_count, RSE::MultimeshTransformFormat(transform_format), use_colors, use_custom_data, false, use_custom_data2);
+ 	instance_count = p_count;
+ }
+ 
+@@ -353,6 +354,29 @@ bool MultiMesh::is_using_custom_data() const {
+ 	return use_custom_data;
+ }
+ 
++// Mariner E14c: a second vec4 of custom data (INSTANCE_CUSTOM2), with the first and 3D transforms.
++
++void MultiMesh::set_use_custom_data2(bool p_enable) {
++	ERR_FAIL_COND_MSG(instance_count > 0, "Instance count must be 0 to toggle whether the second custom data is used.");
++	use_custom_data2 = p_enable;
++}
++
++bool MultiMesh::is_using_custom_data2() const {
++	return use_custom_data2;
++}
++
++void MultiMesh::set_instance_custom_data2(int p_instance, const Color &p_custom_data) {
++	ERR_FAIL_INDEX(p_instance, instance_count);
++	ERR_FAIL_COND_MSG(!use_custom_data2, "Can't set the second instance custom data on a MultiMesh that isn't using it (use_custom_data2).");
++	RenderingServer::get_singleton()->multimesh_instance_set_custom_data2(multimesh, p_instance, p_custom_data);
++}
++
++Color MultiMesh::get_instance_custom_data2(int p_instance) const {
++	ERR_FAIL_INDEX_V(p_instance, instance_count, Color());
++	ERR_FAIL_COND_V_MSG(!use_custom_data2, Color(), "Can't get the second instance custom data on a MultiMesh that isn't using it (use_custom_data2).");
++	return RenderingServer::get_singleton()->multimesh_instance_get_custom_data2(multimesh, p_instance);
++}
++
+ void MultiMesh::set_transform_format(TransformFormat p_transform_format) {
+ 	ERR_FAIL_COND_MSG(instance_count > 0, "Instance count must be 0 to change the transform format.");
+ 	transform_format = p_transform_format;
+@@ -369,6 +393,10 @@ void MultiMesh::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("is_using_colors"), &MultiMesh::is_using_colors);
+ 	ClassDB::bind_method(D_METHOD("set_use_custom_data", "enable"), &MultiMesh::set_use_custom_data);
+ 	ClassDB::bind_method(D_METHOD("is_using_custom_data"), &MultiMesh::is_using_custom_data);
++	ClassDB::bind_method(D_METHOD("set_use_custom_data2", "enable"), &MultiMesh::set_use_custom_data2); // Mariner E14c.
++	ClassDB::bind_method(D_METHOD("is_using_custom_data2"), &MultiMesh::is_using_custom_data2);
++	ClassDB::bind_method(D_METHOD("set_instance_custom_data2", "instance", "custom_data"), &MultiMesh::set_instance_custom_data2);
++	ClassDB::bind_method(D_METHOD("get_instance_custom_data2", "instance"), &MultiMesh::get_instance_custom_data2);
+ 	ClassDB::bind_method(D_METHOD("set_transform_format", "format"), &MultiMesh::set_transform_format);
+ 	ClassDB::bind_method(D_METHOD("get_transform_format"), &MultiMesh::get_transform_format);
+ 
+@@ -400,6 +428,7 @@ void MultiMesh::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "transform_format", PROPERTY_HINT_ENUM, "2D,3D"), "set_transform_format", "get_transform_format");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "use_colors"), "set_use_colors", "is_using_colors");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "use_custom_data"), "set_use_custom_data", "is_using_custom_data");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "use_custom_data2"), "set_use_custom_data2", "is_using_custom_data2"); // Mariner E14c.
+ 	ADD_PROPERTY(PropertyInfo(Variant::AABB, "custom_aabb", PROPERTY_HINT_NONE, "suffix:m"), "set_custom_aabb", "get_custom_aabb");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "instance_count", PROPERTY_HINT_RANGE, "0,16384,1,or_greater"), "set_instance_count", "get_instance_count");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "visible_instance_count", PROPERTY_HINT_RANGE, "-1,16384,1,or_greater"), "set_visible_instance_count", "get_visible_instance_count");
+diff --git a/scene/resources/multimesh.h b/scene/resources/multimesh.h
+index aa824368a..30cea626c 100644
+--- a/scene/resources/multimesh.h
++++ b/scene/resources/multimesh.h
+@@ -55,6 +55,7 @@ private:
+ 	AABB custom_aabb;
+ 	bool use_colors = false;
+ 	bool use_custom_data = false;
++	bool use_custom_data2 = false; // Mariner E14c.
+ 	int instance_count = 0;
+ 	int visible_instance_count = -1;
+ 	PhysicsInterpolationQuality _physics_interpolation_quality = INTERP_QUALITY_FAST;
+@@ -90,6 +91,8 @@ public:
+ 
+ 	void set_use_custom_data(bool p_enable);
+ 	bool is_using_custom_data() const;
++	void set_use_custom_data2(bool p_enable); // Mariner E14c.
++	bool is_using_custom_data2() const;
+ 
+ 	void set_transform_format(TransformFormat p_transform_format);
+ 	TransformFormat get_transform_format() const;
+@@ -113,6 +116,8 @@ public:
+ 
+ 	void set_instance_custom_data(int p_instance, const Color &p_custom_data);
+ 	Color get_instance_custom_data(int p_instance) const;
++	void set_instance_custom_data2(int p_instance, const Color &p_custom_data); // Mariner E14c.
++	Color get_instance_custom_data2(int p_instance) const;
+ 
+ 	void reset_instance_physics_interpolation(int p_instance);
+ 	void reset_instances_physics_interpolation();
+diff --git a/servers/rendering/dummy/storage/mesh_storage.h b/servers/rendering/dummy/storage/mesh_storage.h
+index 91075df97..66feabf72 100644
+--- a/servers/rendering/dummy/storage/mesh_storage.h
++++ b/servers/rendering/dummy/storage/mesh_storage.h
+@@ -191,7 +191,7 @@ public:
+ 	virtual void _multimesh_initialize(RID p_rid) override;
+ 	virtual void _multimesh_free(RID p_rid) override;
+ 
+-	virtual void _multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors = false, bool p_use_custom_data = false, bool p_use_indirect = false) override {}
++	virtual void _multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors = false, bool p_use_custom_data = false, bool p_use_indirect = false, bool p_use_custom_data2 = false) override {}
+ 	virtual int _multimesh_get_instance_count(RID p_multimesh) const override { return 0; }
+ 
+ 	virtual void _multimesh_set_mesh(RID p_multimesh, RID p_mesh) override {}
+@@ -210,6 +210,9 @@ public:
+ 	virtual Transform2D _multimesh_instance_get_transform_2d(RID p_multimesh, int p_index) const override { return Transform2D(); }
+ 	virtual Color _multimesh_instance_get_color(RID p_multimesh, int p_index) const override { return Color(); }
+ 	virtual Color _multimesh_instance_get_custom_data(RID p_multimesh, int p_index) const override { return Color(); }
++	virtual void _multimesh_instance_set_custom_data2(RID p_multimesh, int p_index, const Color &p_color) override {} // Mariner E14c.
++	virtual Color _multimesh_instance_get_custom_data2(RID p_multimesh, int p_index) const override { return Color(); }
++	virtual bool _multimesh_uses_custom_data2(RID p_multimesh) const override { return false; }
+ 	virtual void _multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_buffer) override;
+ 	virtual RID _multimesh_get_command_buffer_rd_rid(RID p_multimesh) const override { return RID(); }
+ 	virtual RID _multimesh_get_buffer_rd_rid(RID p_multimesh) const override { return RID(); }
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 01f61f3c5..1048324e4 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -474,6 +474,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
+ 		pipeline_specialization.multimesh_format_2d = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_FORMAT_2D);
+ 		pipeline_specialization.multimesh_has_color = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_HAS_COLOR);
+ 		pipeline_specialization.multimesh_has_custom_data = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA);
++		pipeline_specialization.multimesh_has_custom_data2 = !(surf->owner->base_flags & INSTANCE_DATA_FLAG_PARTICLES) && bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA2); // Mariner E14c.
+ 
+ 		if constexpr (p_pass_mode == PASS_MODE_COLOR) {
+ 			pipeline_specialization.use_light_soft_shadows = element_info.uses_softshadow;
+@@ -5672,6 +5673,9 @@ void RenderForwardClustered::_geometry_instance_update(RenderGeometryInstance *p
+ 		if (mesh_storage->multimesh_uses_custom_data(ginstance->data->base)) {
+ 			ginstance->base_flags |= INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA;
+ 		}
++		if (mesh_storage->_multimesh_uses_custom_data2(ginstance->data->base)) {
++			ginstance->base_flags |= INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA2; // Mariner E14c.
++		}
+ 		if (mesh_storage->multimesh_uses_indirect(ginstance->data->base)) {
+ 			ginstance->base_flags |= INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT;
+ 		}
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index 511e36332..3384b91b0 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -314,6 +314,7 @@ private:
+ 		INSTANCE_DATA_FLAG_MULTIMESH_HAS_COLOR = 1 << 14,
+ 		INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA = 1 << 15,
+ 		INSTANCE_DATA_FLAGS_PARTICLE_TRAIL_SHIFT = 16,
++		INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA2 = 1 << 16, // Mariner E14c: a multimesh, not particles (their trail bits).
+ 		INSTANCE_DATA_FLAGS_PARTICLE_TRAIL_MASK = 0xFF,
+ 		INSTANCE_DATA_FLAGS_FADE_SHIFT = 24,
+ 		INSTANCE_DATA_FLAGS_FADE_MASK = 0xFFUL << INSTANCE_DATA_FLAGS_FADE_SHIFT
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+index 179fb29a7..1968c223e 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+@@ -800,6 +800,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
+ 		actions.renames["EMISSION"] = "emission";
+ 		actions.renames["POINT_COORD"] = "point_coord";
+ 		actions.renames["INSTANCE_CUSTOM"] = "instance_custom";
++		actions.renames["INSTANCE_CUSTOM2"] = "instance_custom2"; // Mariner E14c.
+ 		actions.renames["SCREEN_UV"] = "screen_uv";
+ 		actions.renames["DEPTH"] = "gl_FragDepth";
+ 		actions.renames["FOG"] = "fog";
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
+index e2d1d4e28..e65217ccf 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
+@@ -128,6 +128,7 @@ public:
+ 				uint32_t multimesh_has_custom_data : 1;
+ 				uint32_t fog_use_legacy_blending : 1;
+ 				uint32_t cluster_has_area_light : 1;
++				uint32_t multimesh_has_custom_data2 : 1; // Mariner E14c.
+ 			};
+ 		};
+ 
+diff --git a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
+index 80b8f76d0..f99b4a791 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
++++ b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
+@@ -2467,6 +2467,7 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
+ 		pipeline_specialization.multimesh_format_2d = bool(inst->flags_cache & INSTANCE_DATA_FLAG_MULTIMESH_FORMAT_2D);
+ 		pipeline_specialization.multimesh_has_color = bool(inst->flags_cache & INSTANCE_DATA_FLAG_MULTIMESH_HAS_COLOR);
+ 		pipeline_specialization.multimesh_has_custom_data = bool(inst->flags_cache & INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA);
++		pipeline_specialization.multimesh_has_custom_data2 = !(inst->flags_cache & INSTANCE_DATA_FLAG_PARTICLES) && bool(inst->flags_cache & INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA2); // Mariner E14c.
+ 
+ 		SceneState::PushConstant push_constant;
+ 		push_constant.base_index = i + p_params->element_offset;
+@@ -3174,6 +3175,9 @@ void RenderForwardMobile::_geometry_instance_update(RenderGeometryInstance *p_ge
+ 		if (mesh_storage->multimesh_uses_custom_data(ginstance->data->base)) {
+ 			ginstance->base_flags |= INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA;
+ 		}
++		if (mesh_storage->_multimesh_uses_custom_data2(ginstance->data->base)) {
++			ginstance->base_flags |= INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA2; // Mariner E14c.
++		}
+ 		if (mesh_storage->multimesh_uses_indirect(ginstance->data->base)) {
+ 			ginstance->base_flags |= INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT;
+ 		}
+diff --git a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h
+index 0b156b05f..335f9cdc8 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h
++++ b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h
+@@ -457,6 +457,7 @@ protected:
+ 		INSTANCE_DATA_FLAG_MULTIMESH_HAS_COLOR = 1 << 14,
+ 		INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA = 1 << 15,
+ 		INSTANCE_DATA_FLAGS_PARTICLE_TRAIL_SHIFT = 16,
++		INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA2 = 1 << 16, // Mariner E14c: a multimesh, not particles (their trail bits).
+ 		INSTANCE_DATA_FLAGS_PARTICLE_TRAIL_MASK = 0xFF,
+ 	};
+ 
+diff --git a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+index 8953dadb3..4aa9d61ea 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
++++ b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+@@ -727,6 +727,7 @@ void SceneShaderForwardMobile::init(const String p_defines) {
+ 		actions.renames["EMISSION"] = "emission_highp";
+ 		actions.renames["POINT_COORD"] = "point_coord";
+ 		actions.renames["INSTANCE_CUSTOM"] = "instance_custom";
++		actions.renames["INSTANCE_CUSTOM2"] = "instance_custom2"; // Mariner E14c.
+ 		actions.renames["SCREEN_UV"] = "screen_uv";
+ 		actions.renames["DEPTH"] = "gl_FragDepth";
+ 		actions.renames["FOG"] = "fog_highp";
+diff --git a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h
+index 928be6284..1a076d658 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h
++++ b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h
+@@ -109,7 +109,7 @@ public:
+ 				uint32_t scene_use_ambient_cubemap : 1;
+ 				uint32_t scene_use_reflection_cubemap : 1;
+ 				uint32_t scene_roughness_limiter_enabled : 1;
+-				uint32_t padding_0 : 1;
++				uint32_t multimesh_has_custom_data2 : 1; // Mariner E14c (was padding).
+ 
+ 				uint32_t soft_shadow_samples : 6;
+ 				uint32_t penumbra_shadow_samples : 6;
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index 9f070d4d5..666473b7a 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -216,6 +216,7 @@ uint multimesh_stride() {
+ 	uint stride = sc_multimesh_format_2d() ? 2 : 3;
+ 	stride += sc_multimesh_has_color() ? 1 : 0;
+ 	stride += sc_multimesh_has_custom_data() ? 1 : 0;
++	stride += sc_multimesh_has_custom_data2() ? 1 : 0; // Mariner E14c.
+ 	return stride;
+ }
+ 
+@@ -234,6 +235,7 @@ void vertex_shader(vec3 vertex_input,
+ 		in bool is_prev_frame,
+ 		out vec4 screen_pos) {
+ 	vec4 instance_custom = vec4(0.0);
++	vec4 instance_custom2 = vec4(0.0); // Mariner E14c.
+ #if defined(COLOR_USED)
+ 	color_interp = color_attrib;
+ #endif
+@@ -331,6 +333,9 @@ void vertex_shader(vec3 vertex_input,
+ 		if (sc_multimesh_has_custom_data()) {
+ 			instance_custom = transforms.data[offset];
+ 		}
++		if (sc_multimesh_has_custom_data2()) {
++			instance_custom2 = transforms.data[offset + 1]; // Mariner E14c.
++		}
+ 
+ #endif
+ 		//transpose
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+index 95696d199..97e75e4f9 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+@@ -134,6 +134,11 @@ bool sc_multimesh_has_color() {
+ 	return ((sc_packed_1() >> 2) & 1U) != 0;
+ }
+ 
++// Mariner E14c.
++bool sc_multimesh_has_custom_data2() {
++	return ((sc_packed_1() >> 6) & 1U) != 0;
++}
++
+ bool sc_multimesh_has_custom_data() {
+ 	return ((sc_packed_1() >> 3) & 1U) != 0;
+ }
+diff --git a/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl b/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
+index f6ea180d9..28bf2b4b4 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
+@@ -203,6 +203,7 @@ uint multimesh_stride() {
+ 	uint stride = sc_multimesh_format_2d() ? 2 : 3;
+ 	stride += sc_multimesh_has_color() ? 1 : 0;
+ 	stride += sc_multimesh_has_custom_data() ? 1 : 0;
++	stride += sc_multimesh_has_custom_data2() ? 1 : 0; // Mariner E14c.
+ 	return stride;
+ }
+ 
+@@ -277,6 +278,7 @@ void vertex_shader(in vec3 vertex,
+ 		in uint scene_directional_light_count,
+ 		out vec4 screen_position_output) {
+ 	vec4 instance_custom = vec4(0.0);
++	vec4 instance_custom2 = vec4(0.0); // Mariner E14c.
+ #if defined(COLOR_USED)
+ 	vec4 color_highp = color_attrib;
+ #endif
+@@ -370,6 +372,9 @@ void vertex_shader(in vec3 vertex,
+ 		if (sc_multimesh_has_custom_data()) {
+ 			instance_custom = transforms.data[offset];
+ 		}
++		if (sc_multimesh_has_custom_data2()) {
++			instance_custom2 = transforms.data[offset + 1]; // Mariner E14c.
++		}
+ 
+ #endif
+ 		//transpose
+diff --git a/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile_inc.glsl b/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile_inc.glsl
+index 99ecf3a38..13ca67115 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile_inc.glsl
+@@ -133,6 +133,11 @@ bool sc_multimesh_has_color() {
+ 	return ((sc_packed_0() >> 14) & 1U) != 0;
+ }
+ 
++// Mariner E14c.
++bool sc_multimesh_has_custom_data2() {
++	return ((sc_packed_0() >> 19) & 1U) != 0;
++}
++
+ bool sc_multimesh_has_custom_data() {
+ 	return ((sc_packed_0() >> 15) & 1U) != 0;
+ }
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+index 3f2034e4a..15bd7ae7e 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+@@ -1768,11 +1768,13 @@ void MeshStorage::_multimesh_update_command_buffer(MultiMesh *multimesh) {
+ 	multimesh->command_buffer = RD::get_singleton()->storage_buffer_create(commands.size(), commands, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+ }
+ 
+-void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors, bool p_use_custom_data, bool p_use_indirect) {
++void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors, bool p_use_custom_data, bool p_use_indirect, bool p_use_custom_data2) {
++	// Mariner E14c: the second vec4 needs the first, and 3D transforms (the canvas reads a fixed stride).
++	ERR_FAIL_COND_MSG(p_use_custom_data2 && (!p_use_custom_data || p_transform_format == RSE::MULTIMESH_TRANSFORM_2D), "MultiMesh: The second custom data needs the first and 3D transforms.");
+ 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+ 	ERR_FAIL_NULL(multimesh);
+ 
+-	if (multimesh->instances == p_instances && multimesh->xform_format == p_transform_format && multimesh->uses_colors == p_use_colors && multimesh->uses_custom_data == p_use_custom_data && multimesh->indirect == p_use_indirect) {
++	if (multimesh->instances == p_instances && multimesh->xform_format == p_transform_format && multimesh->uses_colors == p_use_colors && multimesh->uses_custom_data == p_use_custom_data && multimesh->indirect == p_use_indirect && multimesh->uses_custom_data2 == p_use_custom_data2) {
+ 		return;
+ 	}
+ 
+@@ -1804,7 +1806,8 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
+ 	multimesh->color_offset_cache = p_transform_format == RSE::MULTIMESH_TRANSFORM_2D ? 8 : 12;
+ 	multimesh->uses_custom_data = p_use_custom_data;
+ 	multimesh->custom_data_offset_cache = multimesh->color_offset_cache + (p_use_colors ? 4 : 0);
+-	multimesh->stride_cache = multimesh->custom_data_offset_cache + (p_use_custom_data ? 4 : 0);
++	multimesh->uses_custom_data2 = p_use_custom_data2;
++	multimesh->stride_cache = multimesh->custom_data_offset_cache + (p_use_custom_data ? 4 : 0) + (p_use_custom_data2 ? 4 : 0);
+ 	multimesh->buffer_set = false;
+ 
+ 	multimesh->indirect = p_use_indirect;
+@@ -2320,6 +2323,47 @@ Color MeshStorage::_multimesh_instance_get_custom_data(RID p_multimesh, int p_in
+ 	return c;
+ }
+ 
++// Mariner E14c: the second vec4 of custom data, after the first.
++
++void MeshStorage::_multimesh_instance_set_custom_data2(RID p_multimesh, int p_index, const Color &p_color) {
++	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
++	ERR_FAIL_NULL(multimesh);
++	ERR_FAIL_INDEX(p_index, multimesh->instances);
++	ERR_FAIL_COND(!multimesh->uses_custom_data2);
++
++	_multimesh_make_local(multimesh);
++	_multimesh_update_motion_vectors_data_cache(multimesh);
++
++	{
++		float *w = multimesh->data_cache.ptrw();
++		float *dataptr = w + (multimesh->motion_vectors_current_offset + p_index) * multimesh->stride_cache + multimesh->custom_data_offset_cache + 4;
++		dataptr[0] = p_color.r;
++		dataptr[1] = p_color.g;
++		dataptr[2] = p_color.b;
++		dataptr[3] = p_color.a;
++	}
++
++	_multimesh_mark_dirty(multimesh, p_index, false);
++}
++
++Color MeshStorage::_multimesh_instance_get_custom_data2(RID p_multimesh, int p_index) const {
++	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
++	ERR_FAIL_NULL_V(multimesh, Color());
++	ERR_FAIL_INDEX_V(p_index, multimesh->instances, Color());
++	ERR_FAIL_COND_V(!multimesh->uses_custom_data2, Color());
++
++	_multimesh_make_local(multimesh);
++
++	const float *dataptr = multimesh->data_cache.ptr() + (multimesh->motion_vectors_current_offset + p_index) * multimesh->stride_cache + multimesh->custom_data_offset_cache + 4;
++	return Color(dataptr[0], dataptr[1], dataptr[2], dataptr[3]);
++}
++
++bool MeshStorage::_multimesh_uses_custom_data2(RID p_multimesh) const {
++	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
++	ERR_FAIL_NULL_V(multimesh, false);
++	return multimesh->uses_custom_data2;
++}
++
+ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_buffer) {
+ 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+ 	ERR_FAIL_NULL(multimesh);
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+index 26b821b6a..4d3637560 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+@@ -240,6 +240,7 @@ private:
+ 		RSE::MultimeshTransformFormat xform_format = RSE::MULTIMESH_TRANSFORM_3D;
+ 		bool uses_colors = false;
+ 		bool uses_custom_data = false;
++		bool uses_custom_data2 = false; // Mariner E14c: a second vec4 after the first.
+ 		int visible_instances = -1;
+ 		AABB aabb;
+ 		AABB custom_aabb;
+@@ -743,7 +744,7 @@ public:
+ 	virtual void _multimesh_initialize(RID p_multimesh) override;
+ 	virtual void _multimesh_free(RID p_rid) override;
+ 
+-	virtual void _multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors = false, bool p_use_custom_data = false, bool p_use_indirect = false) override;
++	virtual void _multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors = false, bool p_use_custom_data = false, bool p_use_indirect = false, bool p_use_custom_data2 = false) override;
+ 	virtual int _multimesh_get_instance_count(RID p_multimesh) const override;
+ 
+ 	virtual void _multimesh_set_mesh(RID p_multimesh, RID p_mesh) override;
+@@ -758,6 +759,9 @@ public:
+ 	virtual Transform2D _multimesh_instance_get_transform_2d(RID p_multimesh, int p_index) const override;
+ 	virtual Color _multimesh_instance_get_color(RID p_multimesh, int p_index) const override;
+ 	virtual Color _multimesh_instance_get_custom_data(RID p_multimesh, int p_index) const override;
++	virtual void _multimesh_instance_set_custom_data2(RID p_multimesh, int p_index, const Color &p_color) override; // Mariner E14c.
++	virtual Color _multimesh_instance_get_custom_data2(RID p_multimesh, int p_index) const override;
++	virtual bool _multimesh_uses_custom_data2(RID p_multimesh) const override;
+ 
+ 	virtual void _multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_buffer) override;
+ 	virtual RID _multimesh_get_command_buffer_rd_rid(RID p_multimesh) const override;
+diff --git a/servers/rendering/renderer_scene_cull.cpp b/servers/rendering/renderer_scene_cull.cpp
+index ada47ac05..6e4b86f1e 100644
+--- a/servers/rendering/renderer_scene_cull.cpp
++++ b/servers/rendering/renderer_scene_cull.cpp
+@@ -36,6 +36,7 @@
+ #include "core/object/callable_mp.h"
+ #include "core/object/worker_thread_pool.h"
+ #include "core/os/os.h"
++#include "servers/rendering/renderer_compositor.h"
+ #include "servers/rendering/rendering_light_culler.h"
+ #include "servers/rendering/rendering_server.h"
+ #include "servers/rendering/rendering_server_default.h"
+@@ -1457,7 +1458,8 @@ void RendererSceneCull::_update_instance_shadow_cache_class(Instance *p_instance
+ 			dynamic = true; // Skeleton or blend shapes.
+ 		} else if (static_cast<InstanceGeometryData *>(p_instance->base_data)->material_is_animated) {
+ 			dynamic = true; // TIME in the vertex shader, or in the fragment shader with discard.
+-		} else if (p_instance->base_type == RSE::INSTANCE_MULTIMESH && RSG::mesh_storage->multimesh_get_command_buffer_rd_rid(p_instance->base).is_valid()) {
++		} else if (p_instance->base_type == RSE::INSTANCE_MULTIMESH && !RendererCompositor::is_low_end() && RSG::mesh_storage->multimesh_get_command_buffer_rd_rid(p_instance->base).is_valid()) {
++			// (Mariner E14c fix: the Compatibility renderer has no indirect multimeshes; asking printed an error for each.)
+ 			dynamic = true; // Indirect multimesh: instance data and count are written on the GPU.
+ 		}
+ 	}
+diff --git a/servers/rendering/rendering_server.compat.inc b/servers/rendering/rendering_server.compat.inc
+index bbe5a7d9f..43e7215f8 100644
+--- a/servers/rendering/rendering_server.compat.inc
++++ b/servers/rendering/rendering_server.compat.inc
+@@ -38,6 +38,10 @@ void RenderingServer::_multimesh_allocate_data_bind_compat_99455(RID p_multimesh
+ 	multimesh_allocate_data(p_multimesh, p_instances, p_transform_format, p_use_colors, p_use_custom_data, false);
+ }
+ 
++void RenderingServer::_multimesh_allocate_data_bind_compat_mariner_e14c(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors, bool p_use_custom_data, bool p_use_indirect) {
++	multimesh_allocate_data(p_multimesh, p_instances, p_transform_format, p_use_colors, p_use_custom_data, p_use_indirect, false);
++}
++
+ void RenderingServer::_environment_set_fog_bind_compat_84792(RID p_env, bool p_enable, const Color &p_light_color, float p_light_energy, float p_sun_scatter, float p_density, float p_height, float p_height_density, float p_aerial_perspective, float p_sky_affect) {
+ 	environment_set_fog(p_env, p_enable, p_light_color, p_light_energy, p_sun_scatter, p_density, p_height, p_height_density, p_aerial_perspective, p_sky_affect, RSE::EnvironmentFogMode::ENV_FOG_MODE_EXPONENTIAL);
+ }
+@@ -72,6 +76,7 @@ void RenderingServer::_particles_request_process_time_bind_compat_109142(RID p_p
+ 
+ void RenderingServer::_bind_compatibility_methods() {
+ 	ClassDB::bind_compatibility_method(D_METHOD("multimesh_allocate_data", "multimesh", "instances", "transform_format", "color_format", "custom_data_format"), &RenderingServer::_multimesh_allocate_data_bind_compat_99455, DEFVAL(false), DEFVAL(false));
++	ClassDB::bind_compatibility_method(D_METHOD("multimesh_allocate_data", "multimesh", "instances", "transform_format", "color_format", "custom_data_format", "use_indirect"), &RenderingServer::_multimesh_allocate_data_bind_compat_mariner_e14c, DEFVAL(false), DEFVAL(false), DEFVAL(false));
+ 	ClassDB::bind_compatibility_method(D_METHOD("environment_set_fog", "env", "enable", "light_color", "light_energy", "sun_scatter", "density", "height", "height_density", "aerial_perspective", "sky_affect"), &RenderingServer::_environment_set_fog_bind_compat_84792);
+ 	ClassDB::bind_compatibility_method(D_METHOD("canvas_item_add_multiline", "item", "points", "colors", "width"), &RenderingServer::_canvas_item_add_multiline_bind_compat_84523, DEFVAL(-1.0));
+ 	ClassDB::bind_compatibility_method(D_METHOD("canvas_item_add_rect", "item", "rect", "color"), &RenderingServer::_canvas_item_add_rect_bind_compat_84523);
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index c395c5f27..fe4ffaad5 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -2546,7 +2546,7 @@ void RenderingServer::_bind_methods() {
+ 	/* MULTIMESH API */
+ 
+ 	ClassDB::bind_method(D_METHOD("multimesh_create"), &RenderingServer::multimesh_create);
+-	ClassDB::bind_method(D_METHOD("multimesh_allocate_data", "multimesh", "instances", "transform_format", "color_format", "custom_data_format", "use_indirect"), &RenderingServer::multimesh_allocate_data, DEFVAL(false), DEFVAL(false), DEFVAL(false));
++	ClassDB::bind_method(D_METHOD("multimesh_allocate_data", "multimesh", "instances", "transform_format", "color_format", "custom_data_format", "use_indirect", "custom_data2_format"), &RenderingServer::multimesh_allocate_data, DEFVAL(false), DEFVAL(false), DEFVAL(false), DEFVAL(false));
+ 	ClassDB::bind_method(D_METHOD("multimesh_get_instance_count", "multimesh"), &RenderingServer::multimesh_get_instance_count);
+ 	ClassDB::bind_method(D_METHOD("multimesh_set_mesh", "multimesh", "mesh"), &RenderingServer::multimesh_set_mesh);
+ 	ClassDB::bind_method(D_METHOD("multimesh_instance_set_transform", "multimesh", "index", "transform"), &RenderingServer::multimesh_instance_set_transform);
+@@ -2561,6 +2561,9 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("multimesh_instance_get_transform_2d", "multimesh", "index"), &RenderingServer::multimesh_instance_get_transform_2d);
+ 	ClassDB::bind_method(D_METHOD("multimesh_instance_get_color", "multimesh", "index"), &RenderingServer::multimesh_instance_get_color);
+ 	ClassDB::bind_method(D_METHOD("multimesh_instance_get_custom_data", "multimesh", "index"), &RenderingServer::multimesh_instance_get_custom_data);
++	ClassDB::bind_method(D_METHOD("multimesh_instance_set_custom_data2", "multimesh", "index", "custom_data"), &RenderingServer::multimesh_instance_set_custom_data2); // Mariner E14c.
++	ClassDB::bind_method(D_METHOD("multimesh_instance_get_custom_data2", "multimesh", "index"), &RenderingServer::multimesh_instance_get_custom_data2);
++	ClassDB::bind_method(D_METHOD("multimesh_uses_custom_data2", "multimesh"), &RenderingServer::multimesh_uses_custom_data2);
+ 	ClassDB::bind_method(D_METHOD("multimesh_set_visible_instances", "multimesh", "visible"), &RenderingServer::multimesh_set_visible_instances);
+ 	ClassDB::bind_method(D_METHOD("multimesh_get_visible_instances", "multimesh"), &RenderingServer::multimesh_get_visible_instances);
+ 	ClassDB::bind_method(D_METHOD("multimesh_set_buffer", "multimesh", "buffer"), &RenderingServer::multimesh_set_buffer);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 63b29f176..15f5dee21 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -258,9 +258,10 @@ public:
+ protected:
+ #ifndef DISABLE_DEPRECATED
+ 	void _multimesh_allocate_data_bind_compat_99455(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors, bool p_use_custom_data);
++	void _multimesh_allocate_data_bind_compat_mariner_e14c(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors, bool p_use_custom_data, bool p_use_indirect);
+ #endif
+ public:
+-	virtual void multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors = false, bool p_use_custom_data = false, bool p_use_indirect = false) = 0;
++	virtual void multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors = false, bool p_use_custom_data = false, bool p_use_indirect = false, bool p_use_custom_data2 = false) = 0;
+ 	virtual int multimesh_get_instance_count(RID p_multimesh) const = 0;
+ 
+ 	virtual void multimesh_set_mesh(RID p_multimesh, RID p_mesh) = 0;
+@@ -279,6 +280,10 @@ public:
+ 	virtual Transform2D multimesh_instance_get_transform_2d(RID p_multimesh, int p_index) const = 0;
+ 	virtual Color multimesh_instance_get_color(RID p_multimesh, int p_index) const = 0;
+ 	virtual Color multimesh_instance_get_custom_data(RID p_multimesh, int p_index) const = 0;
++	// Mariner E14c: a second vec4 of custom data per instance (INSTANCE_CUSTOM2; 3D transforms, with custom data).
++	virtual void multimesh_instance_set_custom_data2(RID p_multimesh, int p_index, const Color &p_color) = 0;
++	virtual Color multimesh_instance_get_custom_data2(RID p_multimesh, int p_index) const = 0;
++	virtual bool multimesh_uses_custom_data2(RID p_multimesh) const = 0;
+ 
+ 	virtual void multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_buffer) = 0;
+ 	virtual RID multimesh_get_command_buffer_rd_rid(RID p_multimesh) const = 0;
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 2c5da94f2..17e93d18d 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -442,7 +442,7 @@ public:
+ 
+ 	FUNCRIDSPLIT(multimesh)
+ 
+-	FUNC6(multimesh_allocate_data, RID, int, RSE::MultimeshTransformFormat, bool, bool, bool)
++	FUNC7(multimesh_allocate_data, RID, int, RSE::MultimeshTransformFormat, bool, bool, bool, bool)
+ 	FUNC1RC(int, multimesh_get_instance_count, RID)
+ 
+ 	FUNC2(multimesh_set_mesh, RID, RID)
+@@ -461,6 +461,9 @@ public:
+ 	FUNC2RC(Transform2D, multimesh_instance_get_transform_2d, RID, int)
+ 	FUNC2RC(Color, multimesh_instance_get_color, RID, int)
+ 	FUNC2RC(Color, multimesh_instance_get_custom_data, RID, int)
++	FUNC3(multimesh_instance_set_custom_data2, RID, int, const Color &) // Mariner E14c.
++	FUNC2RC(Color, multimesh_instance_get_custom_data2, RID, int)
++	FUNC1RC(bool, multimesh_uses_custom_data2, RID)
+ 
+ 	FUNC2(multimesh_set_buffer, RID, const Vector<float> &)
+ 	FUNC1RC(RID, multimesh_get_command_buffer_rd_rid, RID)
+diff --git a/servers/rendering/shader_types.cpp b/servers/rendering/shader_types.cpp
+index a750f8145..8bb589537 100644
+--- a/servers/rendering/shader_types.cpp
++++ b/servers/rendering/shader_types.cpp
+@@ -100,6 +100,7 @@ ShaderTypes::ShaderTypes() {
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["vertex"].built_ins["Z_CLIP_SCALE"] = ShaderLanguage::TYPE_FLOAT;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["vertex"].built_ins["INSTANCE_ID"] = constt(ShaderLanguage::TYPE_INT);
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["vertex"].built_ins["INSTANCE_CUSTOM"] = constt(ShaderLanguage::TYPE_VEC4);
++	shader_modes[RSE::SHADER_SPATIAL].functions["vertex"].built_ins["INSTANCE_CUSTOM2"] = constt(ShaderLanguage::TYPE_VEC4); // Mariner E14c.
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["vertex"].built_ins["VERTEX_ID"] = constt(ShaderLanguage::TYPE_INT);
+ 	// Mariner: true while the vertex function runs for the previous frame (motion vectors pass); lets shaders that
+ 	// animate through textures/uniforms (FFT ocean) reproduce last frame's position.
+diff --git a/servers/rendering/storage/mesh_storage.cpp b/servers/rendering/storage/mesh_storage.cpp
+index a2ab8d531..28da2f05d 100644
+--- a/servers/rendering/storage/mesh_storage.cpp
++++ b/servers/rendering/storage/mesh_storage.cpp
+@@ -45,17 +45,18 @@ void RendererMeshStorage::multimesh_free(RID p_rid) {
+ 	_multimesh_free(p_rid);
+ }
+ 
+-void RendererMeshStorage::multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors, bool p_use_custom_data, bool p_use_indirect) {
++void RendererMeshStorage::multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors, bool p_use_custom_data, bool p_use_indirect, bool p_use_custom_data2) {
+ 	MultiMeshInterpolator *mmi = _multimesh_get_interpolator(p_multimesh);
+ 	if (mmi) {
+ 		mmi->_transform_format = p_transform_format;
+ 		mmi->_use_colors = p_use_colors;
+ 		mmi->_use_custom_data = p_use_custom_data;
++		mmi->_use_custom_data2 = p_use_custom_data && p_use_custom_data2;
+ 		mmi->_num_instances = p_instances;
+ 
+ 		mmi->_vf_size_xform = p_transform_format == RSE::MULTIMESH_TRANSFORM_2D ? 8 : 12;
+ 		mmi->_vf_size_color = p_use_colors ? 4 : 0;
+-		mmi->_vf_size_data = p_use_custom_data ? 4 : 0;
++		mmi->_vf_size_data = p_use_custom_data ? (mmi->_use_custom_data2 ? 8 : 4) : 0; // Mariner E14c: both vec4s.
+ 
+ 		mmi->_stride = mmi->_vf_size_xform + mmi->_vf_size_color + mmi->_vf_size_data;
+ 
+@@ -65,7 +66,7 @@ void RendererMeshStorage::multimesh_allocate_data(RID p_multimesh, int p_instanc
+ 		mmi->_data_interpolated.resize_initialized(size_in_floats);
+ 	}
+ 
+-	_multimesh_allocate_data(p_multimesh, p_instances, p_transform_format, p_use_colors, p_use_custom_data, p_use_indirect);
++	_multimesh_allocate_data(p_multimesh, p_instances, p_transform_format, p_use_colors, p_use_custom_data, p_use_indirect, p_use_custom_data2);
+ }
+ 
+ int RendererMeshStorage::multimesh_get_instance_count(RID p_multimesh) const {
+@@ -186,15 +187,8 @@ void RendererMeshStorage::multimesh_instance_set_custom_data(RID p_multimesh, in
+ 		float *ptr = mmi->_data_curr.ptrw();
+ 		ptr += start;
+ 
+-		if (mmi->_vf_size_data == 4) {
+-			for (int n = 0; n < 4; n++) {
+-				ptr[n] = p_color.components[n];
+-			}
+-		} else {
+-#ifdef DEV_ENABLED
+-			// The options are currently 4 or zero, but just in case this changes in future...
+-			ERR_FAIL_COND(mmi->_vf_size_data != 0);
+-#endif
++		for (int n = 0; n < 4; n++) { // The first vec4 (of one, or two with Mariner E14c).
++			ptr[n] = p_color.components[n];
+ 		}
+ 		_multimesh_add_to_interpolation_lists(p_multimesh, *mmi);
+ 		return;
+@@ -231,6 +225,32 @@ Color RendererMeshStorage::multimesh_instance_get_custom_data(RID p_multimesh, i
+ 	return _multimesh_instance_get_custom_data(p_multimesh, p_index);
+ }
+ 
++// Mariner E14c.
++void RendererMeshStorage::multimesh_instance_set_custom_data2(RID p_multimesh, int p_index, const Color &p_color) {
++	MultiMeshInterpolator *mmi = _multimesh_get_interpolator(p_multimesh);
++	if (mmi && mmi->interpolated) {
++		ERR_FAIL_COND(!mmi->_use_custom_data2);
++		ERR_FAIL_INDEX(p_index, mmi->_num_instances);
++		float *w = mmi->_data_curr.ptrw();
++		const int start = (p_index * mmi->_stride) + mmi->_vf_size_xform + mmi->_vf_size_color + 4;
++		w[start + 0] = p_color.r;
++		w[start + 1] = p_color.g;
++		w[start + 2] = p_color.b;
++		w[start + 3] = p_color.a;
++		_multimesh_add_to_interpolation_lists(p_multimesh, *mmi);
++		return;
++	}
++	_multimesh_instance_set_custom_data2(p_multimesh, p_index, p_color);
++}
++
++Color RendererMeshStorage::multimesh_instance_get_custom_data2(RID p_multimesh, int p_index) const {
++	return _multimesh_instance_get_custom_data2(p_multimesh, p_index);
++}
++
++bool RendererMeshStorage::multimesh_uses_custom_data2(RID p_multimesh) const {
++	return _multimesh_uses_custom_data2(p_multimesh);
++}
++
+ void RendererMeshStorage::multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_buffer) {
+ 	MultiMeshInterpolator *mmi = _multimesh_get_interpolator(p_multimesh);
+ 	if (mmi && mmi->interpolated) {
+@@ -526,16 +546,13 @@ void RendererMeshStorage::update_interpolation_frame(bool p_process) {
+ 						pf_int += 4;
+ 					}
+ 
+-					// Custom data.
+-					if (mmi->_vf_size_data == 4) {
+-						for (int i = 0; i < 4; i++) {
+-							pf_int[i] = Math::lerp(pf_prev[i], pf_curr[i], f);
+-						}
+-
+-						pf_prev += 4;
+-						pf_curr += 4;
+-						pf_int += 4;
++					// Custom data (one vec4, or two with Mariner E14c).
++					for (int i = 0; i < mmi->_vf_size_data; i++) {
++						pf_int[i] = Math::lerp(pf_prev[i], pf_curr[i], f);
+ 					}
++					pf_prev += mmi->_vf_size_data;
++					pf_curr += mmi->_vf_size_data;
++					pf_int += mmi->_vf_size_data;
+ 				}
+ 
+ 				_multimesh_set_buffer(rid, mmi->_data_interpolated);
+diff --git a/servers/rendering/storage/mesh_storage.h b/servers/rendering/storage/mesh_storage.h
+index 7c5a4bc79..6c614ddc3 100644
+--- a/servers/rendering/storage/mesh_storage.h
++++ b/servers/rendering/storage/mesh_storage.h
+@@ -102,6 +102,7 @@ public:
+ 		RSE::MultimeshTransformFormat _transform_format = RSE::MULTIMESH_TRANSFORM_3D;
+ 		bool _use_colors = false;
+ 		bool _use_custom_data = false;
++		bool _use_custom_data2 = false; // Mariner E14c.
+ 
+ 		// The stride of the buffer in floats.
+ 		int _stride = 0;
+@@ -129,7 +130,7 @@ public:
+ 	virtual void multimesh_initialize(RID p_rid);
+ 	virtual void multimesh_free(RID p_rid);
+ 
+-	virtual void multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors = false, bool p_use_custom_data = false, bool p_use_indirect = false);
++	virtual void multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors = false, bool p_use_custom_data = false, bool p_use_indirect = false, bool p_use_custom_data2 = false);
+ 
+ 	virtual int multimesh_get_instance_count(RID p_multimesh) const;
+ 
+@@ -148,6 +149,9 @@ public:
+ 	virtual Transform2D multimesh_instance_get_transform_2d(RID p_multimesh, int p_index) const;
+ 	virtual Color multimesh_instance_get_color(RID p_multimesh, int p_index) const;
+ 	virtual Color multimesh_instance_get_custom_data(RID p_multimesh, int p_index) const;
++	virtual void multimesh_instance_set_custom_data2(RID p_multimesh, int p_index, const Color &p_color); // Mariner E14c.
++	virtual Color multimesh_instance_get_custom_data2(RID p_multimesh, int p_index) const;
++	virtual bool multimesh_uses_custom_data2(RID p_multimesh) const;
+ 
+ 	virtual void multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_buffer);
+ 	virtual RID multimesh_get_command_buffer_rd_rid(RID p_multimesh) const;
+@@ -177,7 +181,7 @@ public:
+ 	virtual void _multimesh_initialize(RID p_rid) = 0;
+ 	virtual void _multimesh_free(RID p_rid) = 0;
+ 
+-	virtual void _multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors = false, bool p_use_custom_data = false, bool p_use_indirect = false) = 0;
++	virtual void _multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors = false, bool p_use_custom_data = false, bool p_use_indirect = false, bool p_use_custom_data2 = false) = 0;
+ 
+ 	virtual int _multimesh_get_instance_count(RID p_multimesh) const = 0;
+ 
+@@ -196,6 +200,9 @@ public:
+ 	virtual Transform2D _multimesh_instance_get_transform_2d(RID p_multimesh, int p_index) const = 0;
+ 	virtual Color _multimesh_instance_get_color(RID p_multimesh, int p_index) const = 0;
+ 	virtual Color _multimesh_instance_get_custom_data(RID p_multimesh, int p_index) const = 0;
++	virtual void _multimesh_instance_set_custom_data2(RID p_multimesh, int p_index, const Color &p_color) = 0; // Mariner E14c.
++	virtual Color _multimesh_instance_get_custom_data2(RID p_multimesh, int p_index) const = 0;
++	virtual bool _multimesh_uses_custom_data2(RID p_multimesh) const = 0;
+ 
+ 	virtual void _multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_buffer) = 0;
+ 	virtual RID _multimesh_get_command_buffer_rd_rid(RID p_multimesh) const = 0;
+diff --git a/tests/mariner/test_mariner_e14c.cpp b/tests/mariner/test_mariner_e14c.cpp
+new file mode 100644
+index 000000000..ba608b30f
+--- /dev/null
++++ b/tests/mariner/test_mariner_e14c.cpp
+@@ -0,0 +1,107 @@
++/**************************************************************************/
++/*  test_mariner_e14c.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_e14c)
++
++#include "core/object/class_db.h"
++#include "scene/resources/multimesh.h"
++#include "servers/rendering/shader_language.h"
++#include "servers/rendering/shader_types.h"
++
++// Mariner engine patch E14c: a second vec4 of custom data per MultiMesh instance - MultiMesh.use_custom_data2,
++// set / get_instance_custom_data2, the vertex built-in INSTANCE_CUSTOM2; the RenderingServer's
++// multimesh_allocate_data(..., custom_data2_format) and multimesh_instance_set / get_custom_data2. Images:
++// engine/tests/g/custom_data2.gd.
++
++namespace TestMarinerE14c {
++
++TEST_CASE("[Mariner][E14c] MultiMesh.use_custom_data2") {
++	Ref<MultiMesh> mm;
++	mm.instantiate();
++	CHECK_FALSE(mm->is_using_custom_data2());
++	mm->set_transform_format(MultiMesh::TRANSFORM_3D);
++	mm->set_use_custom_data(true);
++	mm->set_use_custom_data2(true);
++	mm->set_instance_count(2);
++	CHECK(mm->is_using_custom_data2());
++	// Toggling it needs no instances.
++	ERR_PRINT_OFF;
++	mm->set_use_custom_data2(false);
++	ERR_PRINT_ON;
++	CHECK(mm->is_using_custom_data2());
++
++	// The buffer: 12 + 4 + 4 floats per instance; another size is refused.
++	PackedFloat32Array buffer;
++	buffer.resize(2 * 20);
++	mm->set("buffer", buffer);
++	buffer.resize(2 * 16);
++	ERR_PRINT_OFF;
++	mm->set("buffer", buffer);
++	ERR_PRINT_ON;
++
++	Ref<MultiMesh> plain;
++	plain.instantiate();
++	plain->set_instance_count(1);
++	ERR_PRINT_OFF;
++	plain->set_instance_custom_data2(0, Color(1, 0, 0));
++	CHECK(plain->get_instance_custom_data2(0) == Color());
++	ERR_PRINT_ON;
++
++	CHECK(ClassDB::has_property("MultiMesh", "use_custom_data2"));
++	MethodBind *m = ClassDB::get_method("RenderingServer", "multimesh_allocate_data");
++	REQUIRE(m != nullptr);
++	CHECK(m->get_argument_count() == 7);
++	CHECK(ClassDB::has_method("RenderingServer", "multimesh_instance_set_custom_data2"));
++	CHECK(ClassDB::has_method("RenderingServer", "multimesh_uses_custom_data2"));
++}
++
++TEST_CASE("[Mariner][E14c] INSTANCE_CUSTOM2") {
++	const ShaderLanguage::FunctionInfo &vertex = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL)["vertex"];
++	REQUIRE(vertex.built_ins.has("INSTANCE_CUSTOM2"));
++	CHECK(vertex.built_ins["INSTANCE_CUSTOM2"].type == ShaderLanguage::TYPE_VEC4);
++	CHECK(vertex.built_ins["INSTANCE_CUSTOM2"].constant);
++
++	ShaderLanguage sl;
++	ShaderLanguage::ShaderCompileInfo info;
++	info.functions = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL);
++	info.render_modes = ShaderTypes::get_singleton()->get_modes(RSE::SHADER_SPATIAL);
++	info.stencil_modes = ShaderTypes::get_singleton()->get_stencil_modes(RSE::SHADER_SPATIAL);
++	info.shader_types = ShaderTypes::get_singleton()->get_types();
++	ERR_PRINT_OFF;
++	const Error ok = sl.compile("shader_type spatial;\nvoid vertex() { COLOR = INSTANCE_CUSTOM + INSTANCE_CUSTOM2; }\n", info);
++	const Error frag = sl.compile("shader_type spatial;\nvoid fragment() { ALBEDO = INSTANCE_CUSTOM2.rgb; }\n", info);
++	ERR_PRINT_ON;
++	CHECK(ok == OK);
++	CHECK(frag != OK); // Vertex only, as INSTANCE_CUSTOM.
++}
++
++} // namespace TestMarinerE14c
+-- 
+2.43.0
+

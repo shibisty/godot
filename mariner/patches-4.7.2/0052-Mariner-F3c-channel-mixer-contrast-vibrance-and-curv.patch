@@ -1,0 +1,647 @@
+From b3737b495cb506efdef23a836aa9500e015ee86d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 10 Nov 2026 16:59:46 +0000
+Subject: [PATCH] Mariner F3c: channel mixer, contrast, vibrance and curves in
+ the color grading
+
+Environment.color_grading_mixer_red / _green / _blue (rows of a 3x3 mixer
+after the white balance), color_grading_contrast (around the middle grey
+in ACEScct, after the ASC CDL), color_grading_vibrance (chroma scaled by
+1 + (v - 1)(1 - saturation), before the saturation) and per channel
+curves color_grading_curves_shadow_gamma / _mid_point / _highlight_scale
+(scene-linear, after the saturation: m (x/m)^gamma below the mid point,
+m + (x - m) scale above, continuous there). RS
+environment_set_color_grading_channel_mixer and
+environment_set_color_grading_curves. Forward+; the UBO grows to 272
+bytes, the defaults change nothing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/Environment.xml                   |  24 +++++
+ doc/classes/RenderingServer.xml               |  22 ++++
+ scene/resources/environment.cpp               | 100 ++++++++++++++++++
+ scene/resources/environment.h                 |  26 +++++
+ .../renderer_rd/effects/tone_mapper.cpp       |  15 +++
+ .../renderer_rd/effects/tone_mapper.h         |   8 +-
+ .../renderer_rd/shaders/effects/tonemap.glsl  |  30 +++++-
+ servers/rendering/renderer_scene_cull.h       |   2 +
+ servers/rendering/renderer_scene_render.cpp   |   8 ++
+ servers/rendering/renderer_scene_render.h     |   2 +
+ servers/rendering/rendering_method.h          |   2 +
+ servers/rendering/rendering_server.cpp        |   2 +
+ servers/rendering/rendering_server.h          |   2 +
+ servers/rendering/rendering_server_default.h  |   2 +
+ .../rendering/storage/environment_storage.cpp |  21 ++++
+ .../rendering/storage/environment_storage.h   |  13 +++
+ tests/mariner/test_mariner_f3c.cpp            |  76 +++++++++++++
+ 17 files changed, 353 insertions(+), 2 deletions(-)
+ create mode 100644 tests/mariner/test_mariner_f3c.cpp
+
+diff --git a/doc/classes/Environment.xml b/doc/classes/Environment.xml
+index b4c43008c..1a54b390d 100644
+--- a/doc/classes/Environment.xml
++++ b/doc/classes/Environment.xml
+@@ -82,6 +82,18 @@
+ 		<member name="background_mode" type="int" setter="set_background" getter="get_background" enum="Environment.BGMode" default="0">
+ 			The background mode.
+ 		</member>
++		<member name="color_grading_contrast" type="float" setter="set_color_grading_contrast" getter="get_color_grading_contrast" default="1.0">
++			Contrast around the middle grey (0.18 linear), in ACEScct after the ASC CDL: the same in every stop above and below, the hue is kept. [code]1.0[/code] — no change. Mariner engine patch F3c.
++		</member>
++		<member name="color_grading_curves_highlight_scale" type="Vector3" setter="set_color_grading_curves_highlight_scale" getter="get_color_grading_curves_highlight_scale" default="Vector3(1, 1, 1)">
++			Per channel curves: above [member color_grading_curves_mid_point] the value [code]x[/code] becomes [code]mid + (x - mid) * scale[/code] — below [code]1[/code] softer highlights. Continuous with the shadow part at the mid point. Mariner engine patch F3c.
++		</member>
++		<member name="color_grading_curves_mid_point" type="Vector3" setter="set_color_grading_curves_mid_point" getter="get_color_grading_curves_mid_point" default="Vector3(0.18, 0.18, 0.18)">
++			Pivot of the per channel curves, scene-linear (middle grey [code]0.18[/code] by default); it stays unchanged. See [member color_grading_curves_shadow_gamma] and [member color_grading_curves_highlight_scale]. Mariner engine patch F3c.
++		</member>
++		<member name="color_grading_curves_shadow_gamma" type="Vector3" setter="set_color_grading_curves_shadow_gamma" getter="get_color_grading_curves_shadow_gamma" default="Vector3(1, 1, 1)">
++			Per channel curves in scene-linear light (after the saturation, before the tone mapper): below [member color_grading_curves_mid_point] the value [code]x[/code] becomes [code]mid * pow(x / mid, gamma)[/code] — above [code]1[/code] darker shadows, below lighter. Mariner engine patch F3c.
++		</member>
+ 		<member name="color_grading_enabled" type="bool" setter="set_color_grading_enabled" getter="is_color_grading_enabled" default="false">
+ 			Mariner F3. If [code]true[/code], the color grading below is applied to the scene in linear light, after the exposure and before the tone mapper (white balance, shadows / midtones / highlights, ASC CDL, saturation), with optional gamut mapping after the tone mapper. Forward+ only (Mobile and Compatibility ignore it). The [code]adjustment_*[/code] properties still apply after it.
+ 		</member>
+@@ -94,6 +106,15 @@
+ 		<member name="color_grading_midtones" type="Color" setter="set_color_grading_midtones" getter="get_color_grading_midtones" default="Color(1, 1, 1, 1)">
+ 			Multiplier of the middle tones, see [member color_grading_shadows].
+ 		</member>
++		<member name="color_grading_mixer_blue" type="Vector3" setter="set_color_grading_mixer_blue" getter="get_color_grading_mixer_blue" default="Vector3(0, 0, 1)">
++			Channel mixer: the weights of the input red, green and blue in the output blue. See [member color_grading_mixer_red]. Mariner engine patch F3c.
++		</member>
++		<member name="color_grading_mixer_green" type="Vector3" setter="set_color_grading_mixer_green" getter="get_color_grading_mixer_green" default="Vector3(0, 1, 0)">
++			Channel mixer: the weights of the input red, green and blue in the output green. See [member color_grading_mixer_red]. Mariner engine patch F3c.
++		</member>
++		<member name="color_grading_mixer_red" type="Vector3" setter="set_color_grading_mixer_red" getter="get_color_grading_mixer_red" default="Vector3(1, 0, 0)">
++			Channel mixer: the weights of the input red, green and blue in the output red (applied after the white balance, before the tonal ranges). [code]Vector3(1, 0, 0)[/code] leaves red as it is. Mariner engine patch F3c.
++		</member>
+ 		<member name="color_grading_night_vision" type="float" setter="set_color_grading_night_vision" getter="get_color_grading_night_vision" default="0.0">
+ 			Strength of the night vision (Purkinje shift) in the color grading, [code]0.0[/code] off. Below [member color_grading_night_vision_start] of scene luminance (before exposure) colors fade toward the scotopic luminance (rods, Larson et al. 1997) tinted with [member color_grading_night_vision_tint]: at night the eye loses color and sees blue-green better than red. Works with [member color_grading_enabled]. Mariner engine patch F3b.
+ 		</member>
+@@ -130,6 +151,9 @@
+ 		<member name="color_grading_tonal_ranges" type="Vector4" setter="set_color_grading_tonal_ranges" getter="get_color_grading_tonal_ranges" default="Vector4(0, 0.333, 0.55, 1)">
+ 			Linear luminance ranges of the tones: the shadows weight falls from 1 to 0 over [code]x..y[/code], the highlights weight rises from 0 to 1 over [code]z..w[/code], the midtones take the rest.
+ 		</member>
++		<member name="color_grading_vibrance" type="float" setter="set_color_grading_vibrance" getter="get_color_grading_vibrance" default="1.0">
++			Vibrance: a saturation that changes the less saturated colors most (the chroma is scaled by [code]1 + (vibrance - 1) * (1 - saturation)[/code]), so skin, sky and foliage gain color while already vivid colors barely change. Applied before [member color_grading_saturation]. [code]1.0[/code] — no change. Mariner engine patch F3c.
++		</member>
+ 		<member name="ddgi_bias" type="float" setter="set_ddgi_bias" getter="get_ddgi_bias" default="0.3">
+ 			Distance in meters by which a surface point is moved off the surface (mostly towards the camera) before the probes are sampled. Larger values reduce shadow acne-like dark blotches and light leaking at contact, smaller values keep thin features. Mariner engine patch E12.
+ 		</member>
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index b2ecbc640..e4f0210d2 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -1444,6 +1444,28 @@
+ 				Sets the color grading of the environment (Mariner F3). See [member Environment.color_grading_enabled] and the other [code]color_grading_*[/code] properties of [Environment].
+ 			</description>
+ 		</method>
++		<method name="environment_set_color_grading_channel_mixer">
++			<return type="void" />
++			<param index="0" name="env" type="RID" />
++			<param index="1" name="red" type="Vector3" />
++			<param index="2" name="green" type="Vector3" />
++			<param index="3" name="blue" type="Vector3" />
++			<description>
++				Sets the channel mixer of the color grading of the environment, see [member Environment.color_grading_mixer_red], [member Environment.color_grading_mixer_green] and [member Environment.color_grading_mixer_blue]. Mariner engine patch F3c.
++			</description>
++		</method>
++		<method name="environment_set_color_grading_curves">
++			<return type="void" />
++			<param index="0" name="env" type="RID" />
++			<param index="1" name="contrast" type="float" />
++			<param index="2" name="vibrance" type="float" />
++			<param index="3" name="shadow_gamma" type="Vector3" />
++			<param index="4" name="mid_point" type="Vector3" />
++			<param index="5" name="highlight_scale" type="Vector3" />
++			<description>
++				Sets the contrast, vibrance and per channel curves of the color grading of the environment, see [member Environment.color_grading_contrast], [member Environment.color_grading_vibrance], [member Environment.color_grading_curves_shadow_gamma], [member Environment.color_grading_curves_mid_point] and [member Environment.color_grading_curves_highlight_scale]. Mariner engine patch F3c.
++			</description>
++		</method>
+ 		<method name="environment_set_color_grading_night_vision">
+ 			<return type="void" />
+ 			<param index="0" name="env" type="RID" />
+diff --git a/scene/resources/environment.cpp b/scene/resources/environment.cpp
+index ee828d5e3..738fd40f6 100644
+--- a/scene/resources/environment.cpp
++++ b/scene/resources/environment.cpp
+@@ -1174,6 +1174,8 @@ Ref<Texture> Environment::get_adjustment_color_correction() const {
+ void Environment::_update_color_grading() {
+ 	RS::get_singleton()->environment_set_color_grading(environment, color_grading_enabled, color_grading_temperature, color_grading_tint, color_grading_shadows, color_grading_midtones, color_grading_highlights, color_grading_tonal_ranges, color_grading_slope, color_grading_offset, color_grading_power, color_grading_saturation, color_grading_gamut_mapping);
+ 	RS::get_singleton()->environment_set_color_grading_night_vision(environment, color_grading_night_vision, color_grading_night_vision_tint, color_grading_night_vision_start, color_grading_night_vision_end); // Mariner F3b.
++	RS::get_singleton()->environment_set_color_grading_channel_mixer(environment, color_grading_mixer_red, color_grading_mixer_green, color_grading_mixer_blue); // Mariner F3c.
++	RS::get_singleton()->environment_set_color_grading_curves(environment, color_grading_contrast, color_grading_vibrance, color_grading_curves_shadow_gamma, color_grading_curves_mid_point, color_grading_curves_highlight_scale);
+ }
+ 
+ void Environment::set_color_grading_enabled(bool p_value) {
+@@ -1321,6 +1323,80 @@ float Environment::get_color_grading_night_vision_end() const {
+ 	return color_grading_night_vision_end;
+ }
+ 
++// Mariner F3c.
++
++void Environment::set_color_grading_mixer_red(const Vector3 &p_value) {
++	color_grading_mixer_red = p_value;
++	_update_color_grading();
++}
++
++Vector3 Environment::get_color_grading_mixer_red() const {
++	return color_grading_mixer_red;
++}
++
++void Environment::set_color_grading_mixer_green(const Vector3 &p_value) {
++	color_grading_mixer_green = p_value;
++	_update_color_grading();
++}
++
++Vector3 Environment::get_color_grading_mixer_green() const {
++	return color_grading_mixer_green;
++}
++
++void Environment::set_color_grading_mixer_blue(const Vector3 &p_value) {
++	color_grading_mixer_blue = p_value;
++	_update_color_grading();
++}
++
++Vector3 Environment::get_color_grading_mixer_blue() const {
++	return color_grading_mixer_blue;
++}
++
++void Environment::set_color_grading_contrast(float p_value) {
++	color_grading_contrast = MAX(p_value, 0.0f);
++	_update_color_grading();
++}
++
++float Environment::get_color_grading_contrast() const {
++	return color_grading_contrast;
++}
++
++void Environment::set_color_grading_vibrance(float p_value) {
++	color_grading_vibrance = MAX(p_value, 0.0f);
++	_update_color_grading();
++}
++
++float Environment::get_color_grading_vibrance() const {
++	return color_grading_vibrance;
++}
++
++void Environment::set_color_grading_curves_shadow_gamma(const Vector3 &p_value) {
++	color_grading_curves_shadow_gamma = p_value.maxf(0.01);
++	_update_color_grading();
++}
++
++Vector3 Environment::get_color_grading_curves_shadow_gamma() const {
++	return color_grading_curves_shadow_gamma;
++}
++
++void Environment::set_color_grading_curves_mid_point(const Vector3 &p_value) {
++	color_grading_curves_mid_point = p_value.maxf(1e-4);
++	_update_color_grading();
++}
++
++Vector3 Environment::get_color_grading_curves_mid_point() const {
++	return color_grading_curves_mid_point;
++}
++
++void Environment::set_color_grading_curves_highlight_scale(const Vector3 &p_value) {
++	color_grading_curves_highlight_scale = p_value.maxf(0.0);
++	_update_color_grading();
++}
++
++Vector3 Environment::get_color_grading_curves_highlight_scale() const {
++	return color_grading_curves_highlight_scale;
++}
++
+ void Environment::_update_adjustment() {
+ 	RID color_correction = adjustment_color_correction.is_valid() ? adjustment_color_correction->get_rid() : RID();
+ 
+@@ -2113,6 +2189,22 @@ void Environment::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_color_grading_night_vision_start"), &Environment::get_color_grading_night_vision_start);
+ 	ClassDB::bind_method(D_METHOD("set_color_grading_night_vision_end", "value"), &Environment::set_color_grading_night_vision_end);
+ 	ClassDB::bind_method(D_METHOD("get_color_grading_night_vision_end"), &Environment::get_color_grading_night_vision_end);
++	ClassDB::bind_method(D_METHOD("set_color_grading_mixer_red", "value"), &Environment::set_color_grading_mixer_red);
++	ClassDB::bind_method(D_METHOD("get_color_grading_mixer_red"), &Environment::get_color_grading_mixer_red);
++	ClassDB::bind_method(D_METHOD("set_color_grading_mixer_green", "value"), &Environment::set_color_grading_mixer_green);
++	ClassDB::bind_method(D_METHOD("get_color_grading_mixer_green"), &Environment::get_color_grading_mixer_green);
++	ClassDB::bind_method(D_METHOD("set_color_grading_mixer_blue", "value"), &Environment::set_color_grading_mixer_blue);
++	ClassDB::bind_method(D_METHOD("get_color_grading_mixer_blue"), &Environment::get_color_grading_mixer_blue);
++	ClassDB::bind_method(D_METHOD("set_color_grading_contrast", "value"), &Environment::set_color_grading_contrast);
++	ClassDB::bind_method(D_METHOD("get_color_grading_contrast"), &Environment::get_color_grading_contrast);
++	ClassDB::bind_method(D_METHOD("set_color_grading_vibrance", "value"), &Environment::set_color_grading_vibrance);
++	ClassDB::bind_method(D_METHOD("get_color_grading_vibrance"), &Environment::get_color_grading_vibrance);
++	ClassDB::bind_method(D_METHOD("set_color_grading_curves_shadow_gamma", "value"), &Environment::set_color_grading_curves_shadow_gamma);
++	ClassDB::bind_method(D_METHOD("get_color_grading_curves_shadow_gamma"), &Environment::get_color_grading_curves_shadow_gamma);
++	ClassDB::bind_method(D_METHOD("set_color_grading_curves_mid_point", "value"), &Environment::set_color_grading_curves_mid_point);
++	ClassDB::bind_method(D_METHOD("get_color_grading_curves_mid_point"), &Environment::get_color_grading_curves_mid_point);
++	ClassDB::bind_method(D_METHOD("set_color_grading_curves_highlight_scale", "value"), &Environment::set_color_grading_curves_highlight_scale);
++	ClassDB::bind_method(D_METHOD("get_color_grading_curves_highlight_scale"), &Environment::get_color_grading_curves_highlight_scale);
+ 
+ 	ADD_GROUP("Color Grading", "color_grading_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "color_grading_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_color_grading_enabled", "is_color_grading_enabled");
+@@ -2131,6 +2223,14 @@ void Environment::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "color_grading_night_vision_tint", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_night_vision_tint", "get_color_grading_night_vision_tint");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_night_vision_start", PROPERTY_HINT_RANGE, "0.00001,10,0.00001,or_greater,exp"), "set_color_grading_night_vision_start", "get_color_grading_night_vision_start");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_night_vision_end", PROPERTY_HINT_RANGE, "0.000001,1,0.000001,or_greater,exp"), "set_color_grading_night_vision_end", "get_color_grading_night_vision_end");
++	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "color_grading_mixer_red"), "set_color_grading_mixer_red", "get_color_grading_mixer_red");
++	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "color_grading_mixer_green"), "set_color_grading_mixer_green", "get_color_grading_mixer_green");
++	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "color_grading_mixer_blue"), "set_color_grading_mixer_blue", "get_color_grading_mixer_blue");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_contrast", PROPERTY_HINT_RANGE, "0,2,0.01,or_greater"), "set_color_grading_contrast", "get_color_grading_contrast");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_vibrance", PROPERTY_HINT_RANGE, "0,2,0.01,or_greater"), "set_color_grading_vibrance", "get_color_grading_vibrance");
++	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "color_grading_curves_shadow_gamma"), "set_color_grading_curves_shadow_gamma", "get_color_grading_curves_shadow_gamma");
++	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "color_grading_curves_mid_point"), "set_color_grading_curves_mid_point", "get_color_grading_curves_mid_point");
++	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "color_grading_curves_highlight_scale"), "set_color_grading_curves_highlight_scale", "get_color_grading_curves_highlight_scale");
+ 
+ 	// Path tracing (Mariner E5c)
+ 
+diff --git a/scene/resources/environment.h b/scene/resources/environment.h
+index 612bb26b6..fc01fcb62 100644
+--- a/scene/resources/environment.h
++++ b/scene/resources/environment.h
+@@ -282,6 +282,15 @@ private:
+ 	Color color_grading_night_vision_tint = Color(0.70, 0.85, 1.35);
+ 	float color_grading_night_vision_start = 0.05;
+ 	float color_grading_night_vision_end = 0.0005;
++	// Mariner F3c.
++	Vector3 color_grading_mixer_red = Vector3(1, 0, 0);
++	Vector3 color_grading_mixer_green = Vector3(0, 1, 0);
++	Vector3 color_grading_mixer_blue = Vector3(0, 0, 1);
++	float color_grading_contrast = 1.0;
++	float color_grading_vibrance = 1.0;
++	Vector3 color_grading_curves_shadow_gamma = Vector3(1, 1, 1);
++	Vector3 color_grading_curves_mid_point = Vector3(0.18, 0.18, 0.18);
++	Vector3 color_grading_curves_highlight_scale = Vector3(1, 1, 1);
+ 	void _update_color_grading();
+ 
+ 	// Path tracing (Mariner E5c)
+@@ -589,6 +598,23 @@ public:
+ 	float get_color_grading_night_vision_start() const;
+ 	void set_color_grading_night_vision_end(float p_value);
+ 	float get_color_grading_night_vision_end() const;
++	// Mariner F3c.
++	void set_color_grading_mixer_red(const Vector3 &p_value);
++	Vector3 get_color_grading_mixer_red() const;
++	void set_color_grading_mixer_green(const Vector3 &p_value);
++	Vector3 get_color_grading_mixer_green() const;
++	void set_color_grading_mixer_blue(const Vector3 &p_value);
++	Vector3 get_color_grading_mixer_blue() const;
++	void set_color_grading_contrast(float p_value);
++	float get_color_grading_contrast() const;
++	void set_color_grading_vibrance(float p_value);
++	float get_color_grading_vibrance() const;
++	void set_color_grading_curves_shadow_gamma(const Vector3 &p_value);
++	Vector3 get_color_grading_curves_shadow_gamma() const;
++	void set_color_grading_curves_mid_point(const Vector3 &p_value);
++	Vector3 get_color_grading_curves_mid_point() const;
++	void set_color_grading_curves_highlight_scale(const Vector3 &p_value);
++	Vector3 get_color_grading_curves_highlight_scale() const;
+ 
+ 	// Path tracing (Mariner E5c)
+ 	void set_pathtracing_enabled(bool p_enabled);
+diff --git a/servers/rendering/renderer_rd/effects/tone_mapper.cpp b/servers/rendering/renderer_rd/effects/tone_mapper.cpp
+index 612414243..281246f2a 100644
+--- a/servers/rendering/renderer_rd/effects/tone_mapper.cpp
++++ b/servers/rendering/renderer_rd/effects/tone_mapper.cpp
+@@ -271,6 +271,21 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
+ 		ubo.night_vision[3] = cg.night_vision;
+ 		ubo.midtones[3] = Math::log2(MAX(cg.night_vision_start, 1e-8f));
+ 		ubo.power[3] = Math::log2(MAX(MIN(cg.night_vision_end, cg.night_vision_start * 0.999f), 1e-9f));
++		// Mariner F3c.
++		const Vector3 rows[3] = { cg.mixer_red, cg.mixer_green, cg.mixer_blue };
++		float *row_dst[3] = { ubo.mixer_red, ubo.mixer_green, ubo.mixer_blue };
++		for (int i = 0; i < 3; i++) {
++			row_dst[i][0] = rows[i].x;
++			row_dst[i][1] = rows[i].y;
++			row_dst[i][2] = rows[i].z;
++			ubo.curves_gamma[i] = cg.curves_shadow_gamma[i];
++			ubo.curves_mid[i] = cg.curves_mid_point[i];
++			ubo.curves_scale[i] = cg.curves_highlight_scale[i];
++		}
++		ubo.mixer_red[3] = cg.contrast;
++		ubo.mixer_green[3] = cg.vibrance;
++		const bool curves = !cg.curves_shadow_gamma.is_equal_approx(Vector3(1, 1, 1)) || !cg.curves_highlight_scale.is_equal_approx(Vector3(1, 1, 1));
++		ubo.mixer_blue[3] = curves ? 1.0 : 0.0;
+ 		RD::get_singleton()->buffer_update(color_grading_buffer, 0, sizeof(ColorGradingUBO), &ubo);
+ 	}
+ 
+diff --git a/servers/rendering/renderer_rd/effects/tone_mapper.h b/servers/rendering/renderer_rd/effects/tone_mapper.h
+index 9352b7f83..7b850cf87 100644
+--- a/servers/rendering/renderer_rd/effects/tone_mapper.h
++++ b/servers/rendering/renderer_rd/effects/tone_mapper.h
+@@ -163,8 +163,14 @@ private:
+ 		float offset[4]; // w: 1 = gamut mapping.
+ 		float power[4];
+ 		float night_vision[4]; // Mariner F3b: rgb tint (luminance 1), a amount; midtones.w = log2 start, power.w = log2 end.
++		float mixer_red[4]; // Mariner F3c: rows of the channel mixer; w: contrast.
++		float mixer_green[4]; // w: vibrance.
++		float mixer_blue[4]; // w: 1 = curves.
++		float curves_gamma[4];
++		float curves_mid[4];
++		float curves_scale[4];
+ 	};
+-	static_assert(sizeof(ColorGradingUBO) == 176);
++	static_assert(sizeof(ColorGradingUBO) == 272);
+ 	RID color_grading_buffer;
+ 
+ 	struct Tonemap {
+diff --git a/servers/rendering/renderer_rd/shaders/effects/tonemap.glsl b/servers/rendering/renderer_rd/shaders/effects/tonemap.glsl
+index a55b3cb42..0d1f4c330 100644
+--- a/servers/rendering/renderer_rd/shaders/effects/tonemap.glsl
++++ b/servers/rendering/renderer_rd/shaders/effects/tonemap.glsl
+@@ -109,6 +109,12 @@ layout(set = 3, binding = 1, std140) uniform ColorGradingBlock {
+ 	vec4 offset; // w: 1 = gamut mapping.
+ 	vec4 power;
+ 	vec4 night_vision; // Mariner F3b: rgb tint, a amount; midtones.w / power.w: log2 of start / end luminance.
++	vec4 mixer_red; // Mariner F3c: rows of the channel mixer; w: contrast.
++	vec4 mixer_green; // w: vibrance.
++	vec4 mixer_blue; // w: 1 = curves.
++	vec4 curves_gamma;
++	vec4 curves_mid;
++	vec4 curves_scale;
+ }
+ grading;
+ 
+@@ -129,6 +135,8 @@ vec3 acescct_to_linear(vec3 y) {
+ // p_color: scene-linear, exposed, before the tone mapper; p_exposure: the exposure applied to it.
+ vec3 apply_color_grading(vec3 p_color, float p_exposure) {
+ 	vec3 c = max(grading.white_balance * p_color, vec3(0.0));
++	// Mariner F3c: channel mixer.
++	c = max(vec3(dot(grading.mixer_red.rgb, c), dot(grading.mixer_green.rgb, c), dot(grading.mixer_blue.rgb, c)), vec3(0.0));
+ 
+ 	if (grading.night_vision.a > 0.0) {
+ 		// Mariner F3b: night vision. Below the start luminance of the scene (before the exposure) the rods take over
+@@ -154,10 +162,30 @@ vec3 apply_color_grading(vec3 p_color, float p_exposure) {
+ 	v = v * grading.slope.rgb + grading.offset.rgb;
+ 	vec3 pv = pow(max(v, vec3(0.0)), grading.power.rgb);
+ 	v = mix(v, pv, greaterThan(v, vec3(0.0)));
++	// Mariner F3c: contrast in ACEScct around the middle grey (0.18 linear): the same in every stop, keeps hue.
++	const float ACESCCT_MID_GREY = 0.4135884; // (log2(0.18) + 9.72) / 17.52
++	v = (v - ACESCCT_MID_GREY) * grading.mixer_red.w + ACESCCT_MID_GREY;
+ 	c = acescct_to_linear(v);
+ 
++	// Mariner F3c: vibrance — a saturation that changes the less saturated colors most (skin, sky, foliage), the
++	// already vivid ones little.
+ 	y = dot(c, GRADING_LUMINANCE);
+-	return max(vec3(y) + grading.slope.w * (c - vec3(y)), vec3(0.0));
++	float hi = max(c.r, max(c.g, c.b));
++	float sat = hi > 0.0 ? (hi - min(c.r, min(c.g, c.b))) / hi : 0.0;
++	c = max(vec3(y) + (1.0 + (grading.mixer_green.w - 1.0) * (1.0 - sat)) * (c - vec3(y)), vec3(0.0));
++
++	y = dot(c, GRADING_LUMINANCE);
++	c = max(vec3(y) + grading.slope.w * (c - vec3(y)), vec3(0.0));
++
++	if (grading.mixer_blue.w > 0.5) {
++		// Mariner F3c: per channel curves in scene-linear light, pivoting at the mid point m: below it m (x / m)^gamma
++		// (shadows), above it m + (x - m) * scale (highlights); continuous at m.
++		vec3 m = grading.curves_mid.rgb;
++		vec3 dark = m * pow(c / m, grading.curves_gamma.rgb);
++		vec3 light = m + (c - m) * grading.curves_scale.rgb;
++		c = max(mix(light, dark, lessThanEqual(c, m)), vec3(0.0));
++	}
++	return c;
+ }
+ 
+ // Brings a color into 0..p_limit without changing its hue: negative channels (from the white balance or saturation) are
+diff --git a/servers/rendering/renderer_scene_cull.h b/servers/rendering/renderer_scene_cull.h
+index 02c21a7f4..179d13e22 100644
+--- a/servers/rendering/renderer_scene_cull.h
++++ b/servers/rendering/renderer_scene_cull.h
+@@ -1581,6 +1581,8 @@ public:
+ 	PASS4(environment_set_ssao_gtao, RID, bool, bool, float)
+ 	PASS13(environment_set_color_grading, RID, bool, float, float, const Color &, const Color &, const Color &, const Vector4 &, const Vector3 &, const Vector3 &, const Vector3 &, float, bool)
+ 	PASS5(environment_set_color_grading_night_vision, RID, float, const Color &, float, float)
++	PASS4(environment_set_color_grading_channel_mixer, RID, const Vector3 &, const Vector3 &, const Vector3 &)
++	PASS6(environment_set_color_grading_curves, RID, float, float, const Vector3 &, const Vector3 &, const Vector3 &)
+ 	PASS6(environment_set_restir, RID, bool, int, int, bool, bool)
+ 	PASS1RC(bool, environment_get_pathtracing_enabled, RID)
+ 	PASS0RC(bool, pathtracing_is_supported)
+diff --git a/servers/rendering/renderer_scene_render.cpp b/servers/rendering/renderer_scene_render.cpp
+index 51efad7df..8fdd67f58 100644
+--- a/servers/rendering/renderer_scene_render.cpp
++++ b/servers/rendering/renderer_scene_render.cpp
+@@ -781,6 +781,14 @@ void RendererSceneRender::environment_set_color_grading_night_vision(RID p_env,
+ 	environment_storage.environment_set_color_grading_night_vision(p_env, p_amount, p_tint, p_start, p_end);
+ }
+ 
++void RendererSceneRender::environment_set_color_grading_channel_mixer(RID p_env, const Vector3 &p_red, const Vector3 &p_green, const Vector3 &p_blue) {
++	environment_storage.environment_set_color_grading_channel_mixer(p_env, p_red, p_green, p_blue);
++}
++
++void RendererSceneRender::environment_set_color_grading_curves(RID p_env, float p_contrast, float p_vibrance, const Vector3 &p_shadow_gamma, const Vector3 &p_mid_point, const Vector3 &p_highlight_scale) {
++	environment_storage.environment_set_color_grading_curves(p_env, p_contrast, p_vibrance, p_shadow_gamma, p_mid_point, p_highlight_scale);
++}
++
+ RendererEnvironmentStorage::ColorGrading RendererSceneRender::environment_get_color_grading(RID p_env) const {
+ 	return environment_storage.environment_get_color_grading(p_env);
+ }
+diff --git a/servers/rendering/renderer_scene_render.h b/servers/rendering/renderer_scene_render.h
+index 3a60f1571..9fdabf9de 100644
+--- a/servers/rendering/renderer_scene_render.h
++++ b/servers/rendering/renderer_scene_render.h
+@@ -278,6 +278,8 @@ public:
+ 	void environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping); // Mariner F3.
+ 	RendererEnvironmentStorage::ColorGrading environment_get_color_grading(RID p_env) const;
+ 	void environment_set_color_grading_night_vision(RID p_env, float p_amount, const Color &p_tint, float p_start, float p_end); // Mariner F3b.
++	void environment_set_color_grading_channel_mixer(RID p_env, const Vector3 &p_red, const Vector3 &p_green, const Vector3 &p_blue); // Mariner F3c.
++	void environment_set_color_grading_curves(RID p_env, float p_contrast, float p_vibrance, const Vector3 &p_shadow_gamma, const Vector3 &p_mid_point, const Vector3 &p_highlight_scale); // Mariner F3c.
+ 	void environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation);
+ 	bool environment_get_pathtracing_enabled(RID p_env) const;
+ 	int environment_get_pathtracing_debug_mode(RID p_env) const;
+diff --git a/servers/rendering/rendering_method.h b/servers/rendering/rendering_method.h
+index d126f9ac9..de72c7825 100644
+--- a/servers/rendering/rendering_method.h
++++ b/servers/rendering/rendering_method.h
+@@ -340,6 +340,8 @@ public:
+ 	virtual void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness = 0.5) = 0;
+ 	virtual void environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping) = 0; // Mariner F3.
+ 	virtual void environment_set_color_grading_night_vision(RID p_env, float p_amount, const Color &p_tint, float p_start, float p_end) = 0; // Mariner F3b.
++	virtual void environment_set_color_grading_channel_mixer(RID p_env, const Vector3 &p_red, const Vector3 &p_green, const Vector3 &p_blue) = 0; // Mariner F3c.
++	virtual void environment_set_color_grading_curves(RID p_env, float p_contrast, float p_vibrance, const Vector3 &p_shadow_gamma, const Vector3 &p_mid_point, const Vector3 &p_highlight_scale) = 0; // Mariner F3c.
+ 	virtual void environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise) = 0; // Mariner E20.
+ 	virtual bool environment_get_pathtracing_enabled(RID p_env) const = 0;
+ 	virtual bool pathtracing_is_supported() const = 0;
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index 0866bef93..ff1ddfdb2 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -3180,6 +3180,8 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("environment_set_ssao_gtao", "env", "enable", "bent_normals", "thickness"), &RenderingServer::environment_set_ssao_gtao, DEFVAL(0.5));
+ 	ClassDB::bind_method(D_METHOD("environment_set_color_grading", "env", "enable", "temperature", "tint", "shadows", "midtones", "highlights", "tonal_ranges", "slope", "offset", "power", "saturation", "gamut_mapping"), &RenderingServer::environment_set_color_grading);
+ 	ClassDB::bind_method(D_METHOD("environment_set_color_grading_night_vision", "env", "amount", "tint", "start", "end"), &RenderingServer::environment_set_color_grading_night_vision);
++	ClassDB::bind_method(D_METHOD("environment_set_color_grading_channel_mixer", "env", "red", "green", "blue"), &RenderingServer::environment_set_color_grading_channel_mixer);
++	ClassDB::bind_method(D_METHOD("environment_set_color_grading_curves", "env", "contrast", "vibrance", "shadow_gamma", "mid_point", "highlight_scale"), &RenderingServer::environment_set_color_grading_curves);
+ 	ClassDB::bind_method(D_METHOD("environment_set_restir", "env", "enable", "candidates", "spatial_samples", "temporal", "denoise"), &RenderingServer::environment_set_restir);
+ 	ClassDB::bind_method(D_METHOD("pathtracing_is_supported"), &RenderingServer::pathtracing_is_supported);
+ 	ClassDB::bind_method(D_METHOD("directional_shadow_cache_set_enabled", "enabled"), &RenderingServer::directional_shadow_cache_set_enabled);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index ebb8ba291..964768cc2 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -705,6 +705,8 @@ public:
+ 	virtual void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness = 0.5) = 0;
+ 	virtual void environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping) = 0; // Mariner F3.
+ 	virtual void environment_set_color_grading_night_vision(RID p_env, float p_amount, const Color &p_tint, float p_start, float p_end) = 0; // Mariner F3b.
++	virtual void environment_set_color_grading_channel_mixer(RID p_env, const Vector3 &p_red, const Vector3 &p_green, const Vector3 &p_blue) = 0; // Mariner F3c.
++	virtual void environment_set_color_grading_curves(RID p_env, float p_contrast, float p_vibrance, const Vector3 &p_shadow_gamma, const Vector3 &p_mid_point, const Vector3 &p_highlight_scale) = 0; // Mariner F3c.
+ 	virtual void environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise) = 0; // Mariner E20.
+ 
+ 	virtual void environment_set_ssr(RID p_env, bool p_enable, int p_max_steps, float p_fade_in, float p_fade_out, float p_depth_tolerance) = 0;
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 06ea9fb72..362738419 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -915,6 +915,8 @@ public:
+ 	FUNC4(environment_set_ssao_gtao, RID, bool, bool, float)
+ 	FUNC13(environment_set_color_grading, RID, bool, float, float, const Color &, const Color &, const Color &, const Vector4 &, const Vector3 &, const Vector3 &, const Vector3 &, float, bool)
+ 	FUNC5(environment_set_color_grading_night_vision, RID, float, const Color &, float, float)
++	FUNC4(environment_set_color_grading_channel_mixer, RID, const Vector3 &, const Vector3 &, const Vector3 &)
++	FUNC6(environment_set_color_grading_curves, RID, float, float, const Vector3 &, const Vector3 &, const Vector3 &)
+ 	FUNC6(environment_set_restir, RID, bool, int, int, bool, bool)
+ 	FUNC0RC(bool, pathtracing_is_supported)
+ 	FUNC1(directional_shadow_cache_set_enabled, bool)
+diff --git a/servers/rendering/storage/environment_storage.cpp b/servers/rendering/storage/environment_storage.cpp
+index a79dbda6a..0bd1ea1db 100644
+--- a/servers/rendering/storage/environment_storage.cpp
++++ b/servers/rendering/storage/environment_storage.cpp
+@@ -1269,6 +1269,27 @@ void RendererEnvironmentStorage::environment_set_color_grading_night_vision(RID
+ 	cg.night_vision_end = MAX(p_end, 1e-9f);
+ }
+ 
++// Mariner F3c.
++void RendererEnvironmentStorage::environment_set_color_grading_channel_mixer(RID p_env, const Vector3 &p_red, const Vector3 &p_green, const Vector3 &p_blue) {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL(env);
++	ColorGrading &cg = env->color_grading;
++	cg.mixer_red = p_red;
++	cg.mixer_green = p_green;
++	cg.mixer_blue = p_blue;
++}
++
++void RendererEnvironmentStorage::environment_set_color_grading_curves(RID p_env, float p_contrast, float p_vibrance, const Vector3 &p_shadow_gamma, const Vector3 &p_mid_point, const Vector3 &p_highlight_scale) {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL(env);
++	ColorGrading &cg = env->color_grading;
++	cg.contrast = MAX(p_contrast, 0.0f);
++	cg.vibrance = MAX(p_vibrance, 0.0f);
++	cg.curves_shadow_gamma = p_shadow_gamma.maxf(0.01);
++	cg.curves_mid_point = p_mid_point.maxf(1e-4);
++	cg.curves_highlight_scale = p_highlight_scale.maxf(0.0);
++}
++
+ RendererEnvironmentStorage::ColorGrading RendererEnvironmentStorage::environment_get_color_grading(RID p_env) const {
+ 	Environment *env = environment_owner.get_or_null(p_env);
+ 	ERR_FAIL_NULL_V(env, ColorGrading());
+diff --git a/servers/rendering/storage/environment_storage.h b/servers/rendering/storage/environment_storage.h
+index a6a4f795c..585e811ae 100644
+--- a/servers/rendering/storage/environment_storage.h
++++ b/servers/rendering/storage/environment_storage.h
+@@ -57,6 +57,17 @@ public:
+ 		Color night_vision_tint = Color(0.70, 0.85, 1.35);
+ 		float night_vision_start = 0.05;
+ 		float night_vision_end = 0.0005;
++		// Mariner F3c: channel mixer (rows: the input weights of the output red, green, blue), contrast around the
++		// middle grey in ACEScct, vibrance (saturation weighted towards the less saturated colors), per channel curves
++		// (power below the mid point, linear slope above it, continuous there).
++		Vector3 mixer_red = Vector3(1, 0, 0);
++		Vector3 mixer_green = Vector3(0, 1, 0);
++		Vector3 mixer_blue = Vector3(0, 0, 1);
++		float contrast = 1.0;
++		float vibrance = 1.0;
++		Vector3 curves_shadow_gamma = Vector3(1, 1, 1);
++		Vector3 curves_mid_point = Vector3(0.18, 0.18, 0.18);
++		Vector3 curves_highlight_scale = Vector3(1, 1, 1);
+ 	};
+ 
+ 	union TonemapParameters {
+@@ -391,6 +402,8 @@ public:
+ 	void environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping);
+ 	ColorGrading environment_get_color_grading(RID p_env) const;
+ 	void environment_set_color_grading_night_vision(RID p_env, float p_amount, const Color &p_tint, float p_start, float p_end); // Mariner F3b.
++	void environment_set_color_grading_channel_mixer(RID p_env, const Vector3 &p_red, const Vector3 &p_green, const Vector3 &p_blue); // Mariner F3c.
++	void environment_set_color_grading_curves(RID p_env, float p_contrast, float p_vibrance, const Vector3 &p_shadow_gamma, const Vector3 &p_mid_point, const Vector3 &p_highlight_scale); // Mariner F3c.
+ 
+ 	// SSIL
+ 	void environment_set_ssil(RID p_env, bool p_enable, float p_radius, float p_intensity, float p_sharpness, float p_normal_rejection);
+diff --git a/tests/mariner/test_mariner_f3c.cpp b/tests/mariner/test_mariner_f3c.cpp
+new file mode 100644
+index 000000000..2b2bbcc86
+--- /dev/null
++++ b/tests/mariner/test_mariner_f3c.cpp
+@@ -0,0 +1,76 @@
++/**************************************************************************/
++/*  test_mariner_f3c.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_f3c)
++
++#include "core/object/class_db.h"
++#include "scene/resources/environment.h"
++#include "servers/rendering/rendering_server.h"
++
++// Mariner engine patch F3c: channel mixer, contrast, vibrance and curves of the color grading
++// (Environment.color_grading_*; images on lavapipe: engine/tests/f/color_grading.gd).
++
++namespace TestMarinerF3c {
++
++TEST_CASE("[Mariner][F3c] Color grading mixer, contrast, vibrance, curves") {
++	Ref<Environment> env;
++	env.instantiate();
++	CHECK(env->get_color_grading_mixer_red() == Vector3(1, 0, 0));
++	CHECK(env->get_color_grading_mixer_green() == Vector3(0, 1, 0));
++	CHECK(env->get_color_grading_mixer_blue() == Vector3(0, 0, 1));
++	CHECK(env->get_color_grading_contrast() == doctest::Approx(1.0));
++	CHECK(env->get_color_grading_vibrance() == doctest::Approx(1.0));
++	CHECK(env->get_color_grading_curves_shadow_gamma() == Vector3(1, 1, 1));
++	CHECK(env->get_color_grading_curves_mid_point().is_equal_approx(Vector3(0.18, 0.18, 0.18)));
++	CHECK(env->get_color_grading_curves_highlight_scale() == Vector3(1, 1, 1));
++
++	// Limits: no negative contrast / vibrance / scale, gamma and mid point above zero.
++	env->set_color_grading_contrast(-1.0);
++	CHECK(env->get_color_grading_contrast() == doctest::Approx(0.0));
++	env->set_color_grading_vibrance(-2.0);
++	CHECK(env->get_color_grading_vibrance() == doctest::Approx(0.0));
++	env->set_color_grading_curves_shadow_gamma(Vector3(0, 2, -1));
++	CHECK(env->get_color_grading_curves_shadow_gamma().is_equal_approx(Vector3(0.01, 2, 0.01)));
++	env->set_color_grading_curves_mid_point(Vector3(0, 0.5, 0.18));
++	CHECK(env->get_color_grading_curves_mid_point().is_equal_approx(Vector3(1e-4, 0.5, 0.18)));
++	env->set_color_grading_curves_highlight_scale(Vector3(-1, 0.5, 2));
++	CHECK(env->get_color_grading_curves_highlight_scale().is_equal_approx(Vector3(0, 0.5, 2)));
++	env->set("color_grading_mixer_red", Vector3(0.5, 0.25, 0.25));
++	CHECK(env->get_color_grading_mixer_red() == Vector3(0.5, 0.25, 0.25));
++
++	CHECK(ClassDB::has_method("RenderingServer", "environment_set_color_grading_channel_mixer"));
++	CHECK(ClassDB::has_method("RenderingServer", "environment_set_color_grading_curves"));
++	RS::get_singleton()->environment_set_color_grading_channel_mixer(env->get_rid(), Vector3(0, 0, 1), Vector3(0, 1, 0), Vector3(1, 0, 0));
++	RS::get_singleton()->environment_set_color_grading_curves(env->get_rid(), 1.2, 1.5, Vector3(1.2, 1, 1), Vector3(0.18, 0.18, 0.18), Vector3(0.8, 1, 1));
++}
++
++} // namespace TestMarinerF3c
+-- 
+2.43.0
+

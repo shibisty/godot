@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 19 Nov 2026 02:00:00 +0000
+Subject: [PATCH 108/119] Mariner L1c: screen probes of the DDGI fade out where
+ a tile is large on the surface
+
+A pixel reads the screen probes around it that lie on its plane, else the
+grids. On far ground at a grazing angle a probe fits only a line of pixels one
+pixel thick and one tile long, and the light of the probe (open sky) differs
+from the light of the grids there: light dashes over far slopes, and with a
+low 3D scale (dynamic resolution at 0.5) nearer and larger ones (measured on
+the Terra stand, RTX 2070: at 0.5 with DLSS, FSR2 and bilinear alike, none at
+0.77, none without the screen probes).
+
+The probes now fade out by the size of a tile of pixels on the surface: full
+below 0.75 m, none above 1.5 m. They are for the light of near things.
+---
+ .../scene_forward_clustered_inc.glsl                  | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+index a948ca3cda..9795f270db 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+@@ -575,6 +575,15 @@ vec4 ddgi_screen_probe_irradiance(vec2 p_frag, vec3 p_world, vec3 n_world, float
+ 	if ((header.w & 1u) == 0u) {
+ 		return vec4(0.0);
+ 	}
++	// Mariner L1c: the probes are for the light of near things (between stones, in hollows). Where a tile of pixels
++	// covers more than about a meter of the surface (far ground; nearer at a lower 3D scale) a probe fits only the
++	// pixels of its own plane - at grazing angles a line one pixel thick and one tile long - and the rest of the tile
++	// reads the grids: light dashes over the far slopes. Fade the probes out by the size of a tile on the surface.
++	float footprint = p_depth * float(header.z) * 2.0 / (abs(scene_data_block.data.projection_matrix[1][1]) * scene_data_block.data.viewport_size.y);
++	float near_fade = 1.0 - smoothstep(0.75, 1.5, footprint);
++	if (near_fade <= 0.0) {
++		return vec4(0.0);
++	}
+ 	vec2 oct = vec3_to_oct(p_reflect);
+ 	vec3 map_sum = vec3(0.0);
+ 	ivec2 grid = ivec2(header.xy);
+@@ -616,7 +625,7 @@ vec4 ddgi_screen_probe_irradiance(vec2 p_frag, vec3 p_world, vec3 n_world, float
+ 	g /= weight_sum;
+ 	b /= weight_sum;
+ 	vec3 irradiance = vec3(ddgi_sh_irradiance(r, n_world), ddgi_sh_irradiance(g, n_world), ddgi_sh_irradiance(b, n_world));
+-	float amount = smoothstep(0.02, 0.25, weight_sum);
++	float amount = smoothstep(0.02, 0.25, weight_sum) * near_fade;
+ 	float lobe = mix(1.0, 0.6, clamp((p_roughness - 0.2) / 0.6, 0.0, 1.0));
+ 	vec3 sh_spec = vec3(ddgi_sh_radiance(r, p_reflect, lobe), ddgi_sh_radiance(g, p_reflect, lobe), ddgi_sh_radiance(b, p_reflect, lobe));
+ 	r_specular = vec4(mix(map_sum / weight_sum, sh_spec, smoothstep(0.6, 1.0, p_roughness)), amount);

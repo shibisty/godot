@@ -1,0 +1,774 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 5 Nov 2026 17:17:06 +0000
+Subject: [PATCH 039/119] Mariner E20b: ray traced shadows of directional
+ lights (light_restir), penumbra sized denoiser
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Light3D.light_restir on a shadowed DirectionalLight3D (up to two: the sun and
+the moon), with Environment.restir_enabled (Forward+, raytracing scene): the
+light stays rasterized, but in the opaque pass its shadow comes from a ray
+traced mask instead of the shadow maps - at any distance, with the penumbra of
+the light disk (light_angular_distance).
+
+PASS_SHADOW of restir_di.glsl: one ray per pixel and light towards a random
+point of the light disk, visibility and the distance to the nearest occluder.
+rt_shadow_denoise.glsl (own implementation, after the idea of PCSS - Fernando
+2005 - applied to denoising): temporal accumulation on the same surface with
+the history clamped to the range of the current samples around (moving sun and
+occluders follow at once, penumbrae keep their history), then a spatial disk
+filter as wide as the penumbra on screen (occluder distance of the
+neighbourhood × tangent of the angular radius / pixel size), stopped at other
+planes and normals: contact shadows stay sharp, far occluders cast soft ones.
+
+LightStorage marks such lights in DirectionalLightData.contact_shadow_params.y
+(mask channel); the scene shader reads restir_shadow_mask (binding 52) when the
+ReSTIR flag of the opaque pass is set. Transparent and late opaque passes keep
+the shadow maps.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/Light3D.xml                       |   3 +-
+ doc/classes/RenderingServer.xml               |   2 +-
+ .../render_forward_clustered.cpp              |   7 +
+ .../forward_clustered/render_restir.cpp       |  67 ++++-
+ .../forward_clustered/render_restir.h         |  17 ++
+ .../scene_forward_clustered.glsl              |  12 +
+ .../scene_forward_clustered_inc.glsl          |   1 +
+ .../shaders/raytracing/restir_di.glsl         |  51 ++++
+ .../shaders/raytracing/rt_shadow_denoise.glsl | 259 ++++++++++++++++++
+ .../renderer_rd/storage_rd/light_storage.cpp  |  11 +
+ .../renderer_rd/storage_rd/light_storage.h    |  17 ++
+ .../storage_rd/render_scene_buffers_rd.cpp    |   2 +-
+ .../storage_rd/render_scene_buffers_rd.h      |   3 +
+ tests/mariner/test_mariner_e20.cpp            |  21 ++
+ 14 files changed, 468 insertions(+), 5 deletions(-)
+ create mode 100644 servers/rendering/renderer_rd/shaders/raytracing/rt_shadow_denoise.glsl
+
+diff --git a/doc/classes/Light3D.xml b/doc/classes/Light3D.xml
+index ce59ec4fe7..818083e565 100644
+--- a/doc/classes/Light3D.xml
++++ b/doc/classes/Light3D.xml
+@@ -96,7 +96,8 @@
+ 		</member>
+ 		<member name="light_restir" type="bool" setter="set_restir" getter="is_restir" default="false">
+ 			If [code]true[/code] and [member Environment.restir_enabled] is on (Forward+ with raytracing), the opaque pass gets the direct light of this omni or spot light from ReSTIR DI, with a ray traced shadow from every surface; its shadow map is not used, so [member shadow_enabled] can be left off. Many such lights cost about the same as a few. See [member Environment.restir_enabled].
+-			[b]Note:[/b] Negative lights stay rasterized. The render layers of [member light_cull_mask], [member light_size] in the specular term and the user [code]light()[/code] shader function do not apply to the ReSTIR light. Directional lights are not supported.
++			For a [DirectionalLight3D] with [member shadow_enabled] (up to two such lights, e.g. the sun and the moon), the light stays rasterized but its shadow in the opaque pass is ray traced instead of read from the shadow maps: one ray per pixel towards a random point of the light disk ([member light_angular_distance]), at any distance (no [member DirectionalLight3D.directional_shadow_max_distance]), denoised with a filter as wide as the penumbra, so contact shadows stay sharp and shadows of far occluders get soft. Transparent materials and the late opaque pass keep the shadow maps.
++			[b]Note:[/b] Negative lights stay rasterized. The render layers of [member light_cull_mask], [member light_size] in the specular term and the user [code]light()[/code] shader function do not apply to the ReSTIR light.
+ 		</member>
+ 		<member name="light_size" type="float" setter="set_param" getter="get_param" default="0.0" keywords="pcss">
+ 			The simulated size of the light in Godot units, affecting shading and shadows. For [OmniLight3D]s and [SpotLight3D]s, increasing this value simulates a spherical area light, expanding the size of specular highlights. If shadows are enabled, a penumbra is rendered, making shadows appear blurrier. For [AreaLight3D]s, only the shadows are affected. Penumbras are simulated with percentage-closer soft shadows, or PCSS, which has a noticeable performance cost for values above [code]0.0[/code].
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index c2ba392b0d..cd3c12a23b 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -2475,7 +2475,7 @@
+ 			<param index="0" name="light" type="RID" />
+ 			<param index="1" name="enable" type="bool" />
+ 			<description>
+-				If [param enable] is [code]true[/code], the direct light of this omni or spot light comes from ReSTIR DI with ray traced shadows. Equivalent to [member Light3D.light_restir].
++				If [param enable] is [code]true[/code], the direct light of this omni or spot light comes from ReSTIR DI with ray traced shadows; a shadowed directional light gets ray traced shadows in the opaque pass. Equivalent to [member Light3D.light_restir].
+ 			</description>
+ 		</method>
+ 		<method name="light_set_reverse_cull_face_mode">
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index d1a914f87c..ba02a3cfb4 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -2553,6 +2553,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 		}
+ 		rb->restir.diffuse = RID();
+ 		rb->restir.specular = RID();
++		rb->restir.shadow_mask = RID();
+ 		restir->update(this, p_render_data, normal_roughness_views[0]);
+ 	}
+ 
+@@ -4742,6 +4743,12 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
+ 		s.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+ 		s.append_id(use ? restir_rb->restir.specular : black);
+ 		uniforms.push_back(s);
++		// Mariner E20b: ray traced shadows of directional lights.
++		RD::Uniform m;
++		m.binding = 52;
++		m.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
++		m.append_id(use && restir_rb->restir.shadow_mask.is_valid() ? restir_rb->restir.shadow_mask : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
++		uniforms.push_back(m);
+ 	}
+ 
+ 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_restir.cpp b/servers/rendering/renderer_rd/forward_clustered/render_restir.cpp
+index fd8a8c644c..341eb08486 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_restir.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_restir.cpp
+@@ -197,12 +197,17 @@ void RenderRestirDI::_initialize() {
+ 	denoise_version = denoise_shader.version_create();
+ 	denoise_shader_rd = denoise_shader.version_get_shader(denoise_version, 0);
+ 	denoise_pipeline = denoise_shader_rd.is_valid() ? rd->compute_pipeline_create(denoise_shader_rd) : RID();
++	shadow_denoise_shader.initialize(variants);
++	shadow_denoise_version = shadow_denoise_shader.version_create();
++	shadow_denoise_shader_rd = shadow_denoise_shader.version_get_shader(shadow_denoise_version, 0);
++	shadow_denoise_pipeline = shadow_denoise_shader_rd.is_valid() ? rd->compute_pipeline_create(shadow_denoise_shader_rd) : RID();
+ }
+ 
+ RenderRestirDI::~RenderRestirDI() {
+ 	if (initialized) {
+ 		di_shader.version_free(di_version);
+ 		denoise_shader.version_free(denoise_version);
++		shadow_denoise_shader.version_free(shadow_denoise_version);
+ 	}
+ }
+ 
+@@ -211,7 +216,7 @@ bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *
+ 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
+ 	ERR_FAIL_COND_V(rb.is_null() || !rb->has_raytracing_scene(), false);
+ 	_initialize();
+-	ERR_FAIL_COND_V(di_pipeline.is_null() || denoise_pipeline.is_null(), false);
++	ERR_FAIL_COND_V(di_pipeline.is_null() || denoise_pipeline.is_null() || shadow_denoise_pipeline.is_null(), false);
+ 
+ 	RD *rd = RD::get_singleton();
+ 	RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton();
+@@ -308,6 +313,32 @@ bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *
+ 	if (st.params_buffer.is_null()) {
+ 		st.params_buffer = rd->uniform_buffer_create(sizeof(Params));
+ 	}
++	// Mariner E20b: directional lights with ray traced shadows (chosen by LightStorage::update_light_buffers()).
++	const RendererRD::LightStorage::DirectionalRtShadow *rt_shadows = nullptr;
++	const uint32_t rt_shadow_count = ls->get_directional_rt_shadows(&rt_shadows);
++	if (st.shadow_params_buffer.is_null()) {
++		st.shadow_params_buffer = rd->uniform_buffer_create(sizeof(ShadowParams));
++	}
++	{
++		ShadowParams sp = {};
++		for (uint32_t i = 0; i < rt_shadow_count; i++) {
++			sp.lights[i][0] = rt_shadows[i].to_light.x;
++			sp.lights[i][1] = rt_shadows[i].to_light.y;
++			sp.lights[i][2] = rt_shadows[i].to_light.z;
++			sp.lights[i][3] = rt_shadows[i].tan_radius;
++		}
++		sp.info[0] = rt_shadow_count;
++		// History of the shadows: kept only while they are computed every frame (and the ReSTIR history is valid).
++		const bool shadow_history = st.shadow_history_valid && st.history_valid && st.frame + 1 == frame;
++		sp.info[1] = shadow_history ? 1 : 0;
++		sp.range[0] = 10000.0f; // Occluders up to 10 km (mountains, a tall ship far away).
++		// Size of a pixel in world units: range[1] × distance (perspective) or range[1] (orthogonal).
++		const Projection proj = scene_data->get_cam_projection();
++		const float height = MAX(1.0f, float(rb->get_internal_size().height));
++		sp.range[1] = 2.0f / (MAX(Math::abs(proj.columns[1][1]), 1e-6f) * height);
++		sp.range[2] = proj.is_orthogonal() ? 1.0f : 0.0f;
++		rd->buffer_update(st.shadow_params_buffer, 0, sizeof(ShadowParams), &sp);
++	}
+ 	if (!lights.is_empty()) {
+ 		rd->buffer_update(st.light_buffer, 0, lights.size() * sizeof(Light), lights.ptr());
+ 	}
+@@ -349,6 +380,7 @@ bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *
+ 	const RID surface[2] = { tex("surface0", F32), tex("surface1", F32) };
+ 	const RID noisy_d = tex("noisy_diffuse", F16);
+ 	const RID noisy_s = tex("noisy_specular", F16);
++	const RID shadow_raw = tex("shadow_raw", F16); // Mariner E20b.
+ 
+ 	// Parameters.
+ 	const bool history_valid = st.history_valid && st.frame + 1 == frame;
+@@ -395,7 +427,9 @@ bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *
+ 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, noisy_d),
+ 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 11, noisy_s),
+ 				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 12, st.params_buffer),
+-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, st.remap_buffer));
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, st.remap_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, shadow_raw),
++				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 15, st.shadow_params_buffer));
+ 	};
+ 
+ 	RD::get_singleton()->draw_command_begin_label("ReSTIR DI");
+@@ -420,6 +454,35 @@ bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *
+ 	st.diffuse = noisy_d;
+ 	st.specular = noisy_s;
+ 
++	// Mariner E20b: ray traced shadows of directional lights - a ray per pixel and light, then the penumbra sized
++	// denoiser (temporal accumulation, spatial filter as wide as the penumbra).
++	if (rt_shadow_count > 0) {
++		dispatch(di_pipeline, di_set(res_final, res_temporal[prev], surface[cur], surface[prev]), PASS_SHADOW, 0);
++		const RID shadow_hist[2] = { tex("shadow_history0", F16), tex("shadow_history1", F16) };
++		const RID shadow_len[2] = { tex("shadow_history_length0", F16), tex("shadow_history_length1", F16) };
++		const RID shadow_mask = tex("shadow_mask", F16);
++		auto sd_set = [&](RID p_hist_in, RID p_len_in, RID p_hist_out, RID p_len_out, RID p_accumulated) -> RID {
++			return cache->get_cache(shadow_denoise_shader_rd, 0,
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, shadow_raw),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, p_hist_in),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, p_len_in),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, p_hist_out),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, p_len_out),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, p_accumulated),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, shadow_mask),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, surface[cur]),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, surface[prev]),
++					RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 9, st.params_buffer),
++					RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 10, st.shadow_params_buffer));
++		};
++		// Temporal: raw + previous history -> this frame's history (the accumulated input is unused here).
++		dispatch(shadow_denoise_pipeline, sd_set(shadow_hist[prev], shadow_len[prev], shadow_hist[cur], shadow_len[cur], shadow_raw), 0, 0);
++		// Spatial: this frame's history -> mask (the previous history images take the unused outputs).
++		dispatch(shadow_denoise_pipeline, sd_set(shadow_raw, shadow_len[cur], shadow_hist[prev], shadow_len[prev], shadow_hist[cur]), 1, 0);
++		st.shadow_mask = shadow_mask;
++	}
++	st.shadow_history_valid = rt_shadow_count > 0;
++
+ 	if (env_storage->environment_get_restir_denoise(env)) {
+ 		const RID hist_d[2] = { tex("history_diffuse0", F16), tex("history_diffuse1", F16) };
+ 		const RID hist_s[2] = { tex("history_specular0", F16), tex("history_specular1", F16) };
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_restir.h b/servers/rendering/renderer_rd/forward_clustered/render_restir.h
+index 4e74d1d539..c3b818b72b 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_restir.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_restir.h
+@@ -40,6 +40,7 @@
+ #include "core/templates/local_vector.h"
+ #include "servers/rendering/renderer_rd/shaders/raytracing/restir_denoise.glsl.gen.h"
+ #include "servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl.gen.h"
++#include "servers/rendering/renderer_rd/shaders/raytracing/rt_shadow_denoise.glsl.gen.h"
+ #include "servers/rendering/rendering_device.h"
+ 
+ class RenderDataRD;
+@@ -97,6 +98,18 @@ public:
+ 		FLAG_HISTORY_VALID = 2,
+ 	};
+ 
++	// Mariner E20b: ray traced shadows of directional lights. Must match ShadowParams of restir_di.glsl /
++	// rt_shadow_denoise.glsl (std140).
++	struct ShadowParams {
++		float lights[2][4]; // xyz: towards the light (world), w: tangent of the angular radius of its disk.
++		uint32_t info[4]; // x: count.
++		float range[4]; // x: length of the shadow rays.
++	};
++	static_assert(sizeof(ShadowParams) == 64, "RestirDI::ShadowParams must be 64 bytes for std140.");
++	enum {
++		PASS_SHADOW = 3,
++	};
++
+ 	// World grid of light lists over the lit space (the union of the light spheres within p_max_distance of the
+ 	// camera): each cell lists the lights whose range reaches into it, so a surface point samples only lights that can
+ 	// light it; points outside the grid get no light. Size 0: no grid fitted, every point samples all lights.
+@@ -129,6 +142,10 @@ private:
+ 	RID denoise_version;
+ 	RID denoise_shader_rd;
+ 	RID denoise_pipeline;
++	RtShadowDenoiseShaderRD shadow_denoise_shader; // Mariner E20b.
++	RID shadow_denoise_version;
++	RID shadow_denoise_shader_rd;
++	RID shadow_denoise_pipeline;
+ 	bool initialized = false;
+ 
+ 	LocalVector<Light> lights;
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index 2b2328470d..8596773164 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -2697,6 +2697,18 @@ void fragment_shader(in SceneData scene_data) {
+ 							shadow = min(shadow, object_shadow);
+ 						}
+ 					}
++
++					// Mariner E11: screen space contact shadow (the mask of the depth pre-pass).
++					if (directional_lights.data[i].contact_shadow_params.x > 0.5) {
++						shadow = min(shadow, texelFetch(sampler2D(contact_shadow_mask, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0).r);
++					}
++
++					// Mariner E20b: ray traced shadow (Light3D.light_restir) in place of the shadow maps - opaque pass only,
++					// at any distance; the other passes keep the shadow maps.
++					if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR) && directional_lights.data[i].contact_shadow_params.y > 0.5) {
++						vec4 rt_shadow = texelFetch(sampler2D(restir_shadow_mask, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0);
++						shadow = directional_lights.data[i].contact_shadow_params.y > 1.5 ? rt_shadow.g : rt_shadow.r;
++					}
+ #endif
+ 
+ #ifdef USE_VERTEX_LIGHTING
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+index 5dc6ce06d2..e1e22edffe 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+@@ -514,6 +514,7 @@ layout(set = 1, binding = 48) uniform texture2D translucent_shadow_color; // Mar
+ layout(set = 1, binding = 49) uniform texture2D translucent_shadow_distance; // Mariner E21: its distance along the light.
+ layout(set = 1, binding = 50) uniform texture2D restir_diffuse; // Mariner E20: demodulated diffuse light of the ReSTIR lights.
+ layout(set = 1, binding = 51) uniform texture2D restir_specular; // Mariner E20: specular without Fresnel (rgb), Fresnel weight (a).
++layout(set = 1, binding = 52) uniform texture2D restir_shadow_mask; // Mariner E20b: ray traced shadows of directional lights (r, g).
+ #define DDGI_VOLUMES ddgi_block.volumes
+ #define DDGI_IRRADIANCE_0 ddgi_irradiance_world
+ #define DDGI_DISTANCE_0 ddgi_distance_world
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl b/servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl
+index 4b5b7efaa0..2fabeb1c44 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl
+@@ -19,6 +19,9 @@
+ //  PASS_SHADE    - the light of the final sample with a shadow ray: demodulated diffuse (the scene shader multiplies
+ //                  the albedo) and specular without Fresnel (rgb) with the Fresnel weight in alpha: the scene shader
+ //                  adds rgb * (f0 + (f90 - f0) * alpha), as its own lights do.
++//  PASS_SHADOW   - Mariner E20b: ray traced shadows of up to two directional lights (Light3D.light_restir): one ray
++//                  per light towards a random point of the light disk (angular size), visibility and the distance to
++//                  the occluder for the denoiser (rt_shadow_denoise.glsl), which sizes its filter to the penumbra.
+ // Same light model as the rasterizer (scene_forward_lights_inc.glsl): Burley diffuse, GGX specular, windowed distance
+ // attenuation, spot cone.
+ 
+@@ -27,6 +30,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+ #define PASS_INITIAL 0
+ #define PASS_SPATIAL 1
+ #define PASS_SHADE 2
++#define PASS_SHADOW 3
+ 
+ #define FLAG_TEMPORAL 1u
+ #define FLAG_HISTORY_VALID 2u
+@@ -96,6 +100,16 @@ layout(set = 0, binding = 13, std430) restrict readonly buffer Remap {
+ 	uint prev_to_current[]; // Light index of the previous frame -> index of this frame (INVALID_LIGHT: gone).
+ };
+ 
++// Mariner E20b: ray traced shadows of directional lights (PASS_SHADOW).
++layout(rgba16f, set = 0, binding = 14) uniform restrict writeonly image2D shadow_out; // Visibility, occluder distance per light (rg, ba).
++
++layout(set = 0, binding = 15, std140) uniform ShadowParams { // Must match RestirDI::ShadowParams.
++	vec4 lights[2]; // xyz: towards the light (world), w: tangent of the angular radius of its disk.
++	uvec4 info; // x: count, y: history valid (rt_shadow_denoise.glsl).
++	vec4 range; // x: length of the shadow rays.
++}
++shadow_params;
++
+ layout(push_constant, std430) uniform PushConstant {
+ 	uint pass;
+ 	uint pad0;
+@@ -530,6 +544,43 @@ void main() {
+ 		return;
+ 	}
+ 
++	if (push.pass == PASS_SHADOW) {
++		// Per light: visibility (1 lit, 0 occluded), occluder distance (0 lit, -1 facing away: no penumbra estimate).
++		vec4 result = vec4(1.0, 0.0, 1.0, 0.0);
++		if (s.valid) {
++			float scale = max(length(s.position - params.view_to_world[3].xyz), 1.0);
++			for (uint i = 0u; i < min(shadow_params.info.x, 2u); i++) {
++				vec4 sl = shadow_params.lights[i];
++				vec3 axis = sl.xyz;
++				vec3 t = normalize(cross(abs(axis.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), axis));
++				vec3 b = cross(axis, t);
++				float r = sqrt(rand()) * sl.w;
++				float phi = 2.0 * M_PI * rand();
++				vec3 L = normalize(axis + (t * cos(phi) + b * sin(phi)) * r);
++				float vis = 0.0;
++				float hit = -1.0;
++				if (dot(s.normal, L) > 0.0) {
++					vec3 origin = s.position + s.normal * (0.002 * scale) + L * (0.001 * scale);
++					rayQueryEXT q;
++					// Not the first hit: the nearest occluder sizes the penumbra.
++					rayQueryInitializeEXT(q, tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, origin, 0.0, L, shadow_params.range.x);
++					while (rayQueryProceedEXT(q)) {
++					}
++					if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
++						vis = 1.0;
++						hit = 0.0;
++					} else {
++						hit = max(rayQueryGetIntersectionTEXT(q, true), 1e-3);
++					}
++				}
++				result[i * 2u] = vis;
++				result[i * 2u + 1u] = hit;
++			}
++		}
++		imageStore(shadow_out, pixel, result);
++		return;
++	}
++
+ 	// PASS_SHADE.
+ 	vec4 diffuse_result = vec4(0.0);
+ 	vec4 specular_result = vec4(0.0);
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/rt_shadow_denoise.glsl b/servers/rendering/renderer_rd/shaders/raytracing/rt_shadow_denoise.glsl
+new file mode 100644
+index 0000000000..bbfa68634c
+--- /dev/null
++++ b/servers/rendering/renderer_rd/shaders/raytracing/rt_shadow_denoise.glsl
+@@ -0,0 +1,259 @@
++#[compute]
++
++#version 450
++
++#VERSION_DEFINES
++
++// Mariner E20b: denoiser of the ray traced shadows of directional lights (PASS_SHADOW of restir_di.glsl: one ray per
++// pixel and light towards a random point of the light disk). Own implementation, after the idea of penumbra driven
++// shadow denoising (filter as wide as the penumbra, as PCSS sizes its filter - Fernando 2005):
++//  PASS_TEMPORAL - the visibility of this frame blended into the history of the same surface point (reprojected with
++//                  the previous camera, rejected on another surface); the occluder distance is averaged only over the
++//                  occluded samples.
++//  PASS_SPATIAL  - the occluder distance of the neighbourhood gives the width of the penumbra on screen
++//                  (distance × tangent of the angular radius / size of a pixel there); the visibility is filtered with
++//                  a disk of that radius on the same surface. Contact shadows (thin ropes, rails on a deck) keep sharp
++//                  edges, shadows of far occluders get soft.
++
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++#define PASS_TEMPORAL 0
++#define PASS_SPATIAL 1
++
++#define MAX_HISTORY 16.0
++#define MAX_RADIUS 32.0
++#define M_PI 3.14159265359
++
++layout(rgba16f, set = 0, binding = 0) uniform restrict readonly image2D raw; // Visibility, occluder distance (rg, ba).
++layout(rgba16f, set = 0, binding = 1) uniform restrict readonly image2D history_in; // As raw, accumulated.
++layout(rgba16f, set = 0, binding = 2) uniform restrict readonly image2D history_length_in;
++layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2D history_out;
++layout(rgba16f, set = 0, binding = 4) uniform restrict writeonly image2D history_length_out;
++layout(rgba16f, set = 0, binding = 5) uniform restrict readonly image2D accumulated; // This frame's history_out.
++layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D mask_out; // Visibility per light (r, g).
++layout(rgba32f, set = 0, binding = 7) uniform restrict readonly image2D surface_current;
++layout(rgba32f, set = 0, binding = 8) uniform restrict readonly image2D surface_previous;
++
++layout(set = 0, binding = 9, std140) uniform Params { // Shared with restir_di.glsl.
++	mat4 inv_projection;
++	mat4 view_to_world;
++	mat4 prev_world_to_clip;
++	vec4 grid_origin;
++	ivec4 grid_size;
++	ivec2 screen_size;
++	uint frame;
++	uint flags;
++	uint candidates;
++	uint spatial_samples;
++	float spatial_radius;
++	uint prev_light_count;
++}
++params;
++
++layout(set = 0, binding = 10, std140) uniform ShadowParams { // Shared with restir_di.glsl.
++	vec4 lights[2]; // xyz: towards the light (world), w: tangent of the angular radius of its disk.
++	uvec4 info; // x: count, y: 1 if the history images hold the last frame.
++	vec4 range; // x: length of the shadow rays, y: size of a pixel per unit of distance (z = 1: orthogonal, per pixel).
++}
++shadow_params;
++
++layout(push_constant, std430) uniform PushConstant {
++	uint pass;
++	uint pad0;
++	uint pad1;
++	uint pad2;
++}
++push;
++
++vec3 oct_decode(vec2 o) {
++	o = o * 2.0 - 1.0;
++	vec3 n = vec3(o, 1.0 - abs(o.x) - abs(o.y));
++	float t = max(-n.z, 0.0);
++	n.xy += vec2(n.x >= 0.0 ? -t : t, n.y >= 0.0 ? -t : t);
++	return normalize(n);
++}
++
++vec3 unpack_normal(float p) {
++	uint v = uint(p);
++	return oct_decode(vec2(float(v >> 12u), float(v & 4095u)) / 4095.0);
++}
++
++uint pcg(uint v) {
++	uint state = v * 747796405u + 2891336453u;
++	uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
++	return (word >> 22u) ^ word;
++}
++
++// Blends one light's (visibility, occluder distance) into its history. Occluder distance: only occluded samples count
++// (0: lit, no occluder; -1: facing away from the light, no information).
++vec2 accumulate(vec2 history, vec2 current, float alpha, bool has_history) {
++	if (!has_history) {
++		return current;
++	}
++	float v = mix(history.x, current.x, alpha);
++	float t = history.y;
++	if (current.y > 0.0) {
++		t = history.y > 0.0 ? mix(history.y, current.y, max(alpha, 0.2)) : current.y;
++	}
++	return vec2(v, t);
++}
++
++void main() {
++	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
++	if (any(greaterThanEqual(pixel, params.screen_size))) {
++		return;
++	}
++	vec4 surface = imageLoad(surface_current, pixel);
++
++	if (push.pass == PASS_TEMPORAL) {
++		vec4 current = imageLoad(raw, pixel);
++		if (surface.w < 0.0) {
++			imageStore(history_out, pixel, vec4(1.0, 0.0, 1.0, 0.0));
++			imageStore(history_length_out, pixel, vec4(0.0));
++			return;
++		}
++		vec3 position = surface.xyz;
++		vec3 normal = unpack_normal(surface.w);
++		float scale = max(length(position - params.view_to_world[3].xyz), 1.0);
++		vec4 h = vec4(0.0);
++		float history_length = 0.0;
++		if (shadow_params.info.y != 0u) {
++			vec4 clip = params.prev_world_to_clip * vec4(position, 1.0);
++			if (clip.w > 0.0) {
++				// Bilinear footprint of the reprojected point, only taps on the same surface.
++				vec2 prev = (clip.xy / clip.w * 0.5 + 0.5) * vec2(params.screen_size) - 0.5;
++				ivec2 base = ivec2(floor(prev));
++				vec2 f = prev - vec2(base);
++				float wsum = 0.0;
++				float lsum = 0.0;
++				for (int i = 0; i < 4; i++) {
++					ivec2 o = ivec2(i & 1, i >> 1);
++					ivec2 q = base + o;
++					if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, params.screen_size))) {
++						continue;
++					}
++					vec4 ps = imageLoad(surface_previous, q);
++					if (ps.w < 0.0 || abs(dot(ps.xyz - position, normal)) > 0.02 * scale || dot(unpack_normal(ps.w), normal) < 0.9) {
++						continue;
++					}
++					float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
++					h += imageLoad(history_in, q) * w;
++					lsum += imageLoad(history_length_in, q).x * w;
++					wsum += w;
++				}
++				if (wsum > 0.01) {
++					h /= wsum;
++					history_length = lsum / wsum;
++				}
++			}
++		}
++		bool has_history = history_length > 0.0;
++		if (has_history) {
++			// Clamp the history to the visibility range of this frame's samples around (5x5, same surface): fully
++			// lit or fully occluded neighbourhoods (the shadow of a moving occluder or a moving sun) take the new
++			// value at once, penumbrae (mixed samples) keep their history.
++			vec2 lo = current.xz;
++			vec2 hi = current.xz;
++			for (int y = -2; y <= 2; y++) {
++				for (int x = -2; x <= 2; x++) {
++					ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), params.screen_size - 1);
++					vec4 qs = imageLoad(surface_current, q);
++					if (qs.w < 0.0 || abs(dot(qs.xyz - position, normal)) > 0.02 * scale) {
++						continue;
++					}
++					vec4 qr = imageLoad(raw, q);
++					lo = min(lo, qr.xz);
++					hi = max(hi, qr.xz);
++				}
++			}
++			h.x = clamp(h.x, lo.x, hi.x);
++			h.z = clamp(h.z, lo.y, hi.y);
++		}
++		history_length = min(history_length + 1.0, MAX_HISTORY);
++		float alpha = 1.0 / history_length;
++		vec2 l0 = accumulate(h.xy, current.xy, alpha, has_history);
++		vec2 l1 = accumulate(h.zw, current.zw, alpha, has_history);
++		imageStore(history_out, pixel, vec4(l0, l1));
++		imageStore(history_length_out, pixel, vec4(history_length, 0.0, 0.0, 0.0));
++		return;
++	}
++
++	// PASS_SPATIAL.
++	if (surface.w < 0.0) {
++		imageStore(mask_out, pixel, vec4(1.0));
++		return;
++	}
++	vec3 position = surface.xyz;
++	vec3 normal = unpack_normal(surface.w);
++	vec3 camera = params.view_to_world[3].xyz;
++	float distance = length(position - camera);
++	float scale = max(distance, 1.0);
++	// World size of a pixel at this distance.
++	float pixel_size = max(shadow_params.range.y * (shadow_params.range.z > 0.5 ? 1.0 : distance), 1e-5);
++	vec4 center = imageLoad(accumulated, pixel);
++	float history_length = imageLoad(history_length_in, pixel).x; // This frame's (bound as the history input).
++	// Young histories are noisy everywhere: a small minimum radius until a few frames are accumulated.
++	float min_radius = 1.5 * clamp(1.0 - history_length / 6.0, 0.0, 1.0);
++
++	vec2 result = vec2(1.0);
++	uint count = min(shadow_params.info.x, 2u);
++	for (uint li = 0u; li < count; li++) {
++		vec2 c = li == 0u ? center.xy : center.zw;
++		// Occluder distance of the neighbourhood (5x5, step 3): only occluded samples on the same surface.
++		float t_sum = 0.0;
++		float t_count = 0.0;
++		float v_min = c.x;
++		for (int y = -2; y <= 2; y++) {
++			for (int x = -2; x <= 2; x++) {
++				ivec2 q = clamp(pixel + ivec2(x, y) * 3, ivec2(0), params.screen_size - 1);
++				vec4 qs = imageLoad(surface_current, q);
++				if (qs.w < 0.0 || abs(dot(qs.xyz - position, normal)) > 0.05 * scale) {
++					continue;
++				}
++				vec4 qa = imageLoad(accumulated, q);
++				vec2 qv = li == 0u ? qa.xy : qa.zw;
++				v_min = min(v_min, qv.x);
++				if (qv.y > 0.0) {
++					t_sum += qv.y;
++					t_count += 1.0;
++				}
++			}
++		}
++		if (t_count == 0.0 || v_min > 0.999) {
++			result[li] = c.x; // No occluder around: lit (or facing away), nothing to filter.
++			continue;
++		}
++		float occluder = t_sum / t_count;
++		float radius = clamp(occluder * shadow_params.lights[li].w / pixel_size, min_radius, MAX_RADIUS);
++		if (radius < 0.5) {
++			result[li] = c.x;
++			continue;
++		}
++		// Disk of 16 taps on a golden angle spiral, rotated per pixel (fixed over frames: no flicker), gaussian weights,
++		// stopped at other planes and normals.
++		float rotation = float(pcg(uint(pixel.x) + pcg(uint(pixel.y))) & 0xFFFFu) * (2.0 * M_PI / 65536.0);
++		float sigma = max(radius * 0.5, 0.5);
++		float sum = c.x;
++		float wsum = 1.0;
++		for (int k = 0; k < 16; k++) {
++			float rr = radius * sqrt((float(k) + 0.5) / 16.0);
++			float a = rotation + float(k) * 2.39996323;
++			ivec2 q = pixel + ivec2(round(vec2(cos(a), sin(a)) * rr));
++			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, params.screen_size))) {
++				continue;
++			}
++			vec4 qs = imageLoad(surface_current, q);
++			if (qs.w < 0.0) {
++				continue;
++			}
++			float w = exp(-rr * rr / (2.0 * sigma * sigma));
++			w *= exp(-abs(dot(qs.xyz - position, normal)) / (0.01 * scale));
++			w *= pow(max(dot(unpack_normal(qs.w), normal), 0.0), 32.0);
++			vec4 qa = imageLoad(accumulated, q);
++			sum += (li == 0u ? qa.x : qa.z) * w;
++			wsum += w;
++		}
++		result[li] = sum / wsum;
++	}
++	imageStore(mask_out, pixel, vec4(result, 0.0, 1.0));
++}
+diff --git a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+index 5fc929dbd1..7b7b098a7e 100644
+--- a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+@@ -899,6 +899,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
+ 
+ 	r_directional_light_count = 0;
+ 	directional_contact_shadow.active = false; // Mariner E11: chosen below.
++	directional_rt_shadow_count = 0; // Mariner E20b: chosen below.
+ 	frame_sun.active = false; // Mariner E15b: chosen below.
+ 	r_positional_light_count = 0;
+ 
+@@ -1092,6 +1093,16 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
+ 					light_data.contact_shadow_params[0] = 1.0;
+ 				}
+ 
++				// Mariner E20b: ray traced shadow (ReSTIR pass) for a shadowed directional light with light_restir.
++				light_data.contact_shadow_params[1] = 0.0;
++				if (light->restir && !light->negative && p_render_data && p_render_data->restir_active && light_data.shadow_opacity > 0.001 && directional_rt_shadow_count < MAX_DIRECTIONAL_RT_SHADOWS) {
++					DirectionalRtShadow &rt = directional_rt_shadows[directional_rt_shadow_count];
++					rt.to_light = light_transform.basis.xform(Vector3(0, 0, 1)).normalized();
++					rt.tan_radius = Math::tan(Math::deg_to_rad(CLAMP(light->param[RSE::LIGHT_PARAM_SIZE], 0.0f, 90.0f)) * 0.5f);
++					directional_rt_shadow_count++;
++					light_data.contact_shadow_params[1] = float(directional_rt_shadow_count);
++				}
++
+ 				{
+ 					// Mariner E15b: the brightest directional light is the sun of the lens flare.
+ 					const Color sun = linear_col * MAX(light_data.energy, 0.0f);
+diff --git a/servers/rendering/renderer_rd/storage_rd/light_storage.h b/servers/rendering/renderer_rd/storage_rd/light_storage.h
+index bfe8c93a1c..2f0c0507de 100644
+--- a/servers/rendering/renderer_rd/storage_rd/light_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/light_storage.h
+@@ -558,6 +558,19 @@ public:
+ 	// The directional light with contact shadows chosen by the last update_light_buffers() (the first with shadows
+ 	// and a ray length): view space direction towards the light and the length. False if none.
+ 	bool get_directional_contact_shadow(Vector3 &r_direction, float &r_length) const;
++	// Mariner E20b: ray traced shadows of directional lights (Light3D.light_restir) of the last update_light_buffers():
++	// the DirectionalLightData of such a light has contact_shadow_params.y = its index + 1 (channel of the mask).
++	enum {
++		MAX_DIRECTIONAL_RT_SHADOWS = 2,
++	};
++	struct DirectionalRtShadow {
++		Vector3 to_light; // World space.
++		float tan_radius = 0.0; // Tangent of the angular radius of the light disk (soft shadows).
++	};
++	uint32_t get_directional_rt_shadows(const DirectionalRtShadow **r_shadows) const {
++		*r_shadows = directional_rt_shadows;
++		return directional_rt_shadow_count;
++	}
+ 	// Mariner E15b: the brightest directional light of the frame (lens flare of the sun). View space direction.
+ 	bool get_frame_sun(Vector3 &r_direction, Color &r_color, float &r_angular_diameter) const;
+ 	bool light_instance_has_directional_object_shadow(RID p_light_instance) const;
+@@ -1264,6 +1277,10 @@ private:
+ 		float length = 0.0;
+ 	} directional_contact_shadow; // Mariner E11.
+ 
++	// Mariner E20b: directional lights with Light3D.light_restir - shadows ray traced per pixel (ReSTIR pass).
++	DirectionalRtShadow directional_rt_shadows[MAX_DIRECTIONAL_RT_SHADOWS];
++	uint32_t directional_rt_shadow_count = 0;
++
+ 	struct {
+ 		bool active = false;
+ 		Vector3 direction; // View space, towards the light.
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+index b9b9017c2a..4da1dcdda5 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+@@ -252,7 +252,7 @@ void RenderSceneBuffersRD::free_ddgi() {
+ 
+ void RenderSceneBuffersRD::free_restir() {
+ 	RD *rd = RD::get_singleton();
+-	RID *buffers[] = { &restir.light_buffer, &restir.cell_buffer, &restir.index_buffer, &restir.remap_buffer, &restir.params_buffer };
++	RID *buffers[] = { &restir.light_buffer, &restir.cell_buffer, &restir.index_buffer, &restir.remap_buffer, &restir.params_buffer, &restir.shadow_params_buffer };
+ 	for (RID *b : buffers) {
+ 		if (b->is_valid()) {
+ 			rd->free_rid(*b);
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+index aabd20a924..75b8a1ce98 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+@@ -630,6 +630,9 @@ public:
+ 		bool history_valid = false;
+ 		RID diffuse; // Results of this frame for the opaque pass.
+ 		RID specular;
++		RID shadow_mask; // Mariner E20b: ray traced shadows of directional lights (r, g); invalid: none this frame.
++		RID shadow_params_buffer; // RestirDI::ShadowParams (std140).
++		bool shadow_history_valid = false; // Mariner E20b: the shadow history images hold the last frame.
+ 	} restir;
+ 
+ 	void free_restir();
+diff --git a/tests/mariner/test_mariner_e20.cpp b/tests/mariner/test_mariner_e20.cpp
+index a227033508..0673631a6e 100644
+--- a/tests/mariner/test_mariner_e20.cpp
++++ b/tests/mariner/test_mariner_e20.cpp
+@@ -36,6 +36,7 @@ TEST_FORCE_LINK(test_mariner_e20)
+ #include "scene/3d/light_3d.h"
+ #include "scene/resources/environment.h"
+ #include "servers/rendering/renderer_rd/forward_clustered/render_restir.h"
++#include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
+ #include "servers/rendering/rendering_server.h"
+ 
+ // Mariner engine patch E20: ReSTIR DI - many omni / spot lights with ray traced shadows (Light3D.light_restir,
+@@ -147,4 +148,24 @@ TEST_CASE("[Mariner][E20] ReSTIR light grid and light remapping") {
+ 	CHECK(remap[2] == 0);
+ }
+ 
++// Mariner E20b: ray traced shadows of directional lights (DirectionalLight3D.light_restir). The image (penumbra as
++// the physics gives it, contact hardening, at any distance, steady) on lavapipe by engine/tests/e20/sun_shadow.gd.
++TEST_CASE("[Mariner][E20b] Ray traced directional shadows: parameters and the light property") {
++	// std140 layout shared with restir_di.glsl and rt_shadow_denoise.glsl.
++	CHECK(sizeof(RenderRestirDI::ShadowParams) == 64);
++	CHECK(offsetof(RenderRestirDI::ShadowParams, lights) == 0);
++	CHECK(offsetof(RenderRestirDI::ShadowParams, info) == 32);
++	CHECK(offsetof(RenderRestirDI::ShadowParams, range) == 48);
++	CHECK(int(RenderRestirDI::PASS_SHADOW) == 3);
++	// Two lights (the sun and the moon): the r and g channels of the mask.
++	CHECK(int(RendererRD::LightStorage::MAX_DIRECTIONAL_RT_SHADOWS) == 2);
++
++	DirectionalLight3D *sun = memnew(DirectionalLight3D);
++	CHECK_FALSE(sun->is_restir());
++	sun->set_restir(true);
++	CHECK(sun->is_restir());
++	CHECK(bool(sun->get("light_restir")));
++	memdelete(sun);
++}
++
+ } // namespace TestMarinerE20

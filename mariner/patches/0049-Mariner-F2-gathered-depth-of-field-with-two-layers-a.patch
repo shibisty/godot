@@ -1,0 +1,894 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 10 Nov 2026 16:10:45 +0000
+Subject: [PATCH 049/119] Mariner F2: gathered depth of field with two layers
+ and CoC tiles
+
+rendering/camera/depth_of_field/depth_of_field_mode = Gather (default) in
+Forward+ with one view: half resolution color and signed circle of
+confusion (weighted downsample, near wins), 8x8 tiles of the largest near
+and far CoC, near dilation over the tiles it reaches, a gather of sample
+rings in the aperture shape (box, hexagon, circle; rings by quality,
+turned per frame with jitter) into a background layer, where a sample
+counts by min(its CoC, own CoC) so blurred background does not bleed over
+sharper nearer things, and a premultiplied foreground layer with coverage
+alpha; 3x3 median; composite at full resolution, the gathered background
+under the blurred foreground. The CoC is Godot's (distances, transitions,
+amount, physical camera). Own implementation after Jimenez 2014, Abadie
+2018, Sousa 2013. Mobile, Compatibility and stereo keep the bokeh blur.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/ProjectSettings.xml               |   5 +
+ .../renderer_rd/effects/gather_dof.cpp        | 210 +++++++++++
+ .../renderer_rd/effects/gather_dof.h          | 108 ++++++
+ .../renderer_rd/renderer_scene_render_rd.cpp  |  17 +
+ .../renderer_rd/renderer_scene_render_rd.h    |   2 +
+ .../shaders/effects/gather_dof.glsl           | 348 ++++++++++++++++++
+ servers/rendering/rendering_server.cpp        |   2 +
+ tests/mariner/test_mariner_f2.cpp             |  77 ++++
+ 8 files changed, 769 insertions(+)
+ create mode 100644 servers/rendering/renderer_rd/effects/gather_dof.cpp
+ create mode 100644 servers/rendering/renderer_rd/effects/gather_dof.h
+ create mode 100644 servers/rendering/renderer_rd/shaders/effects/gather_dof.glsl
+ create mode 100644 tests/mariner/test_mariner_f2.cpp
+
+diff --git a/doc/classes/ProjectSettings.xml b/doc/classes/ProjectSettings.xml
+index 23e876a3e1..62aecba333 100644
+--- a/doc/classes/ProjectSettings.xml
++++ b/doc/classes/ProjectSettings.xml
+@@ -2938,6 +2938,11 @@
+ 		<member name="rendering/camera/depth_of_field/depth_of_field_bokeh_shape" type="int" setter="" getter="" default="1">
+ 			Sets the depth of field shape. Can be Box, Hexagon, or Circle. Box is the fastest. Circle is the most realistic, but also the most expensive to compute.
+ 		</member>
++		<member name="rendering/camera/depth_of_field/depth_of_field_mode" type="int" setter="" getter="" default="1">
++			How depth of field is rendered in the Forward+ renderer with one view (Mobile, Compatibility and stereo views always use the bokeh blur).
++			[b]Bokeh (Classic)[/b]: Godot's separate blurs of the near and far fields.
++			[b]Gather[/b]: gathers samples in the aperture shape around each pixel at half resolution, in two layers: the background (far and in focus), where a sample counts by the smaller of its own and the pixel's circle of confusion, so the blurred background does not bleed over sharper nearer objects (no halos around objects in focus); and the foreground (near), which blurs over what is behind it with partial transparency at its edge, showing the gathered background. Bright highlights become discs of the aperture shape. The circle of confusion, [member rendering/camera/depth_of_field/depth_of_field_bokeh_shape], [member rendering/camera/depth_of_field/depth_of_field_bokeh_quality] (number of sample rings) and [member rendering/camera/depth_of_field/depth_of_field_use_jitter] (rings turned every frame, for temporal antialiasing) apply to both. Mariner engine patch F2.
++		</member>
+ 		<member name="rendering/camera/depth_of_field/depth_of_field_use_jitter" type="bool" setter="" getter="" default="false">
+ 			If [code]true[/code], jitters DOF samples to make effect slightly blurrier and hide lines created from low sample rates. This can result in a slightly grainy appearance when used with a low number of samples.
+ 		</member>
+diff --git a/servers/rendering/renderer_rd/effects/gather_dof.cpp b/servers/rendering/renderer_rd/effects/gather_dof.cpp
+new file mode 100644
+index 0000000000..b5673ad97b
+--- /dev/null
++++ b/servers/rendering/renderer_rd/effects/gather_dof.cpp
+@@ -0,0 +1,210 @@
++/**************************************************************************/
++/*  gather_dof.cpp                                                        */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "gather_dof.h"
++
++#include "core/math/random_pcg.h"
++#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
++#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
++#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
++#include "servers/rendering/rendering_server_globals.h"
++#include "servers/rendering/storage/camera_attributes_storage.h"
++
++using namespace RendererRD;
++
++uint32_t GatherDOF::rings_for_quality(int p_quality) {
++	static const uint32_t rings[4] = { 2, 3, 4, 5 }; // 25, 49, 81, 121 samples
++	return rings[CLAMP(p_quality, 0, 3)];
++}
++
++uint32_t GatherDOF::sides_for_shape(int p_shape) {
++	switch (p_shape) {
++		case RSE::DOF_BOKEH_BOX:
++			return 4;
++		case RSE::DOF_BOKEH_HEXAGON:
++			return 6;
++		default:
++			return 0;
++	}
++}
++
++GatherDOF::GatherDOF() {
++	Vector<String> modes;
++	modes.push_back("\n#define MODE_SETUP\n");
++	modes.push_back("\n#define MODE_TILES\n");
++	modes.push_back("\n#define MODE_DILATE\n");
++	modes.push_back("\n#define MODE_GATHER\n");
++	modes.push_back("\n#define MODE_POSTFILTER\n");
++	modes.push_back("\n#define MODE_COMPOSITE\n");
++	shader.initialize(modes);
++	shader_version = shader.version_create();
++	for (int i = 0; i < MODE_MAX; i++) {
++		pipelines[i].create_compute_pipeline(shader.version_get_shader(shader_version, i));
++	}
++}
++
++GatherDOF::~GatherDOF() {
++	for (int i = 0; i < MODE_MAX; i++) {
++		pipelines[i].free();
++	}
++	shader.version_free(shader_version);
++}
++
++void GatherDOF::process(RenderSceneBuffersRD *p_buffers, RID p_color, const Size2i &p_color_size, RID p_depth, RID p_camera_attributes, float p_z_near, float p_z_far, bool p_orthogonal, uint64_t p_frame) {
++	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
++	ERR_FAIL_NULL(uniform_set_cache);
++	MaterialStorage *material_storage = MaterialStorage::get_singleton();
++	ERR_FAIL_NULL(material_storage);
++	RD *rd = RD::get_singleton();
++	RendererCameraAttributes *ca = RSG::camera_attributes;
++
++	const Size2i half_size((p_color_size.width + 1) / 2, (p_color_size.height + 1) / 2);
++	const Size2i tiles((half_size.width + TILE - 1) / TILE, (half_size.height + TILE - 1) / TILE);
++
++	// Working textures, sized with the view.
++	const StringName scope = SNAME("mariner_gather_dof");
++	const StringName n_half = SNAME("half");
++	const StringName n_tiles = SNAME("tiles");
++	const StringName n_dilated = SNAME("dilated");
++	const StringName n_bg = SNAME("background");
++	const StringName n_fg = SNAME("foreground");
++	const StringName n_bg_f = SNAME("background_filtered");
++	const StringName n_fg_f = SNAME("foreground_filtered");
++	if (p_buffers->has_texture(scope, n_half) && (p_buffers->get_texture_format(scope, n_half).width != uint32_t(half_size.width) || p_buffers->get_texture_format(scope, n_half).height != uint32_t(half_size.height))) {
++		p_buffers->clear_context(scope);
++	}
++	if (!p_buffers->has_texture(scope, n_half)) {
++		const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
++		p_buffers->create_texture(scope, n_half, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, half_size);
++		p_buffers->create_texture(scope, n_tiles, RD::DATA_FORMAT_R16G16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tiles);
++		p_buffers->create_texture(scope, n_dilated, RD::DATA_FORMAT_R16G16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tiles);
++		p_buffers->create_texture(scope, n_bg, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, half_size);
++		p_buffers->create_texture(scope, n_fg, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, half_size);
++		p_buffers->create_texture(scope, n_bg_f, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, half_size);
++		p_buffers->create_texture(scope, n_fg_f, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, half_size);
++	}
++	const RID half = p_buffers->get_texture(scope, n_half);
++	const RID tile_max = p_buffers->get_texture(scope, n_tiles);
++	const RID dilated = p_buffers->get_texture(scope, n_dilated);
++	const RID bg = p_buffers->get_texture(scope, n_bg);
++	const RID fg = p_buffers->get_texture(scope, n_fg);
++	const RID bg_f = p_buffers->get_texture(scope, n_bg_f);
++	const RID fg_f = p_buffers->get_texture(scope, n_fg_f);
++
++	// Circle of confusion as the classic path (BokehDOF::bokeh_dof_compute()).
++	const bool dof_far = ca->camera_attributes_get_dof_far_enabled(p_camera_attributes);
++	const float far_begin = ca->camera_attributes_get_dof_far_distance(p_camera_attributes);
++	const float far_size = ca->camera_attributes_get_dof_far_transition(p_camera_attributes);
++	const bool dof_near = ca->camera_attributes_get_dof_near_enabled(p_camera_attributes);
++	const float near_begin = ca->camera_attributes_get_dof_near_distance(p_camera_attributes);
++	const float near_size = ca->camera_attributes_get_dof_near_transition(p_camera_attributes);
++	const float bokeh_size = ca->camera_attributes_get_dof_blur_amount(p_camera_attributes) * 64.0f; // Base 64 pixel radius.
++
++	PushConstant pc = {};
++	pc.full_size[0] = p_color_size.width;
++	pc.full_size[1] = p_color_size.height;
++	pc.half_size[0] = half_size.width;
++	pc.half_size[1] = half_size.height;
++	pc.tile_count[0] = tiles.width;
++	pc.tile_count[1] = tiles.height;
++	pc.z_near = p_z_near;
++	pc.z_far = p_z_far;
++	pc.flags = (p_orthogonal ? FLAG_ORTHOGONAL : 0) | (dof_near ? FLAG_NEAR : 0) | (dof_far ? FLAG_FAR : 0) | (near_size < 0.0f ? FLAG_PHYSICAL_NEAR : 0) | (far_size < 0.0f ? FLAG_PHYSICAL_FAR : 0);
++	pc.near_begin = near_begin;
++	pc.near_end = near_begin - near_size;
++	pc.far_begin = far_begin;
++	pc.far_end = far_begin + far_size;
++	pc.blur_size = (near_size < 0.0f && far_size < 0.0f) ? 32.0f : bokeh_size;
++	pc.blur_size_near = bokeh_size;
++	pc.blur_size_far = bokeh_size;
++	// Largest blur radius, half pixels: as large as the classic path reaches (64 px x amount; physical capped at 32).
++	pc.max_radius = CLAMP(MAX(pc.blur_size, (near_size < 0.0f || far_size < 0.0f) ? 32.0f : 0.0f) * 0.5f, 1.0f, 48.0f);
++	pc.rings = rings_for_quality(int(ca->camera_attributes_get_dof_blur_quality()));
++	pc.sides = sides_for_shape(int(ca->camera_attributes_get_dof_blur_bokeh_shape()));
++	if (ca->camera_attributes_get_dof_blur_use_jitter()) {
++		// The rings turn each frame (the temporal antialiasing averages them).
++		RandomPCG rng(p_frame * 2654435761u + 1);
++		pc.jitter = rng.randf();
++	}
++
++	const RID linear = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
++	const RID nearest = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
++
++	auto shader_of = [&](Mode p_mode) {
++		return shader.version_get_shader(shader_version, p_mode);
++	};
++	auto dispatch = [&](RD::ComputeListID p_list, Mode p_mode, RID p_set, const Size2i &p_size) {
++		rd->compute_list_bind_compute_pipeline(p_list, pipelines[p_mode].get_rid());
++		rd->compute_list_bind_uniform_set(p_list, p_set, 0);
++		rd->compute_list_set_push_constant(p_list, &pc, sizeof(PushConstant));
++		rd->compute_list_dispatch_threads(p_list, p_size.width, p_size.height, 1);
++		rd->compute_list_add_barrier(p_list);
++	};
++
++	RD::ComputeListID list = rd->compute_list_begin();
++	{
++		RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_depth }));
++		RD::Uniform u_color(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, p_color }));
++		RD::Uniform u_half(RD::UNIFORM_TYPE_IMAGE, 2, half);
++		dispatch(list, MODE_SETUP, uniform_set_cache->get_cache(shader_of(MODE_SETUP), 0, u_depth, u_color, u_half), half_size);
++	}
++	{
++		RD::Uniform u_half(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, half }));
++		RD::Uniform u_tiles(RD::UNIFORM_TYPE_IMAGE, 1, tile_max);
++		dispatch(list, MODE_TILES, uniform_set_cache->get_cache(shader_of(MODE_TILES), 0, u_half, u_tiles), tiles);
++	}
++	{
++		RD::Uniform u_tiles(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, tile_max }));
++		RD::Uniform u_dilated(RD::UNIFORM_TYPE_IMAGE, 1, dilated);
++		dispatch(list, MODE_DILATE, uniform_set_cache->get_cache(shader_of(MODE_DILATE), 0, u_tiles, u_dilated), tiles);
++	}
++	{
++		RD::Uniform u_half(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, half }));
++		RD::Uniform u_dilated(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, dilated }));
++		RD::Uniform u_bg(RD::UNIFORM_TYPE_IMAGE, 2, bg);
++		RD::Uniform u_fg(RD::UNIFORM_TYPE_IMAGE, 3, fg);
++		dispatch(list, MODE_GATHER, uniform_set_cache->get_cache(shader_of(MODE_GATHER), 0, u_half, u_dilated, u_bg, u_fg), half_size);
++	}
++	{
++		RD::Uniform u_bg(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, bg }));
++		RD::Uniform u_fg(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, fg }));
++		RD::Uniform u_bg_f(RD::UNIFORM_TYPE_IMAGE, 2, bg_f);
++		RD::Uniform u_fg_f(RD::UNIFORM_TYPE_IMAGE, 3, fg_f);
++		dispatch(list, MODE_POSTFILTER, uniform_set_cache->get_cache(shader_of(MODE_POSTFILTER), 0, u_bg, u_fg, u_bg_f, u_fg_f), half_size);
++	}
++	{
++		RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_depth }));
++		RD::Uniform u_bg(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ linear, bg_f }));
++		RD::Uniform u_fg(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear, fg_f }));
++		RD::Uniform u_color(RD::UNIFORM_TYPE_IMAGE, 3, p_color);
++		dispatch(list, MODE_COMPOSITE, uniform_set_cache->get_cache(shader_of(MODE_COMPOSITE), 0, u_depth, u_bg, u_fg, u_color), p_color_size);
++	}
++	rd->compute_list_end();
++}
+diff --git a/servers/rendering/renderer_rd/effects/gather_dof.h b/servers/rendering/renderer_rd/effects/gather_dof.h
+new file mode 100644
+index 0000000000..ce1377eb51
+--- /dev/null
++++ b/servers/rendering/renderer_rd/effects/gather_dof.h
+@@ -0,0 +1,108 @@
++/**************************************************************************/
++/*  gather_dof.h                                                          */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "servers/rendering/renderer_rd/pipeline_deferred_rd.h"
++#include "servers/rendering/renderer_rd/shaders/effects/gather_dof.glsl.gen.h"
++#include "servers/rendering/rendering_device.h"
++
++class RenderSceneBuffersRD;
++
++namespace RendererRD {
++
++// Mariner F2: depth of field by gathering with two layers and CoC tiles (gather_dof.glsl). Forward+, one view;
++// rendering/camera/depth_of_field/depth_of_field_mode = Gather. The CoC, shape and quality settings are Godot's.
++class GatherDOF {
++public:
++	enum Mode {
++		MODE_SETUP,
++		MODE_TILES,
++		MODE_DILATE,
++		MODE_GATHER,
++		MODE_POSTFILTER,
++		MODE_COMPOSITE,
++		MODE_MAX
++	};
++
++	struct PushConstant {
++		int32_t full_size[2];
++		int32_t half_size[2];
++
++		int32_t tile_count[2];
++		float z_near;
++		float z_far;
++
++		uint32_t flags;
++		float near_begin;
++		float near_end;
++		float far_begin;
++
++		float far_end;
++		float blur_size;
++		float blur_size_near;
++		float blur_size_far;
++
++		float max_radius;
++		uint32_t rings;
++		uint32_t sides;
++		float jitter;
++	};
++	static_assert(sizeof(PushConstant) == 80);
++
++	enum {
++		FLAG_ORTHOGONAL = 1,
++		FLAG_NEAR = 2,
++		FLAG_FAR = 4,
++		FLAG_PHYSICAL_NEAR = 8,
++		FLAG_PHYSICAL_FAR = 16,
++	};
++
++	static constexpr int TILE = 8;
++
++	// Rings of the gather by DOF quality (very low .. high): 1 + 8 + 16 + ... samples.
++	static uint32_t rings_for_quality(int p_quality);
++	// Sides of the aperture by the bokeh shape (box 4, hexagon 6, circle 0).
++	static uint32_t sides_for_shape(int p_shape);
++
++private:
++	GatherDofShaderRD shader;
++	RID shader_version;
++	PipelineDeferredRD pipelines[MODE_MAX];
++
++public:
++	GatherDOF();
++	~GatherDOF();
++
++	// Blurs p_color (storage, RGBA16F, p_color_size) in place; p_depth — the depth buffer (any size).
++	void process(RenderSceneBuffersRD *p_buffers, RID p_color, const Size2i &p_color_size, RID p_depth, RID p_camera_attributes, float p_z_near, float p_z_far, bool p_orthogonal, uint64_t p_frame);
++};
++
++} // namespace RendererRD
+diff --git a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+index 3817cb889b..fef439697f 100644
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+@@ -529,6 +529,18 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
+ 		using_dof = false;
+ 	}
+ 
++	// Mariner F2: gathered depth of field with two layers (Forward+, one view); the classic bokeh otherwise.
++	if (can_use_effects && using_dof && can_use_storage && gather_dof && rb->get_view_count() == 1 && GLOBAL_GET_CACHED(int, "rendering/camera/depth_of_field/depth_of_field_mode") == 1) {
++		RENDER_TIMESTAMP("Depth of Field (Gather)");
++		RD::get_singleton()->draw_command_begin_label("DOF (Gather)");
++		const RID color = use_upscaled_texture ? rb->get_upscaled_texture(0) : rb->get_internal_texture(0);
++		const float z_near = p_render_data->scene_data->view_projection[0].get_z_near();
++		const float z_far = p_render_data->scene_data->view_projection[0].get_z_far();
++		gather_dof->process(rb.ptr(), color, color_size, rb->get_depth_texture(0), p_render_data->camera_attributes, z_near, z_far, p_render_data->scene_data->cam_orthogonal, RSG::rasterizer->get_frame_number());
++		RD::get_singleton()->draw_command_end_label();
++		using_dof = false;
++	}
++
+ 	if (can_use_effects && using_dof) {
+ 		RENDER_TIMESTAMP("Depth of Field");
+ 		RD::get_singleton()->draw_command_begin_label("DOF");
+@@ -1967,6 +1979,7 @@ void RendererSceneRenderRD::init() {
+ 	bokeh_dof = memnew(RendererRD::BokehDOF(!can_use_storage));
+ 	if (can_use_storage) {
+ 		motion_blur = memnew(RendererRD::MotionBlur); // Mariner E15a.
++		gather_dof = memnew(RendererRD::GatherDOF); // Mariner F2.
+ 		lens_flare = memnew(RendererRD::LensFlare); // Mariner E15b.
+ 		cas = memnew(RendererRD::CAS); // Mariner E23.
+ 	}
+@@ -2004,6 +2017,10 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
+ 		memdelete(motion_blur); // Mariner E15a.
+ 		motion_blur = nullptr;
+ 	}
++	if (gather_dof) {
++		memdelete(gather_dof); // Mariner F2.
++		gather_dof = nullptr;
++	}
+ 	if (bokeh_dof) {
+ 		memdelete(bokeh_dof);
+ 	}
+diff --git a/servers/rendering/renderer_rd/renderer_scene_render_rd.h b/servers/rendering/renderer_rd/renderer_scene_render_rd.h
+index 02fdb13dfc..86c17b0729 100644
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.h
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.h
+@@ -37,6 +37,7 @@
+ #include "servers/rendering/renderer_rd/effects/debug_effects.h"
+ #include "servers/rendering/renderer_rd/effects/fsr.h"
+ #include "servers/rendering/renderer_rd/effects/fsr3_upscaler.h"
++#include "servers/rendering/renderer_rd/effects/gather_dof.h"
+ #include "servers/rendering/renderer_rd/effects/lens_flare.h"
+ #include "servers/rendering/renderer_rd/effects/luminance.h"
+ #include "servers/rendering/renderer_rd/effects/motion_blur.h"
+@@ -65,6 +66,7 @@ class RendererSceneRenderRD : public RendererSceneRender, public RenderingShader
+ protected:
+ 	RendererRD::ForwardIDStorage *forward_id_storage = nullptr;
+ 	RendererRD::BokehDOF *bokeh_dof = nullptr;
++	RendererRD::GatherDOF *gather_dof = nullptr; // Mariner F2.
+ 	RendererRD::MotionBlur *motion_blur = nullptr; // Mariner E15a.
+ 	RendererRD::LensFlare *lens_flare = nullptr; // Mariner E15b.
+ 	RendererRD::CAS *cas = nullptr; // Mariner E23.
+diff --git a/servers/rendering/renderer_rd/shaders/effects/gather_dof.glsl b/servers/rendering/renderer_rd/shaders/effects/gather_dof.glsl
+new file mode 100644
+index 0000000000..b65fde8da3
+--- /dev/null
++++ b/servers/rendering/renderer_rd/shaders/effects/gather_dof.glsl
+@@ -0,0 +1,348 @@
++#[compute]
++
++#version 450
++
++#VERSION_DEFINES
++
++// Mariner F2: depth of field by gathering (scatter-as-gather), two layers, tiles of the circle of confusion.
++// Own implementation after the published methods: Jimenez, "Next Generation Post Processing in Call of Duty: Advanced
++// Warfare" (SIGGRAPH 2014); Abadie, "A Life of a Bokeh" (SIGGRAPH 2018); Sousa, "Graphics Gems from CryENGINE 3" (2013).
++// The circle of confusion is Godot's (bokeh_dof.glsl): the same distances, transitions, amount and physical camera.
++// Passes (one variant each):
++//   SETUP     — half resolution: color and signed CoC in half pixels (near < 0); near wins over the 2x2 block.
++//   TILES     — 8x8 half pixel tiles: largest near and far CoC.
++//   DILATE    — near CoC spreads to the tiles it reaches (the foreground blurs over what is behind it); far — 1 tile.
++//   GATHER    — rings of samples in the aperture shape around each half pixel, radius = the tile's largest CoC:
++//               background (far and in focus) counts a sample by min(its CoC, own CoC) — the blurred background does not
++//               bleed over sharp nearer things; foreground (near) — premultiplied color and coverage alpha.
++//   POSTFILTER — 3x3 median of both layers (removes the ring pattern and lone samples).
++//   COMPOSITE — full resolution: sharp color or, under the foreground, the gathered background; the background by own
++//               far CoC; the foreground over it.
++
++#define BLOCK_SIZE 8
++#define TILE 8
++
++layout(local_size_x = BLOCK_SIZE, local_size_y = BLOCK_SIZE, local_size_z = 1) in;
++
++layout(push_constant, std430) uniform Params {
++	ivec2 full_size;
++	ivec2 half_size;
++
++	ivec2 tile_count;
++	float z_near;
++	float z_far;
++
++	uint flags;
++	float near_begin;
++	float near_end;
++	float far_begin;
++
++	float far_end;
++	float blur_size;
++	float blur_size_near;
++	float blur_size_far;
++
++	float max_radius; // half pixels
++	uint rings;
++	uint sides; // 0 — circle
++	float jitter;
++}
++params;
++
++#define FLAG_ORTHOGONAL 1u
++#define FLAG_NEAR 2u
++#define FLAG_FAR 4u
++#define FLAG_PHYSICAL_NEAR 8u
++#define FLAG_PHYSICAL_FAR 16u
++
++#if defined(MODE_SETUP) || defined(MODE_COMPOSITE)
++layout(set = 0, binding = 0) uniform sampler2D depth_texture;
++
++float linear_depth(vec2 uv) {
++	float depth = textureLod(depth_texture, uv, 0.0).x * 2.0 - 1.0;
++	if ((params.flags & FLAG_ORTHOGONAL) != 0u) {
++		return -(depth * (params.z_far - params.z_near) - (params.z_far + params.z_near)) / 2.0;
++	}
++	return 2.0 * params.z_near * params.z_far / (params.z_far + params.z_near + depth * (params.z_far - params.z_near));
++}
++
++// Circle of confusion in full resolution pixels: near < 0, far > 0 (as bokeh_dof.glsl get_blur_size()).
++float get_coc(float depth) {
++	float coc = 0.0;
++	if ((params.flags & FLAG_NEAR) != 0u && depth < params.near_begin) {
++		if ((params.flags & FLAG_PHYSICAL_NEAR) != 0u) {
++			float d = abs(params.near_begin - depth);
++			coc = -(d / max(params.near_begin - d, 1e-4)) * params.blur_size_near;
++		} else {
++			coc = -(1.0 - smoothstep(params.near_end, params.near_begin, depth)) * params.blur_size;
++		}
++	} else if ((params.flags & FLAG_FAR) != 0u && depth > params.far_begin) {
++		if ((params.flags & FLAG_PHYSICAL_FAR) != 0u) {
++			float d = abs(params.far_begin - depth);
++			coc = (d / (params.far_begin + d)) * params.blur_size_far;
++		} else {
++			coc = smoothstep(params.far_begin, params.far_end, depth) * params.blur_size;
++		}
++	}
++	float lim = params.max_radius * 2.0;
++	return clamp(coc, -lim, lim);
++}
++#endif
++
++#ifdef MODE_SETUP
++layout(set = 0, binding = 1) uniform sampler2D color_texture;
++layout(rgba16f, set = 0, binding = 2) uniform restrict writeonly image2D half_image;
++
++void main() {
++	ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
++	if (any(greaterThanEqual(pos, params.half_size))) {
++		return;
++	}
++	// Weighted 2x2 (as the downsample in the papers): a block on the edge of something sharp takes the color of its
++	// blurred pixels only, otherwise the sharp pixels' color spreads in the gather (a halo around things in focus).
++	vec3 near_color = vec3(0.0);
++	float near_w = 0.0;
++	float near_coc = 0.0;
++	vec3 far_color = vec3(0.0);
++	float far_w = 0.0;
++	float far_coc = 0.0;
++	for (int i = 0; i < 4; i++) {
++		ivec2 p = min(pos * 2 + ivec2(i & 1, i >> 1), params.full_size - 1);
++		vec2 uv = (vec2(p) + 0.5) / vec2(params.full_size);
++		vec3 c = textureLod(color_texture, uv, 0.0).rgb;
++		float coc = get_coc(linear_depth(uv)) * 0.5;
++		if (coc < -0.25) {
++			near_color += c;
++			near_w += 1.0;
++			near_coc = min(near_coc, coc);
++		} else {
++			float w = 0.001 + clamp(coc, 0.0, 1.0);
++			far_color += c * w;
++			far_w += w;
++			far_coc = max(far_coc, coc);
++		}
++	}
++	// near wins: the foreground edge widens, never shrinks
++	vec4 v = near_w > 0.0 ? vec4(near_color / near_w, near_coc) : vec4(far_color / far_w, far_coc);
++	imageStore(half_image, pos, v);
++}
++#endif
++
++#ifdef MODE_TILES
++layout(set = 0, binding = 0) uniform sampler2D half_texture;
++layout(rg16f, set = 0, binding = 1) uniform restrict writeonly image2D tile_image;
++
++void main() {
++	ivec2 t = ivec2(gl_GlobalInvocationID.xy);
++	if (any(greaterThanEqual(t, params.tile_count))) {
++		return;
++	}
++	float near_max = 0.0;
++	float far_max = 0.0;
++	for (int y = 0; y < TILE; y++) {
++		for (int x = 0; x < TILE; x++) {
++			ivec2 p = min(t * TILE + ivec2(x, y), params.half_size - 1);
++			float coc = texelFetch(half_texture, p, 0).a;
++			near_max = max(near_max, -coc);
++			far_max = max(far_max, coc);
++		}
++	}
++	imageStore(tile_image, t, vec4(near_max, far_max, 0.0, 0.0));
++}
++#endif
++
++#ifdef MODE_DILATE
++layout(set = 0, binding = 0) uniform sampler2D tile_texture;
++layout(rg16f, set = 0, binding = 1) uniform restrict writeonly image2D dilated_image;
++
++void main() {
++	ivec2 t = ivec2(gl_GlobalInvocationID.xy);
++	if (any(greaterThanEqual(t, params.tile_count))) {
++		return;
++	}
++	int reach = int(ceil(params.max_radius / float(TILE)));
++	float near_max = 0.0;
++	float far_max = 0.0;
++	for (int y = -reach; y <= reach; y++) {
++		for (int x = -reach; x <= reach; x++) {
++			ivec2 q = t + ivec2(x, y);
++			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, params.tile_count))) {
++				continue;
++			}
++			vec2 v = texelFetch(tile_texture, q, 0).xy;
++			// nearest distance between the two tiles, half pixels
++			float gap = float(max(max(abs(x), abs(y)) - 1, 0) * TILE);
++			if (v.x > gap) {
++				near_max = max(near_max, v.x);
++			}
++			if (abs(x) <= 1 && abs(y) <= 1) {
++				far_max = max(far_max, v.y);
++			}
++		}
++	}
++	imageStore(dilated_image, t, vec4(near_max, far_max, 0.0, 0.0));
++}
++#endif
++
++#ifdef MODE_GATHER
++layout(set = 0, binding = 0) uniform sampler2D half_texture;
++layout(set = 0, binding = 1) uniform sampler2D dilated_texture;
++layout(rgba16f, set = 0, binding = 2) uniform restrict writeonly image2D background_image;
++layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2D foreground_image;
++
++const float TAU = 6.28318530718;
++
++// Aperture: a regular polygon inscribed in the circle (vertices at radius 1), or the circle.
++float aperture(float a) {
++	if (params.sides < 3u) {
++		return 1.0;
++	}
++	float seg = TAU / float(params.sides);
++	// as the classic bokeh: the box with edges along the axes, the hexagon with vertices up and down
++	float rot = params.sides == 4u ? TAU / 8.0 : (params.sides == 6u ? TAU / 12.0 : 0.0);
++	float b = mod(a + rot, seg) - seg * 0.5;
++	return cos(seg * 0.5) / cos(b);
++}
++
++void main() {
++	ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
++	if (any(greaterThanEqual(pos, params.half_size))) {
++		return;
++	}
++	vec4 center = texelFetch(half_texture, pos, 0);
++	vec2 tile = texelFetch(dilated_texture, pos / TILE, 0).xy;
++	float radius = min(max(tile.x, tile.y), params.max_radius);
++	if (radius < 0.5) {
++		imageStore(background_image, pos, vec4(center.rgb, 1.0));
++		imageStore(foreground_image, pos, vec4(0.0));
++		return;
++	}
++	// A near pixel gathers the background as if fully blurred: the estimate of what is behind the foreground
++	// (shows through where the blurred foreground is partly transparent, at its silhouette).
++	float own_far = center.a < -0.5 ? radius : max(center.a, 0.0);
++	vec3 bg_sum = vec3(0.0);
++	float bg_w = 0.0;
++	vec3 fg_sum = vec3(0.0);
++	float fg_w = 0.0;
++	float count = 1.0;
++	// the center
++	if (center.a < -0.5) {
++		fg_sum += center.rgb;
++		fg_w += 1.0;
++	} else {
++		bg_sum += center.rgb;
++		bg_w += 1.0;
++	}
++	uint rings = max(params.rings, 1u);
++	for (uint k = 1u; k <= rings; k++) {
++		uint n = 8u * k;
++		float r = radius * float(k) / float(rings);
++		for (uint j = 0u; j < n; j++) {
++			float a = (float(j) + 0.5 * float(k & 1u) + params.jitter) * TAU / float(n);
++			vec2 off = vec2(cos(a), sin(a)) * r * aperture(a);
++			// distance in the aperture's shape (the ring radius): a sample reaches here if its CoC covers it, so a
++			// highlight becomes the aperture's polygon, not a circle
++			float d = r;
++			ivec2 p = clamp(pos + ivec2(round(off)), ivec2(0), params.half_size - 1);
++			vec4 s = texelFetch(half_texture, p, 0);
++			count += 1.0;
++			if (s.a < -0.5) {
++				// foreground: reaches here if its CoC covers the distance
++				float cov = clamp(-s.a - d + 1.0, 0.0, 1.0);
++				fg_sum += s.rgb * cov;
++				fg_w += cov;
++			} else {
++				// background and in focus: the smaller of the two CoC — no bleeding over sharper nearer things
++				float cov = clamp(min(max(s.a, 0.0), own_far) - d + 1.0, 0.0, 1.0);
++				bg_sum += s.rgb * cov;
++				bg_w += cov;
++			}
++		}
++	}
++	vec3 bg = bg_w > 1e-4 ? bg_sum / bg_w : center.rgb;
++	// coverage of the blurred foreground: 1/2 at its silhouette, 1 inside a CoC from it, 0 outside a CoC
++	float alpha = clamp(fg_w / count, 0.0, 1.0);
++	vec3 fg = fg_w > 1e-4 ? fg_sum / fg_w : vec3(0.0);
++	imageStore(background_image, pos, vec4(bg, 1.0));
++	imageStore(foreground_image, pos, vec4(fg * alpha, alpha)); // premultiplied
++}
++#endif
++
++#ifdef MODE_POSTFILTER
++layout(set = 0, binding = 0) uniform sampler2D background_texture;
++layout(set = 0, binding = 1) uniform sampler2D foreground_texture;
++layout(rgba16f, set = 0, binding = 2) uniform restrict writeonly image2D background_image;
++layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2D foreground_image;
++
++// median of 9 per channel (exchange network)
++#define S2(a, b) \
++	{ \
++		vec4 t = min(v[a], v[b]); \
++		v[b] = max(v[a], v[b]); \
++		v[a] = t; \
++	}
++
++vec4 median9(sampler2D tex, ivec2 pos) {
++	vec4 v[9];
++	for (int i = 0; i < 9; i++) {
++		v[i] = texelFetch(tex, clamp(pos + ivec2(i % 3 - 1, i / 3 - 1), ivec2(0), params.half_size - 1), 0);
++	}
++	S2(1, 2);
++	S2(4, 5);
++	S2(7, 8);
++	S2(0, 1);
++	S2(3, 4);
++	S2(6, 7);
++	S2(1, 2);
++	S2(4, 5);
++	S2(7, 8);
++	S2(0, 3);
++	S2(5, 8);
++	S2(4, 7);
++	S2(3, 6);
++	S2(1, 4);
++	S2(2, 5);
++	S2(4, 7);
++	S2(4, 2);
++	S2(6, 4);
++	S2(4, 2);
++	return v[4];
++}
++
++void main() {
++	ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
++	if (any(greaterThanEqual(pos, params.half_size))) {
++		return;
++	}
++	imageStore(background_image, pos, median9(background_texture, pos));
++	imageStore(foreground_image, pos, median9(foreground_texture, pos));
++}
++#endif
++
++#ifdef MODE_COMPOSITE
++layout(set = 0, binding = 1) uniform sampler2D background_texture;
++layout(set = 0, binding = 2) uniform sampler2D foreground_texture;
++layout(rgba16f, set = 0, binding = 3) uniform restrict image2D color_image;
++
++void main() {
++	ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
++	if (any(greaterThanEqual(pos, params.full_size))) {
++		return;
++	}
++	vec2 uv = (vec2(pos) + 0.5) / vec2(params.full_size);
++	vec4 color = imageLoad(color_image, pos);
++	float coc = get_coc(linear_depth(uv));
++	vec3 c = color.rgb;
++	vec3 bg = textureLod(background_texture, uv, 0.0).rgb;
++	if ((params.flags & FLAG_FAR) != 0u) {
++		c = mix(c, bg, smoothstep(1.0, 3.0, coc));
++	}
++	if ((params.flags & FLAG_NEAR) != 0u) {
++		vec4 fg = textureLod(foreground_texture, uv, 0.0);
++		// under the blurred foreground: what is behind it (the gathered background), not the foreground itself
++		c = mix(c, bg, smoothstep(-1.0, -3.0, coc));
++		c = c * (1.0 - fg.a) + fg.rgb;
++	}
++	imageStore(color_image, pos, vec4(c, color.a));
++}
++#endif
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index cf01c8de45..b5566c623f 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -3825,6 +3825,8 @@ void RenderingServer::init() {
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/camera/depth_of_field/depth_of_field_bokeh_shape", PROPERTY_HINT_ENUM, "Box (Fast),Hexagon (Average),Circle (Slowest)"), 1);
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/camera/depth_of_field/depth_of_field_bokeh_quality", PROPERTY_HINT_ENUM, "Very Low (Fastest),Low (Fast),Medium (Average),High (Slow)"), 1);
+ 	GLOBAL_DEF("rendering/camera/depth_of_field/depth_of_field_use_jitter", false);
++	// Mariner F2: gathered depth of field (two layers, CoC tiles; Forward+, one view) or the classic bokeh.
++	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/camera/depth_of_field/depth_of_field_mode", PROPERTY_HINT_ENUM, "Bokeh (Classic),Gather"), 1);
+ 
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/environment/ssao/quality", PROPERTY_HINT_ENUM, "Very Low (Fast),Low (Fast),Medium (Average),High (Slow),Ultra (Custom)"), 2);
+ 	GLOBAL_DEF("rendering/environment/ssao/half_size", true);
+diff --git a/tests/mariner/test_mariner_f2.cpp b/tests/mariner/test_mariner_f2.cpp
+new file mode 100644
+index 0000000000..fc15263f67
+--- /dev/null
++++ b/tests/mariner/test_mariner_f2.cpp
+@@ -0,0 +1,77 @@
++/**************************************************************************/
++/*  test_mariner_f2.cpp                                                   */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_f2)
++
++#include "core/config/project_settings.h"
++#include "servers/rendering/renderer_rd/effects/gather_dof.h"
++#include "servers/rendering/rendering_server.h"
++
++// Mariner engine patch F2: gathered depth of field (RendererRD::GatherDOF, gather_dof.glsl; images on lavapipe:
++// engine/tests/f/dof.gd).
++
++namespace TestMarinerF2 {
++
++TEST_CASE("[Mariner][F2] Depth of field mode setting") {
++	ProjectSettings *ps = ProjectSettings::get_singleton();
++	const String name = "rendering/camera/depth_of_field/depth_of_field_mode";
++	REQUIRE(ps->has_setting(name));
++	CHECK(int(ps->property_get_revert(name)) == 1); // Gather by default.
++	bool found = false;
++	List<PropertyInfo> props;
++	ps->get_property_list(&props);
++	for (const PropertyInfo &pi : props) {
++		if (pi.name == name) {
++			found = true;
++			CHECK(pi.hint == PROPERTY_HINT_ENUM);
++			CHECK(pi.hint_string == "Bokeh (Classic),Gather");
++		}
++	}
++	CHECK(found);
++}
++
++TEST_CASE("[Mariner][F2] Gather samples, aperture and push constant") {
++	using RendererRD::GatherDOF;
++	CHECK(GatherDOF::rings_for_quality(RSE::DOF_BLUR_QUALITY_VERY_LOW) == 2);
++	CHECK(GatherDOF::rings_for_quality(RSE::DOF_BLUR_QUALITY_LOW) == 3);
++	CHECK(GatherDOF::rings_for_quality(RSE::DOF_BLUR_QUALITY_MEDIUM) == 4);
++	CHECK(GatherDOF::rings_for_quality(RSE::DOF_BLUR_QUALITY_HIGH) == 5);
++	CHECK(GatherDOF::rings_for_quality(-3) == 2);
++	CHECK(GatherDOF::rings_for_quality(17) == 5);
++	CHECK(GatherDOF::sides_for_shape(RSE::DOF_BOKEH_BOX) == 4);
++	CHECK(GatherDOF::sides_for_shape(RSE::DOF_BOKEH_HEXAGON) == 6);
++	CHECK(GatherDOF::sides_for_shape(RSE::DOF_BOKEH_CIRCLE) == 0);
++	CHECK(sizeof(GatherDOF::PushConstant) == 80); // Vulkan guarantees 128.
++	CHECK(GatherDOF::TILE == 8); // TILE in gather_dof.glsl.
++}
++
++} // namespace TestMarinerF2

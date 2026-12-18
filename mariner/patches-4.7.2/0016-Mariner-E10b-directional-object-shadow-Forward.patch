@@ -1,0 +1,772 @@
+From 63456464edcb91b40046b5315e4ece62998af623 Mon Sep 17 00:00:00 2001
+From: Mariner <mariner@local>
+Date: Mon, 2 Nov 2026 19:49:48 +0000
+Subject: [PATCH] Mariner E10b: directional object shadow (Forward+)
+
+Instances on selected render layers (e.g. the own ship) cast their directional shadow into a separate orthographic
+map along the light, fitted to their bounds every frame, instead of the cascades from a chosen one on. Same texel
+size at any distance (also beyond the shadow max distance); the cascades no longer redraw these moving casters
+(with the E10 cache they keep hitting while the ship moves).
+
+- DirectionalLight3D.object_shadow_layers / object_shadow_size / object_shadow_from_cascade,
+  RenderingServer.light_directional_set_object_shadow(); LightStorage keeps the parameters (no-op defaults in the
+  abstract storage, so GLES3 and the dummy are untouched).
+- RendererSceneCull: object casters collected with their bounds (in any thread, merged), left out of cascades
+  >= from_cascade; the map is fitted in the light basis of the cascades (texel margin, receivers up to the casters'
+  depth and at least 50 m beyond); shadow transform slot 4, render pass 4. Only when the scene renderer supports it
+  (Forward+); otherwise the casters stay in the cascades.
+- Forward+: object shadow texture (format of the directional atlas) drawn as pass 4; DirectionalLightData gets
+  object_shadow_matrix / object_shadow_params; render pass uniform set binding 37; the scene shader takes
+  min(cascade shadow, object shadow) inside the map (PCF, bias and normal bias of the light).
+- Tests: [Mariner][E10b].
+---
+ doc/classes/DirectionalLight3D.xml            | 12 +++
+ doc/classes/RenderingServer.xml               | 11 +++
+ scene/3d/light_3d.cpp                         | 43 +++++++++
+ scene/3d/light_3d.h                           | 12 +++
+ .../render_forward_clustered.cpp              | 18 ++++
+ .../render_forward_clustered.h                |  1 +
+ .../scene_forward_clustered.glsl              | 18 ++++
+ .../scene_forward_clustered_inc.glsl          |  2 +
+ .../renderer_rd/shaders/light_data_inc.glsl   |  2 +
+ .../renderer_rd/storage_rd/light_storage.cpp  | 91 +++++++++++++++++++
+ .../renderer_rd/storage_rd/light_storage.h    | 29 ++++++
+ servers/rendering/renderer_scene_cull.cpp     | 69 ++++++++++++++
+ servers/rendering/renderer_scene_cull.h       | 23 +++++
+ servers/rendering/renderer_scene_render.h     |  3 +
+ servers/rendering/rendering_server.cpp        |  1 +
+ servers/rendering/rendering_server.h          |  1 +
+ servers/rendering/rendering_server_default.h  |  1 +
+ servers/rendering/storage/light_storage.h     |  9 ++
+ tests/mariner/test_mariner_shadow_cache.cpp   | 48 ++++++++++
+ 19 files changed, 394 insertions(+)
+
+diff --git a/doc/classes/DirectionalLight3D.xml b/doc/classes/DirectionalLight3D.xml
+index 4d568b881..a238acba6 100644
+--- a/doc/classes/DirectionalLight3D.xml
++++ b/doc/classes/DirectionalLight3D.xml
+@@ -36,6 +36,18 @@
+ 		<member name="directional_shadow_split_3" type="float" setter="set_param" getter="get_param" default="0.5">
+ 			The distance from shadow split 2 to split 3. Relative to [member directional_shadow_max_distance]. Only used when [member directional_shadow_mode] is [constant SHADOW_PARALLEL_4_SPLITS].
+ 		</member>
++		<member name="object_shadow_from_cascade" type="int" setter="set_object_shadow_from_cascade" getter="get_object_shadow_from_cascade" default="1">
++			The first cascade the [member object_shadow_layers] casters are left out of (0: out of all). With the default 1 they stay in the nearest cascade (finest detail next to the camera) and the object shadow covers the rest.
++			[b]Note:[/b] Mariner fork (patch E10b).
++		</member>
++		<member name="object_shadow_layers" type="int" setter="set_object_shadow_layers" getter="get_object_shadow_layers" default="0">
++			Render layers whose instances cast their shadow into a separate shadow map fitted to them (an object shadow, e.g. for the own ship) instead of the cascades from [member object_shadow_from_cascade] on. The object shadow has the same texel size at any distance, also beyond [member directional_shadow_max_distance], and the cascades do not redraw these (usually moving) casters. Forward+ only; elsewhere the casters stay in the cascades. 0 disables it.
++			[b]Note:[/b] Mariner fork (patch E10b).
++		</member>
++		<member name="object_shadow_size" type="int" setter="set_object_shadow_size" getter="get_object_shadow_size" default="2048">
++			Size of the object shadow map in texels (square, power of two, 64 to 16384). The map is fitted to the bounds of the [member object_shadow_layers] casters along the light: a 150 m ship at 4096 has texels of about 4 cm.
++			[b]Note:[/b] Mariner fork (patch E10b).
++		</member>
+ 		<member name="sky_mode" type="int" setter="set_sky_mode" getter="get_sky_mode" enum="DirectionalLight3D.SkyMode" default="0">
+ 			Whether this [DirectionalLight3D] is visible in the sky, in the scene, or both in the sky and in the scene.
+ 		</member>
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index 61ae26735..f26be2e53 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -2200,6 +2200,17 @@
+ 				If [code]true[/code], this directional light will blend between shadow map splits resulting in a smoother transition between them. Equivalent to [member DirectionalLight3D.directional_shadow_blend_splits].
+ 			</description>
+ 		</method>
++		<method name="light_directional_set_object_shadow">
++			<return type="void" />
++			<param index="0" name="light" type="RID" />
++			<param index="1" name="layers" type="int" />
++			<param index="2" name="size" type="int" />
++			<param index="3" name="from_cascade" type="int" />
++			<description>
++				Sets the object shadow of a directional light: instances on [param layers] cast their shadow into a separate map of [param size] texels fitted to them, and are left out of the cascades from [param from_cascade] on. Equivalent to [member DirectionalLight3D.object_shadow_layers], [member DirectionalLight3D.object_shadow_size] and [member DirectionalLight3D.object_shadow_from_cascade].
++				[b]Note:[/b] Mariner fork (patch E10b).
++			</description>
++		</method>
+ 		<method name="light_directional_set_shadow_mode">
+ 			<return type="void" />
+ 			<param index="0" name="light" type="RID" />
+diff --git a/scene/3d/light_3d.cpp b/scene/3d/light_3d.cpp
+index 8dccf8bd3..7619b3088 100644
+--- a/scene/3d/light_3d.cpp
++++ b/scene/3d/light_3d.cpp
+@@ -556,6 +556,37 @@ DirectionalLight3D::SkyMode DirectionalLight3D::get_sky_mode() const {
+ 	return sky_mode;
+ }
+ 
++void DirectionalLight3D::_update_object_shadow() {
++	RS::get_singleton()->light_directional_set_object_shadow(light, object_shadow_layers, object_shadow_size, object_shadow_from_cascade);
++}
++
++void DirectionalLight3D::set_object_shadow_layers(uint32_t p_layers) {
++	object_shadow_layers = p_layers;
++	_update_object_shadow();
++}
++
++uint32_t DirectionalLight3D::get_object_shadow_layers() const {
++	return object_shadow_layers;
++}
++
++void DirectionalLight3D::set_object_shadow_size(int p_size) {
++	object_shadow_size = CLAMP(int(Math::nearest_power_of_2_templated(uint32_t(MAX(p_size, 64)))), 64, 16384);
++	_update_object_shadow();
++}
++
++int DirectionalLight3D::get_object_shadow_size() const {
++	return object_shadow_size;
++}
++
++void DirectionalLight3D::set_object_shadow_from_cascade(int p_cascade) {
++	object_shadow_from_cascade = CLAMP(p_cascade, 0, 4);
++	_update_object_shadow();
++}
++
++int DirectionalLight3D::get_object_shadow_from_cascade() const {
++	return object_shadow_from_cascade;
++}
++
+ void DirectionalLight3D::_validate_property(PropertyInfo &p_property) const {
+ 	if (Engine::get_singleton()->is_editor_hint()) {
+ 		if (shadow_mode == SHADOW_ORTHOGONAL && (p_property.name == "directional_shadow_split_1" || p_property.name == "directional_shadow_blend_splits")) {
+@@ -588,6 +619,13 @@ void DirectionalLight3D::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("set_sky_mode", "mode"), &DirectionalLight3D::set_sky_mode);
+ 	ClassDB::bind_method(D_METHOD("get_sky_mode"), &DirectionalLight3D::get_sky_mode);
+ 
++	ClassDB::bind_method(D_METHOD("set_object_shadow_layers", "layers"), &DirectionalLight3D::set_object_shadow_layers);
++	ClassDB::bind_method(D_METHOD("get_object_shadow_layers"), &DirectionalLight3D::get_object_shadow_layers);
++	ClassDB::bind_method(D_METHOD("set_object_shadow_size", "size"), &DirectionalLight3D::set_object_shadow_size);
++	ClassDB::bind_method(D_METHOD("get_object_shadow_size"), &DirectionalLight3D::get_object_shadow_size);
++	ClassDB::bind_method(D_METHOD("set_object_shadow_from_cascade", "cascade"), &DirectionalLight3D::set_object_shadow_from_cascade);
++	ClassDB::bind_method(D_METHOD("get_object_shadow_from_cascade"), &DirectionalLight3D::get_object_shadow_from_cascade);
++
+ 	ADD_GROUP("Directional Shadow", "directional_shadow_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "directional_shadow_mode", PROPERTY_HINT_ENUM, "Orthogonal (Fast),PSSM 2 Splits (Average),PSSM 4 Splits (Slow)"), "set_shadow_mode", "get_shadow_mode");
+ 	ADD_PROPERTYI(PropertyInfo(Variant::FLOAT, "directional_shadow_split_1", PROPERTY_HINT_RANGE, "0,1,0.001"), "set_param", "get_param", PARAM_SHADOW_SPLIT_1_OFFSET);
+@@ -600,6 +638,11 @@ void DirectionalLight3D::_bind_methods() {
+ 
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "sky_mode", PROPERTY_HINT_ENUM, "Light and Sky,Light Only,Sky Only"), "set_sky_mode", "get_sky_mode");
+ 
++	ADD_GROUP("Object Shadow", "object_shadow_");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "object_shadow_layers", PROPERTY_HINT_LAYERS_3D_RENDER), "set_object_shadow_layers", "get_object_shadow_layers");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "object_shadow_size", PROPERTY_HINT_ENUM, "512:512,1024:1024,2048:2048,4096:4096,8192:8192"), "set_object_shadow_size", "get_object_shadow_size");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "object_shadow_from_cascade", PROPERTY_HINT_RANGE, "0,4,1"), "set_object_shadow_from_cascade", "get_object_shadow_from_cascade");
++
+ 	BIND_ENUM_CONSTANT(SHADOW_ORTHOGONAL);
+ 	BIND_ENUM_CONSTANT(SHADOW_PARALLEL_2_SPLITS);
+ 	BIND_ENUM_CONSTANT(SHADOW_PARALLEL_4_SPLITS);
+diff --git a/scene/3d/light_3d.h b/scene/3d/light_3d.h
+index 224aece19..494b797ec 100644
+--- a/scene/3d/light_3d.h
++++ b/scene/3d/light_3d.h
+@@ -178,6 +178,11 @@ private:
+ 	bool blend_splits;
+ 	ShadowMode shadow_mode;
+ 	SkyMode sky_mode = SKY_MODE_LIGHT_AND_SKY;
++	// Mariner E10b: object shadow.
++	uint32_t object_shadow_layers = 0;
++	int object_shadow_size = 2048;
++	int object_shadow_from_cascade = 1;
++	void _update_object_shadow();
+ 
+ protected:
+ 	static void _bind_methods();
+@@ -193,6 +198,13 @@ public:
+ 	void set_sky_mode(SkyMode p_mode);
+ 	SkyMode get_sky_mode() const;
+ 
++	void set_object_shadow_layers(uint32_t p_layers);
++	uint32_t get_object_shadow_layers() const;
++	void set_object_shadow_size(int p_size);
++	int get_object_shadow_size() const;
++	void set_object_shadow_from_cascade(int p_cascade);
++	int get_object_shadow_from_cascade() const;
++
+ 	DirectionalLight3D();
+ };
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index ef90cf8c5..75ddd962c 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -2881,6 +2881,15 @@ void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas
+ 
+ 		atlas_rect = light_storage->light_instance_get_directional_rect(p_light);
+ 
++		if (p_pass == 4) {
++			// Mariner E10b: object shadow - its own texture, all of it, cleared; casters behind the near plane are
++			// impossible (the map is fitted to them), so no pancaking.
++			const int size = light_storage->light_directional_get_object_shadow_size(base);
++			light_storage->directional_object_shadow_get_texture(size);
++			_render_shadow_append(light_storage->directional_object_shadow_get_fb(), p_instances, light_projection, light_transform, light_storage->light_instance_get_shadow_range(p_light, 4), 0, 0, reverse_cull_face, false, false, false, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, Rect2i(0, 0, size, size), true, true, false, false, p_render_info, p_viewport_size, p_main_cam_transform);
++			return;
++		}
++
+ 		if (light_storage->light_directional_get_shadow_mode(base) == RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_4_SPLITS) {
+ 			atlas_rect.size.width /= 2;
+ 			atlas_rect.size.height /= 2;
+@@ -4183,6 +4192,15 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
+ 		u.append_id(texture);
+ 		uniforms.push_back(u);
+ 	}
++	{
++		// Mariner E10b: directional object shadow (not while drawing shadows: it may be the attachment).
++		RD::Uniform u;
++		u.binding = 37;
++		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
++		const RID object_shadow = RendererRD::LightStorage::get_singleton()->directional_object_shadow_get_current_texture();
++		u.append_id(p_use_directional_shadow_atlas && object_shadow.is_valid() ? object_shadow : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_DEPTH));
++		uniforms.push_back(u);
++	}
+ 
+ 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);
+ }
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index 41be2ac77..4e92380fb 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -873,6 +873,7 @@ public:
+ 
+ 	virtual void directional_shadow_cache_set_enabled(bool p_enabled) override;
+ 	virtual Dictionary directional_shadow_cache_get_stats() const override;
++	virtual bool directional_object_shadow_is_supported() const override { return true; }
+ 
+ protected:
+ 	virtual void _render_buffers_debug_draw(const RenderDataRD *p_render_data) override;
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index 26677e6cb..a266a087b 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -2539,6 +2539,24 @@ void fragment_shader(in SceneData scene_data) {
+ 					}
+ #endif
+ 
++#ifndef MODE_RENDER_SDF
++					// Mariner E10b: object shadow (e.g. the own ship) - its own map along the light, at any distance.
++					if (directional_lights.data[i].object_shadow_params.x > 0.5) {
++						vec4 v = vec4(vertex, 1.0);
++						v.xyz += light_dir * directional_lights.data[i].object_shadow_params.y;
++						vec3 normal_bias = base_normal_bias * directional_lights.data[i].object_shadow_params.z;
++						normal_bias -= light_dir * dot(light_dir, normal_bias);
++						v.xyz += normal_bias;
++						vec4 object_coord = directional_lights.data[i].object_shadow_matrix * v;
++						object_coord /= object_coord.w;
++						if (all(greaterThan(object_coord.xy, vec2(0.0))) && all(lessThan(object_coord.xy, vec2(1.0)))) {
++							object_coord.z = clamp(object_coord.z, 0.0, 1.0); // Receivers beyond the far plane: as far as possible.
++							float object_shadow = sample_directional_pcf_shadow(directional_object_shadow, vec2(directional_lights.data[i].object_shadow_params.w) * directional_lights.data[i].soft_shadow_scale, object_coord, scene_data.taa_frame_count);
++							shadow = min(shadow, object_shadow);
++						}
++					}
++#endif
++
+ #ifdef USE_VERTEX_LIGHTING
+ 					diffuse_light *= mix(1.0, shadow, diffuse_light_interp.a);
+ 					direct_specular_light *= mix(1.0, shadow, specular_light_interp.a);
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+index 4fc3ce2bc..c17566b95 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+@@ -480,6 +480,8 @@ layout(set = 1, binding = 35) uniform texture2D ssr_buffer;
+ layout(set = 1, binding = 36) uniform texture2D ssr_mip_level_buffer;
+ #endif // USE_MULTIVIEW
+ 
++layout(set = 1, binding = 37) uniform texture2D directional_object_shadow; // Mariner E10b.
++
+ #endif
+ 
+ vec4 normal_roughness_compatibility(vec4 p_normal_roughness) {
+diff --git a/servers/rendering/renderer_rd/shaders/light_data_inc.glsl b/servers/rendering/renderer_rd/shaders/light_data_inc.glsl
+index e6bfa9fb5..f08f9ed2a 100644
+--- a/servers/rendering/renderer_rd/shaders/light_data_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/light_data_inc.glsl
+@@ -89,4 +89,6 @@ struct DirectionalLightData {
+ 	vec2 uv_scale2;
+ 	vec2 uv_scale3;
+ 	vec2 uv_scale4;
++	mat4 object_shadow_matrix; // Mariner E10b: view space -> object shadow map.
++	vec4 object_shadow_params; // Mariner E10b: x enabled, y bias, z normal bias, w pixel size.
+ };
+diff --git a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+index 48ec43438..04191f8fb 100644
+--- a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+@@ -81,6 +81,10 @@ LightStorage::~LightStorage() {
+ 	free_reflection_data();
+ 	free_light_data();
+ 
++	if (directional_object_shadow.depth.is_valid()) { // Mariner E10b.
++		RD::get_singleton()->free_rid(directional_object_shadow.depth);
++	}
++
+ 	for (const KeyValue<int, ShadowCubemap> &E : shadow_cubemaps) {
+ 		RD::get_singleton()->free_rid(E.value.cubemap);
+ 	}
+@@ -407,6 +411,73 @@ bool LightStorage::light_directional_get_blend_splits(RID p_light) const {
+ 	return light->directional_blend_splits;
+ }
+ 
++void LightStorage::light_directional_set_object_shadow(RID p_light, uint32_t p_layers, int p_size, int p_from_cascade) {
++	Light *light = light_owner.get_or_null(p_light);
++	ERR_FAIL_NULL(light);
++
++	light->directional_object_shadow_layers = p_layers;
++	light->directional_object_shadow_size = CLAMP(int(Math::nearest_power_of_2_templated(uint32_t(MAX(p_size, 64)))), 64, 16384);
++	light->directional_object_shadow_from_cascade = CLAMP(p_from_cascade, 0, 4);
++	light->version++;
++	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
++}
++
++uint32_t LightStorage::light_directional_get_object_shadow_layers(RID p_light) const {
++	const Light *light = light_owner.get_or_null(p_light);
++	ERR_FAIL_NULL_V(light, 0);
++	return light->directional_object_shadow_layers;
++}
++
++int LightStorage::light_directional_get_object_shadow_size(RID p_light) const {
++	const Light *light = light_owner.get_or_null(p_light);
++	ERR_FAIL_NULL_V(light, 0);
++	return light->directional_object_shadow_size;
++}
++
++int LightStorage::light_directional_get_object_shadow_from_cascade(RID p_light) const {
++	const Light *light = light_owner.get_or_null(p_light);
++	ERR_FAIL_NULL_V(light, 0);
++	return light->directional_object_shadow_from_cascade;
++}
++
++void LightStorage::light_instance_set_directional_object_shadow(RID p_light_instance, bool p_enabled) {
++	LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
++	ERR_FAIL_NULL(light_instance);
++	light_instance->directional_object_shadow = p_enabled;
++}
++
++bool LightStorage::light_instance_has_directional_object_shadow(RID p_light_instance) const {
++	const LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
++	ERR_FAIL_NULL_V(light_instance, false);
++	return light_instance->directional_object_shadow;
++}
++
++RID LightStorage::directional_object_shadow_get_texture(int p_size) {
++	if (directional_object_shadow.depth.is_valid() && directional_object_shadow.size == p_size && directional_object_shadow.use_16_bits == directional_shadow.use_16_bits) {
++		return directional_object_shadow.depth;
++	}
++	if (directional_object_shadow.depth.is_valid()) {
++		RD::get_singleton()->free_rid(directional_object_shadow.depth); // Frees the framebuffer too (dependency).
++		directional_object_shadow.depth = RID();
++		directional_object_shadow.fb = RID();
++	}
++	RD::TextureFormat tf;
++	tf.format = get_shadow_atlas_depth_format(directional_shadow.use_16_bits);
++	tf.width = p_size;
++	tf.height = p_size;
++	tf.usage_bits = get_shadow_atlas_depth_usage_bits();
++	directional_object_shadow.depth = RD::get_singleton()->texture_create(tf, RD::TextureView());
++	ERR_FAIL_COND_V(directional_object_shadow.depth.is_null(), RID());
++	RD::get_singleton()->set_resource_name(directional_object_shadow.depth, "Directional object shadow");
++	Vector<RID> fb_tex;
++	fb_tex.push_back(directional_object_shadow.depth);
++	directional_object_shadow.fb = RD::get_singleton()->framebuffer_create(fb_tex);
++	directional_object_shadow.size = p_size;
++	directional_object_shadow.use_16_bits = directional_shadow.use_16_bits;
++	// The texture is bound in the render pass uniform set (cached by RID): nothing else to invalidate.
++	return directional_object_shadow.depth;
++}
++
+ void LightStorage::light_directional_set_sky_mode(RID p_light, RSE::LightDirectionalSkyMode p_mode) {
+ 	Light *light = light_owner.get_or_null(p_light);
+ 	ERR_FAIL_NULL(light);
+@@ -860,6 +931,26 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
+ 					float fade_start = light->param[RSE::LIGHT_PARAM_SHADOW_FADE_START];
+ 					light_data.fade_from = -light_data.shadow_split_offsets[3] * MIN(fade_start, 0.999); //using 1.0 would break smoothstep
+ 					light_data.fade_to = -light_data.shadow_split_offsets[3];
++
++					// Mariner E10b: object shadow map (pass 4), the whole texture.
++					if (light_instance->directional_object_shadow) {
++						const LightInstance::ShadowTransform &ost = light_instance->shadow_transform[4];
++						Projection correction;
++						correction.set_depth_correction(false, true, false);
++						Projection bias;
++						bias.set_light_bias();
++						const Transform3D modelview = (inverse_transform * ost.transform).inverse();
++						const Projection shadow_mtx = bias * (correction * ost.camera) * modelview;
++						RendererRD::MaterialStorage::store_camera(shadow_mtx, light_data.object_shadow_matrix);
++						light_data.object_shadow_params[0] = 1.0;
++						light_data.object_shadow_params[1] = light->param[RSE::LIGHT_PARAM_SHADOW_BIAS] / 100.0 * ost.bias_scale * light_data.soft_shadow_scale;
++						light_data.object_shadow_params[2] = light->param[RSE::LIGHT_PARAM_SHADOW_NORMAL_BIAS] * ost.shadow_texel_size;
++						light_data.object_shadow_params[3] = directional_object_shadow.size > 0 ? 1.0 / directional_object_shadow.size : 0.0;
++					} else {
++						light_data.object_shadow_params[0] = 0.0;
++					}
++				} else {
++					light_data.object_shadow_params[0] = 0.0;
+ 				}
+ 
+ 				r_directional_light_count++;
+diff --git a/servers/rendering/renderer_rd/storage_rd/light_storage.h b/servers/rendering/renderer_rd/storage_rd/light_storage.h
+index 71043e449..508e19bae 100644
+--- a/servers/rendering/renderer_rd/storage_rd/light_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/light_storage.h
+@@ -77,6 +77,9 @@ private:
+ 		RSE::LightOmniShadowMode omni_shadow_mode = RSE::LIGHT_OMNI_SHADOW_DUAL_PARABOLOID;
+ 		RSE::LightDirectionalShadowMode directional_shadow_mode = RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL;
+ 		bool directional_blend_splits = false;
++		uint32_t directional_object_shadow_layers = 0; // Mariner E10b.
++		int directional_object_shadow_size = 2048;
++		int directional_object_shadow_from_cascade = 1;
+ 		RSE::LightDirectionalSkyMode directional_sky_mode = RSE::LIGHT_DIRECTIONAL_SKY_MODE_LIGHT_AND_SKY;
+ 		Vector2 area_size = Vector2(1, 1);
+ 		bool area_normalize_energy = true;
+@@ -125,6 +128,8 @@ private:
+ 
+ 		Rect2 directional_rect;
+ 
++		bool directional_object_shadow = false; // Mariner E10b: shadow_transform[4] holds the object shadow this frame.
++
+ 		HashSet<RID> shadow_atlases; //shadow atlases where this light is registered
+ 
+ 		ForwardID forward_id = -1;
+@@ -222,6 +227,9 @@ private:
+ 		float uv_scale2[2];
+ 		float uv_scale3[2];
+ 		float uv_scale4[2];
++		// Mariner E10b: object shadow (view space -> object shadow map), params: enabled, bias, normal bias, pixel size.
++		float object_shadow_matrix[16];
++		float object_shadow_params[4];
+ 	};
+ 
+ 	uint32_t max_directional_lights;
+@@ -519,6 +527,18 @@ public:
+ 	virtual void light_directional_set_shadow_mode(RID p_light, RSE::LightDirectionalShadowMode p_mode) override;
+ 	virtual void light_directional_set_blend_splits(RID p_light, bool p_enable) override;
+ 	virtual bool light_directional_get_blend_splits(RID p_light) const override;
++
++	// Mariner E10b.
++	virtual void light_directional_set_object_shadow(RID p_light, uint32_t p_layers, int p_size, int p_from_cascade) override;
++	virtual uint32_t light_directional_get_object_shadow_layers(RID p_light) const override;
++	virtual int light_directional_get_object_shadow_size(RID p_light) const override;
++	virtual int light_directional_get_object_shadow_from_cascade(RID p_light) const override;
++	virtual void light_instance_set_directional_object_shadow(RID p_light_instance, bool p_enabled) override;
++	bool light_instance_has_directional_object_shadow(RID p_light_instance) const;
++	// The object shadow map (one, for the first light that uses it), created at the requested size.
++	RID directional_object_shadow_get_texture(int p_size);
++	RID directional_object_shadow_get_fb() const { return directional_object_shadow.fb; }
++	RID directional_object_shadow_get_current_texture() const { return directional_object_shadow.depth; }
+ 	virtual void light_directional_set_sky_mode(RID p_light, RSE::LightDirectionalSkyMode p_mode) override;
+ 	virtual RSE::LightDirectionalSkyMode light_directional_get_sky_mode(RID p_light) const override;
+ 
+@@ -1184,6 +1204,15 @@ public:
+ 		return directional_shadow.fb;
+ 	}
+ 
++private:
++	struct DirectionalObjectShadow {
++		RID depth;
++		RID fb;
++		int size = 0;
++		bool use_16_bits = false;
++	} directional_object_shadow;
++
++public:
+ 	_FORCE_INLINE_ void directional_shadow_increase_current_light() {
+ 		directional_shadow.current_light++;
+ 	}
+diff --git a/servers/rendering/renderer_scene_cull.cpp b/servers/rendering/renderer_scene_cull.cpp
+index 2d04289b4..cb677297c 100644
+--- a/servers/rendering/renderer_scene_cull.cpp
++++ b/servers/rendering/renderer_scene_cull.cpp
+@@ -2266,6 +2266,10 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
+ 	cull.shadows[p_shadow_index].cascade_count = splits;
+ 	cull.shadows[p_shadow_index].light_instance = light->instance;
+ 	cull.shadows[p_shadow_index].caster_mask = RSG::light_storage->light_get_shadow_caster_mask(p_instance->base);
++	cull.shadows[p_shadow_index].object_layers = scene_render->directional_object_shadow_is_supported() ? RSG::light_storage->light_directional_get_object_shadow_layers(p_instance->base) : 0;
++	cull.shadows[p_shadow_index].object_from_cascade = RSG::light_storage->light_directional_get_object_shadow_from_cascade(p_instance->base);
++	cull.shadows[p_shadow_index].object_size = RSG::light_storage->light_directional_get_object_shadow_size(p_instance->base);
++	cull.shadows[p_shadow_index].basis = light_transform.basis;
+ 
+ 	for (int i = 0; i < splits; i++) {
+ 		RENDER_TIMESTAMP("Cull DirectionalLight3D, Split " + itos(i));
+@@ -3332,7 +3336,29 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
+ 			}
+ 
+ 			for (uint32_t j = 0; j < cull_data.cull->shadow_count; j++) {
++				// Mariner E10b: casters on the object shadow layers go to the object shadow (wherever they are) and
++				// are left out of the cascades from object_from_cascade on.
++				bool object_caster = false;
++				if (cull_data.cull->shadows[j].object_layers != 0 && (LAYER_CHECK & cull_data.cull->shadows[j].object_layers & cull_data.cull->shadows[j].caster_mask)) {
++					uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
++					if (((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK) && (idata.flags & InstanceData::FLAG_CAST_SHADOWS) && VIS_CHECK) {
++						object_caster = true;
++						cull_result.directional_shadows[j].object_instances.push_back(idata.instance_geometry);
++						mesh_visible = true;
++						const real_t *b = cull_data.scenario->instance_aabbs[i].bounds;
++						const AABB bounds(Vector3(b[0], b[1], b[2]), Vector3(b[3] - b[0], b[4] - b[1], b[5] - b[2]));
++						if (cull_result.directional_shadows[j].object_aabb_valid) {
++							cull_result.directional_shadows[j].object_aabb.merge_with(bounds);
++						} else {
++							cull_result.directional_shadows[j].object_aabb = bounds;
++							cull_result.directional_shadows[j].object_aabb_valid = true;
++						}
++					}
++				}
+ 				for (uint32_t k = 0; k < cull_data.cull->shadows[j].cascade_count; k++) {
++					if (object_caster && k >= cull_data.cull->shadows[j].object_from_cascade) {
++						break;
++					}
+ 					if (!light_culler->cull_directional_light(cull_data.scenario->instance_aabbs[i], j, k)) { // pass the cascade index
+ 						continue;
+ 					}
+@@ -3644,6 +3670,49 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
+ 				}
+ 				max_shadows_used++;
+ 			}
++
++			// Mariner E10b: object shadow - an orthographic map along the light fitted to the bounds of its casters.
++			bool object_shadow = false;
++			const InstanceCullResult::DirectionalShadow &ds = scene_cull_result.directional_shadows[i];
++			if (cull.shadows[i].object_layers != 0 && ds.object_aabb_valid && ds.object_instances.size() > 0 && max_shadows_used < MAX_UPDATE_SHADOWS) {
++				const Basis &basis = cull.shadows[i].basis;
++				const Vector3 x_vec = basis.get_column(Vector3::AXIS_X).normalized();
++				const Vector3 y_vec = basis.get_column(Vector3::AXIS_Y).normalized();
++				const Vector3 z_vec = basis.get_column(Vector3::AXIS_Z).normalized(); // Towards the light.
++				real_t mn[3] = { 1e30, 1e30, 1e30 };
++				real_t mx[3] = { -1e30, -1e30, -1e30 };
++				for (int c = 0; c < 8; c++) {
++					const Vector3 p = ds.object_aabb.get_endpoint(c);
++					const real_t d[3] = { x_vec.dot(p), y_vec.dot(p), z_vec.dot(p) };
++					for (int a = 0; a < 3; a++) {
++						mn[a] = MIN(mn[a], d[a]);
++						mx[a] = MAX(mx[a], d[a]);
++					}
++				}
++				const int size = MAX(64, cull.shadows[i].object_size);
++				// A texel of margin on each side; receivers up to the size of the casters again (and at least 50 m)
++				// beyond them along the light (the sea under a ship). Farther receivers clamp to the far plane.
++				const real_t extent = MAX(mx[0] - mn[0], mx[1] - mn[1]);
++				const real_t margin = extent / size * 2.0 + 0.05;
++				const real_t half_x = (mx[0] - mn[0]) * 0.5 + margin;
++				const real_t half_y = (mx[1] - mn[1]) * 0.5 + margin;
++				const real_t z_top = mx[2] + margin;
++				const real_t zfar = (mx[2] - mn[2]) + margin + MAX(real_t(50.0), mx[2] - mn[2]);
++				Projection ortho;
++				ortho.set_orthogonal(-half_x, half_x, -half_y, half_y, 0, zfar);
++				Transform3D xform;
++				xform.basis = Basis(x_vec, y_vec, z_vec);
++				xform.origin = x_vec * ((mn[0] + mx[0]) * 0.5) + y_vec * ((mn[1] + mx[1]) * 0.5) + z_vec * z_top;
++				const real_t texel = MAX(half_x, half_y) * 2.0 / size;
++				RSG::light_storage->light_instance_set_shadow_transform(cull.shadows[i].light_instance, ortho, xform, zfar, 0, 4, texel, zfar, 0, Vector2(1.0 / (2.0 * half_x), 1.0 / (2.0 * half_y)));
++				render_shadow_data[max_shadows_used].light = cull.shadows[i].light_instance;
++				render_shadow_data[max_shadows_used].pass = 4;
++				render_shadow_data[max_shadows_used].instances.merge_unordered(scene_cull_result.directional_shadows[i].object_instances);
++				render_shadow_data[max_shadows_used].cache = false;
++				max_shadows_used++;
++				object_shadow = true;
++			}
++			RSG::light_storage->light_instance_set_directional_object_shadow(cull.shadows[i].light_instance, object_shadow);
+ 		}
+ 
+ 		// Positional Shadows
+diff --git a/servers/rendering/renderer_scene_cull.h b/servers/rendering/renderer_scene_cull.h
+index 401b182e8..d13a080f8 100644
+--- a/servers/rendering/renderer_scene_cull.h
++++ b/servers/rendering/renderer_scene_cull.h
+@@ -917,6 +917,10 @@ public:
+ 			PagedArray<RenderGeometryInstance *> cascade_dynamic_instances[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES];
+ 			uint64_t cascade_static_hash_sum[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES] = {};
+ 			uint64_t cascade_static_hash_xor[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES] = {};
++			// Mariner E10b: casters of the object shadow and their bounds.
++			PagedArray<RenderGeometryInstance *> object_instances;
++			AABB object_aabb;
++			bool object_aabb_valid = false;
+ 		} directional_shadows[RendererSceneRender::MAX_DIRECTIONAL_LIGHTS];
+ 
+ 		PagedArray<RenderGeometryInstance *> sdfgi_region_geometry_instances[SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE];
+@@ -941,6 +945,9 @@ public:
+ 					directional_shadows[i].cascade_static_hash_sum[j] = 0;
+ 					directional_shadows[i].cascade_static_hash_xor[j] = 0;
+ 				}
++				directional_shadows[i].object_instances.clear();
++				directional_shadows[i].object_aabb = AABB();
++				directional_shadows[i].object_aabb_valid = false;
+ 			}
+ 
+ 			for (int i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
+@@ -969,6 +976,7 @@ public:
+ 					directional_shadows[i].cascade_static_instances[j].reset();
+ 					directional_shadows[i].cascade_dynamic_instances[j].reset();
+ 				}
++				directional_shadows[i].object_instances.reset();
+ 			}
+ 
+ 			for (int i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
+@@ -1000,6 +1008,15 @@ public:
+ 					directional_shadows[i].cascade_static_hash_sum[j] += p_cull_result.directional_shadows[i].cascade_static_hash_sum[j];
+ 					directional_shadows[i].cascade_static_hash_xor[j] ^= p_cull_result.directional_shadows[i].cascade_static_hash_xor[j];
+ 				}
++				directional_shadows[i].object_instances.merge_unordered(p_cull_result.directional_shadows[i].object_instances);
++				if (p_cull_result.directional_shadows[i].object_aabb_valid) {
++					if (directional_shadows[i].object_aabb_valid) {
++						directional_shadows[i].object_aabb.merge_with(p_cull_result.directional_shadows[i].object_aabb);
++					} else {
++						directional_shadows[i].object_aabb = p_cull_result.directional_shadows[i].object_aabb;
++						directional_shadows[i].object_aabb_valid = true;
++					}
++				}
+ 			}
+ 
+ 			for (int i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
+@@ -1028,6 +1045,7 @@ public:
+ 					directional_shadows[i].cascade_static_instances[j].set_page_pool(p_geometry_instance_pool);
+ 					directional_shadows[i].cascade_dynamic_instances[j].set_page_pool(p_geometry_instance_pool);
+ 				}
++				directional_shadows[i].object_instances.set_page_pool(p_geometry_instance_pool);
+ 			}
+ 
+ 			for (int i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
+@@ -1139,6 +1157,11 @@ public:
+ 		struct Shadow {
+ 			RID light_instance;
+ 			uint32_t caster_mask;
++			// Mariner E10b: object shadow layers (0 = none) and the first cascade they are left out of.
++			uint32_t object_layers = 0;
++			uint32_t object_from_cascade = 1;
++			int object_size = 2048;
++			Basis basis; // Orientation the cascades were set up with.
+ 			struct Cascade {
+ 				Frustum frustum;
+ 
+diff --git a/servers/rendering/renderer_scene_render.h b/servers/rendering/renderer_scene_render.h
+index e651e6f3c..4296c3dd0 100644
+--- a/servers/rendering/renderer_scene_render.h
++++ b/servers/rendering/renderer_scene_render.h
+@@ -281,6 +281,9 @@ public:
+ 	// (drawn as without the cache), "static_instances" / "dynamic_instances" (draws of the last frame).
+ 	virtual void directional_shadow_cache_set_enabled(bool p_enabled) {}
+ 	virtual Dictionary directional_shadow_cache_get_stats() const { return Dictionary(); }
++	// Mariner E10b: the renderer draws and samples the directional object shadow (otherwise its casters stay in the
++	// cascades).
++	virtual bool directional_object_shadow_is_supported() const { return false; }
+ 
+ 	virtual Ref<Image> environment_bake_panorama(RID p_env, bool p_bake_irradiance, const Size2i &p_size) = 0;
+ 
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index 1c225980c..3f8ba00c5 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -2549,6 +2549,7 @@ void RenderingServer::_bind_methods() {
+ 
+ 	ClassDB::bind_method(D_METHOD("light_directional_set_shadow_mode", "light", "mode"), &RenderingServer::light_directional_set_shadow_mode);
+ 	ClassDB::bind_method(D_METHOD("light_directional_set_blend_splits", "light", "enable"), &RenderingServer::light_directional_set_blend_splits);
++	ClassDB::bind_method(D_METHOD("light_directional_set_object_shadow", "light", "layers", "size", "from_cascade"), &RenderingServer::light_directional_set_object_shadow);
+ 	ClassDB::bind_method(D_METHOD("light_directional_set_sky_mode", "light", "mode"), &RenderingServer::light_directional_set_sky_mode);
+ 
+ 	ClassDB::bind_method(D_METHOD("light_area_set_size", "light", "size"), &RenderingServer::light_area_set_size);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index fbd2ff2c6..b253980ad 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -326,6 +326,7 @@ public:
+ 
+ 	virtual void light_directional_set_shadow_mode(RID p_light, RSE::LightDirectionalShadowMode p_mode) = 0;
+ 	virtual void light_directional_set_blend_splits(RID p_light, bool p_enable) = 0;
++	virtual void light_directional_set_object_shadow(RID p_light, uint32_t p_layers, int p_size, int p_from_cascade) = 0; // Mariner E10b.
+ 	virtual void light_directional_set_sky_mode(RID p_light, RSE::LightDirectionalSkyMode p_mode) = 0;
+ 
+ 	virtual void light_area_set_size(RID p_light, const Vector2 &p_size) = 0;
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index cd75eed60..b49489099 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -499,6 +499,7 @@ public:
+ 
+ 	FUNC2(light_directional_set_shadow_mode, RID, RSE::LightDirectionalShadowMode)
+ 	FUNC2(light_directional_set_blend_splits, RID, bool)
++	FUNC4(light_directional_set_object_shadow, RID, uint32_t, int, int)
+ 	FUNC2(light_directional_set_sky_mode, RID, RSE::LightDirectionalSkyMode)
+ 
+ 	FUNC2(light_area_set_size, RID, const Vector2 &)
+diff --git a/servers/rendering/storage/light_storage.h b/servers/rendering/storage/light_storage.h
+index fe2f4db53..d94e8eacf 100644
+--- a/servers/rendering/storage/light_storage.h
++++ b/servers/rendering/storage/light_storage.h
+@@ -71,6 +71,15 @@ public:
+ 	virtual void light_directional_set_shadow_mode(RID p_light, RSE::LightDirectionalShadowMode p_mode) = 0;
+ 	virtual void light_directional_set_blend_splits(RID p_light, bool p_enable) = 0;
+ 	virtual bool light_directional_get_blend_splits(RID p_light) const = 0;
++
++	// Mariner E10b: object shadow - instances on `p_layers` cast their directional shadow into a separate map fitted to
++	// them (`p_size` texels square) instead of the cascades from `p_from_cascade` on. Renderers without it ignore it.
++	virtual void light_directional_set_object_shadow(RID p_light, uint32_t p_layers, int p_size, int p_from_cascade) {}
++	virtual uint32_t light_directional_get_object_shadow_layers(RID p_light) const { return 0; }
++	virtual int light_directional_get_object_shadow_size(RID p_light) const { return 0; }
++	virtual int light_directional_get_object_shadow_from_cascade(RID p_light) const { return 0; }
++	// Per frame from the scene cull: the object shadow of this light instance is drawn (pass 4, transform in slot 4).
++	virtual void light_instance_set_directional_object_shadow(RID p_light_instance, bool p_enabled) {}
+ 	virtual void light_directional_set_sky_mode(RID p_light, RSE::LightDirectionalSkyMode p_mode) = 0;
+ 	virtual RSE::LightDirectionalSkyMode light_directional_get_sky_mode(RID p_light) const = 0;
+ 
+diff --git a/tests/mariner/test_mariner_shadow_cache.cpp b/tests/mariner/test_mariner_shadow_cache.cpp
+index 7e916c8cf..0021b0315 100644
+--- a/tests/mariner/test_mariner_shadow_cache.cpp
++++ b/tests/mariner/test_mariner_shadow_cache.cpp
+@@ -35,6 +35,7 @@ TEST_FORCE_LINK(test_mariner_shadow_cache)
+ #include "core/config/project_settings.h"
+ #include "core/object/class_db.h"
+ #include "core/object/method_bind.h"
++#include "scene/3d/light_3d.h"
+ #include "scene/3d/mesh_instance_3d.h"
+ #include "servers/rendering/renderer_scene_cull.h"
+ #include "servers/rendering/rendering_server.h"
+@@ -171,4 +172,51 @@ TEST_CASE("[Mariner][E10] Static set hash: order-independent, sensitive to membe
+ 	CHECK(set_hash(LocalVector<Item>()) != set_hash(a));
+ }
+ 
++TEST_CASE("[Mariner][E10b] DirectionalLight3D object shadow: properties, defaults, RenderingServer method") {
++	struct Prop {
++		const char *name;
++		Variant value;
++		PropertyHint hint;
++	};
++	const Prop props[] = {
++		{ "object_shadow_layers", 0, PROPERTY_HINT_LAYERS_3D_RENDER },
++		{ "object_shadow_size", 2048, PROPERTY_HINT_ENUM },
++		{ "object_shadow_from_cascade", 1, PROPERTY_HINT_RANGE },
++	};
++	for (const Prop &prop : props) {
++		INFO(prop.name);
++		PropertyInfo pi;
++		REQUIRE(ClassDB::get_property_info("DirectionalLight3D", prop.name, &pi));
++		CHECK(pi.type == Variant::INT);
++		CHECK(pi.hint == prop.hint);
++		bool valid = false;
++		CHECK(ClassDB::class_get_default_property_value("DirectionalLight3D", prop.name, &valid) == prop.value);
++		CHECK(valid);
++	}
++
++	MethodBind *m = ClassDB::get_method("RenderingServer", "light_directional_set_object_shadow");
++	REQUIRE(m != nullptr);
++	CHECK(m->get_argument_count() == 4);
++	CHECK(m->get_argument_type(0) == Variant::RID);
++	CHECK(m->get_argument_type(1) == Variant::INT);
++	CHECK(m->get_argument_type(2) == Variant::INT);
++	CHECK(m->get_argument_type(3) == Variant::INT);
++
++	// Setters clamp: power of two 64..16384, cascade 0..4.
++	DirectionalLight3D *light = memnew(DirectionalLight3D);
++	light->set_object_shadow_size(3000);
++	CHECK(light->get_object_shadow_size() == 4096);
++	light->set_object_shadow_size(10);
++	CHECK(light->get_object_shadow_size() == 64);
++	light->set_object_shadow_size(100000);
++	CHECK(light->get_object_shadow_size() == 16384);
++	light->set_object_shadow_from_cascade(9);
++	CHECK(light->get_object_shadow_from_cascade() == 4);
++	light->set_object_shadow_from_cascade(-1);
++	CHECK(light->get_object_shadow_from_cascade() == 0);
++	light->set_object_shadow_layers(1 << 1);
++	CHECK(light->get_object_shadow_layers() == (1u << 1));
++	memdelete(light);
++}
++
+ } // namespace TestMarinerShadowCache
+-- 
+2.43.0
+

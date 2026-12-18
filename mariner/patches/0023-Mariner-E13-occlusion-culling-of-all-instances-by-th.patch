@@ -1,0 +1,1402 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 3 Nov 2026 23:31:49 +0000
+Subject: [PATCH 023/119] Mariner E13: occlusion culling of all instances by
+ the depth of earlier frames
+
+Viewport.use_hiz_occlusion_culling (RS.viewport_set_use_hiz_occlusion_culling,
+project setting rendering/occlusion_culling/use_hiz_occlusion_culling): the
+Forward+ renderer reduces the depth pre-pass to a grid of the farthest
+distance per cell (hiz_buffer_width, 256) and reads it back asynchronously.
+Before culling, RendererSceneCull reprojects the newest grid into the current
+camera (cells moved as quads, nearest wins, revealed parts unknown) on the
+worker threads and fills the stock HZBuffer the instance culling tests boxes
+against. No OccluderInstance3D needed. For cameras on vehicles,
+Viewport.hiz_occlusion_reference / _radius: near cells move with the vehicle.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/ProjectSettings.xml               |   7 +
+ doc/classes/RenderingServer.xml               |  17 ++
+ doc/classes/Viewport.xml                      |  10 +
+ scene/main/scene_tree.cpp                     |   1 +
+ scene/main/viewport.cpp                       |  42 ++++
+ scene/main/viewport.h                         |  11 +
+ .../effects/hiz_occlusion_depth.cpp           |  77 ++++++
+ .../renderer_rd/effects/hiz_occlusion_depth.h |  61 +++++
+ .../render_forward_clustered.cpp              |  38 ++-
+ .../render_forward_clustered.h                |   4 +
+ .../shaders/effects/hiz_occlusion_depth.glsl  |  57 +++++
+ .../storage_rd/render_scene_buffers_rd.cpp    |  66 +++++
+ .../storage_rd/render_scene_buffers_rd.h      |  21 ++
+ servers/rendering/renderer_scene_cull.cpp     |  14 ++
+ .../renderer_scene_hiz_occlusion.cpp          | 226 ++++++++++++++++++
+ .../rendering/renderer_scene_hiz_occlusion.h  | 118 +++++++++
+ servers/rendering/renderer_viewport.cpp       |  28 +++
+ servers/rendering/renderer_viewport.h         |   7 +
+ servers/rendering/rendering_server.cpp        |   3 +
+ servers/rendering/rendering_server.h          |   2 +
+ servers/rendering/rendering_server_default.h  |   2 +
+ .../rendering/storage/render_scene_buffers.h  |   5 +
+ tests/mariner/test_mariner_hiz.cpp            | 171 +++++++++++++
+ 23 files changed, 986 insertions(+), 2 deletions(-)
+ create mode 100644 servers/rendering/renderer_rd/effects/hiz_occlusion_depth.cpp
+ create mode 100644 servers/rendering/renderer_rd/effects/hiz_occlusion_depth.h
+ create mode 100644 servers/rendering/renderer_rd/shaders/effects/hiz_occlusion_depth.glsl
+ create mode 100644 servers/rendering/renderer_scene_hiz_occlusion.cpp
+ create mode 100644 servers/rendering/renderer_scene_hiz_occlusion.h
+ create mode 100644 tests/mariner/test_mariner_hiz.cpp
+
+diff --git a/doc/classes/ProjectSettings.xml b/doc/classes/ProjectSettings.xml
+index 64f5f86deb..35616b8df8 100644
+--- a/doc/classes/ProjectSettings.xml
++++ b/doc/classes/ProjectSettings.xml
+@@ -3299,6 +3299,10 @@
+ 			The [url=https://en.wikipedia.org/wiki/Bounding_volume_hierarchy]Bounding Volume Hierarchy[/url] quality to use when rendering the occlusion culling buffer. Higher values will result in more accurate occlusion culling, at the cost of higher CPU usage. See also [member rendering/occlusion_culling/occlusion_rays_per_thread].
+ 			[b]Note:[/b] This property is only read when the project starts. To adjust the BVH build quality at runtime, use [method RenderingServer.viewport_set_occlusion_culling_build_quality].
+ 		</member>
++		<member name="rendering/occlusion_culling/hiz_buffer_width" type="int" setter="" getter="" default="256">
++			Width of the grid of depth cells used by [member Viewport.use_hiz_occlusion_culling] (the height follows the aspect ratio of the viewport). Higher values cull smaller gaps more precisely, at a higher CPU cost of the reprojection (about [code]width * height[/code] cells per frame). Mariner engine patch E13.
++			[b]Note:[/b] This property is only read when the project starts.
++		</member>
+ 		<member name="rendering/occlusion_culling/jitter_projection" type="bool" setter="" getter="" default="true">
+ 			If [code]true[/code], the projection used for rendering the occlusion buffer will be jittered. This can help prevent objects being incorrectly culled when visible through small gaps.
+ 		</member>
+@@ -3306,6 +3310,9 @@
+ 			The number of occlusion rays traced per CPU thread. Higher values will result in more accurate occlusion culling, at the cost of higher CPU usage. The occlusion culling buffer's pixel count is roughly equal to [code]occlusion_rays_per_thread * number_of_logical_cpu_cores[/code], so it will depend on the system's CPU. Therefore, CPUs with fewer cores will use a lower resolution to attempt keeping performance costs even across devices. See also [member rendering/occlusion_culling/bvh_build_quality].
+ 			[b]Note:[/b] This property is only read when the project starts. To adjust the number of occlusion rays traced per thread at runtime, use [method RenderingServer.viewport_set_occlusion_rays_per_thread].
+ 		</member>
++		<member name="rendering/occlusion_culling/use_hiz_occlusion_culling" type="bool" setter="" getter="" default="false">
++			If [code]true[/code], the root viewport culls objects hidden behind what it rendered in earlier frames, see [member Viewport.use_hiz_occlusion_culling]. Mariner engine patch E13.
++		</member>
+ 		<member name="rendering/occlusion_culling/use_occlusion_culling" type="bool" setter="" getter="" default="false">
+ 			If [code]true[/code], [OccluderInstance3D] nodes will be usable for occlusion culling in 3D in the root viewport. In custom viewports, [member Viewport.use_occlusion_culling] must be set to [code]true[/code] instead.
+ 			[b]Note:[/b] Enabling occlusion culling has a cost on the CPU. Only enable occlusion culling if you actually plan to use it. Large open scenes with few or no objects blocking the view will generally not benefit much from occlusion culling. Large open scenes generally benefit more from mesh LOD and visibility ranges ([member GeometryInstance3D.visibility_range_begin] and [member GeometryInstance3D.visibility_range_end]) compared to occlusion culling.
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index 20d123d314..85cfa4e9cd 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -4517,6 +4517,15 @@
+ 				Sets the viewport's global transformation matrix.
+ 			</description>
+ 		</method>
++		<method name="viewport_set_hiz_occlusion_reference">
++			<return type="void" />
++			<param index="0" name="viewport" type="RID" />
++			<param index="1" name="reference" type="Transform3D" />
++			<param index="2" name="radius" type="float" />
++			<description>
++				Sets the reference frame of the camera's vehicle for [method viewport_set_use_hiz_occlusion_culling], see [member Viewport.hiz_occlusion_reference] and [member Viewport.hiz_occlusion_reference_radius].
++			</description>
++		</method>
+ 		<method name="viewport_set_measure_render_time">
+ 			<return type="void" />
+ 			<param index="0" name="viewport" type="RID" />
+@@ -4711,6 +4720,14 @@
+ 				Practically speaking, this means that the end result of the Viewport will not be clamped to the [code]0-1[/code] range and can be used in 3D rendering without color encoding adjustments. This allows 2D rendering to take advantage of effects requiring high dynamic range (e.g. 2D glow) as well as substantially improves the appearance of effects requiring highly detailed gradients. This setting has the same effect as [member Viewport.use_hdr_2d].
+ 			</description>
+ 		</method>
++		<method name="viewport_set_use_hiz_occlusion_culling">
++			<return type="void" />
++			<param index="0" name="viewport" type="RID" />
++			<param index="1" name="enable" type="bool" />
++			<description>
++				If [code]true[/code], the viewport culls objects hidden behind what it rendered in earlier frames, see [member Viewport.use_hiz_occlusion_culling].
++			</description>
++		</method>
+ 		<method name="viewport_set_use_occlusion_culling">
+ 			<return type="void" />
+ 			<param index="0" name="viewport" type="RID" />
+diff --git a/doc/classes/Viewport.xml b/doc/classes/Viewport.xml
+index e32403a79f..ae5c268cb8 100644
+--- a/doc/classes/Viewport.xml
++++ b/doc/classes/Viewport.xml
+@@ -385,6 +385,12 @@
+ 			A [SubViewportContainer] will automatically set this property to [code]false[/code] for the [Viewport] contained inside of it.
+ 			See also [method set_input_as_handled] and [method is_input_handled].
+ 		</member>
++		<member name="hiz_occlusion_reference" type="Transform3D" setter="set_hiz_occlusion_reference" getter="get_hiz_occlusion_reference">
++			The global transform of the vehicle the camera is on (a ship), for [member use_hiz_occlusion_culling]: set it every frame. Surfaces nearer to the camera than [member hiz_occlusion_reference_radius] move with it between the frame they were rendered in and the frame being culled.
++		</member>
++		<member name="hiz_occlusion_reference_radius" type="float" setter="set_hiz_occlusion_reference_radius" getter="get_hiz_occlusion_reference_radius" default="0.0">
++			Distance from the camera within which surfaces move with [member hiz_occlusion_reference] (the size of the vehicle). [code]0.0[/code]: everything is treated as part of the static world.
++		</member>
+ 		<member name="mesh_lod_threshold" type="float" setter="set_mesh_lod_threshold" getter="get_mesh_lod_threshold" default="1.0">
+ 			The automatic LOD bias to use for meshes rendered within the [Viewport] (this is analogous to [member ReflectionProbe.mesh_lod_threshold]). Higher values will use less detailed versions of meshes that have LOD variations generated. If set to [code]0.0[/code], automatic LOD is disabled. Increase [member mesh_lod_threshold] to improve performance at the cost of geometry detail.
+ 			To control this property on the root viewport, set the [member ProjectSettings.rendering/mesh_lod/lod_change/threshold_pixels] project setting.
+@@ -497,6 +503,10 @@
+ 			If [code]true[/code], 2D rendering will use a high dynamic range (HDR) [code]RGBA16[/code] format framebuffer. Additionally, 2D rendering will be performed on linear values and will be converted using the appropriate transfer function immediately before blitting to the screen (if the Viewport is attached to the screen).
+ 			Practically speaking, this means that the end result of the Viewport will not be clamped to the [code]0-1[/code] range and can be used in 3D rendering without color encoding adjustments. This allows 2D rendering to take advantage of effects requiring high dynamic range (e.g. 2D glow) as well as substantially improves the appearance of effects requiring highly detailed gradients.
+ 		</member>
++		<member name="use_hiz_occlusion_culling" type="bool" setter="set_use_hiz_occlusion_culling" getter="is_using_hiz_occlusion_culling" default="false">
++			If [code]true[/code], objects hidden behind what this viewport rendered in earlier frames are not drawn, without [OccluderInstance3D] nodes. The renderer reduces the depth buffer of each frame to a small grid ([member ProjectSettings.rendering/occlusion_culling/hiz_buffer_width]) and reads it back without waiting; before culling, the newest grid that arrived is reprojected into the current camera. Parts of the view that were hidden or outside the view then stay unknown and nothing is culled there, so moving the camera does not make objects pop in late; an object revealed by something that moves on its own (a door, another ship) may appear a few frames late. Replaces the [OccluderInstance3D] culling of this viewport ([member use_occlusion_culling]) while enabled. Forward+ only, one view (not XR), perspective cameras. Mariner engine patch E13.
++			[b]Note:[/b] For a camera on a moving vehicle, set [member hiz_occlusion_reference] to the vehicle's transform every frame and [member hiz_occlusion_reference_radius] to its size: surfaces nearer than the radius are then reprojected with the vehicle, not with the world.
++		</member>
+ 		<member name="use_occlusion_culling" type="bool" setter="set_use_occlusion_culling" getter="is_using_occlusion_culling" default="false">
+ 			If [code]true[/code], [OccluderInstance3D] nodes will be usable for occlusion culling in 3D for this viewport. For the root viewport, [member ProjectSettings.rendering/occlusion_culling/use_occlusion_culling] must be set to [code]true[/code] instead.
+ 			[b]Note:[/b] Enabling occlusion culling has a cost on the CPU. Only enable occlusion culling if you actually plan to use it, and think whether your scene can actually benefit from occlusion culling. Large, open scenes with few or no objects blocking the view will generally not benefit much from occlusion culling. Large open scenes generally benefit more from mesh LOD and visibility ranges ([member GeometryInstance3D.visibility_range_begin] and [member GeometryInstance3D.visibility_range_end]) compared to occlusion culling.
+diff --git a/scene/main/scene_tree.cpp b/scene/main/scene_tree.cpp
+index b755ff4296..3c4840a810 100644
+--- a/scene/main/scene_tree.cpp
++++ b/scene/main/scene_tree.cpp
+@@ -2163,6 +2163,7 @@ SceneTree::SceneTree() {
+ 
+ 	const bool use_occlusion_culling = GLOBAL_DEF("rendering/occlusion_culling/use_occlusion_culling", false);
+ 	root->set_use_occlusion_culling(use_occlusion_culling);
++	root->set_use_hiz_occlusion_culling(GLOBAL_DEF("rendering/occlusion_culling/use_hiz_occlusion_culling", false)); // Mariner E13.
+ 
+ 	float mesh_lod_threshold = GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/mesh_lod/lod_change/threshold_pixels", PROPERTY_HINT_RANGE, "0,1024,0.1"), 1.0);
+ 	root->set_mesh_lod_threshold(mesh_lod_threshold);
+diff --git a/scene/main/viewport.cpp b/scene/main/viewport.cpp
+index 8aa510bf73..85954a2cab 100644
+--- a/scene/main/viewport.cpp
++++ b/scene/main/viewport.cpp
+@@ -3935,6 +3935,39 @@ bool Viewport::is_using_occlusion_culling() const {
+ 	return use_occlusion_culling;
+ }
+ 
++void Viewport::set_use_hiz_occlusion_culling(bool p_enable) {
++	ERR_MAIN_THREAD_GUARD;
++	use_hiz_occlusion_culling = p_enable;
++	RS::get_singleton()->viewport_set_use_hiz_occlusion_culling(viewport, p_enable);
++}
++
++bool Viewport::is_using_hiz_occlusion_culling() const {
++	ERR_READ_THREAD_GUARD_V(false);
++	return use_hiz_occlusion_culling;
++}
++
++void Viewport::set_hiz_occlusion_reference(const Transform3D &p_reference) {
++	ERR_MAIN_THREAD_GUARD;
++	hiz_occlusion_reference = p_reference;
++	RS::get_singleton()->viewport_set_hiz_occlusion_reference(viewport, hiz_occlusion_reference, hiz_occlusion_reference_radius);
++}
++
++Transform3D Viewport::get_hiz_occlusion_reference() const {
++	ERR_READ_THREAD_GUARD_V(Transform3D());
++	return hiz_occlusion_reference;
++}
++
++void Viewport::set_hiz_occlusion_reference_radius(float p_radius) {
++	ERR_MAIN_THREAD_GUARD;
++	hiz_occlusion_reference_radius = MAX(p_radius, 0.0f);
++	RS::get_singleton()->viewport_set_hiz_occlusion_reference(viewport, hiz_occlusion_reference, hiz_occlusion_reference_radius);
++}
++
++float Viewport::get_hiz_occlusion_reference_radius() const {
++	ERR_READ_THREAD_GUARD_V(0.0);
++	return hiz_occlusion_reference_radius;
++}
++
+ void Viewport::set_raytracing_scene(bool p_enable) {
+ 	ERR_MAIN_THREAD_GUARD;
+ 	raytracing_scene = p_enable;
+@@ -5291,6 +5324,12 @@ void Viewport::_bind_methods() {
+ 
+ 	ClassDB::bind_method(D_METHOD("set_use_occlusion_culling", "enable"), &Viewport::set_use_occlusion_culling);
+ 	ClassDB::bind_method(D_METHOD("is_using_occlusion_culling"), &Viewport::is_using_occlusion_culling);
++	ClassDB::bind_method(D_METHOD("set_use_hiz_occlusion_culling", "enable"), &Viewport::set_use_hiz_occlusion_culling);
++	ClassDB::bind_method(D_METHOD("is_using_hiz_occlusion_culling"), &Viewport::is_using_hiz_occlusion_culling);
++	ClassDB::bind_method(D_METHOD("set_hiz_occlusion_reference", "reference"), &Viewport::set_hiz_occlusion_reference);
++	ClassDB::bind_method(D_METHOD("get_hiz_occlusion_reference"), &Viewport::get_hiz_occlusion_reference);
++	ClassDB::bind_method(D_METHOD("set_hiz_occlusion_reference_radius", "radius"), &Viewport::set_hiz_occlusion_reference_radius);
++	ClassDB::bind_method(D_METHOD("get_hiz_occlusion_reference_radius"), &Viewport::get_hiz_occlusion_reference_radius);
+ 	ClassDB::bind_method(D_METHOD("set_raytracing_scene", "enable"), &Viewport::set_raytracing_scene);
+ 	ClassDB::bind_method(D_METHOD("is_raytracing_scene_enabled"), &Viewport::is_raytracing_scene_enabled);
+ 	ClassDB::bind_method(D_METHOD("set_raytracing_scene_cull_mask", "cull_mask"), &Viewport::set_raytracing_scene_cull_mask);
+@@ -5483,6 +5522,9 @@ void Viewport::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "use_taa"), "set_use_taa", "is_using_taa");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "use_debanding"), "set_use_debanding", "is_using_debanding");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "use_occlusion_culling"), "set_use_occlusion_culling", "is_using_occlusion_culling");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "use_hiz_occlusion_culling"), "set_use_hiz_occlusion_culling", "is_using_hiz_occlusion_culling");
++	ADD_PROPERTY(PropertyInfo(Variant::TRANSFORM3D, "hiz_occlusion_reference", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NONE), "set_hiz_occlusion_reference", "get_hiz_occlusion_reference");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "hiz_occlusion_reference_radius", PROPERTY_HINT_RANGE, "0,1000,0.1,or_greater,suffix:m"), "set_hiz_occlusion_reference_radius", "get_hiz_occlusion_reference_radius");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "mesh_lod_threshold", PROPERTY_HINT_RANGE, "0,1024,0.1"), "set_mesh_lod_threshold", "get_mesh_lod_threshold");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug_draw", PROPERTY_HINT_ENUM, "Disabled,Unshaded,Lighting,Overdraw,Wireframe,Normal Buffer,VoxelGI Albedo,VoxelGI Lighting,VoxelGI Emission,Shadow Atlas,Directional Shadow Map,Scene Luminance,SSAO,SSIL,Directional Shadow Splits,Decal Atlas,SDFGI Cascades,SDFGI Probes,VoxelGI/SDFGI Buffer,Disable Mesh LOD,OmniLight3D Cluster,SpotLight3D Cluster,Decal Cluster,ReflectionProbe Cluster,Occlusion Culling Buffer,Motion Vectors,Internal Buffer,AreaLight3D Cluster,AreaLight3D Atlas"), "set_debug_draw", "get_debug_draw");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "use_hdr_2d"), "set_use_hdr_2d", "is_using_hdr_2d");
+diff --git a/scene/main/viewport.h b/scene/main/viewport.h
+index 4e43bc3f21..8acd49f8b9 100644
+--- a/scene/main/viewport.h
++++ b/scene/main/viewport.h
+@@ -335,6 +335,9 @@ private:
+ 	bool raytracing_scene = false;
+ 	uint32_t raytracing_scene_cull_mask = 0xFFFFF;
+ 	float raytracing_scene_distance = 0.0;
++	bool use_hiz_occlusion_culling = false; // Mariner E13.
++	Transform3D hiz_occlusion_reference;
++	float hiz_occlusion_reference_radius = 0.0;
+ 
+ 	Ref<ViewportTexture> default_texture;
+ 	HashSet<ViewportTexture *> viewport_textures;
+@@ -635,6 +638,14 @@ public:
+ 	void set_use_occlusion_culling(bool p_us_occlusion_culling);
+ 	bool is_using_occlusion_culling() const;
+ 
++	// Mariner E13: occlusion culling by the depth of earlier frames.
++	void set_use_hiz_occlusion_culling(bool p_enable);
++	bool is_using_hiz_occlusion_culling() const;
++	void set_hiz_occlusion_reference(const Transform3D &p_reference);
++	Transform3D get_hiz_occlusion_reference() const;
++	void set_hiz_occlusion_reference_radius(float p_radius);
++	float get_hiz_occlusion_reference_radius() const;
++
+ 	void set_raytracing_scene(bool p_enable);
+ 	bool is_raytracing_scene_enabled() const;
+ 	void set_raytracing_scene_cull_mask(uint32_t p_cull_mask);
+diff --git a/servers/rendering/renderer_rd/effects/hiz_occlusion_depth.cpp b/servers/rendering/renderer_rd/effects/hiz_occlusion_depth.cpp
+new file mode 100644
+index 0000000000..5414246019
+--- /dev/null
++++ b/servers/rendering/renderer_rd/effects/hiz_occlusion_depth.cpp
+@@ -0,0 +1,77 @@
++/**************************************************************************/
++/*  hiz_occlusion_depth.cpp                                               */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++
++#include "hiz_occlusion_depth.h"
++
++#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
++#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
++
++using namespace RendererRD;
++
++HiZOcclusionDepth::HiZOcclusionDepth() {
++	Vector<String> modes;
++	modes.push_back("");
++	shader.initialize(modes);
++	shader_version = shader.version_create();
++	pipeline = RD::get_singleton()->compute_pipeline_create(shader.version_get_shader(shader_version, 0));
++}
++
++HiZOcclusionDepth::~HiZOcclusionDepth() {
++	shader.version_free(shader_version);
++}
++
++void HiZOcclusionDepth::process(RID p_depth, const Size2i &p_depth_size, const Projection &p_projection, RID p_cells, const Size2i &p_cell_count) {
++	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
++	ERR_FAIL_NULL(uniform_set_cache);
++	MaterialStorage *material_storage = MaterialStorage::get_singleton();
++	ERR_FAIL_NULL(material_storage);
++
++	PushConstant push_constant = {};
++	const Projection inv = p_projection.inverse();
++	MaterialStorage::store_camera(inv, push_constant.inv_projection);
++	push_constant.depth_size[0] = p_depth_size.width;
++	push_constant.depth_size[1] = p_depth_size.height;
++	push_constant.cell_count[0] = p_cell_count.width;
++	push_constant.cell_count[1] = p_cell_count.height;
++	// Row 0 of the depth buffer at the top of the view (the usual Vulkan / D3D12 depth correction) or at the bottom.
++	push_constant.flip_y = inv.xform(Vector3(0.0, -1.0, 0.5)).y > 0.0 ? 1 : 0;
++
++	const RID shader_rd = shader.version_get_shader(shader_version, 0);
++	ERR_FAIL_COND(shader_rd.is_null());
++	const RID sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
++	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ sampler, p_depth }));
++	RD::Uniform u_cells(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, p_cells);
++
++	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
++	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, pipeline);
++	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rd, 0, u_depth, u_cells), 0);
++	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(PushConstant));
++	RD::get_singleton()->compute_list_dispatch_threads(compute_list, p_cell_count.width, p_cell_count.height, 1);
++	RD::get_singleton()->compute_list_end();
++}
+diff --git a/servers/rendering/renderer_rd/effects/hiz_occlusion_depth.h b/servers/rendering/renderer_rd/effects/hiz_occlusion_depth.h
+new file mode 100644
+index 0000000000..907b344f71
+--- /dev/null
++++ b/servers/rendering/renderer_rd/effects/hiz_occlusion_depth.h
+@@ -0,0 +1,61 @@
++/**************************************************************************/
++/*  hiz_occlusion_depth.h                                                 */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++
++#pragma once
++
++#include "servers/rendering/renderer_rd/shaders/effects/hiz_occlusion_depth.glsl.gen.h"
++#include "servers/rendering/rendering_device.h"
++
++namespace RendererRD {
++
++// Mariner E13: reduces the depth buffer to the grid of distances that RendererSceneHiZOcclusion reprojects.
++class HiZOcclusionDepth {
++	struct PushConstant {
++		float inv_projection[16];
++		int32_t depth_size[2];
++		int32_t cell_count[2];
++		uint32_t flip_y;
++		uint32_t pad[3];
++	};
++	static_assert(sizeof(PushConstant) == 96);
++
++	HizOcclusionDepthShaderRD shader;
++	RID shader_version;
++	RID pipeline;
++
++public:
++	HiZOcclusionDepth();
++	~HiZOcclusionDepth();
++
++	// p_depth: the depth buffer (sampled, p_depth_size), p_projection: as used for it (depth correction and jitter
++	// included). Writes p_cell_count floats per row into p_cells (storage buffer), row 0 at the bottom of the view.
++	void process(RID p_depth, const Size2i &p_depth_size, const Projection &p_projection, RID p_cells, const Size2i &p_cell_count);
++};
++
++} // namespace RendererRD
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 608550d301..088353969a 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -2282,6 +2282,17 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 	SceneShaderForwardClustered::ShaderSpecialization base_specialization = scene_shader.default_specialization;
+ 	base_specialization.use_depth_fog = p_render_data->environment.is_valid() && environment_get_fog_mode(p_render_data->environment) == RSE::EnvironmentFogMode::ENV_FOG_MODE_DEPTH;
+ 
++	bool using_ssao = depth_pre_pass && !is_reflection_probe && p_render_data->environment.is_valid() && environment_get_ssao_enabled(p_render_data->environment);
++
++	// Mariner E11: screen space contact shadows of a directional light, from the depth pre-pass, for the opaque pass.
++	Vector3 contact_direction;
++	float contact_length = 0.0;
++	const bool using_contact_shadows = depth_pre_pass && rb.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && contact_shadows && RendererRD::LightStorage::get_singleton()->get_directional_contact_shadow(contact_direction, contact_length);
++	contact_shadow_mask = RID();
++
++	// Mariner E13: the depth reduced for occlusion culling of the next frames (Viewport.use_hiz_occlusion_culling).
++	const bool using_hiz_occlusion = depth_pre_pass && rb.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && rb->hiz_occlusion.enabled && hiz_occlusion_depth && !p_render_data->scene_data->cam_projection.is_orthogonal();
++
+ 	if (depth_pre_pass) { //depth pre pass
+ 		bool needs_pre_resolve = _needs_post_prepass_render(p_render_data, using_sdfgi || using_voxelgi);
+ 		if (needs_pre_resolve) {
+@@ -2301,8 +2312,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 
+ 		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, nullptr, is_multiview, RID(), samplers, depth_prepass_uniform_buffer_index);
+ 
+-		bool finish_depth = using_ssao || using_ssil || using_sdfgi || using_voxelgi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth;
+-		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
++		bool finish_depth = using_ssao || using_ssil || using_sdfgi || using_voxelgi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth || using_contact_shadows || using_hiz_occlusion;
++		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
+ 		_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
+ 
+ 		RD::get_singleton()->draw_command_end_label();
+@@ -2355,6 +2366,20 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 	}
+ 	_pre_opaque_render(p_render_data, using_ssao, using_ssil, using_ssr, using_sscs, using_sdfgi || using_voxelgi, normal_roughness_views, voxel_gi_views);
+ 
++	if (using_hiz_occlusion) {
++		RENDER_TIMESTAMP("Hi-Z Occlusion Depth");
++		RD::get_singleton()->draw_command_begin_label("Hi-Z Occlusion Depth");
++		const Size2i size = rb->get_internal_size();
++		const int width = CLAMP(rb->hiz_occlusion.buffer_width, 32, 1024);
++		const Size2i cells(MIN(width, size.width), CLAMP(int(Math::round(float(width) * size.height / MAX(size.width, 1))), 1, size.height));
++		const int slot = rb->hiz_readback_acquire(cells);
++		if (slot >= 0) {
++			hiz_occlusion_depth->process(rb->get_depth_texture(0), size, p_render_data->scene_data->get_cam_projection(), rb->hiz_readback[slot].buffer, cells);
++			rb->hiz_readback_request(slot, p_render_data->scene_data->cam_transform, p_render_data->scene_data->cam_projection, RSG::rasterizer->get_frame_number());
++		}
++		RD::get_singleton()->draw_command_end_label();
++	}
++
+ 	// Mariner E12: DDGI probes (Environment.ddgi_enabled) on the raytracing scene, sampled by the color passes.
+ 	if (rb.is_valid() && !is_reflection_probe) {
+ 		const bool want_ddgi = !using_pathtracing && is_environment(p_render_data->environment) && environment_get_ddgi_enabled(p_render_data->environment) && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED;
+@@ -5877,6 +5902,7 @@ RenderForwardClustered::RenderForwardClustered() {
+ 	dlss_effect = memnew(RendererRD::DLSSEffect);
+ 	ss_effects = memnew(RendererRD::SSEffects);
+ 	contact_shadows = memnew(RendererRD::ContactShadows); // Mariner E11.
++	hiz_occlusion_depth = memnew(RendererRD::HiZOcclusionDepth); // Mariner E13.
+ 	ddgi = memnew(RenderDDGI); // Mariner E12 (shaders are created on first use).
+ #ifdef METAL_MFXTEMPORAL_ENABLED
+ 	motion_vectors_store = memnew(RendererRD::MotionVectorsStore);
+@@ -5894,6 +5920,14 @@ bool RenderForwardClustered::pathtracing_is_supported() const {
+ 
+ RenderForwardClustered::~RenderForwardClustered() {
+ 	_directional_shadow_cache_free(); // Mariner E10.
++	if (contact_shadows) {
++		memdelete(contact_shadows); // Mariner E11.
++		contact_shadows = nullptr;
++	}
++	if (hiz_occlusion_depth) {
++		memdelete(hiz_occlusion_depth); // Mariner E13.
++		hiz_occlusion_depth = nullptr;
++	}
+ 	if (pathtracer) {
+ 		memdelete(pathtracer);
+ 		pathtracer = nullptr;
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index 245eee8912..af9869963a 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -35,6 +35,7 @@
+ #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
+ #include "servers/rendering/renderer_rd/effects/dlss.h"
+ #include "servers/rendering/renderer_rd/effects/fsr2.h"
++#include "servers/rendering/renderer_rd/effects/hiz_occlusion_depth.h"
+ #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
+ #include "servers/rendering/renderer_rd/effects/ss_effects.h"
+ #include "servers/rendering/renderer_rd/effects/taa.h"
+@@ -787,6 +788,9 @@ private:
+ 	RenderDDGI *ddgi = nullptr; // DDGI probes (Mariner E12, Environment.ddgi_enabled).
+ 	RendererRD::DLSSEffect *dlss_effect = nullptr;
+ 	RendererRD::SSEffects *ss_effects = nullptr;
++	RendererRD::ContactShadows *contact_shadows = nullptr; // Mariner E11.
++	RendererRD::HiZOcclusionDepth *hiz_occlusion_depth = nullptr; // Mariner E13.
++	RID contact_shadow_mask; // Mariner E11: the mask of the frame being drawn (for the opaque pass), else null.
+ 
+ #ifdef METAL_MFXTEMPORAL_ENABLED
+ 	RendererRD::MFXTemporalEffect *mfx_temporal_effect = nullptr;
+diff --git a/servers/rendering/renderer_rd/shaders/effects/hiz_occlusion_depth.glsl b/servers/rendering/renderer_rd/shaders/effects/hiz_occlusion_depth.glsl
+new file mode 100644
+index 0000000000..dd3de05ddf
+--- /dev/null
++++ b/servers/rendering/renderer_rd/shaders/effects/hiz_occlusion_depth.glsl
+@@ -0,0 +1,57 @@
++#[compute]
++
++#version 450
++
++#VERSION_DEFINES
++
++// Mariner E13: the depth buffer reduced to a small grid of distances for occlusion culling on the CPU
++// (RendererSceneHiZOcclusion). Each cell holds the distance from the camera of the farthest surface seen in it, or
++// "no surface" where any of its pixels sees the sky: an object behind that distance is hidden in the whole cell.
++
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++layout(set = 0, binding = 0) uniform sampler2D depth_buffer;
++
++layout(set = 0, binding = 1, std430) restrict writeonly buffer Cells {
++	float data[];
++}
++cells;
++
++layout(push_constant, std430) uniform Params {
++	mat4 inv_projection; // Of the depth buffer (depth correction and jitter included).
++	ivec2 depth_size;
++	ivec2 cell_count;
++	uint flip_y; // Row 0 of the depth buffer is the top of the view: write it to the last row (row 0 = bottom).
++	uint pad0;
++	uint pad1;
++	uint pad2;
++}
++params;
++
++const float NO_SURFACE = 1e30;
++
++void main() {
++	ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
++	if (any(greaterThanEqual(cell, params.cell_count))) {
++		return;
++	}
++	// The pixels the cell overlaps (all of them, also those it shares with its neighbors).
++	ivec2 from = (cell * params.depth_size) / params.cell_count;
++	ivec2 to = min(((cell + 1) * params.depth_size + params.cell_count - 1) / params.cell_count, params.depth_size);
++
++	float farthest = 0.0;
++	for (int y = from.y; y < to.y && farthest < NO_SURFACE; y++) {
++		for (int x = from.x; x < to.x; x++) {
++			float depth = texelFetch(depth_buffer, ivec2(x, y), 0).r;
++			if (depth <= 0.0) { // Reverse Z: the far plane (sky).
++				farthest = NO_SURFACE;
++				break;
++			}
++			vec2 uv = (vec2(x, y) + 0.5) / vec2(params.depth_size);
++			vec4 v = params.inv_projection * vec4(uv * 2.0 - 1.0, depth, 1.0);
++			farthest = max(farthest, length(v.xyz / v.w));
++		}
++	}
++	int row = params.flip_y != 0u ? params.cell_count.y - 1 - cell.y : cell.y;
++	cells.data[row * params.cell_count.x + cell.x] = farthest;
++}
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+index 64caa40765..9af79a6bd1 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+@@ -31,6 +31,7 @@
+ #include "render_scene_buffers_rd.h"
+ #include "render_scene_buffers_rd.compat.inc"
+ 
++#include "core/object/callable_mp.h"
+ #include "core/object/class_db.h"
+ #include "servers/rendering/renderer_compositor.h"
+ #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+@@ -171,6 +172,70 @@ void RenderSceneBuffersRD::free_ddgi_volume(uint32_t p_volume) {
+ 	v = DDGIVolume();
+ }
+ 
++int RenderSceneBuffersRD::hiz_readback_acquire(const Size2i &p_size) {
++	for (uint32_t i = 0; i < HIZ_READBACK_SLOTS; i++) {
++		HiZReadback &slot = hiz_readback[i];
++		if (slot.pending) {
++			continue;
++		}
++		if (slot.buffer.is_valid() && slot.size != p_size) {
++			RD::get_singleton()->free_rid(slot.buffer);
++			slot.buffer = RID();
++		}
++		if (slot.buffer.is_null()) {
++			slot.buffer = RD::get_singleton()->storage_buffer_create(sizeof(float) * p_size.x * p_size.y);
++			slot.size = p_size;
++		}
++		return int(i);
++	}
++	return -1;
++}
++
++void RenderSceneBuffersRD::hiz_readback_request(int p_slot, const Transform3D &p_cam_transform, const Projection &p_projection, uint64_t p_frame) {
++	ERR_FAIL_INDEX(p_slot, int(HIZ_READBACK_SLOTS));
++	HiZReadback &slot = hiz_readback[p_slot];
++	slot.cam_transform = p_cam_transform;
++	slot.projection = p_projection;
++	slot.reference = hiz_occlusion.reference;
++	slot.reference_radius = hiz_occlusion.reference_radius;
++	slot.frame = p_frame;
++	if (RD::get_singleton()->buffer_get_data_async(slot.buffer, callable_mp(this, &RenderSceneBuffersRD::_hiz_readback_done).bind(p_slot)) == OK) {
++		slot.pending = true;
++	}
++}
++
++void RenderSceneBuffersRD::_hiz_readback_done(const PackedByteArray &p_data, int p_slot) {
++	ERR_FAIL_INDEX(p_slot, int(HIZ_READBACK_SLOTS));
++	HiZReadback &slot = hiz_readback[p_slot];
++	if (!slot.pending) {
++		return; // Freed meanwhile.
++	}
++	slot.pending = false;
++	RendererSceneHiZOcclusion::Snapshot &snapshot = hiz_occlusion.snapshot;
++	const int count = slot.size.x * slot.size.y;
++	if (p_data.size() != int64_t(sizeof(float)) * count || (snapshot.valid && snapshot.frame >= slot.frame)) {
++		return; // Not newer than the one we have (they may arrive out of order).
++	}
++	snapshot.distances.resize(count);
++	memcpy(snapshot.distances.ptr(), p_data.ptr(), sizeof(float) * count);
++	snapshot.size = slot.size;
++	snapshot.cam_transform = slot.cam_transform;
++	snapshot.projection = slot.projection;
++	snapshot.reference = slot.reference;
++	snapshot.reference_radius = slot.reference_radius;
++	snapshot.frame = slot.frame;
++	snapshot.valid = true;
++}
++
++void RenderSceneBuffersRD::free_hiz_readback() {
++	for (HiZReadback &slot : hiz_readback) {
++		if (slot.buffer.is_valid()) {
++			RD::get_singleton()->free_rid(slot.buffer);
++		}
++		slot = HiZReadback();
++	}
++}
++
+ void RenderSceneBuffersRD::free_ddgi() {
+ 	for (uint32_t i = 0; i < DDGI_VOLUME_MAX; i++) {
+ 		free_ddgi_volume(i);
+@@ -318,6 +383,7 @@ void RenderSceneBuffersRD::cleanup() {
+ 	free_raytracing_scene();
+ 	free_pathtracing();
+ 	free_ddgi();
++	free_hiz_readback();
+ 
+ 	// Clear weight_buffer / blur textures.
+ 	for (WeightBuffers &weight_buffer : weight_buffers) {
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+index 2530b016e1..6c8d7e0208 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+@@ -610,4 +610,25 @@ public:
+ 
+ 	void free_ddgi_volume(uint32_t p_volume);
+ 	void free_ddgi();
++
++	// Mariner E13: read backs of the reduced depth (RendererSceneHiZOcclusion), several in flight.
++	struct HiZReadback {
++		RID buffer;
++		Size2i size;
++		Transform3D cam_transform;
++		Projection projection;
++		Transform3D reference;
++		float reference_radius = 0.0;
++		uint64_t frame = 0;
++		bool pending = false;
++	};
++	static constexpr uint32_t HIZ_READBACK_SLOTS = 4;
++	HiZReadback hiz_readback[HIZ_READBACK_SLOTS];
++
++	// A free slot with a buffer for p_size cells, or -1 when all are in flight.
++	int hiz_readback_acquire(const Size2i &p_size);
++	// Starts the read back of the slot (after the reduction was recorded); the camera is that of the frame.
++	void hiz_readback_request(int p_slot, const Transform3D &p_cam_transform, const Projection &p_projection, uint64_t p_frame);
++	void _hiz_readback_done(const PackedByteArray &p_data, int p_slot);
++	void free_hiz_readback();
+ };
+diff --git a/servers/rendering/renderer_scene_cull.cpp b/servers/rendering/renderer_scene_cull.cpp
+index 776ad53bce..8d18302bf4 100644
+--- a/servers/rendering/renderer_scene_cull.cpp
++++ b/servers/rendering/renderer_scene_cull.cpp
+@@ -2957,6 +2957,16 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
+ 	// For now just cull on the first camera
+ 	RendererSceneOcclusionCull::get_singleton()->buffer_update(p_viewport, camera_data.main_transform, camera_data.main_projection, camera_data.is_orthogonal);
+ 
++	if (p_render_buffers.is_valid()) {
++		// Mariner E13: the depth of an earlier frame of this viewport, reprojected into this camera.
++		RendererSceneHiZOcclusion::State &hiz = p_render_buffers->hiz_occlusion;
++		hiz.ready = false;
++		if (hiz.enabled && camera_data.view_count == 1 && !camera_data.is_orthogonal && hiz.snapshot.valid && hiz.snapshot.frame + RendererSceneHiZOcclusion::MAX_SNAPSHOT_AGE >= RSG::rasterizer->get_frame_number()) {
++			RENDER_TIMESTAMP("Reproject Hi-Z Occlusion");
++			hiz.ready = hiz.buffer.reproject(hiz.snapshot, camera_data.main_transform, camera_data.main_projection, hiz.reference, hiz.reference_radius);
++		}
++	}
++
+ 	_render_scene(&camera_data, p_render_buffers, environment, camera->attributes, compositor, camera->visible_layers, p_scenario, p_viewport, p_shadow_atlas, RID(), -1, p_screen_mesh_lod_threshold, p_window_output_max_value, true, r_render_info);
+ #endif
+ }
+@@ -3688,6 +3698,10 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
+ 		cull_data.visible_layers = p_visible_layers;
+ 		cull_data.render_reflection_probe = render_reflection_probe;
+ 		cull_data.occlusion_buffer = RendererSceneOcclusionCull::get_singleton()->buffer_get_ptr(p_viewport);
++		if (p_reflection_probe.is_null() && p_render_buffers.is_valid() && p_render_buffers->hiz_occlusion.enabled) {
++			// Mariner E13: the reprojected depth of earlier frames replaces the occluder raster of this viewport.
++			cull_data.occlusion_buffer = p_render_buffers->hiz_occlusion.ready ? &p_render_buffers->hiz_occlusion.buffer : nullptr;
++		}
+ 		cull_data.camera_matrix = &p_camera_data->main_projection;
+ 		cull_data.visibility_viewport_mask = scenario->viewport_visibility_masks.has(p_viewport) ? scenario->viewport_visibility_masks[p_viewport] : 0;
+ #ifdef DEBUG_CULL_TIME
+diff --git a/servers/rendering/renderer_scene_hiz_occlusion.cpp b/servers/rendering/renderer_scene_hiz_occlusion.cpp
+new file mode 100644
+index 0000000000..443278b151
+--- /dev/null
++++ b/servers/rendering/renderer_scene_hiz_occlusion.cpp
+@@ -0,0 +1,226 @@
++/**************************************************************************/
++/*  renderer_scene_hiz_occlusion.cpp                                      */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "renderer_scene_hiz_occlusion.h"
++
++#include "core/object/worker_thread_pool.h"
++
++void RendererSceneHiZOcclusion::Buffer::_corner_chunk(uint32_t p_chunk, const SplatData *p_data) {
++	const int row = p_data->w + 1;
++	const int rows = p_data->h + 1;
++	const int corner_count = row * rows;
++	const int from = rows * p_chunk / p_data->chunks * row;
++	const int to = rows * (p_chunk + 1) / p_data->chunks * row;
++	for (int f = 0; f < p_data->frames; f++) {
++		const Basis &basis = p_data->basis[f];
++		for (int i = from; i < to; i++) {
++			const Vector3 r = basis.xform(corner_dirs[i]);
++			corner_view[f * corner_count + i] = r;
++			corner_clip[f * corner_count + i] = p_data->projection.xform(Vector4(r.x, r.y, r.z, 0.0f));
++		}
++	}
++}
++
++void RendererSceneHiZOcclusion::Buffer::_splat_chunk(uint32_t p_chunk, const SplatData *p_data) {
++	const int w = p_data->w;
++	const int h = p_data->h;
++	const int y_from = h * p_chunk / p_data->chunks;
++	const int y_to = h * (p_chunk + 1) / p_data->chunks;
++	float *dst = p_data->targets[p_chunk];
++	if (p_chunk > 0) {
++		for (int i = 0; i < w * h; i++) {
++			dst[i] = FLT_MAX;
++		}
++	}
++	const float *src = p_data->src;
++	const int corner_count = p_data->corner_count;
++	const int corner_offsets[4] = { 0, 1, w + 1, w + 2 };
++	uint32_t splats = 0;
++
++	for (int y = y_from; y < y_to; y++) {
++		for (int x = 0; x < w; x++) {
++			const float d = src[y * w + x];
++			if (!(d > 0.0f) || d >= NO_SURFACE * 0.5f) {
++				continue; // Sky (or a cell with sky in it): no occluder.
++			}
++			const int f = (p_data->use_reference && d < p_data->radius) ? 1 : 0;
++			const Vector3 *views = &corner_view[f * corner_count + y * (w + 1) + x];
++			const Vector4 *clips = &corner_clip[f * corner_count + y * (w + 1) + x];
++			const Vector3 &origin_view = p_data->origin_view[f];
++			const Vector4 &origin_clip = p_data->origin_clip[f];
++			float min_u = FLT_MAX;
++			float min_v = FLT_MAX;
++			float max_u = -FLT_MAX;
++			float max_v = -FLT_MAX;
++			float far_distance_sq = 0.0f;
++			bool in_front = true;
++			for (int c = 0; c < 4; c++) {
++				const Vector3 p = views[corner_offsets[c]] * d + origin_view;
++				if (-p.z < p_data->z_near) {
++					in_front = false; // Crosses the near plane: its extent on screen is unknown, skip it (conservative).
++					break;
++				}
++				const Vector4 clip = clips[corner_offsets[c]] * d + origin_clip;
++				const float inv_w = 1.0f / clip.w;
++				const float u = clip.x * inv_w * 0.5f + 0.5f;
++				const float v = clip.y * inv_w * 0.5f + 0.5f;
++				min_u = MIN(min_u, u);
++				max_u = MAX(max_u, u);
++				min_v = MIN(min_v, v);
++				max_v = MAX(max_v, v);
++				far_distance_sq = MAX(far_distance_sq, p.length_squared());
++			}
++			if (!in_front) {
++				continue;
++			}
++			// The target cells whose centers the moved cell covers.
++			const int x0 = MAX(0, int(Math::ceil(min_u * w - 0.5f)));
++			const int x1 = MIN(w - 1, int(Math::floor(max_u * w - 0.5f)));
++			const int y0 = MAX(0, int(Math::ceil(min_v * h - 0.5f)));
++			const int y1 = MIN(h - 1, int(Math::floor(max_v * h - 0.5f)));
++			if (x0 > x1 || y0 > y1) {
++				continue;
++			}
++			splats++;
++			const float far_distance = Math::sqrt(far_distance_sq);
++			for (int ty = y0; ty <= y1; ty++) {
++				float *row = &dst[ty * w];
++				for (int tx = x0; tx <= x1; tx++) {
++					row[tx] = MIN(row[tx], far_distance);
++				}
++			}
++		}
++	}
++	p_data->splats[p_chunk] = splats;
++}
++
++bool RendererSceneHiZOcclusion::Buffer::reproject(const Snapshot &p_snapshot, const Transform3D &p_cam_transform, const Projection &p_projection, const Transform3D &p_reference, float p_reference_radius) {
++	last_splats = 0;
++	last_covered = 0;
++	const Size2i size = p_snapshot.size;
++	if (!p_snapshot.valid || size.x <= 0 || size.y <= 0 || p_snapshot.distances.size() != uint32_t(size.x * size.y) || p_projection.is_orthogonal() || p_snapshot.projection.is_orthogonal()) {
++		clear();
++		return false;
++	}
++	resize(size);
++
++	const int w = size.x;
++	const int h = size.y;
++	// Unit view directions of the cell corners of the snapshot's camera (row 0 at the bottom, as the pyramid).
++	if (corner_size != size || !(corner_projection == p_snapshot.projection)) {
++		corner_size = size;
++		corner_projection = p_snapshot.projection;
++		corner_dirs.resize((w + 1) * (h + 1));
++		const Projection inv = p_snapshot.projection.inverse();
++		for (int y = 0; y <= h; y++) {
++			for (int x = 0; x <= w; x++) {
++				const Vector3 near_point = inv.xform(Vector3(2.0f * x / w - 1.0f, 2.0f * y / h - 1.0f, -1.0f));
++				corner_dirs[y * (w + 1) + x] = near_point.normalized();
++			}
++		}
++	}
++
++	float *dst = mips[0];
++	for (int i = 0; i < w * h; i++) {
++		dst[i] = FLT_MAX;
++	}
++
++	const Transform3D view_inv = p_cam_transform.affine_inverse();
++	const bool use_reference = p_reference_radius > 0.0f && p_snapshot.reference_radius > 0.0f;
++	const Transform3D to_view[2] = {
++		view_inv * p_snapshot.cam_transform, // Static world.
++		view_inv * p_reference * p_snapshot.reference.affine_inverse() * p_snapshot.cam_transform, // With the reference frame.
++	};
++	// A corner at distance d of a cell is d * (R * dir) + t in the new view and d * (P * R * dir) + P * t in clip space:
++	// transform the corner directions once per frame, not every corner of every cell.
++	const int corner_count = (w + 1) * (h + 1);
++	const int frames = use_reference ? 2 : 1;
++	corner_view.resize(corner_count * frames);
++	corner_clip.resize(corner_count * frames);
++	Vector3 origin_view[2];
++	Vector4 origin_clip[2];
++	for (int f = 0; f < frames; f++) {
++		origin_view[f] = to_view[f].origin;
++		origin_clip[f] = p_projection.xform(Vector4(origin_view[f].x, origin_view[f].y, origin_view[f].z, 1.0f));
++	}
++
++	// Both passes run in bands of rows on the worker threads: the corners, then the cells, each band of cells into its
++	// own target; then the nearest wins.
++	SplatData data;
++	data.basis[0] = to_view[0].basis;
++	data.basis[1] = to_view[1].basis;
++	data.projection = p_projection;
++	data.frames = frames;
++	data.src = p_snapshot.distances.ptr();
++	data.w = w;
++	data.h = h;
++	data.corner_count = corner_count;
++	data.use_reference = use_reference;
++	data.radius = p_snapshot.reference_radius;
++	data.z_near = p_projection.get_z_near();
++	for (int f = 0; f < 2; f++) {
++		data.origin_view[f] = origin_view[f];
++		data.origin_clip[f] = origin_clip[f];
++	}
++	const int chunks = CLAMP(MIN(WorkerThreadPool::get_singleton()->get_thread_count(), h / 8), 1, MAX_CHUNKS);
++	data.chunks = chunks;
++	chunk_targets.resize((chunks - 1) * w * h);
++	for (int c = 0; c < chunks; c++) {
++		data.targets[c] = c == 0 ? dst : &chunk_targets[(c - 1) * w * h];
++		data.splats[c] = 0;
++	}
++	if (chunks > 1) {
++		WorkerThreadPool::GroupID corners = WorkerThreadPool::get_singleton()->add_template_group_task(this, &Buffer::_corner_chunk, &data, chunks, -1, true, SNAME("HiZOcclusionCorners"));
++		WorkerThreadPool::get_singleton()->wait_for_group_task_completion(corners);
++		WorkerThreadPool::GroupID group = WorkerThreadPool::get_singleton()->add_template_group_task(this, &Buffer::_splat_chunk, &data, chunks, -1, true, SNAME("HiZOcclusionReproject"));
++		WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group);
++		for (int c = 1; c < chunks; c++) {
++			const float *other = data.targets[c];
++			for (int i = 0; i < w * h; i++) {
++				dst[i] = MIN(dst[i], other[i]);
++			}
++		}
++	} else {
++		_corner_chunk(0, &data);
++		_splat_chunk(0, &data);
++	}
++	for (int c = 0; c < chunks; c++) {
++		last_splats += data.splats[c];
++	}
++
++	for (int i = 0; i < w * h; i++) {
++		if (dst[i] < FLT_MAX) {
++			last_covered++;
++		}
++	}
++	debug_tex_range = p_projection.get_z_far();
++	update_mips();
++	return true;
++}
+diff --git a/servers/rendering/renderer_scene_hiz_occlusion.h b/servers/rendering/renderer_scene_hiz_occlusion.h
+new file mode 100644
+index 0000000000..aa1df673e8
+--- /dev/null
++++ b/servers/rendering/renderer_scene_hiz_occlusion.h
+@@ -0,0 +1,118 @@
++/**************************************************************************/
++/*  renderer_scene_hiz_occlusion.h                                        */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "servers/rendering/renderer_scene_occlusion_cull.h"
++
++// Mariner E13: occlusion culling of all instances by the depth of earlier frames (Viewport.use_hiz_occlusion_culling).
++//
++// The renderer reduces the depth buffer of a frame to a small grid of distances (the farthest surface in each cell,
++// "no surface" where any pixel of the cell sees the sky) and reads it back without waiting (it arrives some frames
++// later). Before culling, the grid of the newest frame that arrived is reprojected into the current camera: every
++// cell is moved as a small quad, at its distance, from the camera it was rendered with to the current one, and the
++// cells of the target grid whose centers it covers take its distance (the nearest, where several cover them). Cells
++// nothing covers (the newly revealed parts of the view) stay "no surface", so a revealed object is never culled by
++// them. The result fills the stock CPU depth pyramid (RendererSceneOcclusionCull::HZBuffer) that the instance culling
++// already tests bounding boxes against.
++//
++// Geometry moving with the camera (the ship the camera is on) would be moved the wrong way by a reprojection that
++// assumes a static world. The viewport may set a reference frame (the ship's transform, each frame) and a radius:
++// cells nearer than the radius move with the reference frame, the farther ones with the world.
++class RendererSceneHiZOcclusion {
++public:
++	// One read back grid, as the renderer produced it.
++	struct Snapshot {
++		LocalVector<float> distances; // Row 0 at the bottom of the view (as HZBuffer), meters from the camera; >= NO_SURFACE: none.
++		Size2i size;
++		Transform3D cam_transform; // The camera of that frame (world).
++		Projection projection; // Its projection (as RendererSceneCull culls with).
++		Transform3D reference; // The reference frame of that frame (world), see above.
++		float reference_radius = 0.0; // 0: everything moves with the world.
++		uint64_t frame = 0; // RSG::rasterizer->get_frame_number() of that frame.
++		bool valid = false;
++	};
++
++	static constexpr float NO_SURFACE = 1e30f;
++
++	class Buffer : public RendererSceneOcclusionCull::HZBuffer {
++		LocalVector<Vector3> corner_dirs; // Unit view directions of the cell corners of the snapshot camera ((w + 1) x (h + 1)).
++		Projection corner_projection;
++		Size2i corner_size;
++		LocalVector<Vector3> corner_view; // Per frame: the corner directions in the current view (world, reference frame).
++		LocalVector<Vector4> corner_clip; // And in clip space.
++		LocalVector<float> chunk_targets; // Targets of the worker threads but the first.
++
++		static constexpr int MAX_CHUNKS = 16;
++		struct SplatData {
++			const float *src = nullptr;
++			int w = 0;
++			int h = 0;
++			int corner_count = 0;
++			int chunks = 1;
++			bool use_reference = false;
++			float radius = 0.0;
++			float z_near = 0.0;
++			Vector3 origin_view[2];
++			Vector4 origin_clip[2];
++			Basis basis[2];
++			Projection projection;
++			int frames = 1;
++			float *targets[MAX_CHUNKS] = {};
++			mutable uint32_t splats[MAX_CHUNKS] = {};
++		};
++		void _corner_chunk(uint32_t p_chunk, const SplatData *p_data);
++		void _splat_chunk(uint32_t p_chunk, const SplatData *p_data);
++
++	public:
++		uint32_t last_splats = 0; // Cells moved in the last reprojection (statistics, tests).
++		uint32_t last_covered = 0; // Target cells with a surface after it.
++
++		// Fills the pyramid from p_snapshot as seen from the current camera. p_reference / p_reference_radius: the
++		// reference frame now (radius 0: none). Returns false (and leaves the buffer empty) if there is nothing usable.
++		bool reproject(const Snapshot &p_snapshot, const Transform3D &p_cam_transform, const Projection &p_projection, const Transform3D &p_reference, float p_reference_radius);
++	};
++
++	// The state kept per viewport, in its RenderSceneBuffers.
++	struct State {
++		// Set by the viewport before each frame.
++		bool enabled = false;
++		int buffer_width = 256; // Width of the grid (the height follows the aspect of the view).
++		Transform3D reference;
++		float reference_radius = 0.0;
++		// Set by the renderer when a read back arrives.
++		Snapshot snapshot;
++		// Built by RendererSceneCull before culling the frame.
++		Buffer buffer;
++		bool ready = false; // The buffer holds this frame's reprojection.
++	};
++
++	static constexpr uint64_t MAX_SNAPSHOT_AGE = 8; // Frames; older snapshots are not used.
++};
+diff --git a/servers/rendering/renderer_viewport.cpp b/servers/rendering/renderer_viewport.cpp
+index 95ca9d4ac1..596eb0d4c6 100644
+--- a/servers/rendering/renderer_viewport.cpp
++++ b/servers/rendering/renderer_viewport.cpp
+@@ -381,6 +381,15 @@ void RendererViewport::_draw_3d(Viewport *p_viewport) {
+ 		}
+ 	}
+ 
++	if (p_viewport->render_buffers.is_valid()) {
++		// Mariner E13: occlusion culling by the depth of earlier frames.
++		RendererSceneHiZOcclusion::State &hiz = p_viewport->render_buffers->hiz_occlusion;
++		hiz.enabled = p_viewport->use_hiz_occlusion_culling;
++		hiz.buffer_width = hiz_occlusion_buffer_width;
++		hiz.reference = p_viewport->hiz_occlusion_reference;
++		hiz.reference_radius = p_viewport->hiz_occlusion_reference_radius;
++	}
++
+ 	float screen_mesh_lod_threshold = p_viewport->mesh_lod_threshold / float(p_viewport->size.width);
+ 	RSG::scene->render_camera(p_viewport->render_buffers, p_viewport->camera, p_viewport->scenario, p_viewport->self, p_viewport->internal_size, p_viewport->jitter_phase_count, screen_mesh_lod_threshold, p_viewport->shadow_atlas, p_viewport->window_output_max_value, &p_viewport->render_info);
+ 
+@@ -1345,6 +1354,11 @@ RID RendererViewport::viewport_get_occluder_debug_texture(RID p_viewport) const
+ 	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+ 	ERR_FAIL_NULL_V(viewport, RID());
+ 
++	if (viewport->use_hiz_occlusion_culling && viewport->debug_draw == RSE::VIEWPORT_DEBUG_DRAW_OCCLUDERS && viewport->render_buffers.is_valid()) {
++		// Mariner E13: the reprojected depth of earlier frames.
++		RendererSceneHiZOcclusion::State &hiz = viewport->render_buffers->hiz_occlusion;
++		return hiz.ready ? hiz.buffer.get_debug_texture() : RID();
++	}
+ 	if (viewport->use_occlusion_culling && viewport->debug_draw == RSE::VIEWPORT_DEBUG_DRAW_OCCLUDERS) {
+ 		return RendererSceneOcclusionCull::get_singleton()->buffer_get_debug_texture(p_viewport);
+ 	}
+@@ -1663,6 +1677,19 @@ void RendererViewport::viewport_set_use_occlusion_culling(RID p_viewport, bool p
+ 	viewport->occlusion_buffer_dirty = true;
+ }
+ 
++void RendererViewport::viewport_set_use_hiz_occlusion_culling(RID p_viewport, bool p_enable) {
++	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
++	ERR_FAIL_NULL(viewport);
++	viewport->use_hiz_occlusion_culling = p_enable;
++}
++
++void RendererViewport::viewport_set_hiz_occlusion_reference(RID p_viewport, const Transform3D &p_reference, float p_radius) {
++	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
++	ERR_FAIL_NULL(viewport);
++	viewport->hiz_occlusion_reference = p_reference.orthonormalized();
++	viewport->hiz_occlusion_reference_radius = MAX(p_radius, 0.0f);
++}
++
+ void RendererViewport::viewport_set_occlusion_rays_per_thread(int p_rays_per_thread) {
+ 	if (occlusion_rays_per_thread == p_rays_per_thread) {
+ 		return;
+@@ -1886,4 +1913,5 @@ int RendererViewport::get_num_viewports_with_motion_vectors() const {
+ 
+ RendererViewport::RendererViewport() {
+ 	occlusion_rays_per_thread = GLOBAL_GET("rendering/occlusion_culling/occlusion_rays_per_thread");
++	hiz_occlusion_buffer_width = CLAMP(int(GLOBAL_GET("rendering/occlusion_culling/hiz_buffer_width")), 32, 1024);
+ }
+diff --git a/servers/rendering/renderer_viewport.h b/servers/rendering/renderer_viewport.h
+index 170a21ca52..128d0eb3a5 100644
+--- a/servers/rendering/renderer_viewport.h
++++ b/servers/rendering/renderer_viewport.h
+@@ -80,6 +80,10 @@ public:
+ 		uint64_t prev_camera_data_frame = 0;
+ 
+ 		bool use_occlusion_culling = false;
++		// Mariner E13: occlusion culling by the depth of earlier frames.
++		bool use_hiz_occlusion_culling = false;
++		Transform3D hiz_occlusion_reference;
++		float hiz_occlusion_reference_radius = 0.0;
+ 
+ 		// Raytracing scene (TLAS built from the visible scene, for compositor effects).
+ 		bool raytracing_scene = false;
+@@ -223,6 +227,7 @@ private:
+ 	DisplayServerEnums::WindowID _get_containing_window(Viewport *p_viewport);
+ 
+ 	int occlusion_rays_per_thread = 512;
++	int hiz_occlusion_buffer_width = 256; // Mariner E13.
+ 
+ 	void _resize_occlusion_culling_buffer(const Size2i &p_size);
+ 
+@@ -297,6 +302,8 @@ public:
+ 	void viewport_set_force_motion_vectors(RID p_viewport, bool p_force_motion_vectors);
+ 	void viewport_set_use_occlusion_culling(RID p_viewport, bool p_use_occlusion_culling);
+ 	void viewport_set_raytracing_scene(RID p_viewport, bool p_enable, uint32_t p_cull_mask, float p_distance);
++	void viewport_set_use_hiz_occlusion_culling(RID p_viewport, bool p_enable);
++	void viewport_set_hiz_occlusion_reference(RID p_viewport, const Transform3D &p_reference, float p_radius);
+ 	int viewport_get_pathtracing_sample_count(RID p_viewport);
+ 	void viewport_reset_pathtracing(RID p_viewport);
+ 	void viewport_set_occlusion_rays_per_thread(int p_rays_per_thread);
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index 0234442bd1..cb645dacaa 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -2929,6 +2929,8 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("viewport_set_use_taa", "viewport", "enable"), &RenderingServer::viewport_set_use_taa);
+ 	ClassDB::bind_method(D_METHOD("viewport_set_use_debanding", "viewport", "enable"), &RenderingServer::viewport_set_use_debanding);
+ 	ClassDB::bind_method(D_METHOD("viewport_set_use_occlusion_culling", "viewport", "enable"), &RenderingServer::viewport_set_use_occlusion_culling);
++	ClassDB::bind_method(D_METHOD("viewport_set_use_hiz_occlusion_culling", "viewport", "enable"), &RenderingServer::viewport_set_use_hiz_occlusion_culling);
++	ClassDB::bind_method(D_METHOD("viewport_set_hiz_occlusion_reference", "viewport", "reference", "radius"), &RenderingServer::viewport_set_hiz_occlusion_reference);
+ 	ClassDB::bind_method(D_METHOD("viewport_set_raytracing_scene", "viewport", "enable", "cull_mask", "distance"), &RenderingServer::viewport_set_raytracing_scene, DEFVAL(0xFFFFF), DEFVAL(0.0));
+ 	ClassDB::bind_method(D_METHOD("viewport_get_pathtracing_sample_count", "viewport"), &RenderingServer::viewport_get_pathtracing_sample_count);
+ 	ClassDB::bind_method(D_METHOD("viewport_reset_pathtracing", "viewport"), &RenderingServer::viewport_reset_pathtracing);
+@@ -3852,6 +3854,7 @@ void RenderingServer::init() {
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/textures/light_projectors/filter", PROPERTY_HINT_ENUM, "Nearest (Fast),Linear (Fast),Nearest Mipmap (Fast),Linear Mipmap (Fast),Nearest Mipmap Anisotropic (Average),Linear Mipmap Anisotropic (Average)"), RSE::LIGHT_PROJECTOR_FILTER_LINEAR_MIPMAPS);
+ 
+ 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/occlusion_culling/occlusion_rays_per_thread", PROPERTY_HINT_RANGE, "1,2048,1,or_greater"), 512);
++	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/occlusion_culling/hiz_buffer_width", PROPERTY_HINT_RANGE, "32,1024,1"), 256); // Mariner E13.
+ 
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/environment/glow/upscale_mode", PROPERTY_HINT_ENUM, "Linear (Fast),Bicubic (Slow)"), 1);
+ 	GLOBAL_DEF("rendering/environment/glow/upscale_mode.mobile", 0);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 3f06c072a7..e74114ed76 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -617,6 +617,8 @@ public:
+ 
+ 	virtual void viewport_set_use_occlusion_culling(RID p_viewport, bool p_use_occlusion_culling) = 0;
+ 	virtual void viewport_set_raytracing_scene(RID p_viewport, bool p_enable, uint32_t p_cull_mask = 0xFFFFF, float p_distance = 0.0) = 0;
++	virtual void viewport_set_use_hiz_occlusion_culling(RID p_viewport, bool p_enable) = 0;
++	virtual void viewport_set_hiz_occlusion_reference(RID p_viewport, const Transform3D &p_reference, float p_radius) = 0;
+ 	// Mariner E5c: path tracer accumulation of the viewport (Environment.pathtracing_enabled).
+ 	virtual int viewport_get_pathtracing_sample_count(RID p_viewport) = 0;
+ 	virtual void viewport_reset_pathtracing(RID p_viewport) = 0;
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 81d55d50c0..92dbedcc21 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -806,6 +806,8 @@ public:
+ 	FUNC2(viewport_set_force_motion_vectors, RID, bool)
+ 	FUNC2(viewport_set_use_occlusion_culling, RID, bool)
+ 	FUNC4(viewport_set_raytracing_scene, RID, bool, uint32_t, float)
++	FUNC2(viewport_set_use_hiz_occlusion_culling, RID, bool)
++	FUNC3(viewport_set_hiz_occlusion_reference, RID, const Transform3D &, float)
+ 	FUNC1R(int, viewport_get_pathtracing_sample_count, RID)
+ 	FUNC1(viewport_reset_pathtracing, RID)
+ 	FUNC1(viewport_set_occlusion_rays_per_thread, int)
+diff --git a/servers/rendering/storage/render_scene_buffers.h b/servers/rendering/storage/render_scene_buffers.h
+index 3856aa358d..e71cac923f 100644
+--- a/servers/rendering/storage/render_scene_buffers.h
++++ b/servers/rendering/storage/render_scene_buffers.h
+@@ -31,6 +31,7 @@
+ #pragma once
+ 
+ #include "core/object/ref_counted.h"
++#include "servers/rendering/renderer_scene_hiz_occlusion.h"
+ #include "servers/rendering/rendering_server_enums.h"
+ 
+ class RenderSceneBuffersConfiguration : public RefCounted {
+@@ -123,4 +124,8 @@ public:
+ 	// viewport was not path traced) and its reset. Both may be called from any thread.
+ 	virtual uint32_t get_pathtracing_sample_count() const { return 0; }
+ 	virtual void reset_pathtracing() {}
++
++	// Mariner E13: occlusion culling by the depth of earlier frames (set by the viewport, read back by the renderer,
++	// reprojected by RendererSceneCull). Render thread only.
++	RendererSceneHiZOcclusion::State hiz_occlusion;
+ };
+diff --git a/tests/mariner/test_mariner_hiz.cpp b/tests/mariner/test_mariner_hiz.cpp
+new file mode 100644
+index 0000000000..a74b5a7ad4
+--- /dev/null
++++ b/tests/mariner/test_mariner_hiz.cpp
+@@ -0,0 +1,171 @@
++/**************************************************************************/
++/*  test_mariner_hiz.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_hiz)
++
++#include "core/config/project_settings.h"
++#include "core/object/class_db.h"
++#include "core/object/method_bind.h"
++#include "servers/rendering/renderer_scene_hiz_occlusion.h"
++
++// Mariner engine patch E13: occlusion culling of all instances by the depth of earlier frames. Here: the API and the
++// CPU reprojection of a read back depth grid into a moved camera (with and without the reference frame of a ship).
++// The whole path (GPU reduction, read back, culling of instances) is checked on lavapipe by engine/tests/e13/hiz.gd.
++
++namespace TestMarinerHiZ {
++
++static Projection test_projection() {
++	Projection p;
++	p.set_perspective(70.0, 16.0 / 9.0, 0.05, 1000.0);
++	return p;
++}
++
++// A wall (plane z = -p_wall in the camera's view) seen from p_cam: each cell holds the farthest distance of its corners.
++static RendererSceneHiZOcclusion::Snapshot wall_snapshot(const Transform3D &p_cam, float p_wall, const Transform3D &p_reference = Transform3D(), float p_radius = 0.0) {
++	RendererSceneHiZOcclusion::Snapshot s;
++	s.size = Size2i(64, 36);
++	s.cam_transform = p_cam;
++	s.projection = test_projection();
++	s.reference = p_reference;
++	s.reference_radius = p_radius;
++	s.frame = 1;
++	s.valid = true;
++	s.distances.resize(64 * 36);
++	const Projection inv = s.projection.inverse();
++	for (int y = 0; y < 36; y++) {
++		for (int x = 0; x < 64; x++) {
++			float d = 0.0;
++			for (int c = 0; c < 4; c++) {
++				const Vector3 dir = inv.xform(Vector3(2.0f * (x + (c & 1)) / 64 - 1.0f, 2.0f * (y + (c >> 1)) / 36 - 1.0f, -1.0f)).normalized();
++				d = MAX(d, p_wall / -dir.z);
++			}
++			s.distances[y * 64 + x] = d;
++		}
++	}
++	return s;
++}
++
++static bool occluded(const RendererSceneHiZOcclusion::Buffer &p_buffer, const Transform3D &p_cam, const Vector3 &p_center, float p_half = 0.5) {
++	const real_t bounds[6] = { p_center.x - p_half, p_center.y - p_half, p_center.z - p_half, p_center.x + p_half, p_center.y + p_half, p_center.z + p_half };
++	uint64_t timeout = 0;
++	return p_buffer.is_occluded(bounds, p_cam.origin, p_cam.affine_inverse(), test_projection(), 0.05, false, timeout);
++}
++
++TEST_CASE("[Mariner][E13] Viewport and RenderingServer API") {
++	PropertyInfo pi;
++	CHECK(ClassDB::get_property_info("Viewport", "use_hiz_occlusion_culling", &pi));
++	CHECK(pi.type == Variant::BOOL);
++	CHECK(ClassDB::get_property_info("Viewport", "hiz_occlusion_reference_radius", &pi));
++	CHECK(pi.type == Variant::FLOAT);
++	CHECK(ClassDB::get_property_info("Viewport", "hiz_occlusion_reference", &pi));
++	CHECK(pi.type == Variant::TRANSFORM3D);
++	MethodBind *m = ClassDB::get_method("RenderingServer", "viewport_set_use_hiz_occlusion_culling");
++	REQUIRE(m != nullptr);
++	CHECK(m->get_argument_count() == 2);
++	m = ClassDB::get_method("RenderingServer", "viewport_set_hiz_occlusion_reference");
++	REQUIRE(m != nullptr);
++	CHECK(m->get_argument_count() == 3);
++	CHECK(m->get_argument_type(1) == Variant::TRANSFORM3D);
++	CHECK(ProjectSettings::get_singleton()->has_setting("rendering/occlusion_culling/hiz_buffer_width"));
++	CHECK(int(GLOBAL_GET("rendering/occlusion_culling/hiz_buffer_width")) == 256);
++}
++
++TEST_CASE("[Mariner][E13] Reprojection: same camera, sky, invalid") {
++	const Transform3D cam;
++	RendererSceneHiZOcclusion::Buffer buffer;
++	RendererSceneHiZOcclusion::Snapshot s = wall_snapshot(cam, 10.0);
++	REQUIRE(buffer.reproject(s, cam, test_projection(), Transform3D(), 0.0));
++	CHECK(buffer.last_covered == 64 * 36);
++	CHECK(occluded(buffer, cam, Vector3(0, 0, -20)));
++	CHECK(occluded(buffer, cam, Vector3(-8, 3, -30)));
++	CHECK_FALSE(occluded(buffer, cam, Vector3(0, 0, -5))); // In front of the wall.
++	CHECK_FALSE(occluded(buffer, cam, Vector3(0, 0, -10.2), 0.5)); // Through the wall.
++
++	// The right half sees the sky: no occluder there.
++	for (int y = 0; y < 36; y++) {
++		for (int x = 32; x < 64; x++) {
++			s.distances[y * 64 + x] = RendererSceneHiZOcclusion::NO_SURFACE;
++		}
++	}
++	REQUIRE(buffer.reproject(s, cam, test_projection(), Transform3D(), 0.0));
++	CHECK(buffer.last_covered == 32 * 36);
++	CHECK(occluded(buffer, cam, Vector3(-6, 0, -20)));
++	CHECK_FALSE(occluded(buffer, cam, Vector3(6, 0, -20)));
++
++	s.valid = false;
++	CHECK_FALSE(buffer.reproject(s, cam, test_projection(), Transform3D(), 0.0));
++	CHECK_FALSE(occluded(buffer, cam, Vector3(0, 0, -20)));
++}
++
++TEST_CASE("[Mariner][E13] Reprojection: moved camera, revealed parts stay unknown") {
++	const Transform3D old_cam;
++	const Transform3D new_cam(Basis(), Vector3(4, 0, 0));
++	RendererSceneHiZOcclusion::Buffer buffer;
++	REQUIRE(buffer.reproject(wall_snapshot(old_cam, 10.0), new_cam, test_projection(), Transform3D(), 0.0));
++	// The old view covered x in [-12.4, 12.4] on the wall; the new one sees up to x = 16.4: a strip on the right is new.
++	CHECK(buffer.last_covered < 64 * 36);
++	CHECK(buffer.last_covered > 64 * 36 * 3 / 4);
++	CHECK(occluded(buffer, new_cam, Vector3(4, 0, -20)));
++	CHECK(occluded(buffer, new_cam, Vector3(-10, 0, -20)));
++	CHECK_FALSE(occluded(buffer, new_cam, Vector3(4 + 23, 0, -20))); // Behind the revealed strip (x = 15.5 on the wall).
++	CHECK_FALSE(occluded(buffer, new_cam, Vector3(4, 0, -8))); // In front.
++
++	// Turned around: nothing of the old view is in front.
++	const Transform3D turned(Basis(Vector3(0, 1, 0), Math::PI), Vector3());
++	REQUIRE(buffer.reproject(wall_snapshot(old_cam, 10.0), turned, test_projection(), Transform3D(), 0.0));
++	CHECK(buffer.last_covered == 0);
++	CHECK_FALSE(occluded(buffer, turned, turned.xform(Vector3(0, 0, -20))));
++}
++
++TEST_CASE("[Mariner][E13] Reprojection: geometry near the camera moves with the reference frame") {
++	// The camera is on a ship that moved 4 m along +X since the snapshot; the wall is part of the ship (10 m away).
++	const Transform3D old_ship;
++	const Transform3D new_ship(Basis(), Vector3(4, 0, 0));
++	const Transform3D old_cam;
++	const Transform3D new_cam = new_ship * old_cam;
++	RendererSceneHiZOcclusion::Buffer buffer;
++
++	// With the reference frame (radius 50 m): the wall is where it was relative to the ship, all cells covered.
++	REQUIRE(buffer.reproject(wall_snapshot(old_cam, 10.0, old_ship, 50.0), new_cam, test_projection(), new_ship, 50.0));
++	CHECK(buffer.last_covered == 64 * 36);
++	CHECK(occluded(buffer, new_cam, new_ship.xform(Vector3(11 * 2, 0, -20))));
++
++	// Without it the wall would stay in the world: the right strip is unknown and the object there visible.
++	REQUIRE(buffer.reproject(wall_snapshot(old_cam, 10.0), new_cam, test_projection(), new_ship, 0.0));
++	CHECK_FALSE(occluded(buffer, new_cam, new_ship.xform(Vector3(11 * 2, 0, -20))));
++
++	// Beyond the radius the world frame applies: a wall 100 m away does not move with the ship.
++	REQUIRE(buffer.reproject(wall_snapshot(old_cam, 100.0, old_ship, 50.0), new_cam, test_projection(), new_ship, 50.0));
++	CHECK(buffer.last_covered < 64 * 36);
++}
++
++} // namespace TestMarinerHiZ

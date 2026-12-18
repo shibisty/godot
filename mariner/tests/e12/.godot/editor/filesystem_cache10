@@ -1,0 +1,16 @@
+6d3b77f294a95ad2bb592a87da89201d
+::res://::1794968401
+channels.gd::GDScript::2311157138083509024::1794968397::0::1::::<>SceneTree<><>0<>0<><>::
+ddgi.gd::GDScript::8415130280234574032::1794968398::0::1::::<>SceneTree<><>0<>0<><>::
+ddgi_toggle.gd::GDScript::4612533087055128507::1794866518::0::1::::<>SceneTree<><>0<>0<><>::
+flora_proxy.gd::GDScript::1107792756302555344::1794968398::0::1::::<>SceneTree<><>0<>0<><>::
+pt_mask.gd::GDScript::4787169118914482095::1794968399::0::1::::<>SceneTree<><>0<>0<><>::
+pt_smoke.gd::GDScript::7215316251346587758::1794968399::0::1::::<>SceneTree<><>0<>0<><>::
+reflections.gd::GDScript::5003024100676896740::1794968399::0::1::::<>SceneTree<><>0<>0<><>::
+screen_probes.gd::GDScript::5583016223613386908::1794968400::0::1::::<>SceneTree<><>0<>0<><>::
+sea.gd::GDScript::3197966015031581201::1794968400::0::1::::<>SceneTree<><>0<>0<><>::
+ship_volume.gd::GDScript::1500334623778540078::1794968400::0::1::::<>SceneTree<><>0<>0<><>::
+standin_shadow.gd::GDScript::3039589964689997982::1794968401::0::1::::<>SceneTree<><>0<>0<><>::
+::res://tex/::1794585151
+serrated_alpha256.png::CompressedTexture2D::3604839922433629252::1794574320::1794585151::1::::<><><>0<>0<>2776054bca2baca1d654ae78b648a36f<>res://.godot/imported/serrated_alpha256.png-718f132344f53485d40634280a697088.ctex::
+serrated_ref4096.png::CompressedTexture2D::6219335995797816132::1794574320::1794585151::1::::<><><>0<>0<>ffd1b2597bd058e7cda2cbf6a2fa7a10<>res://.godot/imported/serrated_ref4096.png-a96e7dd578f92bb96dd8fe8ba9c17208.ctex::

@@ -1,0 +1,936 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 4 Nov 2026 19:01:51 +0000
+Subject: [PATCH 031/119] Mariner E21: translucent (coloured) shadows of the
+ sun
+
+GeometryInstance3D.shadow_translucent (RS.instance_geometry_set_shadow_
+translucent): the instance tints the light of the first shadowed
+directional light instead of shadowing it. The scene cull sends such
+casters (when in a cascade) to their own list and bounds instead of the
+cascades; like the object shadow (E10b), an orthographic map along the
+light is fitted to those bounds (shadow transform 5, size
+rendering/lights_and_shadows/directional_shadow/translucent_shadow_size).
+After the shadow passes, the material pass draws it with the scene data
+flag TRANSLUCENT_SHADOW_PASS: the nearest translucent caster's
+transmitted colour (backlight if the material uses it, else white mixed
+towards the albedo by the alpha) and its distance along the light.
+Receivers (Forward+ colour passes) behind that distance multiply the
+light by the colour (2x2 weighted taps). Light data: translucent shadow
+matrix and params; render pass bindings 48 / 49.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/GeometryInstance3D.xml            |  3 +
+ doc/classes/ProjectSettings.xml               |  5 +-
+ doc/classes/RenderingServer.xml               |  8 ++
+ scene/3d/visual_instance_3d.cpp               | 12 +++
+ scene/3d/visual_instance_3d.h                 |  4 +
+ .../render_forward_clustered.cpp              | 92 +++++++++++++++++++
+ .../render_forward_clustered.h                |  7 ++
+ .../scene_forward_clustered.glsl              | 37 +++++++-
+ .../scene_forward_clustered_inc.glsl          |  2 +
+ .../renderer_rd/shaders/light_data_inc.glsl   |  3 +
+ .../renderer_rd/shaders/scene_data_inc.glsl   | 14 +--
+ .../renderer_rd/storage_rd/light_storage.cpp  | 62 +++++++++++++
+ .../renderer_rd/storage_rd/light_storage.h    | 25 +++++
+ .../storage_rd/render_scene_data_rd.cpp       |  1 +
+ .../storage_rd/render_scene_data_rd.h         | 15 +--
+ servers/rendering/renderer_scene_cull.cpp     | 78 +++++++++++++++-
+ servers/rendering/renderer_scene_cull.h       | 21 +++++
+ servers/rendering/rendering_method.h          |  1 +
+ servers/rendering/rendering_server.cpp        |  2 +
+ servers/rendering/rendering_server.h          |  2 +
+ servers/rendering/rendering_server_default.h  |  1 +
+ servers/rendering/storage/light_storage.h     |  6 ++
+ tests/mariner/test_mariner_e21.cpp            | 63 +++++++++++++
+ 23 files changed, 445 insertions(+), 19 deletions(-)
+ create mode 100644 tests/mariner/test_mariner_e21.cpp
+
+diff --git a/doc/classes/GeometryInstance3D.xml b/doc/classes/GeometryInstance3D.xml
+index a9a6757e42..3bb399afad 100644
+--- a/doc/classes/GeometryInstance3D.xml
++++ b/doc/classes/GeometryInstance3D.xml
+@@ -76,6 +76,9 @@
+ 			How this instance takes part in the directional shadow cache (Forward+, [member ProjectSettings.rendering/lights_and_shadows/directional_shadow/cache]). [constant SHADOW_CACHE_MODE_AUTO] fits most objects; use [constant SHADOW_CACHE_MODE_DYNAMIC] for an object that moves in jumps, and [constant SHADOW_CACHE_MODE_STATIC] for wind-animated vegetation whose swaying shadow is not needed.
+ 			[b]Note:[/b] Mariner fork (patch E10).
+ 		</member>
++		<member name="shadow_translucent" type="bool" setter="set_shadow_translucent" getter="is_shadow_translucent" default="false">
++			If [code]true[/code], this instance lets the light of the first shadowed directional light through, tinted, instead of shadowing it: behind it (along the light), the light is multiplied by the colour the material transmits - its [member BaseMaterial3D.backlight] when backlight is used (sailcloth, leaves, paper), else white mixed towards the albedo by the alpha (coloured glass). Only the nearest translucent caster along the light counts. The instance must cast shadows ([member cast_shadow] not off); it casts no shadow from the other directional lights, and its omni / spot light shadows are unchanged. Forward+ only.
++		</member>
+ 		<member name="transparency" type="float" setter="set_transparency" getter="get_transparency" default="0.0" keywords="opacity">
+ 			The transparency applied to the whole geometry (as a multiplier of the materials' existing transparency). [code]0.0[/code] is fully opaque, while [code]1.0[/code] is fully transparent. Values greater than [code]0.0[/code] (exclusive) will force the geometry's materials to go through the transparent pipeline, which is slower to render and can exhibit rendering issues due to incorrect transparency sorting. However, unlike using a transparent material, setting [member transparency] to a value greater than [code]0.0[/code] (exclusive) will [i]not[/i] disable shadow rendering.
+ 			In spatial shaders, [code]1.0 - transparency[/code] is set as the default value of the [code]ALPHA[/code] built-in.
+diff --git a/doc/classes/ProjectSettings.xml b/doc/classes/ProjectSettings.xml
+index af3a43906f..8743221c55 100644
+--- a/doc/classes/ProjectSettings.xml
++++ b/doc/classes/ProjectSettings.xml
+@@ -3217,9 +3217,8 @@
+ 		<member name="rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality.mobile" type="int" setter="" getter="" default="0">
+ 			Lower-end override for [member rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality] on mobile devices, due to performance concerns or driver support.
+ 		</member>
+-		<member name="rendering/lights_and_shadows/multi_bounce_occlusion/enabled" type="bool" setter="" getter="" default="false">
+-			If [code]true[/code], approximates local multi-bounce global illumination in ambient occlusion by integrating albedo information.
+-			[b]Note:[/b] Multi-bounce occlusion is only supported in the Forward+ rendering method.
++		<member name="rendering/lights_and_shadows/directional_shadow/translucent_shadow_size" type="int" setter="" getter="" default="1024">
++			Size (in pixels) of the map of translucent shadows (see [member GeometryInstance3D.shadow_translucent]). It is fitted to the bounds of the translucent casters in the shadowed range of the first directional light every frame, so its texels are spread over those casters only.
+ 		</member>
+ 		<member name="rendering/lights_and_shadows/positional_shadow/atlas_16_bits" type="bool" setter="" getter="" default="true">
+ 			Use 16 bits for the omni/spot shadow depth map. Enabling this results in shadows having less precision and may result in shadow acne, but can lead to performance improvements on some devices.
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index a8e91ebe1c..0755f80a5d 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -2119,6 +2119,14 @@
+ 				[b]Note:[/b] Mariner fork (patch E10).
+ 			</description>
+ 		</method>
++		<method name="instance_geometry_set_shadow_translucent">
++			<return type="void" />
++			<param index="0" name="instance" type="RID" />
++			<param index="1" name="enabled" type="bool" />
++			<description>
++				If [param enabled], the instance tints the light of the first shadowed directional light instead of shadowing it. See [member GeometryInstance3D.shadow_translucent].
++			</description>
++		</method>
+ 		<method name="instance_geometry_set_transparency">
+ 			<return type="void" />
+ 			<param index="0" name="instance" type="RID" />
+diff --git a/scene/3d/visual_instance_3d.cpp b/scene/3d/visual_instance_3d.cpp
+index a1c481dd6e..7ddfaba842 100644
+--- a/scene/3d/visual_instance_3d.cpp
++++ b/scene/3d/visual_instance_3d.cpp
+@@ -425,6 +425,15 @@ float GeometryInstance3D::get_raytracing_opacity() const {
+ 	return raytracing_opacity;
+ }
+ 
++void GeometryInstance3D::set_shadow_translucent(bool p_enabled) {
++	shadow_translucent = p_enabled;
++	RS::get_singleton()->instance_geometry_set_shadow_translucent(get_instance(), p_enabled);
++}
++
++bool GeometryInstance3D::is_shadow_translucent() const {
++	return shadow_translucent;
++}
++
+ void GeometryInstance3D::set_extra_cull_margin(float p_margin) {
+ 	ERR_FAIL_COND(p_margin < 0);
+ 	extra_cull_margin = p_margin;
+@@ -606,6 +615,8 @@ void GeometryInstance3D::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_raytracing_mode"), &GeometryInstance3D::get_raytracing_mode);
+ 	ClassDB::bind_method(D_METHOD("set_raytracing_opacity", "opacity"), &GeometryInstance3D::set_raytracing_opacity);
+ 	ClassDB::bind_method(D_METHOD("get_raytracing_opacity"), &GeometryInstance3D::get_raytracing_opacity);
++	ClassDB::bind_method(D_METHOD("set_shadow_translucent", "enabled"), &GeometryInstance3D::set_shadow_translucent);
++	ClassDB::bind_method(D_METHOD("is_shadow_translucent"), &GeometryInstance3D::is_shadow_translucent);
+ 
+ 	ClassDB::bind_method(D_METHOD("set_lod_bias", "bias"), &GeometryInstance3D::set_lod_bias);
+ 	ClassDB::bind_method(D_METHOD("get_lod_bias"), &GeometryInstance3D::get_lod_bias);
+@@ -657,6 +668,7 @@ void GeometryInstance3D::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "transparency", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_transparency", "get_transparency");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "cast_shadow", PROPERTY_HINT_ENUM, "Off,On,Double-Sided,Shadows Only"), "set_cast_shadows_setting", "get_cast_shadows_setting");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "shadow_cache_mode", PROPERTY_HINT_ENUM, "Auto,Static,Dynamic"), "set_shadow_cache_mode", "get_shadow_cache_mode");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "shadow_translucent"), "set_shadow_translucent", "is_shadow_translucent");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "raytracing_mode", PROPERTY_HINT_ENUM, "Default,Raytracing Only,Disabled"), "set_raytracing_mode", "get_raytracing_mode");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "raytracing_opacity", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_raytracing_opacity", "get_raytracing_opacity");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "extra_cull_margin", PROPERTY_HINT_RANGE, "0,16384,0.01,suffix:m"), "set_extra_cull_margin", "get_extra_cull_margin");
+diff --git a/scene/3d/visual_instance_3d.h b/scene/3d/visual_instance_3d.h
+index dd4bd69d09..153bd9a9cb 100644
+--- a/scene/3d/visual_instance_3d.h
++++ b/scene/3d/visual_instance_3d.h
+@@ -139,6 +139,7 @@ private:
+ 	ShadowCacheMode shadow_cache_mode = SHADOW_CACHE_MODE_AUTO;
+ 	RaytracingMode raytracing_mode = RAYTRACING_MODE_DEFAULT;
+ 	float raytracing_opacity = 1.0;
++	bool shadow_translucent = false; // Mariner E21.
+ 	Ref<Material> material_override;
+ 	Ref<Material> material_overlay;
+ 
+@@ -184,6 +185,9 @@ public:
+ 	void set_raytracing_opacity(float p_opacity);
+ 	float get_raytracing_opacity() const;
+ 
++	void set_shadow_translucent(bool p_enabled);
++	bool is_shadow_translucent() const;
++
+ 	void set_transparency(float p_transparency);
+ 	float get_transparency() const;
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 3832afb41c..88d12b6286 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -1785,6 +1785,10 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
+ 		_render_shadow_end();
+ 	}
+ 
++	if (translucent_shadow_job.valid) {
++		_render_translucent_shadow(); // Mariner E21.
++	}
++
+ 	if (rb_data.is_valid() && ss_effects) {
+ 		// Note, in multiview we're allocating buffers for each eye/view we're rendering.
+ 		// This should allow most of the processing to happen in parallel even if we're doing
+@@ -3099,6 +3103,14 @@ void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas
+ 
+ 		atlas_rect = light_storage->light_instance_get_directional_rect(p_light);
+ 
++		if (p_pass == 5) {
++			// Mariner E21: the translucent shadow map is drawn by the material pass after the shadow passes.
++			translucent_shadow_job.valid = true;
++			translucent_shadow_job.light = p_light;
++			translucent_shadow_job.instances = &p_instances;
++			return;
++		}
++
+ 		if (p_pass == 4) {
+ 			// Mariner E10b: object shadow - its own texture, all of it, cleared; casters behind the near plane are
+ 			// impossible (the map is fitted to them), so no pancaking.
+@@ -3660,6 +3672,70 @@ void RenderForwardClustered::_render_material(const Transform3D &p_cam_transform
+ 	RD::get_singleton()->draw_command_end_label();
+ }
+ 
++void RenderForwardClustered::_render_translucent_shadow() {
++	// Mariner E21: the material pass along the light writes, for the nearest translucent caster, its transmitted
++	// colour (the material's backlight, else white mixed towards the albedo by the alpha) and its distance from the
++	// near plane of the map. Cleared to white at "infinity".
++	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
++	const TranslucentShadowJob job = translucent_shadow_job;
++	translucent_shadow_job = TranslucentShadowJob();
++	ERR_FAIL_COND(!light_storage->owns_light_instance(job.light) || job.instances == nullptr);
++
++	const int size = MAX(64, int(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/directional_shadow/translucent_shadow_size")));
++	const RendererRD::LightStorage::DirectionalTranslucentShadow &ts = light_storage->directional_translucent_shadow_get(size);
++
++	RD::get_singleton()->draw_command_begin_label("Render Translucent Shadow");
++
++	RenderSceneDataRD scene_data;
++	scene_data.flip_y = false; // As the directional shadow passes.
++	scene_data.cam_projection = light_storage->light_instance_get_shadow_camera(job.light, 5);
++	scene_data.cam_transform = light_storage->light_instance_get_shadow_transform(job.light, 5);
++	scene_data.view_projection[0] = scene_data.cam_projection;
++	scene_data.z_near = 0.0;
++	scene_data.z_far = light_storage->light_instance_get_shadow_range(job.light, 5);
++	scene_data.dual_paraboloid_side = 0;
++	scene_data.material_uv2_mode = false;
++	scene_data.opaque_prepass_threshold = 0.0f;
++	scene_data.emissive_exposure_normalization = 1.0f;
++	scene_data.time = time;
++	scene_data.time_step = time_step;
++	scene_data.main_cam_transform = scene_data.cam_transform;
++	scene_data.translucent_shadow_pass = true;
++
++	RenderDataRD render_data;
++	render_data.scene_data = &scene_data;
++	render_data.cluster_size = 1;
++	render_data.cluster_max_elements = 32;
++	render_data.instances = job.instances;
++
++	scene_shader.enable_advanced_shader_group();
++	_update_render_base_uniform_set();
++
++	const Size2i fb_size(size, size);
++	uint32_t uniform_buffer_index = _setup_environment(&render_data, true, fb_size, fb_size, Color());
++
++	PassMode pass_mode = PASS_MODE_DEPTH_MATERIAL;
++	_fill_render_list(RENDER_LIST_SECONDARY, &render_data, pass_mode);
++	render_list[RENDER_LIST_SECONDARY].sort_by_key();
++	_fill_instance_data(RENDER_LIST_SECONDARY);
++
++	RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_SECONDARY, nullptr, RID(), RendererRD::MaterialStorage::get_singleton()->samplers_rd_get_default(), uniform_buffer_index);
++
++	RenderListParameters render_list_params(render_list[RENDER_LIST_SECONDARY].elements.ptr(), render_list[RENDER_LIST_SECONDARY].element_info.ptr(), render_list[RENDER_LIST_SECONDARY].elements.size(), true, pass_mode, 0, true, false, rp_uniform_set);
++	Vector<Color> clear = {
++		Color(1, 1, 1, 1),
++		Color(0, 0, 0, 0),
++		Color(0, 0, 0, 0),
++		Color(0, 0, 0, 0),
++		Color(1e30, 0, 0, 0)
++	};
++	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(ts.fb, RD::DRAW_CLEAR_ALL, clear, 0.0f, 0, Rect2i(Point2i(), fb_size));
++	_render_list(draw_list, RD::get_singleton()->framebuffer_get_format(ts.fb), &render_list_params, 0, render_list_params.element_count);
++	RD::get_singleton()->draw_list_end();
++
++	RD::get_singleton()->draw_command_end_label();
++}
++
+ void RenderForwardClustered::_render_uv2(const PagedArray<RenderGeometryInstance *> &p_instances, RID p_framebuffer, const Rect2i &p_region) {
+ 	RENDER_TIMESTAMP("Setup Rendering UV2");
+ 
+@@ -4508,6 +4584,22 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
+ 			}
+ 		}
+ 	}
++	{
++		// Mariner E21: translucent shadow map (colour, distance); not while drawing shadows or the map itself.
++		const RID color = RendererRD::LightStorage::get_singleton()->directional_translucent_shadow_get_color();
++		const RID distance = RendererRD::LightStorage::get_singleton()->directional_translucent_shadow_get_distance();
++		const bool use = p_use_directional_shadow_atlas && color.is_valid() && distance.is_valid();
++		RD::Uniform u;
++		u.binding = 48;
++		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
++		u.append_id(use ? color : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
++		uniforms.push_back(u);
++		RD::Uniform d;
++		d.binding = 49;
++		d.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
++		d.append_id(use ? distance : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
++		uniforms.push_back(d);
++	}
+ 
+ 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);
+ }
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index 22884e2796..8883731f72 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -806,6 +806,13 @@ private:
+ 	RendererRD::HiZOcclusionDepth *hiz_occlusion_depth = nullptr; // Mariner E13.
+ 	RendererRD::MultiMeshShadowCull *multimesh_shadow_cull = nullptr; // Mariner E14b.
+ 	RID contact_shadow_mask; // Mariner E11: the mask of the frame being drawn (for the opaque pass), else null.
++	// Mariner E21: the translucent shadow map of this frame, drawn after the shadow passes.
++	struct TranslucentShadowJob {
++		bool valid = false;
++		RID light;
++		const PagedArray<RenderGeometryInstance *> *instances = nullptr;
++	} translucent_shadow_job;
++	void _render_translucent_shadow();
+ 
+ #ifdef METAL_MFXTEMPORAL_ENABLED
+ 	RendererRD::MFXTemporalEffect *mfx_temporal_effect = nullptr;
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index 46f24de183..308255bf34 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -2816,6 +2816,31 @@ void fragment_shader(in SceneData scene_data) {
+ 			}
+ #endif
+ 
++			// Mariner E21: translucent shadow - behind the nearest translucent caster along the light, the light is
++			// tinted by what it lets through (2x2 taps, weighted, so the edges are not stair-stepped).
++			vec3 translucent = vec3(1.0);
++#if !defined(SHADOWS_DISABLED) && !defined(MODE_RENDER_SDF)
++			if (directional_lights.data[i].translucent_shadow_params.x > 0.5 && shadow > 0.001) {
++				vec4 tcoord = directional_lights.data[i].translucent_shadow_matrix * vec4(vertex, 1.0);
++				tcoord.xyz /= tcoord.w;
++				if (all(greaterThan(tcoord.xy, vec2(0.0))) && all(lessThan(tcoord.xy, vec2(1.0)))) {
++					float receiver = tcoord.z * directional_lights.data[i].translucent_shadow_params.y - directional_lights.data[i].translucent_shadow_params.z;
++					vec2 texel = tcoord.xy / directional_lights.data[i].translucent_shadow_params.w - 0.5;
++					ivec2 base = ivec2(floor(texel));
++					vec2 f = fract(texel);
++					ivec2 tsize = ivec2(1.0 / directional_lights.data[i].translucent_shadow_params.w);
++					translucent = vec3(0.0);
++					for (int t = 0; t < 4; t++) {
++						ivec2 p = clamp(base + ivec2(t & 1, t >> 1), ivec2(0), tsize - 1);
++						float w = ((t & 1) == 1 ? f.x : 1.0 - f.x) * ((t >> 1) == 1 ? f.y : 1.0 - f.y);
++						float caster = texelFetch(sampler2D(translucent_shadow_distance, SAMPLER_NEAREST_CLAMP), p, 0).r;
++						vec3 through = texelFetch(sampler2D(translucent_shadow_color, SAMPLER_NEAREST_CLAMP), p, 0).rgb;
++						translucent += (receiver > caster ? through : vec3(1.0)) * w;
++					}
++				}
++			}
++#endif
++
+ #ifdef DEBUG_DRAW_PSSM_SPLITS
+ 			vec3 tint = vec3(1.0);
+ 			if (-vertex.z < directional_lights.data[i].shadow_split_offsets.x) {
+@@ -2835,7 +2860,7 @@ void fragment_shader(in SceneData scene_data) {
+ 
+ 			light_compute(normal, directional_lights.data[i].direction, normalize(view), size_A,
+ #ifndef DEBUG_DRAW_PSSM_SPLITS
+-					directional_lights.data[i].color * directional_lights.data[i].energy,
++					directional_lights.data[i].color * directional_lights.data[i].energy * translucent,
+ #else
+ 					directional_lights.data[i].color * directional_lights.data[i].energy * tint,
+ #endif
+@@ -3178,6 +3203,16 @@ void fragment_shader(in SceneData scene_data) {
+ 	normal_output_buffer.a = 0.0;
+ 	depth_output_buffer.r = -vertex.z;
+ 
++	if (bool(scene_data.flags & SCENE_DATA_FLAGS_TRANSLUCENT_SHADOW_PASS)) {
++		// Mariner E21: what the caster lets through - its backlight, else white turned towards the albedo by the alpha.
++#ifdef LIGHT_BACKLIGHT_USED
++		vec3 transmitted = backlight;
++#else
++		vec3 transmitted = mix(vec3(1.0), albedo, alpha);
++#endif
++		albedo_output_buffer = vec4(clamp(transmitted, vec3(0.0), vec3(1.0)), 1.0);
++	}
++
+ 	orm_output_buffer.r = ao;
+ 	orm_output_buffer.g = roughness;
+ 	orm_output_buffer.b = metallic;
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+index 4b71b872da..da42009f3d 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+@@ -509,6 +509,8 @@ layout(set = 1, binding = 44) uniform texture2D ddgi_irradiance_local;
+ layout(set = 1, binding = 45) uniform texture2D ddgi_distance_local;
+ layout(set = 1, binding = 46) uniform texture2D ddgi_probe_data_local;
+ layout(set = 1, binding = 47) uniform texture2D ddgi_irradiance_lights_local;
++layout(set = 1, binding = 48) uniform texture2D translucent_shadow_color; // Mariner E21: transmitted colour of the nearest translucent caster.
++layout(set = 1, binding = 49) uniform texture2D translucent_shadow_distance; // Mariner E21: its distance along the light.
+ #define DDGI_VOLUMES ddgi_block.volumes
+ #define DDGI_IRRADIANCE_0 ddgi_irradiance_world
+ #define DDGI_DISTANCE_0 ddgi_distance_world
+diff --git a/servers/rendering/renderer_rd/shaders/light_data_inc.glsl b/servers/rendering/renderer_rd/shaders/light_data_inc.glsl
+index 1e884e7a20..9c2fd83ab8 100644
+--- a/servers/rendering/renderer_rd/shaders/light_data_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/light_data_inc.glsl
+@@ -92,4 +92,7 @@ struct DirectionalLightData {
+ 	vec2 uv_scale4;
+ 	mat4 object_shadow_matrix; // Mariner E10b: view space -> object shadow map.
+ 	vec4 object_shadow_params; // Mariner E10b: x enabled, y bias, z normal bias, w pixel size.
++	vec4 contact_shadow_params; // Mariner E11: x reads the contact shadow mask.
++	mat4 translucent_shadow_matrix; // Mariner E21: view space -> translucent shadow map (uv, distance / far).
++	vec4 translucent_shadow_params; // Mariner E21: x enabled, y far distance, z bias, w texel size.
+ };
+diff --git a/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl b/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl
+index 7437b48e2c..a135ab5689 100644
+--- a/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl
+@@ -5,13 +5,13 @@
+ 
+ #define SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT (1 << 0)
+ #define SCENE_DATA_FLAGS_USE_AMBIENT_CUBEMAP (1 << 1)
+-#define SCENE_DATA_FLAGS_USE_REFLECTION_COLOR (1 << 2)
+-#define SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP (1 << 3)
+-#define SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER (1 << 4)
+-#define SCENE_DATA_FLAGS_USE_FOG (1 << 5)
+-#define SCENE_DATA_FLAGS_USE_UV2_MATERIAL (1 << 6)
+-#define SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS (1 << 7)
+-#define SCENE_DATA_FLAGS_IN_SHADOW_PASS (1 << 8)
++#define SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP (1 << 2)
++#define SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER (1 << 3)
++#define SCENE_DATA_FLAGS_USE_FOG (1 << 4)
++#define SCENE_DATA_FLAGS_USE_UV2_MATERIAL (1 << 5)
++#define SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS (1 << 6)
++#define SCENE_DATA_FLAGS_IN_SHADOW_PASS (1 << 7)
++#define SCENE_DATA_FLAGS_TRANSLUCENT_SHADOW_PASS (1 << 8) // Mariner E21.
+ 
+ struct SceneData {
+ 	mat4 projection_matrix;
+diff --git a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+index af36d0315e..68c710dd7a 100644
+--- a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+@@ -84,6 +84,7 @@ LightStorage::~LightStorage() {
+ 	if (directional_object_shadow.depth.is_valid()) { // Mariner E10b.
+ 		RD::get_singleton()->free_rid(directional_object_shadow.depth);
+ 	}
++	_free_directional_translucent_shadow(); // Mariner E21.
+ 
+ 	for (const KeyValue<int, ShadowCubemap> &E : shadow_cubemaps) {
+ 		RD::get_singleton()->free_rid(E.value.cubemap);
+@@ -461,6 +462,52 @@ void LightStorage::light_instance_set_directional_object_shadow(RID p_light_inst
+ 	light_instance->directional_object_shadow = p_enabled;
+ }
+ 
++void LightStorage::light_instance_set_directional_translucent_shadow(RID p_light_instance, bool p_enabled) {
++	LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
++	ERR_FAIL_NULL(light_instance);
++	light_instance->directional_translucent_shadow = p_enabled;
++}
++
++void LightStorage::_free_directional_translucent_shadow() {
++	DirectionalTranslucentShadow &ts = directional_translucent_shadow;
++	const RID textures[6] = { ts.color, ts.normal, ts.orm, ts.emission, ts.distance, ts.depth };
++	for (const RID &t : textures) {
++		if (t.is_valid()) {
++			RD::get_singleton()->free_rid(t); // Frees the framebuffer too (dependency).
++		}
++	}
++	ts = DirectionalTranslucentShadow();
++}
++
++const LightStorage::DirectionalTranslucentShadow &LightStorage::directional_translucent_shadow_get(int p_size) {
++	DirectionalTranslucentShadow &ts = directional_translucent_shadow;
++	if (ts.fb.is_valid() && ts.size == p_size) {
++		return ts;
++	}
++	_free_directional_translucent_shadow();
++	RD::TextureFormat tf;
++	tf.width = p_size;
++	tf.height = p_size;
++	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
++	tf.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
++	ts.color = RD::get_singleton()->texture_create(tf, RD::TextureView());
++	ts.normal = RD::get_singleton()->texture_create(tf, RD::TextureView());
++	ts.orm = RD::get_singleton()->texture_create(tf, RD::TextureView());
++	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
++	ts.emission = RD::get_singleton()->texture_create(tf, RD::TextureView());
++	tf.format = RD::DATA_FORMAT_R32_SFLOAT;
++	ts.distance = RD::get_singleton()->texture_create(tf, RD::TextureView());
++	tf.format = RD::get_singleton()->texture_is_format_supported_for_usage(RD::DATA_FORMAT_D32_SFLOAT, RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ? RD::DATA_FORMAT_D32_SFLOAT : RD::DATA_FORMAT_X8_D24_UNORM_PACK32;
++	tf.usage_bits = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
++	ts.depth = RD::get_singleton()->texture_create(tf, RD::TextureView());
++	RD::get_singleton()->set_resource_name(ts.color, "Directional translucent shadow color");
++	RD::get_singleton()->set_resource_name(ts.distance, "Directional translucent shadow distance");
++	Vector<RID> fb = { ts.color, ts.normal, ts.orm, ts.emission, ts.distance, ts.depth };
++	ts.fb = RD::get_singleton()->framebuffer_create(fb);
++	ts.size = p_size;
++	return ts;
++}
++
+ bool LightStorage::light_instance_has_directional_object_shadow(RID p_light_instance) const {
+ 	const LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
+ 	ERR_FAIL_NULL_V(light_instance, false);
+@@ -1007,6 +1054,21 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
+ 					light_data.object_shadow_params[0] = 0.0;
+ 				}
+ 
++				// Mariner E21: translucent shadow map (pass 5): uv and distance / far along the light.
++				light_data.translucent_shadow_params[0] = 0.0;
++				if (light_instance->directional_translucent_shadow && light_data.shadow_opacity > 0.001 && directional_translucent_shadow.size > 0) {
++					const LightInstance::ShadowTransform &tst = light_instance->shadow_transform[5];
++					Projection bias;
++					bias.set_light_bias();
++					const Transform3D modelview = (inverse_transform * tst.transform).inverse();
++					const Projection mtx = bias * tst.camera * modelview;
++					RendererRD::MaterialStorage::store_camera(mtx, light_data.translucent_shadow_matrix);
++					light_data.translucent_shadow_params[0] = 1.0;
++					light_data.translucent_shadow_params[1] = tst.farplane;
++					light_data.translucent_shadow_params[2] = MAX(0.02f, tst.shadow_texel_size * 2.0f);
++					light_data.translucent_shadow_params[3] = 1.0f / directional_translucent_shadow.size;
++				}
++
+ 				// Mariner E11: the first shadowed directional light with a contact shadow length reads the mask.
+ 				light_data.contact_shadow_params[0] = 0.0;
+ 				if (!directional_contact_shadow.active && light_data.shadow_opacity > 0.001 && light->directional_contact_shadow_length > 0.0) {
+diff --git a/servers/rendering/renderer_rd/storage_rd/light_storage.h b/servers/rendering/renderer_rd/storage_rd/light_storage.h
+index 2733030d8d..7113814310 100644
+--- a/servers/rendering/renderer_rd/storage_rd/light_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/light_storage.h
+@@ -130,6 +130,7 @@ private:
+ 		Rect2 directional_rect;
+ 
+ 		bool directional_object_shadow = false; // Mariner E10b: shadow_transform[4] holds the object shadow this frame.
++		bool directional_translucent_shadow = false; // Mariner E21: shadow_transform[5] holds the translucent shadow.
+ 
+ 		HashSet<RID> shadow_atlases; //shadow atlases where this light is registered
+ 
+@@ -232,6 +233,12 @@ private:
+ 		// Mariner E10b: object shadow (view space -> object shadow map), params: enabled, bias, normal bias, pixel size.
+ 		float object_shadow_matrix[16];
+ 		float object_shadow_params[4];
++		// Mariner E11: contact shadows, x: this light reads the contact shadow mask (1) or not (0).
++		float contact_shadow_params[4];
++		// Mariner E21: translucent shadow (view space -> map uv and normalized distance), params: enabled, far
++		// distance, bias, texel size.
++		float translucent_shadow_matrix[16];
++		float translucent_shadow_params[4];
+ 	};
+ 
+ 	uint32_t max_directional_lights;
+@@ -539,6 +546,7 @@ public:
+ 	virtual int light_directional_get_object_shadow_size(RID p_light) const override;
+ 	virtual int light_directional_get_object_shadow_from_cascade(RID p_light) const override;
+ 	virtual void light_instance_set_directional_object_shadow(RID p_light_instance, bool p_enabled) override;
++	virtual void light_instance_set_directional_translucent_shadow(RID p_light_instance, bool p_enabled) override;
+ 
+ 	// Mariner E11.
+ 	virtual void light_directional_set_contact_shadow(RID p_light, float p_length) override;
+@@ -553,6 +561,21 @@ public:
+ 	RID directional_object_shadow_get_texture(int p_size);
+ 	RID directional_object_shadow_get_fb() const { return directional_object_shadow.fb; }
+ 	RID directional_object_shadow_get_current_texture() const { return directional_object_shadow.depth; }
++	// Mariner E21: the translucent shadow map (one, for the first directional light): transmitted colour and distance
++	// along the light of the nearest translucent caster, rendered by the material pass (5 colour attachments + depth).
++	struct DirectionalTranslucentShadow {
++		RID color; // RGBA8: transmitted colour.
++		RID normal; // RGBA8, unused (material pass layout).
++		RID orm; // RGBA8, unused.
++		RID emission; // RGBA16F, unused.
++		RID distance; // R32F: distance from the map's near plane.
++		RID depth; // Depth attachment.
++		RID fb;
++		int size = 0;
++	};
++	const DirectionalTranslucentShadow &directional_translucent_shadow_get(int p_size);
++	RID directional_translucent_shadow_get_color() const { return directional_translucent_shadow.color; }
++	RID directional_translucent_shadow_get_distance() const { return directional_translucent_shadow.distance; }
+ 	virtual void light_directional_set_sky_mode(RID p_light, RSE::LightDirectionalSkyMode p_mode) override;
+ 	virtual RSE::LightDirectionalSkyMode light_directional_get_sky_mode(RID p_light) const override;
+ 
+@@ -1228,6 +1251,8 @@ private:
+ 		int size = 0;
+ 		bool use_16_bits = false;
+ 	} directional_object_shadow;
++	DirectionalTranslucentShadow directional_translucent_shadow;
++	void _free_directional_translucent_shadow();
+ 
+ 	struct DirectionalContactShadow {
+ 		bool active = false;
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
+index 8945147e62..3e77cf5097 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
+@@ -155,6 +155,7 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw
+ 	ubo.opaque_prepass_threshold = opaque_prepass_threshold;
+ 	ubo.flags |= material_uv2_mode ? SCENE_DATA_FLAGS_USE_UV2_MATERIAL : 0;
+ 	ubo.flags |= shadow_pass ? SCENE_DATA_FLAGS_IN_SHADOW_PASS : 0;
++	ubo.flags |= translucent_shadow_pass ? SCENE_DATA_FLAGS_TRANSLUCENT_SHADOW_PASS : 0;
+ 
+ 	if (p_debug_mode == RSE::VIEWPORT_DEBUG_DRAW_UNSHADED) {
+ 		ubo.flags |= SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT;
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
+index e02777b511..b5d0d3882f 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
+@@ -75,6 +75,7 @@ public:
+ 	bool material_uv2_mode = false;
+ 	float emissive_exposure_normalization = 0.0;
+ 	bool shadow_pass = false;
++	bool translucent_shadow_pass = false; // Mariner E21.
+ 
+ 	Size2 shadow_atlas_pixel_size;
+ 	Size2 directional_shadow_pixel_size;
+@@ -105,13 +106,13 @@ private:
+ 	enum SceneDataFlags {
+ 		SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT = 1 << 0,
+ 		SCENE_DATA_FLAGS_USE_AMBIENT_CUBEMAP = 1 << 1,
+-		SCENE_DATA_FLAGS_USE_REFLECTION_COLOR = 1 << 2,
+-		SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP = 1 << 3,
+-		SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER = 1 << 4,
+-		SCENE_DATA_FLAGS_USE_FOG = 1 << 5,
+-		SCENE_DATA_FLAGS_USE_UV2_MATERIAL = 1 << 6,
+-		SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS = 1 << 7,
+-		SCENE_DATA_FLAGS_IN_SHADOW_PASS = 1 << 8, // Only used by Forward+ renderer.
++		SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP = 1 << 2,
++		SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER = 1 << 3,
++		SCENE_DATA_FLAGS_USE_FOG = 1 << 4,
++		SCENE_DATA_FLAGS_USE_UV2_MATERIAL = 1 << 5,
++		SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS = 1 << 6,
++		SCENE_DATA_FLAGS_IN_SHADOW_PASS = 1 << 7, // Only used by Forward+ renderer.
++		SCENE_DATA_FLAGS_TRANSLUCENT_SHADOW_PASS = 1 << 8, // Mariner E21: the material pass writes the transmitted colour.
+ 		SCENE_DATA_FLAGS_MAX
+ 	};
+ 
+diff --git a/servers/rendering/renderer_scene_cull.cpp b/servers/rendering/renderer_scene_cull.cpp
+index 8d18302bf4..17c7d899ee 100644
+--- a/servers/rendering/renderer_scene_cull.cpp
++++ b/servers/rendering/renderer_scene_cull.cpp
+@@ -1416,8 +1416,20 @@ void RendererSceneCull::instance_geometry_set_raytracing(RID p_instance, RSE::Ra
+ 	}
+ }
+ 
++void RendererSceneCull::instance_geometry_set_shadow_translucent(RID p_instance, bool p_enabled) {
++	Instance *instance = instance_owner.get_or_null(p_instance);
++	ERR_FAIL_NULL(instance);
++	instance->shadow_translucent = p_enabled;
++	if (instance->scenario && instance->array_index >= 0) {
++		_update_instance_data_raytracing_flags(instance, instance->scenario->instance_data[instance->array_index]);
++	}
++}
++
+ void RendererSceneCull::_update_instance_data_raytracing_flags(const Instance *p_instance, InstanceData &r_idata) {
+-	r_idata.flags &= ~(InstanceData::FLAG_RAYTRACING_ONLY | InstanceData::FLAG_RAYTRACING_DISABLED);
++	r_idata.flags &= ~(InstanceData::FLAG_RAYTRACING_ONLY | InstanceData::FLAG_RAYTRACING_DISABLED | InstanceData::FLAG_SHADOW_TRANSLUCENT);
++	if (p_instance->shadow_translucent) {
++		r_idata.flags |= InstanceData::FLAG_SHADOW_TRANSLUCENT; // Mariner E21.
++	}
+ 	if (p_instance->raytracing_mode == RSE::RAYTRACING_MODE_ONLY) {
+ 		r_idata.flags |= InstanceData::FLAG_RAYTRACING_ONLY;
+ 		r_idata.flags &= ~(InstanceData::FLAG_CAST_SHADOWS | InstanceData::FLAG_CAST_SHADOWS_ONLY);
+@@ -3427,6 +3439,29 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
+ 			}
+ 
+ 			for (uint32_t j = 0; j < cull_data.cull->shadow_count; j++) {
++				// Mariner E21: translucent casters tint the light instead of shadowing it; they go to their own map when
++				// they are in one of the cascades (the shadowed range around the camera).
++				if (idata.flags & InstanceData::FLAG_SHADOW_TRANSLUCENT) {
++					uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
++					if (j == 0 && ((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK) && (idata.flags & InstanceData::FLAG_CAST_SHADOWS) && (LAYER_CHECK & cull_data.cull->shadows[j].caster_mask) && VIS_CHECK) {
++						for (uint32_t k = 0; k < cull_data.cull->shadows[j].cascade_count; k++) {
++							if (IN_FRUSTUM(cull_data.cull->shadows[j].cascades[k].frustum)) {
++								cull_result.directional_shadows[j].translucent_instances.push_back(idata.instance_geometry);
++								mesh_visible = true;
++								const real_t *b = cull_data.scenario->instance_aabbs[i].bounds;
++								const AABB bounds(Vector3(b[0], b[1], b[2]), Vector3(b[3] - b[0], b[4] - b[1], b[5] - b[2]));
++								if (cull_result.directional_shadows[j].translucent_aabb_valid) {
++									cull_result.directional_shadows[j].translucent_aabb.merge_with(bounds);
++								} else {
++									cull_result.directional_shadows[j].translucent_aabb = bounds;
++									cull_result.directional_shadows[j].translucent_aabb_valid = true;
++								}
++								break;
++							}
++						}
++					}
++					continue;
++				}
+ 				// Mariner E10b: casters on the object shadow layers go to the object shadow (wherever they are) and
+ 				// are left out of the cascades from object_from_cascade on.
+ 				bool object_caster = false;
+@@ -3814,6 +3849,47 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
+ 				object_shadow = true;
+ 			}
+ 			RSG::light_storage->light_instance_set_directional_object_shadow(cull.shadows[i].light_instance, object_shadow);
++
++			// Mariner E21: translucent shadow - the nearest translucent caster along the light, its transmitted colour and
++			// distance, in an orthographic map fitted to the bounds of the translucent casters.
++			bool translucent_shadow = false;
++			if (ds.translucent_aabb_valid && ds.translucent_instances.size() > 0 && max_shadows_used < MAX_UPDATE_SHADOWS) {
++				const Basis &basis = cull.shadows[i].basis;
++				const Vector3 x_vec = basis.get_column(Vector3::AXIS_X).normalized();
++				const Vector3 y_vec = basis.get_column(Vector3::AXIS_Y).normalized();
++				const Vector3 z_vec = basis.get_column(Vector3::AXIS_Z).normalized(); // Towards the light.
++				real_t mn[3] = { 1e30, 1e30, 1e30 };
++				real_t mx[3] = { -1e30, -1e30, -1e30 };
++				for (int c = 0; c < 8; c++) {
++					const Vector3 p = ds.translucent_aabb.get_endpoint(c);
++					const real_t d[3] = { x_vec.dot(p), y_vec.dot(p), z_vec.dot(p) };
++					for (int a = 0; a < 3; a++) {
++						mn[a] = MIN(mn[a], d[a]);
++						mx[a] = MAX(mx[a], d[a]);
++					}
++				}
++				const int size = MAX(64, int(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/directional_shadow/translucent_shadow_size")));
++				const real_t extent = MAX(mx[0] - mn[0], mx[1] - mn[1]);
++				const real_t margin = extent / size * 2.0 + 0.05;
++				const real_t half_x = (mx[0] - mn[0]) * 0.5 + margin;
++				const real_t half_y = (mx[1] - mn[1]) * 0.5 + margin;
++				const real_t z_top = mx[2] + margin;
++				const real_t zfar = (mx[2] - mn[2]) + margin * 2.0;
++				Projection ortho;
++				ortho.set_orthogonal(-half_x, half_x, -half_y, half_y, 0, zfar);
++				Transform3D xform;
++				xform.basis = Basis(x_vec, y_vec, z_vec);
++				xform.origin = x_vec * ((mn[0] + mx[0]) * 0.5) + y_vec * ((mn[1] + mx[1]) * 0.5) + z_vec * z_top;
++				const real_t texel = MAX(half_x, half_y) * 2.0 / size;
++				RSG::light_storage->light_instance_set_shadow_transform(cull.shadows[i].light_instance, ortho, xform, zfar, 0, 5, texel, zfar, 0, Vector2(1.0 / (2.0 * half_x), 1.0 / (2.0 * half_y)));
++				render_shadow_data[max_shadows_used].light = cull.shadows[i].light_instance;
++				render_shadow_data[max_shadows_used].pass = 5;
++				render_shadow_data[max_shadows_used].instances.merge_unordered(scene_cull_result.directional_shadows[i].translucent_instances);
++				render_shadow_data[max_shadows_used].cache = false;
++				max_shadows_used++;
++				translucent_shadow = true;
++			}
++			RSG::light_storage->light_instance_set_directional_translucent_shadow(cull.shadows[i].light_instance, translucent_shadow);
+ 		}
+ 
+ 		// Positional Shadows
+diff --git a/servers/rendering/renderer_scene_cull.h b/servers/rendering/renderer_scene_cull.h
+index f7542e8d60..4faed58c73 100644
+--- a/servers/rendering/renderer_scene_cull.h
++++ b/servers/rendering/renderer_scene_cull.h
+@@ -285,6 +285,7 @@ public:
+ 			FLAG_IGNORE_ALL_CULLING = (1 << 24),
+ 			FLAG_RAYTRACING_ONLY = (1 << 25), // Mariner E12 DG-F: not drawn, no shadows, only in the raytracing scene.
+ 			FLAG_RAYTRACING_DISABLED = (1 << 26), // Mariner E12 DG-F: not in the raytracing scene.
++			FLAG_SHADOW_TRANSLUCENT = (1 << 27), // Mariner E21: tints the directional light instead of shadowing it.
+ 		};
+ 
+ 		uint32_t flags = 0;
+@@ -500,6 +501,7 @@ public:
+ 		bool shadow_cache_dynamic = false;
+ 		// Mariner E12 DG-F: raytracing scene membership and the share of rays the instance stops.
+ 		RSE::RaytracingMode raytracing_mode = RSE::RAYTRACING_MODE_DEFAULT;
++		bool shadow_translucent = false; // Mariner E21.
+ 		float raytracing_opacity = 1.0;
+ 
+ 		InstanceBaseData *base_data = nullptr;
+@@ -932,6 +934,10 @@ public:
+ 			PagedArray<RenderGeometryInstance *> object_instances;
+ 			AABB object_aabb;
+ 			bool object_aabb_valid = false;
++			// Mariner E21: translucent casters (in a cascade) and their bounds.
++			PagedArray<RenderGeometryInstance *> translucent_instances;
++			AABB translucent_aabb;
++			bool translucent_aabb_valid = false;
+ 		} directional_shadows[RendererSceneRender::MAX_DIRECTIONAL_LIGHTS];
+ 
+ 		PagedArray<RenderGeometryInstance *> sdfgi_region_geometry_instances[SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE];
+@@ -960,6 +966,9 @@ public:
+ 				directional_shadows[i].object_instances.clear();
+ 				directional_shadows[i].object_aabb = AABB();
+ 				directional_shadows[i].object_aabb_valid = false;
++				directional_shadows[i].translucent_instances.clear();
++				directional_shadows[i].translucent_aabb = AABB();
++				directional_shadows[i].translucent_aabb_valid = false;
+ 			}
+ 
+ 			for (int i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
+@@ -990,6 +999,7 @@ public:
+ 					directional_shadows[i].cascade_dynamic_instances[j].reset();
+ 				}
+ 				directional_shadows[i].object_instances.reset();
++				directional_shadows[i].translucent_instances.reset();
+ 			}
+ 
+ 			for (int i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
+@@ -1023,6 +1033,15 @@ public:
+ 					directional_shadows[i].cascade_static_hash_xor[j] ^= p_cull_result.directional_shadows[i].cascade_static_hash_xor[j];
+ 				}
+ 				directional_shadows[i].object_instances.merge_unordered(p_cull_result.directional_shadows[i].object_instances);
++				directional_shadows[i].translucent_instances.merge_unordered(p_cull_result.directional_shadows[i].translucent_instances);
++				if (p_cull_result.directional_shadows[i].translucent_aabb_valid) {
++					if (directional_shadows[i].translucent_aabb_valid) {
++						directional_shadows[i].translucent_aabb.merge_with(p_cull_result.directional_shadows[i].translucent_aabb);
++					} else {
++						directional_shadows[i].translucent_aabb = p_cull_result.directional_shadows[i].translucent_aabb;
++						directional_shadows[i].translucent_aabb_valid = true;
++					}
++				}
+ 				if (p_cull_result.directional_shadows[i].object_aabb_valid) {
+ 					if (directional_shadows[i].object_aabb_valid) {
+ 						directional_shadows[i].object_aabb.merge_with(p_cull_result.directional_shadows[i].object_aabb);
+@@ -1061,6 +1080,7 @@ public:
+ 					directional_shadows[i].cascade_dynamic_instances[j].set_page_pool(p_geometry_instance_pool);
+ 				}
+ 				directional_shadows[i].object_instances.set_page_pool(p_geometry_instance_pool);
++				directional_shadows[i].translucent_instances.set_page_pool(p_geometry_instance_pool);
+ 			}
+ 
+ 			for (int i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
+@@ -1130,6 +1150,7 @@ public:
+ 	virtual void instance_geometry_set_shadow_cache_mode(RID p_instance, RSE::ShadowCacheMode p_mode); // Mariner E10.
+ 	static void _update_instance_data_raytracing_flags(const Instance *p_instance, InstanceData &r_idata);
+ 	virtual void instance_geometry_set_raytracing(RID p_instance, RSE::RaytracingMode p_mode, float p_opacity); // Mariner E12 DG-F.
++	virtual void instance_geometry_set_shadow_translucent(RID p_instance, bool p_enabled); // Mariner E21.
+ 
+ 	// Mariner E10 helpers (public for tests).
+ 	static uint64_t shadow_cache_mix(uint64_t p_value);
+diff --git a/servers/rendering/rendering_method.h b/servers/rendering/rendering_method.h
+index 38097b183d..6e0fab6c48 100644
+--- a/servers/rendering/rendering_method.h
++++ b/servers/rendering/rendering_method.h
+@@ -118,6 +118,7 @@ public:
+ 	virtual void instance_geometry_set_cast_shadows_setting(RID p_instance, RSE::ShadowCastingSetting p_shadow_casting_setting) = 0;
+ 	virtual void instance_geometry_set_shadow_cache_mode(RID p_instance, RSE::ShadowCacheMode p_mode) = 0; // Mariner E10.
+ 	virtual void instance_geometry_set_raytracing(RID p_instance, RSE::RaytracingMode p_mode, float p_opacity) = 0; // Mariner E12 DG-F.
++	virtual void instance_geometry_set_shadow_translucent(RID p_instance, bool p_enabled) = 0; // Mariner E21.
+ 	virtual void instance_geometry_set_material_override(RID p_instance, RID p_material) = 0;
+ 	virtual void instance_geometry_set_material_overlay(RID p_instance, RID p_material) = 0;
+ 
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index 0e502712f9..84126407b6 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -3293,6 +3293,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("instance_geometry_set_cast_shadows_setting", "instance", "shadow_casting_setting"), &RenderingServer::instance_geometry_set_cast_shadows_setting);
+ 	ClassDB::bind_method(D_METHOD("instance_geometry_set_shadow_cache_mode", "instance", "mode"), &RenderingServer::instance_geometry_set_shadow_cache_mode);
+ 	ClassDB::bind_method(D_METHOD("instance_geometry_set_raytracing", "instance", "mode", "opacity"), &RenderingServer::instance_geometry_set_raytracing);
++	ClassDB::bind_method(D_METHOD("instance_geometry_set_shadow_translucent", "instance", "enabled"), &RenderingServer::instance_geometry_set_shadow_translucent);
+ 	ClassDB::bind_method(D_METHOD("instance_geometry_set_material_override", "instance", "material"), &RenderingServer::instance_geometry_set_material_override);
+ 	ClassDB::bind_method(D_METHOD("instance_geometry_set_material_overlay", "instance", "material"), &RenderingServer::instance_geometry_set_material_overlay);
+ 	ClassDB::bind_method(D_METHOD("instance_geometry_set_visibility_range", "instance", "min", "max", "min_margin", "max_margin", "fade_mode"), &RenderingServer::instance_geometry_set_visibility_range);
+@@ -3746,6 +3747,7 @@ void RenderingServer::init() {
+ 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/contact_shadow/surface_thickness", PROPERTY_HINT_RANGE, "0.001,0.1,0.001"), 0.01);
+ 
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/size", PROPERTY_HINT_RANGE, "256,16384"), 4096);
++	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/translucent_shadow_size", PROPERTY_HINT_RANGE, "64,8192"), 1024); // Mariner E21.
+ 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/size.mobile", 2048);
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality", PROPERTY_HINT_ENUM, "Hard (Fastest),Soft Very Low (Faster),Soft Low (Fast),Soft Medium (Average),Soft High (Slow),Soft Ultra (Slowest)"), 2);
+ 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality.mobile", 0);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index c002ca536e..88048653e5 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -804,6 +804,8 @@ public:
+ 	virtual void instance_geometry_set_cast_shadows_setting(RID p_instance, RSE::ShadowCastingSetting p_shadow_casting_setting) = 0;
+ 	virtual void instance_geometry_set_shadow_cache_mode(RID p_instance, RSE::ShadowCacheMode p_mode) = 0; // Mariner E10.
+ 	virtual void instance_geometry_set_raytracing(RID p_instance, RSE::RaytracingMode p_mode, float p_opacity) = 0; // Mariner E12 DG-F.
++	// Mariner E21: the instance lets the directional light through, tinted (translucent shadow) instead of casting an opaque shadow.
++	virtual void instance_geometry_set_shadow_translucent(RID p_instance, bool p_enabled) = 0;
+ 	virtual void instance_geometry_set_material_override(RID p_instance, RID p_material) = 0;
+ 	virtual void instance_geometry_set_material_overlay(RID p_instance, RID p_material) = 0;
+ 	virtual void instance_geometry_set_visibility_range(RID p_instance, float p_min, float p_max, float p_min_margin, float p_max_margin, RSE::VisibilityRangeFadeMode p_fade_mode) = 0;
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 967392ab42..5664e4d72b 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -1002,6 +1002,7 @@ public:
+ 	FUNC2(instance_geometry_set_cast_shadows_setting, RID, RSE::ShadowCastingSetting)
+ 	FUNC2(instance_geometry_set_shadow_cache_mode, RID, RSE::ShadowCacheMode)
+ 	FUNC3(instance_geometry_set_raytracing, RID, RSE::RaytracingMode, float)
++	FUNC2(instance_geometry_set_shadow_translucent, RID, bool)
+ 	FUNC2(instance_geometry_set_material_override, RID, RID)
+ 	FUNC2(instance_geometry_set_material_overlay, RID, RID)
+ 
+diff --git a/servers/rendering/storage/light_storage.h b/servers/rendering/storage/light_storage.h
+index 3a1c439948..b04319dcfb 100644
+--- a/servers/rendering/storage/light_storage.h
++++ b/servers/rendering/storage/light_storage.h
+@@ -82,6 +82,12 @@ public:
+ 	virtual int light_directional_get_object_shadow_from_cascade(RID p_light) const { return 0; }
+ 	// Per frame from the scene cull: the object shadow of this light instance is drawn (pass 4, transform in slot 4).
+ 	virtual void light_instance_set_directional_object_shadow(RID p_light_instance, bool p_enabled) {}
++	// Mariner E21: shadow_transform[5] holds the translucent shadow map of the light this frame.
++	virtual void light_instance_set_directional_translucent_shadow(RID p_light_instance, bool p_enabled) {}
++
++	// Mariner E11: screen space contact shadows of a directional light, ray length in meters (0: off).
++	virtual void light_directional_set_contact_shadow(RID p_light, float p_length) {}
++	virtual float light_directional_get_contact_shadow(RID p_light) const { return 0.0; }
+ 	virtual void light_directional_set_sky_mode(RID p_light, RSE::LightDirectionalSkyMode p_mode) = 0;
+ 	virtual RSE::LightDirectionalSkyMode light_directional_get_sky_mode(RID p_light) const = 0;
+ 
+diff --git a/tests/mariner/test_mariner_e21.cpp b/tests/mariner/test_mariner_e21.cpp
+new file mode 100644
+index 0000000000..30124cef60
+--- /dev/null
++++ b/tests/mariner/test_mariner_e21.cpp
+@@ -0,0 +1,63 @@
++/**************************************************************************/
++/*  test_mariner_e21.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_e21)
++
++#include "core/config/project_settings.h"
++#include "core/object/class_db.h"
++#include "scene/3d/mesh_instance_3d.h"
++#include "servers/rendering/rendering_server.h"
++
++// Mariner engine patch E21: translucent (coloured) shadows of the sun (GeometryInstance3D.shadow_translucent). Here:
++// the property, the server call and the setting; the image (tinted light under glass and sailcloth, nothing above
++// them, opaque shadow without the flag) on lavapipe by engine/tests/e21/translucent.gd.
++
++namespace TestMarinerE21 {
++
++TEST_CASE("[Mariner][E21] GeometryInstance3D.shadow_translucent") {
++	MeshInstance3D *mi = memnew(MeshInstance3D);
++	CHECK_FALSE(mi->is_shadow_translucent());
++	mi->set_shadow_translucent(true);
++	CHECK(mi->is_shadow_translucent());
++	CHECK(bool(mi->get("shadow_translucent")));
++	mi->set_shadow_translucent(false);
++	CHECK_FALSE(mi->is_shadow_translucent());
++	memdelete(mi);
++	CHECK(ClassDB::has_method("RenderingServer", "instance_geometry_set_shadow_translucent"));
++	CHECK(int(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/translucent_shadow_size")) == 1024);
++	// The server call goes through without a GPU.
++	RID instance = RS::get_singleton()->instance_create();
++	RS::get_singleton()->instance_geometry_set_shadow_translucent(instance, true);
++	RS::get_singleton()->free_rid(instance);
++}
++
++} // namespace TestMarinerE21

@@ -1,0 +1,8 @@
+; Mariner E19 test project (engine/tests/e19).
+
+config_version=5
+
+[application]
+
+config/name="mariner_e19"
+config/features=PackedStringArray("4.7")

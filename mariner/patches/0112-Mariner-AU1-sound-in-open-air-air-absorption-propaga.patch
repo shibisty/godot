@@ -1,0 +1,907 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 20 Nov 2026 07:40:00 +0000
+Subject: [PATCH 112/119] Mariner AU1: sound in open air - air absorption,
+ propagation delay, voice low-pass
+
+Air absorbs high frequencies far faster than low ones (ISO 9613-1: at 20 C and
+50 % humidity 1 kHz loses 4.7 dB/km, 8 kHz 105 dB/km), so a far shot keeps its
+thump and loses its crack. AudioStreamPlayer3D only had a 5 kHz high shelf whose
+depth follows the loudness, not the distance.
+
+AudioServer.set_air_conditions(temperature_c, humidity, pressure_kpa): the air
+the 3D sounds travel through. For these conditions and the mix rate the server
+fits a cutoff of 8 one-pole low-pass stages to the ISO curve at 24 distances
+(5 m - 5 km, least squares in dB over 250 Hz - 12 kHz with losses clipped at
+-40 dB; RMS error 0.6 dB at 100 m, 1.2-1.3 dB at 300 m - 1 km); get_air_cutoff_hz(distance) interpolates it,
+get_air_absorption_db() and get_speed_of_sound() expose the model.
+
+AudioStreamPlayer3D:
+- air_absorption (0 = off, 1 = physical): the voice is filtered by the air over
+  the distance to the nearest listener.
+- propagation_delay: a sound started with play() is heard after distance /
+  speed of sound (sample accurate: the server mixes silence first).
+- lowpass_cutoff_hz: a free 12 dB/octave low-pass (occlusion from a script).
+The Doppler effect takes the speed of sound from the air conditions.
+
+The voice filter runs once per voice on the source frames, before panning, with
+the coefficients moving over a mix to avoid zipper noise. Defaults keep the
+stock behaviour.
+---
+ doc/classes/AudioServer.xml         |  36 ++++++
+ doc/classes/AudioStreamPlayer3D.xml |   9 ++
+ scene/3d/audio_stream_player_3d.cpp |  59 ++++++++-
+ scene/3d/audio_stream_player_3d.h   |  15 +++
+ servers/audio/audio_air.h           | 189 ++++++++++++++++++++++++++++
+ servers/audio/audio_server.cpp      | 155 ++++++++++++++++++++++-
+ servers/audio/audio_server.h        |  30 ++++-
+ tests/mariner/test_mariner_au1.cpp  | 138 ++++++++++++++++++++
+ 8 files changed, 625 insertions(+), 6 deletions(-)
+ create mode 100644 servers/audio/audio_air.h
+ create mode 100644 tests/mariner/test_mariner_au1.cpp
+
+diff --git a/doc/classes/AudioServer.xml b/doc/classes/AudioServer.xml
+index 4de8ccaa88..9204c3e50a 100644
+--- a/doc/classes/AudioServer.xml
++++ b/doc/classes/AudioServer.xml
+@@ -35,6 +35,27 @@
+ 				Generates an [AudioBusLayout] using the available buses and effects.
+ 			</description>
+ 		</method>
++		<method name="get_air_absorption_db" qualifiers="const">
++			<return type="float" />
++			<param index="0" name="frequency_hz" type="float" />
++			<param index="1" name="distance" type="float" />
++			<description>
++				Returns the loss in decibels of a pure tone of [param frequency_hz] over [param distance] meters of air in the conditions set by [method set_air_conditions] (ISO 9613-1).
++			</description>
++		</method>
++		<method name="get_air_conditions" qualifiers="const">
++			<return type="Vector3" />
++			<description>
++				Returns the air conditions set by [method set_air_conditions]: temperature in degrees Celsius, relative humidity in percent and pressure in kilopascals.
++			</description>
++		</method>
++		<method name="get_air_cutoff_hz">
++			<return type="float" />
++			<param index="0" name="distance" type="float" />
++			<description>
++				Returns the cutoff of the air filter of a voice for a sound coming from [param distance] meters away, or [code]0[/code] if no filter is needed. The cutoff is fitted to [method get_air_absorption_db] for the current air conditions and mix rate. Used by [member AudioStreamPlayer3D.air_absorption].
++			</description>
++		</method>
+ 		<method name="get_bus_channels" qualifiers="const">
+ 			<return type="int" />
+ 			<param index="0" name="bus_idx" type="int" />
+@@ -183,6 +204,12 @@
+ 				Returns the speaker configuration.
+ 			</description>
+ 		</method>
++		<method name="get_speed_of_sound" qualifiers="const">
++			<return type="float" />
++			<description>
++				Returns the speed of sound in meters per second at the temperature set by [method set_air_conditions] (343.2 at 20 °C). Used by [member AudioStreamPlayer3D.propagation_delay] and the Doppler effect.
++			</description>
++		</method>
+ 		<method name="get_time_since_last_mix" qualifiers="const">
+ 			<return type="float" />
+ 			<description>
+@@ -270,6 +297,15 @@
+ 				Removes the effect at index [param effect_idx] from the bus at index [param bus_idx].
+ 			</description>
+ 		</method>
++		<method name="set_air_conditions">
++			<return type="void" />
++			<param index="0" name="temperature_c" type="float" />
++			<param index="1" name="humidity" type="float" />
++			<param index="2" name="pressure_kpa" type="float" default="101.325" />
++			<description>
++				Sets the air the 3D sounds travel through: temperature in degrees Celsius, relative humidity in percent and pressure in kilopascals. Cold and dry air absorbs high frequencies faster. Changes smaller than 0.25 °C, 1 % and 0.25 kPa are ignored, as refitting the air filter takes a few milliseconds. The default is 20 °C, 50 % and 101.325 kPa.
++			</description>
++		</method>
+ 		<method name="set_bus_bypass_effects">
+ 			<return type="void" />
+ 			<param index="0" name="bus_idx" type="int" />
+diff --git a/doc/classes/AudioStreamPlayer3D.xml b/doc/classes/AudioStreamPlayer3D.xml
+index 68a5564f3c..ba2607bce8 100644
+--- a/doc/classes/AudioStreamPlayer3D.xml
++++ b/doc/classes/AudioStreamPlayer3D.xml
+@@ -53,6 +53,9 @@
+ 		</method>
+ 	</methods>
+ 	<members>
++		<member name="air_absorption" type="float" setter="set_air_absorption" getter="get_air_absorption" default="0.0">
++			If above [code]0.0[/code], the sound is low-pass filtered the way air absorbs it over the distance to the nearest listener: high frequencies fade much faster than low ones (see [method AudioServer.get_air_cutoff_hz]). The distance is multiplied by this value; [code]1.0[/code] is physical. Independent of [member attenuation_filter_db].
++		</member>
+ 		<member name="area_mask" type="int" setter="set_area_mask" getter="get_area_mask" default="0">
+ 			Determines which [Area3D] layers affect the sound for reverb and audio bus effects. Areas can be used to redirect [AudioStream]s so that they play in a certain audio bus. An example of how you might use this is making a "water" area so that sounds played in the water are redirected through an audio bus to make them sound like they are being played underwater.
+ 		</member>
+@@ -85,6 +88,9 @@
+ 		<member name="emission_angle_filter_attenuation_db" type="float" setter="set_emission_angle_filter_attenuation_db" getter="get_emission_angle_filter_attenuation_db" default="-12.0">
+ 			Attenuation factor used if listener is outside of [member emission_angle_degrees] and [member emission_angle_enabled] is set, in decibels.
+ 		</member>
++		<member name="lowpass_cutoff_hz" type="float" setter="set_lowpass_cutoff_hz" getter="get_lowpass_cutoff_hz" default="0.0">
++			Cutoff of a free 12 dB per octave low-pass filter on the sound, for example set by a script when the sound is occluded. [code]0.0[/code] disables it.
++		</member>
+ 		<member name="max_db" type="float" setter="set_max_db" getter="get_max_db" default="3.0">
+ 			Sets the absolute maximum of the sound level, in decibels.
+ 		</member>
+@@ -108,6 +114,9 @@
+ 		<member name="playing" type="bool" setter="set_playing" getter="is_playing" default="false">
+ 			If [code]true[/code], audio is playing or is queued to be played (see [method play]).
+ 		</member>
++		<member name="propagation_delay" type="bool" setter="set_propagation_delay" getter="is_propagation_delay_enabled" default="false">
++			If [code]true[/code], a sound started with [method play] is heard after the time sound takes to travel to the nearest listener ([method AudioServer.get_speed_of_sound]). The delay is set when the sound starts.
++		</member>
+ 		<member name="stream" type="AudioStream" setter="set_stream" getter="get_stream">
+ 			The [AudioStream] resource to be played.
+ 		</member>
+diff --git a/scene/3d/audio_stream_player_3d.cpp b/scene/3d/audio_stream_player_3d.cpp
+index a0cf4f94bc..d121f568b4 100644
+--- a/scene/3d/audio_stream_player_3d.cpp
++++ b/scene/3d/audio_stream_player_3d.cpp
+@@ -293,7 +293,12 @@ void AudioStreamPlayer3D::_notification(int p_what) {
+ 				internal->active.set();
+ 				HashMap<StringName, Vector<AudioFrame>> bus_map;
+ 				bus_map[_get_actual_bus()] = volume_vector;
+-				AudioServer::get_singleton()->start_playback_stream(setplayback, bus_map, setplay.get(), actual_pitch_scale, linear_attenuation, attenuation_filter_cutoff_hz);
++				// Mariner AU1: the sound reaches the nearest listener after distance / speed of sound.
++				float delay = 0.0f;
++				if (propagation_delay && nearest_listener_distance > 0.0f) {
++					delay = nearest_listener_distance / AudioServer::get_singleton()->get_speed_of_sound();
++				}
++				AudioServer::get_singleton()->start_playback_stream(setplayback, bus_map, setplay.get(), actual_pitch_scale, linear_attenuation, attenuation_filter_cutoff_hz, delay, air_cutoff_hz, lowpass_cutoff_hz);
+ 				setplayback.unref();
+ 				setplay.set(-1);
+ 			}
+@@ -424,6 +429,7 @@ Vector<AudioFrame> AudioStreamPlayer3D::_update_panning() {
+ 
+ 	bool has_any_listener_in_range = false;
+ 	linear_attenuation = 0;
++	nearest_listener_distance = -1.0f;
+ 	for (Camera3D *camera : cameras) {
+ 		if (!camera) {
+ 			continue;
+@@ -470,6 +476,9 @@ Vector<AudioFrame> AudioStreamPlayer3D::_update_panning() {
+ 			}
+ 		}
+ 		has_any_listener_in_range = true;
++		if (nearest_listener_distance < 0.0f || dist < nearest_listener_distance) {
++			nearest_listener_distance = dist;
++		}
+ 
+ 		float multiplier = Math::db_to_linear(_get_attenuation_db(dist));
+ 		if (max_distance > 0) {
+@@ -532,7 +541,7 @@ Vector<AudioFrame> AudioStreamPlayer3D::_update_panning() {
+ 			if (local_velocity != Vector3()) {
+ 				const float approaching = local_pos.normalized().dot(local_velocity.normalized());
+ 				const float velocity = local_velocity.length();
+-				static constexpr float speed_of_sound = 343.0F;
++				const float speed_of_sound = AudioServer::get_singleton()->get_speed_of_sound(); // Mariner AU1: from the air conditions.
+ 
+ 				float doppler_pitch_scale = internal->pitch_scale * speed_of_sound / (speed_of_sound + velocity * approaching);
+ 
+@@ -552,8 +561,10 @@ Vector<AudioFrame> AudioStreamPlayer3D::_update_panning() {
+ 		actual_pitch_scale = pitch_scale_sum / pitch_scale_weight;
+ 	}
+ 
++	air_cutoff_hz = _get_air_cutoff_hz();
+ 	for (Ref<AudioStreamPlayback> &playback : internal->stream_playbacks) {
+ 		AudioServer::get_singleton()->set_playback_highshelf_params(playback, linear_attenuation, attenuation_filter_cutoff_hz);
++		AudioServer::get_singleton()->set_playback_voice_filter(playback, air_cutoff_hz, lowpass_cutoff_hz);
+ 	}
+ 
+ 	bus_volumes.clear();
+@@ -770,6 +781,39 @@ float AudioStreamPlayer3D::get_attenuation_filter_db() const {
+ 	return attenuation_filter_db;
+ }
+ 
++float AudioStreamPlayer3D::_get_air_cutoff_hz() const {
++	if (!(air_absorption > 0.0f) || nearest_listener_distance < 0.0f) {
++		return 0.0f;
++	}
++	return AudioServer::get_singleton()->get_air_cutoff_hz(nearest_listener_distance * air_absorption);
++}
++
++void AudioStreamPlayer3D::set_air_absorption(float p_amount) {
++	air_absorption = MAX(p_amount, 0.0f);
++	force_update_panning = true;
++}
++
++float AudioStreamPlayer3D::get_air_absorption() const {
++	return air_absorption;
++}
++
++void AudioStreamPlayer3D::set_propagation_delay(bool p_enable) {
++	propagation_delay = p_enable;
++}
++
++bool AudioStreamPlayer3D::is_propagation_delay_enabled() const {
++	return propagation_delay;
++}
++
++void AudioStreamPlayer3D::set_lowpass_cutoff_hz(float p_hz) {
++	lowpass_cutoff_hz = MAX(p_hz, 0.0f);
++	force_update_panning = true;
++}
++
++float AudioStreamPlayer3D::get_lowpass_cutoff_hz() const {
++	return lowpass_cutoff_hz;
++}
++
+ void AudioStreamPlayer3D::set_attenuation_model(AttenuationModel p_model) {
+ 	ERR_FAIL_INDEX((int)p_model, 4);
+ 	attenuation_model = p_model;
+@@ -910,6 +954,13 @@ void AudioStreamPlayer3D::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("set_attenuation_filter_db", "db"), &AudioStreamPlayer3D::set_attenuation_filter_db);
+ 	ClassDB::bind_method(D_METHOD("get_attenuation_filter_db"), &AudioStreamPlayer3D::get_attenuation_filter_db);
+ 
++	ClassDB::bind_method(D_METHOD("set_air_absorption", "amount"), &AudioStreamPlayer3D::set_air_absorption);
++	ClassDB::bind_method(D_METHOD("get_air_absorption"), &AudioStreamPlayer3D::get_air_absorption);
++	ClassDB::bind_method(D_METHOD("set_propagation_delay", "enable"), &AudioStreamPlayer3D::set_propagation_delay);
++	ClassDB::bind_method(D_METHOD("is_propagation_delay_enabled"), &AudioStreamPlayer3D::is_propagation_delay_enabled);
++	ClassDB::bind_method(D_METHOD("set_lowpass_cutoff_hz", "hz"), &AudioStreamPlayer3D::set_lowpass_cutoff_hz);
++	ClassDB::bind_method(D_METHOD("get_lowpass_cutoff_hz"), &AudioStreamPlayer3D::get_lowpass_cutoff_hz);
++
+ 	ClassDB::bind_method(D_METHOD("set_attenuation_model", "model"), &AudioStreamPlayer3D::set_attenuation_model);
+ 	ClassDB::bind_method(D_METHOD("get_attenuation_model"), &AudioStreamPlayer3D::get_attenuation_model);
+ 
+@@ -954,6 +1005,10 @@ void AudioStreamPlayer3D::_bind_methods() {
+ 	ADD_GROUP("Attenuation Filter", "attenuation_filter_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "attenuation_filter_cutoff_hz", PROPERTY_HINT_RANGE, "1,20500,1,suffix:Hz"), "set_attenuation_filter_cutoff_hz", "get_attenuation_filter_cutoff_hz");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "attenuation_filter_db", PROPERTY_HINT_RANGE, "-80,0,0.1,suffix:dB"), "set_attenuation_filter_db", "get_attenuation_filter_db");
++	ADD_GROUP("Propagation", "");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "air_absorption", PROPERTY_HINT_RANGE, "0,4,0.01"), "set_air_absorption", "get_air_absorption");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "propagation_delay"), "set_propagation_delay", "is_propagation_delay_enabled");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lowpass_cutoff_hz", PROPERTY_HINT_RANGE, "0,20500,1,suffix:Hz"), "set_lowpass_cutoff_hz", "get_lowpass_cutoff_hz");
+ 	ADD_GROUP("Doppler", "doppler_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "doppler_tracking", PROPERTY_HINT_ENUM, "Disabled,Idle,Physics"), "set_doppler_tracking", "get_doppler_tracking");
+ 
+diff --git a/scene/3d/audio_stream_player_3d.h b/scene/3d/audio_stream_player_3d.h
+index 63cf4dc219..701c58ed62 100644
+--- a/scene/3d/audio_stream_player_3d.h
++++ b/scene/3d/audio_stream_player_3d.h
+@@ -113,6 +113,14 @@ private:
+ 
+ 	float linear_attenuation = 0;
+ 
++	// Mariner AU1: sound in open air.
++	float air_absorption = 0.0f; // Multiplies the distance for the air filter; 0 = off.
++	bool propagation_delay = false;
++	float lowpass_cutoff_hz = 0.0f; // Free low-pass (occlusion), 0 = off.
++	float nearest_listener_distance = -1.0f; // From the last _update_panning(), -1 = no listener in range.
++	float air_cutoff_hz = 0.0f;
++	float _get_air_cutoff_hz() const;
++
+ 	float max_distance = 0.0;
+ 	bool was_further_than_max_distance_last_frame = false;
+ 
+@@ -197,6 +205,13 @@ public:
+ 	void set_attenuation_filter_db(float p_db);
+ 	float get_attenuation_filter_db() const;
+ 
++	void set_air_absorption(float p_amount);
++	float get_air_absorption() const;
++	void set_propagation_delay(bool p_enable);
++	bool is_propagation_delay_enabled() const;
++	void set_lowpass_cutoff_hz(float p_hz);
++	float get_lowpass_cutoff_hz() const;
++
+ 	void set_attenuation_model(AttenuationModel p_model);
+ 	AttenuationModel get_attenuation_model() const;
+ 
+diff --git a/servers/audio/audio_air.h b/servers/audio/audio_air.h
+new file mode 100644
+index 0000000000..a86c160ff8
+--- /dev/null
++++ b/servers/audio/audio_air.h
+@@ -0,0 +1,189 @@
++/**************************************************************************/
++/*  audio_air.h                                                           */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include <cmath>
++
++// Mariner AU1: sound in open air.
++//
++// Air absorbs sound through viscosity, heat conduction and the relaxation of oxygen and nitrogen molecules; the loss
++// in dB per metre grows roughly with the square of the frequency (ISO 9613-1). At 20 C and 50 % humidity: 1 kHz
++// 4.7 dB/km, 4 kHz 30 dB/km, 8 kHz 105 dB/km - a far shot loses its crack and keeps its thump.
++//
++// A voice is filtered by AIR_STAGES equal one-pole low-pass stages. Their cutoff for a distance is fitted to the
++// ISO curve (least squares in dB over 250 Hz - 12 kHz, losses clipped at -40 dB: deeper
++// they are masked by the rest of the sound, and fitting them costs accuracy at 2-4 kHz) for the current conditions and mix
++// rate, at FIT_DISTANCES distances; between them the cutoff is interpolated in log-log. The fit runs on the main
++// thread when the conditions change, not per voice.
++
++namespace AudioAir {
++
++static constexpr int AIR_STAGES = 8; // RMS error of the fit (20 C, 50 %): 0.6 dB at 100 m, 1.2-1.3 dB at 300 m - 1 km.
++static constexpr double FIT_FLOOR_DB = -40.0;
++static constexpr int LOWPASS_STAGES = 2; // The free low-pass of a voice (occlusion): 12 dB per octave.
++static constexpr int FIT_DISTANCES = 24;
++static constexpr double FIT_MIN_DISTANCE = 5.0;
++static constexpr double FIT_MAX_DISTANCE = 5000.0;
++
++struct Conditions {
++	double temperature_c = 20.0;
++	double humidity = 50.0; // Relative, %.
++	double pressure_kpa = 101.325;
++};
++
++// ISO 9613-1 pure-tone absorption coefficient, dB per metre.
++inline double absorption_db_per_m(double p_frequency_hz, const Conditions &p_c) {
++	const double pr = 101.325;
++	const double t0 = 293.15;
++	const double t01 = 273.16;
++	const double pa = p_c.pressure_kpa > 1.0 ? p_c.pressure_kpa : pr;
++	const double t = p_c.temperature_c + 273.15;
++	const double rh = p_c.humidity < 0.0 ? 0.0 : (p_c.humidity > 100.0 ? 100.0 : p_c.humidity);
++	const double c_sat = -6.8346 * std::pow(t01 / t, 1.261) + 4.6151;
++	const double h = rh * std::pow(10.0, c_sat) * (pr / pa); // Molar concentration of water vapour, %.
++	const double fr_o = (pa / pr) * (24.0 + 4.04e4 * h * (0.02 + h) / (0.391 + h));
++	const double fr_n = (pa / pr) * std::pow(t / t0, -0.5) * (9.0 + 280.0 * h * std::exp(-4.170 * (std::pow(t / t0, -1.0 / 3.0) - 1.0)));
++	const double f2 = p_frequency_hz * p_frequency_hz;
++	const double classic = 1.84e-11 * (pr / pa) * std::sqrt(t / t0);
++	const double relax = std::pow(t / t0, -2.5) * (0.01275 * std::exp(-2239.1 / t) / (fr_o + f2 / fr_o) + 0.1068 * std::exp(-3352.0 / t) / (fr_n + f2 / fr_n));
++	return 8.686 * f2 * (classic + relax);
++}
++
++// Speed of sound in dry air, m/s.
++inline double speed_of_sound(const Conditions &p_c) {
++	const double t = p_c.temperature_c < -100.0 ? -100.0 : p_c.temperature_c;
++	return 331.3 * std::sqrt(1.0 + t / 273.15);
++}
++
++// Coefficient of a one-pole stage y += a * (x - y); 1 means "pass through".
++inline double stage_coefficient(double p_cutoff_hz, double p_mix_rate) {
++	if (!(p_cutoff_hz > 0.0) || p_cutoff_hz >= p_mix_rate * 0.45) {
++		return 1.0;
++	}
++	return 1.0 - std::exp(-6.283185307179586 * p_cutoff_hz / p_mix_rate);
++}
++
++// Gain of p_stages such stages at a frequency, dB.
++inline double filter_db(double p_cutoff_hz, double p_frequency_hz, double p_mix_rate, int p_stages) {
++	const double a = stage_coefficient(p_cutoff_hz, p_mix_rate);
++	if (a >= 1.0) {
++		return 0.0;
++	}
++	const double w = 6.283185307179586 * p_frequency_hz / p_mix_rate;
++	const double re = 1.0 - (1.0 - a) * std::cos(w);
++	const double im = (1.0 - a) * std::sin(w);
++	return p_stages * 20.0 * std::log10(a / std::sqrt(re * re + im * im));
++}
++
++inline double fit_distance(int p_i) {
++	return FIT_MIN_DISTANCE * std::pow(FIT_MAX_DISTANCE / FIT_MIN_DISTANCE, double(p_i) / double(FIT_DISTANCES - 1));
++}
++
++// RMS error in dB of the air filter at p_cutoff_hz against ISO 9613-1 over p_distance metres.
++inline double fit_error_db(double p_cutoff_hz, double p_distance, const Conditions &p_c, double p_mix_rate) {
++	static constexpr int N = 24;
++	double sum = 0.0;
++	for (int i = 0; i < N; i++) {
++		const double f = 250.0 * std::pow(12000.0 / 250.0, double(i) / double(N - 1));
++		double target = -absorption_db_per_m(f, p_c) * p_distance;
++		double got = filter_db(p_cutoff_hz, f, p_mix_rate, AIR_STAGES);
++		target = target < FIT_FLOOR_DB ? FIT_FLOOR_DB : target;
++		got = got < FIT_FLOOR_DB ? FIT_FLOOR_DB : got;
++		sum += (got - target) * (got - target);
++	}
++	return std::sqrt(sum / N);
++}
++
++// Best cutoff for a distance (golden section search in log frequency); 0 = no filter needed.
++inline double fit_cutoff_hz(double p_distance, const Conditions &p_c, double p_mix_rate) {
++	const double top = p_mix_rate * 0.45;
++	if (absorption_db_per_m(12000.0, p_c) * p_distance < 0.5) {
++		return 0.0;
++	}
++	double lo = std::log(80.0);
++	double hi = std::log(top);
++	const double g = 0.6180339887498949;
++	double a = hi - g * (hi - lo);
++	double b = lo + g * (hi - lo);
++	double ea = fit_error_db(std::exp(a), p_distance, p_c, p_mix_rate);
++	double eb = fit_error_db(std::exp(b), p_distance, p_c, p_mix_rate);
++	for (int it = 0; it < 32; it++) {
++		if (ea < eb) {
++			hi = b;
++			b = a;
++			eb = ea;
++			a = hi - g * (hi - lo);
++			ea = fit_error_db(std::exp(a), p_distance, p_c, p_mix_rate);
++		} else {
++			lo = a;
++			a = b;
++			ea = eb;
++			b = lo + g * (hi - lo);
++			eb = fit_error_db(std::exp(b), p_distance, p_c, p_mix_rate);
++		}
++	}
++	const double fc = std::exp(0.5 * (lo + hi));
++	return fc >= top * 0.99 ? 0.0 : fc;
++}
++
++struct Table {
++	float cutoff_hz[FIT_DISTANCES] = {}; // 0 = no filter at this distance.
++
++	void build(const Conditions &p_c, double p_mix_rate) {
++		for (int i = 0; i < FIT_DISTANCES; i++) {
++			cutoff_hz[i] = float(fit_cutoff_hz(fit_distance(i), p_c, p_mix_rate));
++		}
++	}
++
++	// Cutoff for a distance; 0 = no filter.
++	float lookup(double p_distance) const {
++		if (!(p_distance > FIT_MIN_DISTANCE)) {
++			return cutoff_hz[0];
++		}
++		const double x = std::log(p_distance / FIT_MIN_DISTANCE) / std::log(FIT_MAX_DISTANCE / FIT_MIN_DISTANCE) * (FIT_DISTANCES - 1);
++		if (x >= FIT_DISTANCES - 1) {
++			// Past the table the loss keeps growing as the distance: cutoff ~ d^-0.5 for a quadratic law.
++			const float last = cutoff_hz[FIT_DISTANCES - 1];
++			return last > 0.0f ? float(last * std::sqrt(FIT_MAX_DISTANCE / p_distance)) : 0.0f;
++		}
++		const int i = int(x);
++		const double t = x - i;
++		const float a = cutoff_hz[i];
++		const float b = cutoff_hz[i + 1];
++		if (a <= 0.0f || b <= 0.0f) {
++			// Edge of the "no filter" range: the filter starts at the first fitted distance.
++			return t < 0.5 ? a : b;
++		}
++		return float(a * std::pow(double(b) / double(a), t));
++	}
++};
++
++} // namespace AudioAir
+diff --git a/servers/audio/audio_server.cpp b/servers/audio/audio_server.cpp
+index a712274685..dc29bc2d9d 100644
+--- a/servers/audio/audio_server.cpp
++++ b/servers/audio/audio_server.cpp
+@@ -196,7 +196,19 @@ void AudioServer::_mix_step() {
+ 		}
+ 
+ 		// Mix the audio stream.
+-		unsigned int mixed_frames = playback->stream_playback->mix(&buf[AuSC::LOOKAHEAD_BUFFER_SIZE], playback->pitch_scale.get(), buffer_size);
++		// Mariner AU1: a propagation delay starts the stream after some frames of silence.
++		unsigned int delay_frames = 0;
++		if (playback->start_delay_frames > 0) {
++			delay_frames = (unsigned int)MIN(playback->start_delay_frames, (uint64_t)buffer_size);
++			playback->start_delay_frames -= delay_frames;
++			for (unsigned int i = 0; i < delay_frames; i++) {
++				buf[LOOKAHEAD_BUFFER_SIZE + i] = AudioFrame(0, 0);
++			}
++		}
++		unsigned int mixed_frames = delay_frames;
++		if (delay_frames < buffer_size) {
++			mixed_frames += playback->stream_playback->mix(&buf[LOOKAHEAD_BUFFER_SIZE + delay_frames], playback->pitch_scale.get(), buffer_size - delay_frames);
++		}
+ 
+ 		if (tag_used_audio_streams && playback->stream_playback->is_playing()) {
+ 			playback->stream_playback->tag_used_streams();
+@@ -224,6 +236,9 @@ void AudioServer::_mix_step() {
+ 			}
+ 		}
+ 
++		// Mariner AU1: air absorption and the free low-pass, once per voice (not per bus and channel).
++		_mix_voice_filter(playback, buf);
++
+ 		// Get the bus details for this playback. This contains information about which buses the playback is assigned to and the volume of the playback on each bus.
+ 		AudioStreamPlaybackBusDetails *bus_details_ptr = playback->bus_details.load();
+ 		ERR_FAIL_NULL(bus_details_ptr);
+@@ -454,6 +469,76 @@ void AudioServer::_mix_step() {
+ 	to_mix = buffer_size;
+ }
+ 
++void AudioServer::_mix_voice_filter(AudioStreamPlaybackListNode *p_playback, AudioFrame *p_buf) {
++	const double rate = get_mix_rate();
++	const float air_to = (float)AudioAir::stage_coefficient(p_playback->air_cutoff_hz.get(), rate);
++	const float lowpass_to = (float)AudioAir::stage_coefficient(p_playback->lowpass_cutoff_hz.get(), rate);
++	const float air_from = p_playback->air_coef;
++	const float lowpass_from = p_playback->lowpass_coef;
++	p_playback->air_coef = air_to;
++	p_playback->lowpass_coef = lowpass_to;
++
++	const bool air = air_to < 1.0f || air_from < 1.0f;
++	const bool lowpass = lowpass_to < 1.0f || lowpass_from < 1.0f;
++	if (!air && !lowpass) {
++		return;
++	}
++	// A filter switched on starts from the current sample, not from silence.
++	if (air && air_from >= 1.0f) {
++		for (int s = 0; s < AudioAir::AIR_STAGES; s++) {
++			p_playback->air_state[0][s] = p_buf[0].left;
++			p_playback->air_state[1][s] = p_buf[0].right;
++		}
++	}
++	if (lowpass && lowpass_from >= 1.0f) {
++		for (int s = 0; s < AudioAir::LOWPASS_STAGES; s++) {
++			p_playback->lowpass_state[0][s] = p_buf[0].left;
++			p_playback->lowpass_state[1][s] = p_buf[0].right;
++		}
++	}
++
++	float(&as)[2][AudioAir::AIR_STAGES] = p_playback->air_state;
++	float(&ls)[2][AudioAir::LOWPASS_STAGES] = p_playback->lowpass_state;
++	const float inv = 1.0f / buffer_size;
++	for (unsigned int i = 0; i < buffer_size; i++) {
++		const float t = (i + 1) * inv; // The coefficient moves to the new cutoff over the mix: no zipper noise.
++		float l = p_buf[i].left;
++		float r = p_buf[i].right;
++		if (air) {
++			const float a = air_from + (air_to - air_from) * t;
++			for (int s = 0; s < AudioAir::AIR_STAGES; s++) {
++				as[0][s] += a * (l - as[0][s]);
++				as[1][s] += a * (r - as[1][s]);
++				l = as[0][s];
++				r = as[1][s];
++			}
++		}
++		if (lowpass) {
++			const float a = lowpass_from + (lowpass_to - lowpass_from) * t;
++			for (int s = 0; s < AudioAir::LOWPASS_STAGES; s++) {
++				ls[0][s] += a * (l - ls[0][s]);
++				ls[1][s] += a * (r - ls[1][s]);
++				l = ls[0][s];
++				r = ls[1][s];
++			}
++		}
++		p_buf[i] = AudioFrame(l, r);
++	}
++	// Silence must not leave denormals in the states.
++	for (int c = 0; c < 2; c++) {
++		for (int s = 0; s < AudioAir::AIR_STAGES; s++) {
++			if (Math::abs(as[c][s]) < 1e-15f) {
++				as[c][s] = 0.0f;
++			}
++		}
++		for (int s = 0; s < AudioAir::LOWPASS_STAGES; s++) {
++			if (Math::abs(ls[c][s]) < 1e-15f) {
++				ls[c][s] = 0.0f;
++			}
++		}
++	}
++}
++
+ void AudioServer::_mix_step_for_channel(AudioFrame *p_out_buf, AudioFrame *p_source_buf, AudioFrame p_vol_start, AudioFrame p_vol_final, float p_attenuation_filter_cutoff_hz, float p_highshelf_gain, AudioFilterSW::Processor *p_processor_l, AudioFilterSW::Processor *p_processor_r) {
+ 	// TODO: In the future it could be nice to replace all of these hardcoded effects with something a bit cleaner and more flexible, but for now this is what we do to support 3D audio players.
+ 	if (p_highshelf_gain != 0) {
+@@ -1050,7 +1135,7 @@ void AudioServer::start_playback_stream(Ref<AudioStreamPlayback> p_playback, con
+ 	start_playback_stream(p_playback, map, p_start_time, p_pitch_scale, 0, 0, p_paused);
+ }
+ 
+-void AudioServer::start_playback_stream(Ref<AudioStreamPlayback> p_playback, const HashMap<StringName, Vector<AudioFrame>> &p_bus_volumes, float p_start_time, float p_pitch_scale, float p_highshelf_gain, float p_attenuation_cutoff_hz, bool p_paused) {
++void AudioServer::start_playback_stream(Ref<AudioStreamPlayback> p_playback, const HashMap<StringName, Vector<AudioFrame>> &p_bus_volumes, float p_start_time, float p_pitch_scale, float p_highshelf_gain, float p_attenuation_cutoff_hz, float p_start_delay, float p_air_cutoff_hz, float p_lowpass_cutoff_hz) {
+ 	ERR_FAIL_COND(p_playback.is_null());
+ 
+ 	AudioStreamPlaybackListNode *playback_node = new AudioStreamPlaybackListNode();
+@@ -1079,6 +1164,12 @@ void AudioServer::start_playback_stream(Ref<AudioStreamPlayback> p_playback, con
+ 	playback_node->pitch_scale.set(p_pitch_scale);
+ 	playback_node->highshelf_gain.set(p_highshelf_gain);
+ 	playback_node->attenuation_filter_cutoff_hz.set(p_attenuation_cutoff_hz);
++	// Mariner AU1: the voice filter starts at its cutoff (a new stream starts from silence), the delay before it.
++	playback_node->air_cutoff_hz.set(p_air_cutoff_hz);
++	playback_node->lowpass_cutoff_hz.set(p_lowpass_cutoff_hz);
++	playback_node->air_coef = (float)AudioAir::stage_coefficient(p_air_cutoff_hz, get_mix_rate());
++	playback_node->lowpass_coef = (float)AudioAir::stage_coefficient(p_lowpass_cutoff_hz, get_mix_rate());
++	playback_node->start_delay_frames = p_start_delay > 0.0f ? (uint64_t)(double(MIN(p_start_delay, 30.0f)) * get_mix_rate()) : 0;
+ 
+ 	memset(playback_node->prev_bus_details->volume, 0, sizeof(playback_node->prev_bus_details->volume));
+ 
+@@ -1248,6 +1339,60 @@ void AudioServer::set_playback_highshelf_params(Ref<AudioStreamPlayback> p_playb
+ 	playback_node->highshelf_gain.set(p_gain);
+ }
+ 
++void AudioServer::set_playback_voice_filter(Ref<AudioStreamPlayback> p_playback, float p_air_cutoff_hz, float p_lowpass_cutoff_hz) {
++	ERR_FAIL_COND(p_playback.is_null());
++
++	AudioStreamPlaybackListNode *playback_node = _find_playback_list_node(p_playback);
++	if (!playback_node) {
++		return;
++	}
++
++	playback_node->air_cutoff_hz.set(p_air_cutoff_hz);
++	playback_node->lowpass_cutoff_hz.set(p_lowpass_cutoff_hz);
++}
++
++void AudioServer::_update_air_table(bool p_force) {
++	const float rate = get_mix_rate();
++	if (!(rate > 0.0f) || (!p_force && rate == air_table_mix_rate)) {
++		return;
++	}
++	air_table.build(air_conditions, rate);
++	air_table_mix_rate = rate;
++}
++
++void AudioServer::set_air_conditions(float p_temperature_c, float p_humidity, float p_pressure_kpa) {
++	AudioAir::Conditions c;
++	c.temperature_c = CLAMP(p_temperature_c, -60.0f, 60.0f);
++	c.humidity = CLAMP(p_humidity, 0.0f, 100.0f);
++	c.pressure_kpa = p_pressure_kpa > 1.0f ? p_pressure_kpa : 101.325;
++	// The fit takes a few milliseconds: weather noise below these steps does not rebuild it.
++	if (Math::abs(c.temperature_c - air_conditions.temperature_c) < 0.25 && Math::abs(c.humidity - air_conditions.humidity) < 1.0 && Math::abs(c.pressure_kpa - air_conditions.pressure_kpa) < 0.25) {
++		return;
++	}
++	air_conditions = c;
++	_update_air_table(true);
++}
++
++Vector3 AudioServer::get_air_conditions() const {
++	return Vector3(air_conditions.temperature_c, air_conditions.humidity, air_conditions.pressure_kpa);
++}
++
++float AudioServer::get_speed_of_sound() const {
++	return (float)AudioAir::speed_of_sound(air_conditions);
++}
++
++float AudioServer::get_air_absorption_db(float p_frequency_hz, float p_distance) const {
++	return (float)(AudioAir::absorption_db_per_m(p_frequency_hz, air_conditions) * MAX(p_distance, 0.0f));
++}
++
++float AudioServer::get_air_cutoff_hz(float p_distance) {
++	_update_air_table(false);
++	if (!(air_table_mix_rate > 0.0f)) {
++		return 0.0f;
++	}
++	return air_table.lookup(p_distance);
++}
++
+ bool AudioServer::is_playback_active(Ref<AudioStreamPlayback> p_playback) {
+ 	ERR_FAIL_COND_V(p_playback.is_null(), false);
+ 
+@@ -1923,6 +2068,12 @@ void AudioServer::_bind_methods() {
+ 
+ 	ClassDB::bind_method(D_METHOD("get_speaker_mode"), &AudioServer::get_speaker_mode);
+ 	ClassDB::bind_method(D_METHOD("get_mix_rate"), &AudioServer::get_mix_rate);
++
++	ClassDB::bind_method(D_METHOD("set_air_conditions", "temperature_c", "humidity", "pressure_kpa"), &AudioServer::set_air_conditions, DEFVAL(101.325));
++	ClassDB::bind_method(D_METHOD("get_air_conditions"), &AudioServer::get_air_conditions);
++	ClassDB::bind_method(D_METHOD("get_speed_of_sound"), &AudioServer::get_speed_of_sound);
++	ClassDB::bind_method(D_METHOD("get_air_absorption_db", "frequency_hz", "distance"), &AudioServer::get_air_absorption_db);
++	ClassDB::bind_method(D_METHOD("get_air_cutoff_hz", "distance"), &AudioServer::get_air_cutoff_hz);
+ 	ClassDB::bind_method(D_METHOD("get_input_mix_rate"), &AudioServer::get_input_mix_rate);
+ 
+ 	ClassDB::bind_method(D_METHOD("get_driver_name"), &AudioServer::get_driver_name);
+diff --git a/servers/audio/audio_server.h b/servers/audio/audio_server.h
+index cf91e610d9..a3b893d989 100644
+--- a/servers/audio/audio_server.h
++++ b/servers/audio/audio_server.h
+@@ -32,7 +32,7 @@
+ 
+ #include "core/templates/safe_list.h"
+ #include "core/variant/variant.h"
+-#include "servers/audio/audio_bus_layout.h"
++#include "servers/audio/audio_air.h"
+ #include "servers/audio/audio_effect.h"
+ #include "servers/audio/audio_filter_sw.h"
+ #include "servers/audio/audio_frame.h"
+@@ -145,6 +145,16 @@ private:
+ 		SafeNumeric<float> highshelf_gain;
+ 		SafeNumeric<float> attenuation_filter_cutoff_hz; // This isn't used unless highshelf_gain is nonzero.
+ 		AudioFilterSW::Processor filter_process[8];
++		// Mariner AU1: the voice filter, applied once to the source frames before they are panned to the buses.
++		// Cutoffs are set on the main thread (0 = off); the rest is audio thread state.
++		SafeNumeric<float> air_cutoff_hz;
++		SafeNumeric<float> lowpass_cutoff_hz;
++		float air_coef = 1.0f; // Coefficients of the last mix (1 = off), interpolated over the next one.
++		float lowpass_coef = 1.0f;
++		float air_state[2][AudioAir::AIR_STAGES] = {};
++		float lowpass_state[2][AudioAir::LOWPASS_STAGES] = {};
++		// Frames of silence before the stream starts (propagation delay); audio thread after the node is inserted.
++		uint64_t start_delay_frames = 0;
+ 		// Updating this ref after the list node is created breaks consistency guarantees, don't do it!
+ 		Ref<AudioStreamPlayback> stream_playback;
+ 		// Playback state determines the fate of a particular AudioStreamListNode during the mix step. Must be atomically replaced.
+@@ -185,6 +195,14 @@ private:
+ 	void init_channels_and_buffers();
+ 
+ 	void _mix_step();
++	void _mix_voice_filter(AudioStreamPlaybackListNode *p_playback, AudioFrame *p_buf);
++
++	// Mariner AU1: air conditions and the fitted air filter table (main thread).
++	AudioAir::Conditions air_conditions;
++	AudioAir::Table air_table;
++	float air_table_mix_rate = 0.0f;
++	void _update_air_table(bool p_force);
++
+ 	void _mix_step_for_channel(AudioFrame *p_out_buf, AudioFrame *p_source_buf, AudioFrame p_vol_start, AudioFrame p_vol_final, float p_attenuation_filter_cutoff_hz, float p_highshelf_gain, AudioFilterSW::Processor *p_processor_l, AudioFilterSW::Processor *p_processor_r);
+ 
+ 	// Should only be called on the main thread.
+@@ -289,7 +307,7 @@ public:
+ 	// Convenience method.
+ 	void start_playback_stream(Ref<AudioStreamPlayback> p_playback, const StringName &p_bus, Vector<AudioFrame> p_volume_db_vector, float p_start_time = 0, float p_pitch_scale = 1, bool p_paused = false);
+ 	// Expose all parameters.
+-	void start_playback_stream(Ref<AudioStreamPlayback> p_playback, const HashMap<StringName, Vector<AudioFrame>> &p_bus_volumes, float p_start_time = 0, float p_pitch_scale = 1, float p_highshelf_gain = 0, float p_attenuation_cutoff_hz = 0, bool p_paused = false);
++	void start_playback_stream(Ref<AudioStreamPlayback> p_playback, const HashMap<StringName, Vector<AudioFrame>> &p_bus_volumes, float p_start_time = 0, float p_pitch_scale = 1, float p_highshelf_gain = 0, float p_attenuation_cutoff_hz = 0, float p_start_delay = 0, float p_air_cutoff_hz = 0, float p_lowpass_cutoff_hz = 0);
+ 	void stop_playback_stream(Ref<AudioStreamPlayback> p_playback);
+ 
+ 	void set_playback_bus_exclusive(Ref<AudioStreamPlayback> p_playback, const StringName &p_bus, Vector<AudioFrame> p_volumes);
+@@ -298,6 +316,14 @@ public:
+ 	void set_playback_pitch_scale(Ref<AudioStreamPlayback> p_playback, float p_pitch_scale);
+ 	void set_playback_paused(Ref<AudioStreamPlayback> p_playback, bool p_paused);
+ 	void set_playback_highshelf_params(Ref<AudioStreamPlayback> p_playback, float p_gain, float p_attenuation_cutoff_hz);
++	// Mariner AU1: low-pass of a voice - the air filter (cutoff from get_air_cutoff_hz) and a free one (occlusion); 0 = off.
++	void set_playback_voice_filter(Ref<AudioStreamPlayback> p_playback, float p_air_cutoff_hz, float p_lowpass_cutoff_hz);
++
++	void set_air_conditions(float p_temperature_c, float p_humidity, float p_pressure_kpa = 101.325);
++	Vector3 get_air_conditions() const;
++	float get_speed_of_sound() const;
++	float get_air_absorption_db(float p_frequency_hz, float p_distance) const;
++	float get_air_cutoff_hz(float p_distance);
+ 
+ 	bool is_playback_active(Ref<AudioStreamPlayback> p_playback);
+ 	float get_playback_position(Ref<AudioStreamPlayback> p_playback);
+diff --git a/tests/mariner/test_mariner_au1.cpp b/tests/mariner/test_mariner_au1.cpp
+new file mode 100644
+index 0000000000..30e1f65d11
+--- /dev/null
++++ b/tests/mariner/test_mariner_au1.cpp
+@@ -0,0 +1,138 @@
++/**************************************************************************/
++/*  test_mariner_au1.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_au1)
++
++#include "core/object/class_db.h"
++#include "scene/3d/audio_stream_player_3d.h"
++#include "servers/audio/audio_air.h"
++
++// Mariner engine patch AU1: sound in open air - the air filter of a voice (ISO 9613-1, fitted per conditions and
++// mix rate), the propagation delay and a free low-pass on AudioStreamPlayer3D. Listening check: Terra,
++// addons/terra_sound (shot at 20 m / 300 m / 1 km, delay against the flash).
++
++namespace TestMarinerAU1 {
++
++TEST_CASE("[Mariner][AU1] ISO 9613-1 absorption and speed of sound") {
++	const AudioAir::Conditions c;
++	CHECK(AudioAir::absorption_db_per_m(1000.0, c) * 1000.0 == doctest::Approx(4.7).epsilon(0.1));
++	CHECK(AudioAir::absorption_db_per_m(4000.0, c) * 1000.0 == doctest::Approx(29.7).epsilon(0.1));
++	CHECK(AudioAir::absorption_db_per_m(8000.0, c) * 1000.0 == doctest::Approx(105.0).epsilon(0.1));
++	// Grows with frequency.
++	CHECK(AudioAir::absorption_db_per_m(500.0, c) < AudioAir::absorption_db_per_m(2000.0, c));
++
++	AudioAir::Conditions frost;
++	frost.temperature_c = -5.0;
++	frost.humidity = 60.0;
++	CHECK(AudioAir::absorption_db_per_m(4000.0, frost) > 1.5 * AudioAir::absorption_db_per_m(4000.0, c));
++
++	CHECK(AudioAir::speed_of_sound(c) == doctest::Approx(343.2).epsilon(0.002));
++	CHECK(AudioAir::speed_of_sound(frost) < AudioAir::speed_of_sound(c));
++}
++
++TEST_CASE("[Mariner][AU1] air filter table follows the ISO curve") {
++	const double rate = 48000.0;
++	const AudioAir::Conditions c;
++	AudioAir::Table t;
++	t.build(c, rate);
++
++	CHECK(t.lookup(5.0) == 0.0f); // Near: no filter.
++	float prev = 1e9f;
++	for (double d = 20.0; d <= 8000.0; d *= 1.5) {
++		const float fc = t.lookup(d);
++		CHECK(fc > 0.0f);
++		CHECK(fc < prev); // Farther - lower cutoff.
++		prev = fc;
++	}
++	CHECK(AudioAir::fit_error_db(t.lookup(100.0), 100.0, c, rate) < 1.0);
++	CHECK(AudioAir::fit_error_db(t.lookup(300.0), 300.0, c, rate) < 2.0);
++	CHECK(AudioAir::fit_error_db(t.lookup(1000.0), 1000.0, c, rate) < 2.0);
++	CHECK(AudioAir::fit_error_db(t.lookup(3000.0), 3000.0, c, rate) < 3.5);
++	// 300 m: crack (8 kHz) mostly gone, body (500 Hz) kept.
++	const float fc = t.lookup(300.0);
++	CHECK(AudioAir::filter_db(fc, 8000.0, rate, AudioAir::AIR_STAGES) < -20.0);
++	CHECK(AudioAir::filter_db(fc, 500.0, rate, AudioAir::AIR_STAGES) > -1.0);
++
++	// Frost absorbs more: lower cutoff at the same distance.
++	AudioAir::Conditions frost;
++	frost.temperature_c = -5.0;
++	frost.humidity = 60.0;
++	AudioAir::Table tf;
++	tf.build(frost, rate);
++	CHECK(tf.lookup(300.0) < t.lookup(300.0));
++}
++
++TEST_CASE("[Mariner][AU1] one-pole cascade matches filter_db") {
++	const double rate = 48000.0;
++	const double fc = 3000.0;
++	const double f = 6000.0;
++	const float a = (float)AudioAir::stage_coefficient(fc, rate);
++	float st[AudioAir::AIR_STAGES] = {};
++	double peak = 0.0;
++	for (int i = 0; i < 48000; i++) {
++		float x = (float)std::sin(6.283185307179586 * f * i / rate);
++		for (int s = 0; s < AudioAir::AIR_STAGES; s++) {
++			st[s] += a * (x - st[s]);
++			x = st[s];
++		}
++		if (i > 24000) {
++			peak = MAX(peak, (double)Math::abs(x));
++		}
++	}
++	CHECK(20.0 * std::log10(peak) == doctest::Approx(AudioAir::filter_db(fc, f, rate, AudioAir::AIR_STAGES)).epsilon(0.02));
++	CHECK(AudioAir::stage_coefficient(0.0, rate) == 1.0);
++	CHECK(AudioAir::stage_coefficient(rate * 0.46, rate) == 1.0);
++}
++
++TEST_CASE("[Mariner][AU1] AudioServer and AudioStreamPlayer3D API") {
++	CHECK(ClassDB::has_method("AudioServer", "set_air_conditions"));
++	CHECK(ClassDB::has_method("AudioServer", "get_air_conditions"));
++	CHECK(ClassDB::has_method("AudioServer", "get_speed_of_sound"));
++	CHECK(ClassDB::has_method("AudioServer", "get_air_absorption_db"));
++	CHECK(ClassDB::has_method("AudioServer", "get_air_cutoff_hz"));
++
++	AudioStreamPlayer3D *p = memnew(AudioStreamPlayer3D);
++	CHECK(p->get_air_absorption() == 0.0f);
++	CHECK_FALSE(p->is_propagation_delay_enabled());
++	CHECK(p->get_lowpass_cutoff_hz() == 0.0f);
++	p->set_air_absorption(1.0f);
++	p->set_propagation_delay(true);
++	p->set_lowpass_cutoff_hz(700.0f);
++	CHECK(p->get_air_absorption() == 1.0f);
++	CHECK(p->is_propagation_delay_enabled());
++	CHECK(p->get_lowpass_cutoff_hz() == 700.0f);
++	p->set_air_absorption(-1.0f);
++	CHECK(p->get_air_absorption() == 0.0f);
++	memdelete(p);
++}
++
++} // namespace TestMarinerAU1

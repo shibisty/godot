@@ -1,0 +1,80 @@
+From e9b3cf1bece35e8a99f1e65907b1a3f8ba7c2f7a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 21:37:56 +0000
+Subject: [PATCH] D3D12: print the debug layer's stored messages with
+ validation layers
+
+Without the info queue callback (CUSTOM_INFO_QUEUE_ENABLED), the messages of
+the debug layer reached only a debugger; with --gpu-validation they are now
+printed after each command list is closed, so that an invalid command shows
+in the log next to a failed Close.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ .../d3d12/rendering_device_driver_d3d12.cpp   | 29 +++++++++++++++++++
+ drivers/d3d12/rendering_device_driver_d3d12.h |  1 +
+ 2 files changed, 30 insertions(+)
+
+diff --git a/drivers/d3d12/rendering_device_driver_d3d12.cpp b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+index fca307a4f..2951986eb 100644
+--- a/drivers/d3d12/rendering_device_driver_d3d12.cpp
++++ b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+@@ -542,6 +542,32 @@ void RenderingDeviceDriverD3D12::_debug_message_func(D3D12_MESSAGE_CATEGORY p_ca
+ 	}
+ }
+ 
++// Mariner: with validation layers but without the info queue callback (CUSTOM_INFO_QUEUE_ENABLED), the debug layer's
++// messages go only to a debugger; print the stored ones (after each command list is closed) so that they reach the log.
++void RenderingDeviceDriverD3D12::_print_stored_debug_messages() {
++	if (!context_driver->use_validation_layers()) {
++		return;
++	}
++	ComPtr<ID3D12InfoQueue> info_queue;
++	if (!SUCCEEDED(device.As(&info_queue))) {
++		return;
++	}
++	const UINT64 count = info_queue->GetNumStoredMessages();
++	for (UINT64 i = 0; i < count; i++) {
++		SIZE_T length = 0;
++		if (!SUCCEEDED(info_queue->GetMessage(i, nullptr, &length)) || length == 0) {
++			continue;
++		}
++		LocalVector<uint8_t> storage;
++		storage.resize(length);
++		D3D12_MESSAGE *message = reinterpret_cast<D3D12_MESSAGE *>(storage.ptr());
++		if (SUCCEEDED(info_queue->GetMessage(i, message, &length))) {
++			_debug_message_func(message->Category, message->Severity, message->ID, message->pDescription, nullptr);
++		}
++	}
++	info_queue->ClearStoredMessages();
++}
++
+ /******************/
+ /**** RESOURCE ****/
+ /******************/
+@@ -2786,6 +2812,9 @@ void RenderingDeviceDriverD3D12::command_buffer_end(CommandBufferID p_cmd_buffer
+ 	}
+ 
+ 	HRESULT res = cmd_buf_info->cmd_list->Close();
++#if !CUSTOM_INFO_QUEUE_ENABLED
++	_print_stored_debug_messages(); // Mariner.
++#endif
+ 
+ 	ERR_FAIL_COND_MSG(!SUCCEEDED(res), "Close failed with error " + vformat("0x%08ux", (uint64_t)res) + ".");
+ 	cmd_buf_info->graphics_pso = nullptr;
+diff --git a/drivers/d3d12/rendering_device_driver_d3d12.h b/drivers/d3d12/rendering_device_driver_d3d12.h
+index 2103053c7..42afa455f 100644
+--- a/drivers/d3d12/rendering_device_driver_d3d12.h
++++ b/drivers/d3d12/rendering_device_driver_d3d12.h
+@@ -201,6 +201,7 @@ class RenderingDeviceDriverD3D12 : public RenderingDeviceDriver {
+ 	ID3D12CommandSignature *_get_dispatch_mesh_command_signature(uint32_t p_stride);
+ 
+ 	static void STDMETHODCALLTYPE _debug_message_func(D3D12_MESSAGE_CATEGORY p_category, D3D12_MESSAGE_SEVERITY p_severity, D3D12_MESSAGE_ID p_id, LPCSTR p_description, void *p_context);
++	void _print_stored_debug_messages(); // Mariner: the debug layer's messages into the log (validation layers).
+ 	void _set_object_name(ID3D12Object *p_object, String p_object_name);
+ 	Error _initialize_device();
+ 	Error _check_capabilities();
+-- 
+2.43.0
+

@@ -1,0 +1,121 @@
+From 07e7b8def9408d7e45b9fb8c2054d35ed55d679b Mon Sep 17 00:00:00 2001
+From: Mariner <mariner@local>
+Date: Fri, 30 Oct 2026 06:42:02 +0000
+Subject: [PATCH] Mariner E6 fix: async compute barriers - stage masks cover
+ the access of the last use
+
+On the compute-only queue the first use of a resource in the async graph has no
+previous command there (TOP_OF_PIPE), while its access mask comes from the last
+use anywhere (for example a copy on the main queue). Vulkan requires the source
+stage mask to support every access in the barrier
+(VUID-vkCmdPipelineBarrier-pImageMemoryBarriers-02819, seen with the ocean FFT
+under the validation layer). Add the stages the accesses need: copy, storage
+clear, compute shader, draw indirect; host/memory access -> ALL_COMMANDS.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018unTHXASa3zttA9z3y8xHn
+---
+ servers/rendering/rendering_device_graph.cpp | 43 ++++++++++++++++++++
+ servers/rendering/rendering_device_graph.h   |  1 +
+ tests/mariner/test_mariner_async_compute.cpp | 12 ++++++
+ 3 files changed, 56 insertions(+)
+
+diff --git a/servers/rendering/rendering_device_graph.cpp b/servers/rendering/rendering_device_graph.cpp
+index c2f0888..2cb53e4 100644
+--- a/servers/rendering/rendering_device_graph.cpp
++++ b/servers/rendering/rendering_device_graph.cpp
+@@ -1484,6 +1484,26 @@ void RenderingDeviceGraph::_group_barriers_for_render_commands(RDD::CommandBuffe
+ 			barrier.dst_access = async_compute_sanitize_access(barrier.dst_access);
+ 		}
+ #endif
++		// The first use of a resource in this graph has no previous command here (TOP_OF_PIPE), but its access
++		// mask comes from the last use anywhere (e.g. a copy). Every access needs a stage that supports it.
++		uint32_t src_access = uint32_t(barrier_group.memory_barrier.src_access);
++		uint32_t dst_access = uint32_t(barrier_group.memory_barrier.dst_access);
++		for (const RDD::TextureBarrier &barrier : barrier_group.normalization_barriers) {
++			src_access |= uint32_t(barrier.src_access);
++			dst_access |= uint32_t(barrier.dst_access);
++		}
++		for (const RDD::TextureBarrier &barrier : barrier_group.transition_barriers) {
++			src_access |= uint32_t(barrier.src_access);
++			dst_access |= uint32_t(barrier.dst_access);
++		}
++#if USE_BUFFER_BARRIERS
++		for (const RDD::BufferBarrier &barrier : barrier_group.buffer_barriers) {
++			src_access |= uint32_t(barrier.src_access);
++			dst_access |= uint32_t(barrier.dst_access);
++		}
++#endif
++		barrier_group.src_stages = async_compute_stages_for_access(barrier_group.src_stages, src_access);
++		barrier_group.dst_stages = async_compute_stages_for_access(barrier_group.dst_stages, dst_access);
+ 	}
+ 
+ 	const VectorView<RDD::MemoryAccessBarrier> memory_barriers = !is_memory_barrier_empty ? barrier_group.memory_barrier : VectorView<RDD::MemoryAccessBarrier>();
+@@ -2957,6 +2977,29 @@ BitField<RDD::PipelineStageBits> RenderingDeviceGraph::async_compute_sanitize_st
+ 	return BitField<RDD::PipelineStageBits>((stages & compute_queue_stages) | RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
+ }
+ 
++BitField<RDD::PipelineStageBits> RenderingDeviceGraph::async_compute_stages_for_access(BitField<RDD::PipelineStageBits> p_stages, uint32_t p_access) {
++	uint32_t stages = uint32_t(p_stages);
++	if (stages & RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT) {
++		return p_stages;
++	}
++	if (p_access & (RDD::BARRIER_ACCESS_COPY_READ_BIT | RDD::BARRIER_ACCESS_COPY_WRITE_BIT)) {
++		stages |= RDD::PIPELINE_STAGE_COPY_BIT;
++	}
++	if (p_access & RDD::BARRIER_ACCESS_STORAGE_CLEAR_BIT) {
++		stages |= RDD::PIPELINE_STAGE_CLEAR_STORAGE_BIT;
++	}
++	if (p_access & (RDD::BARRIER_ACCESS_UNIFORM_READ_BIT | RDD::BARRIER_ACCESS_SHADER_READ_BIT | RDD::BARRIER_ACCESS_SHADER_WRITE_BIT)) {
++		stages |= RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++	}
++	if (p_access & RDD::BARRIER_ACCESS_INDIRECT_COMMAND_READ_BIT) {
++		stages |= RDD::PIPELINE_STAGE_DRAW_INDIRECT_BIT;
++	}
++	if (p_access & (RDD::BARRIER_ACCESS_HOST_READ_BIT | RDD::BARRIER_ACCESS_HOST_WRITE_BIT | RDD::BARRIER_ACCESS_MEMORY_READ_BIT | RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT)) {
++		stages |= RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT;
++	}
++	return BitField<RDD::PipelineStageBits>(stages);
++}
++
+ BitField<RDD::BarrierAccessBits> RenderingDeviceGraph::async_compute_sanitize_access(BitField<RDD::BarrierAccessBits> p_access) {
+ 	const uint32_t compute_queue_access = RDD::BARRIER_ACCESS_INDIRECT_COMMAND_READ_BIT | RDD::BARRIER_ACCESS_UNIFORM_READ_BIT | RDD::BARRIER_ACCESS_SHADER_READ_BIT | RDD::BARRIER_ACCESS_SHADER_WRITE_BIT | RDD::BARRIER_ACCESS_COPY_READ_BIT | RDD::BARRIER_ACCESS_COPY_WRITE_BIT | RDD::BARRIER_ACCESS_HOST_READ_BIT | RDD::BARRIER_ACCESS_HOST_WRITE_BIT | RDD::BARRIER_ACCESS_MEMORY_READ_BIT | RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT | RDD::BARRIER_ACCESS_STORAGE_CLEAR_BIT;
+ 	return BitField<RDD::BarrierAccessBits>(uint32_t(p_access) & compute_queue_access);
+diff --git a/servers/rendering/rendering_device_graph.h b/servers/rendering/rendering_device_graph.h
+index 5af7e77..6f6f7c9 100644
+--- a/servers/rendering/rendering_device_graph.h
++++ b/servers/rendering/rendering_device_graph.h
+@@ -1004,6 +1004,7 @@ public:
+ 	// queue that used the resource before) is replaced by ALL_COMMANDS / dropped: the queue semaphore wait already
+ 	// orders and makes visible the main queue's work.
+ 	static BitField<RDD::PipelineStageBits> async_compute_sanitize_stages(BitField<RDD::PipelineStageBits> p_stages);
++	static BitField<RDD::PipelineStageBits> async_compute_stages_for_access(BitField<RDD::PipelineStageBits> p_stages, uint32_t p_access);
+ 	static BitField<RDD::BarrierAccessBits> async_compute_sanitize_access(BitField<RDD::BarrierAccessBits> p_access);
+ 	void set_async_compute_queue(bool p_enable) { async_compute_queue = p_enable; }
+ 	bool is_async_compute_queue() const { return async_compute_queue; }
+diff --git a/tests/mariner/test_mariner_async_compute.cpp b/tests/mariner/test_mariner_async_compute.cpp
+index 9f127e0..41eecd3 100644
+--- a/tests/mariner/test_mariner_async_compute.cpp
++++ b/tests/mariner/test_mariner_async_compute.cpp
+@@ -236,6 +236,18 @@ TEST_CASE("[Mariner][E6] Render graph: barriers on the compute-only queue") {
+ 	CHECK(uint32_t(RDG::async_compute_sanitize_access(mixed)) == uint32_t(RDD::BARRIER_ACCESS_SHADER_READ_BIT));
+ 	const Access transfer = Access(RDD::BARRIER_ACCESS_COPY_READ_BIT | RDD::BARRIER_ACCESS_COPY_WRITE_BIT | RDD::BARRIER_ACCESS_UNIFORM_READ_BIT | RDD::BARRIER_ACCESS_INDIRECT_COMMAND_READ_BIT | RDD::BARRIER_ACCESS_MEMORY_READ_BIT | RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT);
+ 	CHECK(uint32_t(RDG::async_compute_sanitize_access(transfer)) == uint32_t(transfer));
++
++	// First use in the async graph: TOP_OF_PIPE plus the access of the last use elsewhere (a copy) - the stage mask
++	// must support that access (VUID-vkCmdPipelineBarrier-pImageMemoryBarriers-02819).
++	const Stages top_compute = Stages(RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT | RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	CHECK(uint32_t(RDG::async_compute_stages_for_access(top_compute, RDD::BARRIER_ACCESS_COPY_WRITE_BIT)) == (uint32_t(top_compute) | uint32_t(RDD::PIPELINE_STAGE_COPY_BIT)));
++	CHECK(uint32_t(RDG::async_compute_stages_for_access(Stages(RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT), RDD::BARRIER_ACCESS_SHADER_WRITE_BIT)) == uint32_t(RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT | RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT));
++	CHECK(uint32_t(RDG::async_compute_stages_for_access(Stages(RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT), RDD::BARRIER_ACCESS_STORAGE_CLEAR_BIT)) == uint32_t(RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT | RDD::PIPELINE_STAGE_CLEAR_STORAGE_BIT));
++	CHECK(uint32_t(RDG::async_compute_stages_for_access(Stages(RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT), RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT)) == uint32_t(RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT | RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT));
++	// Stages that already cover the access stay as they are.
++	CHECK(uint32_t(RDG::async_compute_stages_for_access(compute, RDD::BARRIER_ACCESS_COPY_READ_BIT | RDD::BARRIER_ACCESS_SHADER_READ_BIT)) == uint32_t(compute));
++	CHECK(uint32_t(RDG::async_compute_stages_for_access(Stages(RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT), RDD::BARRIER_ACCESS_COPY_WRITE_BIT)) == uint32_t(RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT));
++	CHECK(uint32_t(RDG::async_compute_stages_for_access(Stages(RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT), 0)) == uint32_t(RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT));
+ }
+ 
+ TEST_CASE("[Mariner][E6] Render graph: resource trackers know which queue used them this frame") {
+-- 
+2.43.0
+

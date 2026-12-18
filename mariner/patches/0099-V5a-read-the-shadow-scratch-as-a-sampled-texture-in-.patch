@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 20:23:35 +0000
+Subject: [PATCH 099/119] V5a: read the shadow scratch as a sampled texture in
+ the merge
+
+A storage image read in a fragment shader broke the command list on
+Direct3D 12 (Close: E_INVALIDARG, then the device was removed); the merge
+reads the scratch R32UI with texelFetch like the resolve does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ .../renderer_rd/forward_clustered/render_sw_raster.cpp      | 3 ++-
+ .../shaders/forward_clustered/sw_raster_shadow.glsl         | 6 ++++--
+ 2 files changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp
+index 95a3e24242..d43a184038 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp
+@@ -312,7 +312,8 @@ void RenderSoftwareRaster::render_shadow(const LocalVector<Item> &p_items, const
+ 			int32_t size[2];
+ 		} push = { { p_rect.position.x, p_rect.position.y }, { p_rect.size.width, p_rect.size.height } };
+ 		RID merge_shader = shadow_merge_shader.version_get_shader(shadow_merge_version, 0);
+-		RID set = UniformSetCacheRD::get_singleton()->get_cache(merge_shader, 0, RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, shadow_scratch));
++		const RID sampler = RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
++		RID set = UniformSetCacheRD::get_singleton()->get_cache(merge_shader, 0, RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, shadow_scratch), RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 1, sampler));
+ 		RD::DrawListID draw_list = rd->draw_list_begin(p_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, p_rect);
+ 		rd->draw_list_bind_render_pipeline(draw_list, shadow_merge_pipeline.get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(p_framebuffer)));
+ 		rd->draw_list_bind_uniform_set(draw_list, set, 0);
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster_shadow.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster_shadow.glsl
+index bf14938204..028f692c3a 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster_shadow.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster_shadow.glsl
+@@ -19,7 +19,9 @@ void main() {
+ 
+ #VERSION_DEFINES
+ 
+-layout(set = 0, binding = 0, r32ui) uniform restrict readonly uimage2D source_depth;
++// Read as a sampled texture: a storage image in a fragment shader breaks the command list on Direct3D 12 (Mariner V5a).
++layout(set = 0, binding = 0) uniform utexture2D source_depth;
++layout(set = 0, binding = 1) uniform sampler source_sampler;
+ 
+ layout(push_constant, std430) uniform Params {
+ 	ivec2 origin; // The rectangle's corner in the framebuffer.
+@@ -32,7 +34,7 @@ void main() {
+ 	if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, params.size))) {
+ 		discard;
+ 	}
+-	uint d = imageLoad(source_depth, p).r;
++	uint d = texelFetch(usampler2D(source_depth, source_sampler), p, 0).r;
+ 	if (d == 0u) {
+ 		discard; // Nothing drawn here.
+ 	}

@@ -1,0 +1,1124 @@
+From 4a2ca5099a95abef6a4d1b8aff1bd0f0bc332cfd Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 05:53:54 +0000
+Subject: [PATCH] V5-T2: render_mode visibility_resolve - shading the software
+ raster
+
+A spatial shader with render_mode visibility_resolve on the first surface of a
+MultiMesh.software_raster is drawn in the camera's depth prepass and opaque pass
+as the object's screen rectangle (computed by the rasterizer); each pixel takes
+depth, VERTEX, NORMAL/TANGENT/BINORMAL, UV and COLOR from the visibility buffer,
+then the ordinary Forward+ pipeline lights it. The payload pass now also writes
+the interpolated mesh attributes; payload is RGBA32UI, object ids start at 1.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/MultiMesh.xml                     |   2 +-
+ .../render_forward_clustered.cpp              |  99 ++++++++-
+ .../render_forward_clustered.h                |  14 ++
+ .../forward_clustered/render_sw_raster.cpp    |  45 +++-
+ .../forward_clustered/render_sw_raster.h      |  14 +-
+ .../scene_shader_forward_clustered.cpp        |   3 +
+ .../scene_shader_forward_clustered.h          |   3 +-
+ .../scene_forward_clustered.glsl              | 206 ++++++++++++++++++
+ .../scene_forward_clustered_inc.glsl          |  13 ++
+ .../shaders/forward_clustered/sw_raster.glsl  | 164 +++++++++++++-
+ .../renderer_rd/storage_rd/mesh_storage.cpp   |   5 +-
+ servers/rendering/shader_types.cpp            |   1 +
+ tests/mariner/test_mariner_v5.cpp             |  31 ++-
+ 13 files changed, 572 insertions(+), 28 deletions(-)
+
+diff --git a/doc/classes/MultiMesh.xml b/doc/classes/MultiMesh.xml
+index 2cb3a86a7..63aa346fe 100644
+--- a/doc/classes/MultiMesh.xml
++++ b/doc/classes/MultiMesh.xml
+@@ -155,7 +155,7 @@
+ 			[b]Note:[/b] Fast quality does not equate to low quality. Except in the special cases mentioned above, the quality should be comparable to high quality.
+ 		</member>
+ 		<member name="software_raster" type="bool" setter="set_software_raster" getter="is_software_raster" default="false">
+-			If [code]true[/code], the instances are drawn by the renderer's software rasterizer (compute) into a visibility buffer instead of by the GPU's rasterizer: meant for many small objects (stones on the ground) whose triangles are a few pixels on screen, where the hardware rasterizer wastes most of its work. The visibility buffer (depth, instance, triangle) of each viewport is then shaded by a material with [code]render_mode visibility_resolve[/code]. Uses the first surface of [member mesh]; triangles larger than 32 pixels across and triangles crossing the near plane are not drawn by it. Forward+ only (other renderers draw the instances as usual). Mariner engine patch V5.
++			If [code]true[/code], the instances are drawn by the renderer's software rasterizer (compute) into a visibility buffer instead of by the GPU's rasterizer: meant for many small objects (stones on the ground) whose triangles are a few pixels on screen, where the hardware rasterizer wastes most of its work. Without more, the instances are only in the visibility buffer of the viewport (depth, instance, triangle and the mesh attributes; the named textures [code]mariner_swraster[/code] of [RenderSceneBuffersRD]). When the material of the mesh's first surface has [code]render_mode visibility_resolve[/code], it shades them: the surface is drawn as one full screen triangle in the camera's depth prepass and opaque pass, and its [code]fragment()[/code] gets VERTEX, NORMAL, TANGENT, BINORMAL, UV, COLOR (vertex colour times the instance colour) of each pixel from the visibility buffer, so lights, shadows, GI and fog apply as to any opaque surface. Its [code]vertex()[/code] does not run there (varyings are not set; UV2 and CUSTOM are zero); shadows and other renderers draw the mesh as usual with the same material. Uses the first surface of [member mesh]; triangles larger than 32 pixels across and triangles crossing the near plane are not drawn by it; at most 127 such multimeshes per frame. Forward+ only (other renderers draw the instances as usual). Mariner engine patches V5-T1, V5-T2.
+ 		</member>
+ 		<member name="transform_2d_array" type="PackedVector2Array" setter="_set_transform_2d_array" getter="_get_transform_2d_array" deprecated="Accessing this property is very slow. Use [method set_instance_transform_2d] and [method get_instance_transform_2d] instead.">
+ 			Array containing each [Transform2D] value used by all instances of this mesh, as a [PackedVector2Array]. Each transform is divided into 3 [Vector2] values corresponding to the transforms' [code]x[/code], [code]y[/code], and [code]origin[/code].
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index ede0cde06..a3ee5a05a 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -476,6 +476,10 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
+ 				}
+ 			}
+ 
++			if (element_info.visibility_resolve) {
++				cull_variant = SceneShaderForwardClustered::ShaderData::CULL_VARIANT_DOUBLE_SIDED; // Mariner V5-T2.
++			}
++
+ 			if (cull_variant == SceneShaderForwardClustered::ShaderData::CULL_VARIANT_MAX) {
+ 				bool mirror = surf->owner->mirror;
+ 				if (p_params->reverse_cull) {
+@@ -493,7 +497,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
+ 		// Mariner E14b / E25a: an indirect multimesh culled for this shadow pass (or this camera) draws its own section.
+ 		const RendererRD::MeshStorage::MultiMeshShadowCull *shadow_cull = nullptr;
+ 		uint32_t shadow_cull_section = 0;
+-		if (p_params->cull_sections && (surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT)) {
++		if (p_params->cull_sections && (surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT) && !element_info.visibility_resolve) {
+ 			const uint32_t *section = p_params->cull_sections->getptr(uint64_t(surf->owner));
+ 			if (section) {
+ 				shadow_cull = p_params->cull_data->getptr(surf->owner->data->base);
+@@ -704,7 +708,9 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
+ 
+ 			bool indirect = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT);
+ 
+-			if (emulate_point_size) {
++			if (element_info.visibility_resolve) {
++				RD::get_singleton()->draw_list_draw(draw_list, false, 1, 6); // Mariner V5-T2: the object's screen rectangle.
++			} else if (emulate_point_size) {
+ 				if (indirect) {
+ 					WARN_PRINT("Indirect draws are not supported when emulating point size.");
+ 				}
+@@ -1007,6 +1013,11 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
+ 		}
+ 
+ 		instance_data.flags = inst->flags_cache;
++		// Mariner V5-T2: the resolve draw of a software rasterized multimesh (the camera list it was collected for).
++		const bool visibility_resolve = p_render_list == RENDER_LIST_OPAQUE && scene_state.sw_raster_pass != 0 && inst->sw_raster_pass == scene_state.sw_raster_pass && inst->sw_raster_object != 0 && (surface->flags & GeometryInstanceSurfaceDataCache::FLAG_VISIBILITY_RESOLVE);
++		if (visibility_resolve) {
++			instance_data.flags = (instance_data.flags & ~(0x7Fu << 17)) | 1u | (inst->sw_raster_object << 17);
++		}
+ 		instance_data.gi_offset = inst->gi_offset_cache;
+ 		instance_data.layer_mask = inst->layer_mask;
+ 		instance_data.instance_uniforms_ofs = uint32_t(inst->shader_uniforms_offset);
+@@ -1046,6 +1057,7 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
+ 		RenderElementInfo &element_info = rl->element_info[p_offset + i];
+ 
+ 		element_info.value = uint32_t(surface->sort.sort_key1 & 0xFFF);
++		element_info.visibility_resolve = visibility_resolve;
+ 
+ 		if (cant_repeat) {
+ 			prev_surface = nullptr;
+@@ -1110,18 +1122,32 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
+ 	if (sw_raster_collect && !p_append && sw_raster) {
+ 		sw_raster->clear();
+ 	}
++	if (p_render_list == RENDER_LIST_OPAQUE && !p_append) {
++		// Mariner V5-T2: this fill's pass of the software raster (_fill_instance_data marks the resolve draws of it).
++		scene_state.sw_raster_pass = sw_raster_collect ? ++scene_state.sw_raster_pass_counter : 0;
++	}
+ 
+ 	//fill list
+ 
+ 	for (int i = 0; i < (int)p_render_data->instances->size(); i++) {
+ 		GeometryInstanceForwardClustered *inst = static_cast<GeometryInstanceForwardClustered *>((*p_render_data->instances)[i]);
++		bool sw_resolve = false;
+ 
+ 		if (sw_raster_collect && (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH) && inst->data && mesh_storage->multimesh_get_software_raster(inst->data->base)) {
+ 			if (!sw_raster) {
+ 				sw_raster = memnew(RenderSoftwareRaster);
+ 			}
+-			sw_raster->add(inst->data->base, inst->transform);
+-			continue;
++			const uint32_t object = sw_raster->add(inst->data->base, inst->transform);
++			inst->sw_raster_object = object;
++			inst->sw_raster_pass = scene_state.sw_raster_pass;
++			bool resolve = false;
++			for (GeometryInstanceSurfaceDataCache *s = inst->surface_caches; s && object; s = s->next) {
++				resolve = resolve || (s->flags & GeometryInstanceSurfaceDataCache::FLAG_VISIBILITY_RESOLVE);
++			}
++			if (!resolve) {
++				continue; // Only in the visibility buffer (V5-T1).
++			}
++			sw_resolve = true; // Its visibility_resolve surface: one full screen triangle in the prepass and opaque pass.
+ 		}
+ 
+ 		Vector3 center = inst->transform.origin;
+@@ -1273,6 +1299,18 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
+ 			surf->sort.uses_forward_gi = 0;
+ 			surf->sort.uses_lightmap = 0;
+ 
++			if (sw_resolve) {
++				// Mariner V5-T2: the software raster draws the mesh's first surface; its resolve shades it.
++				if ((surf->flags & GeometryInstanceSurfaceDataCache::FLAG_VISIBILITY_RESOLVE) && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE) && surf->surface_index == 0) {
++					surf->sort.lod_index = 0;
++					surf->color_pass_inclusion_mask = 0;
++					rl->add_element(surf);
++				}
++				surf->sort.depth_layer = depth_layer;
++				surf = surf->next;
++				continue;
++			}
++
+ 			// LOD
+ 			// Mariner E25c: not for indirect multimeshes - their draw commands hold the full mesh's index count, a LOD's
+ 			// index buffer would be read past its end (camera-culled ones pick a LOD per instance on the GPU instead).
+@@ -2256,10 +2294,21 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 	_fill_instance_data(RENDER_LIST_OPAQUE, render_info);
+ 	_fill_instance_data(RENDER_LIST_MOTION, render_info);
+ 	_fill_instance_data(RENDER_LIST_ALPHA, render_info);
++	for (RID &t : sw_raster_frame_textures) {
++		t = RID();
++	}
++	sw_raster_frame_bounds = RID();
+ 	if (sw_raster && sw_raster->has_items() && rb_data.is_valid() && !is_reflection_probe) {
+ 		// Mariner V5: the software rasterized multimeshes into the visibility buffer, before the passes that shade it.
+ 		RENDER_TIMESTAMP("Software Raster");
+ 		sw_raster->render(p_render_data);
++		const StringName scope = SNAME("mariner_swraster");
++		if (rb->has_texture(scope, SNAME("attributes"))) {
++			sw_raster_frame_textures[0] = rb->get_texture(scope, SNAME("depth"));
++			sw_raster_frame_textures[1] = rb->get_texture(scope, SNAME("payload"));
++			sw_raster_frame_textures[2] = rb->get_texture(scope, SNAME("attributes"));
++			sw_raster_frame_bounds = sw_raster->get_bounds_buffer();
++		}
+ 	}
+ 	if (scene_state.used_surface_decals) {
+ 		_fill_instance_data(RENDER_LIST_SURFACE_DECAL, render_info); // Mariner GB2.
+@@ -5328,6 +5377,36 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
+ 		d1.append_id(decals ? rb->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_SURFACE_DECALS_1) : black);
+ 		uniforms.push_back(d1);
+ 	}
++	{
++		// Mariner V5-T2: the visibility buffer of the software raster for the resolve draws of the opaque list.
++		if (sw_raster_empty_textures[0].is_null()) {
++			const RD::DataFormat formats[3] = { RD::DATA_FORMAT_R32_UINT, RD::DATA_FORMAT_R32G32B32A32_UINT, RD::DATA_FORMAT_R32G32B32A32_UINT };
++			for (int k = 0; k < 3; k++) {
++				RD::TextureFormat tf;
++				tf.format = formats[k];
++				tf.width = 1;
++				tf.height = 1;
++				tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_UPDATE_BIT;
++				Vector<uint8_t> zero;
++				zero.resize_initialized(k == 0 ? 4 : 16);
++				sw_raster_empty_textures[k] = RD::get_singleton()->texture_create(tf, RD::TextureView(), { zero });
++			}
++			sw_raster_empty_bounds = RD::get_singleton()->storage_buffer_create(16);
++		}
++		const bool use = p_render_list == RENDER_LIST_OPAQUE && sw_raster_frame_textures[2].is_valid();
++		for (int k = 0; k < 3; k++) {
++			RD::Uniform u;
++			u.binding = 62 + k;
++			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
++			u.append_id(use ? sw_raster_frame_textures[k] : sw_raster_empty_textures[k]);
++			uniforms.push_back(u);
++		}
++		RD::Uniform b;
++		b.binding = 65;
++		b.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
++		b.append_id(use && sw_raster_frame_bounds.is_valid() ? sw_raster_frame_bounds : sw_raster_empty_bounds);
++		uniforms.push_back(b);
++	}
+ 
+ 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);
+ }
+@@ -5782,6 +5861,10 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
+ 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_PARTICLE_TRAILS;
+ 	}
+ 
++	if (p_material->shader_data->uses_visibility_resolve) {
++		flags |= GeometryInstanceSurfaceDataCache::FLAG_VISIBILITY_RESOLVE; // Mariner V5-T2.
++	}
++
+ 	if (p_material->shader_data->is_animated()) {
+ 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_MOTION_VECTOR;
+ 	}
+@@ -6893,6 +6976,14 @@ RenderForwardClustered::~RenderForwardClustered() {
+ 		memdelete(ddgi); // Mariner E12.
+ 		ddgi = nullptr;
+ 	}
++	for (RID &t : sw_raster_empty_textures) {
++		if (t.is_valid()) {
++			RD::get_singleton()->free_rid(t); // Mariner V5-T2.
++		}
++	}
++	if (sw_raster_empty_bounds.is_valid()) {
++		RD::get_singleton()->free_rid(sw_raster_empty_bounds);
++	}
+ 	if (sw_raster) {
+ 		memdelete(sw_raster); // Mariner V5.
+ 		sw_raster = nullptr;
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index 56cb9d012..4fd2e2f4c 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -473,6 +473,9 @@ private:
+ 		bool used_opaque_stencil = false;
+ 		bool opaque_late_allowed = false; // Mariner: this render can split opaque_late surfaces into their own pass
+ 		bool used_opaque_late = false; // Mariner: RENDER_LIST_OPAQUE_LATE is not empty
++		// Mariner V5-T2: the camera pass of the software raster that RENDER_LIST_OPAQUE was last filled for (0: none).
++		uint64_t sw_raster_pass = 0;
++		uint64_t sw_raster_pass_counter = 0;
+ 		bool opaque_late_blocked = false; // Mariner: opaque_late surfaces went to the regular opaque list
+ 		bool surface_decals_allowed = false; // Mariner GB2: this render draws surface decals (one view, not a probe)
+ 		bool used_surface_decals = false; // Mariner GB2: RENDER_LIST_SURFACE_DECAL is not empty
+@@ -547,6 +550,7 @@ private:
+ 				uint32_t uses_projector : 1;
+ 				uint32_t uses_forward_gi : 1;
+ 				uint32_t uses_lightmap : 1;
++				uint32_t visibility_resolve : 1; // Mariner V5-T2: one full screen triangle (set by _fill_instance_data).
+ 			};
+ 			uint32_t value;
+ 		};
+@@ -592,6 +596,7 @@ private:
+ 			FLAG_PASS_OPAQUE_LATE = 524288, // Mariner: render_mode opaque_late
+ 			FLAG_PASS_ALPHA_FRINGE = 1048576, // Mariner AA: render_mode alpha_fringe - opaque core plus the edge in the alpha pass
+ 			FLAG_PASS_SURFACE_DECAL = 2097152, // Mariner GB2: render_mode surface_decal - only the decal pass
++			FLAG_VISIBILITY_RESOLVE = 4194304, // Mariner V5-T2: render_mode visibility_resolve
+ 		};
+ 
+ 		union {
+@@ -662,6 +667,9 @@ private:
+ 		bool can_sdfgi = false;
+ 		bool using_projectors = false;
+ 		bool using_softshadows = false;
++		// Mariner V5-T2: the object id of this software rasterized multimesh in the camera pass sw_raster_pass.
++		uint32_t sw_raster_object = 0;
++		uint64_t sw_raster_pass = 0;
+ 
+ 		//used during setup
+ 		uint64_t prev_transform_change_frame = 0xFFFFFFFF;
+@@ -844,6 +852,12 @@ private:
+ 	RenderPathtracer *pathtracer = nullptr; // Path tracer (Mariner E5c, Environment.pathtracing_enabled), created on first use.
+ 	RenderDDGI *ddgi = nullptr; // DDGI probes (Mariner E12, Environment.ddgi_enabled).
+ 	RenderSoftwareRaster *sw_raster = nullptr; // Mariner V5 (created on first use).
++	// Mariner V5-T2: the visibility buffer of the scene being drawn (depth, payload, attributes; null else) for the
++	// render pass uniforms 62-64 of the opaque list, and the empty textures bound otherwise.
++	RID sw_raster_frame_textures[3];
++	RID sw_raster_empty_textures[3];
++	RID sw_raster_frame_bounds; // The objects' screen rectangles (binding 65).
++	RID sw_raster_empty_bounds;
+ 	RenderRestirDI *restir = nullptr; // Mariner E20, created on first use.
+ 	RendererRD::DLSSEffect *dlss_effect = nullptr;
+ 	RendererRD::SSEffects *ss_effects = nullptr;
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp
+index 8ff0af6ca..f5da21223 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp
+@@ -36,6 +36,7 @@
+ #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
+ #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
+ #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
++#include "servers/rendering/rendering_server.h"
+ 
+ using namespace RendererSceneRenderImplementation;
+ 
+@@ -57,17 +58,19 @@ void RenderSoftwareRaster::_initialize() {
+ 	zero.resize(32);
+ 	memset(zero.ptrw(), 0, zero.size());
+ 	dummy_buffer = RD::get_singleton()->storage_buffer_create(zero.size(), zero);
++	bounds_buffer = RD::get_singleton()->storage_buffer_create((MAX_OBJECTS + 1) * 4 * sizeof(uint32_t));
+ }
+ 
+-void RenderSoftwareRaster::add(RID p_multimesh, const Transform3D &p_transform) {
++uint32_t RenderSoftwareRaster::add(RID p_multimesh, const Transform3D &p_transform) {
+ 	if (items.size() >= MAX_OBJECTS) {
+-		WARN_PRINT_ONCE("Software raster: more than 256 multimeshes in a frame; the rest are not drawn.");
+-		return;
++		WARN_PRINT_ONCE("Software raster: more than 127 multimeshes in a frame; the rest are not drawn.");
++		return 0;
+ 	}
+ 	Item item;
+ 	item.multimesh = p_multimesh;
+ 	item.transform = p_transform;
+ 	items.push_back(item);
++	return items.size(); // Object ids from 1 (0: an empty payload).
+ }
+ 
+ struct SwRasterPushConstant {
+@@ -100,15 +103,18 @@ void RenderSoftwareRaster::render(const RenderDataRD *p_render_data) {
+ 	if (!rb->has_texture(scope, SNAME("depth")) || rb->get_texture_format(scope, SNAME("depth")).width != uint32_t(size.width) || rb->get_texture_format(scope, SNAME("depth")).height != uint32_t(size.height)) {
+ 		rb->clear_context(scope);
+ 		rb->create_texture(scope, SNAME("depth"), RD::DATA_FORMAT_R32_UINT, usage, RD::TEXTURE_SAMPLES_1, size);
+-		rb->create_texture(scope, SNAME("payload"), RD::DATA_FORMAT_R32G32_UINT, usage, RD::TEXTURE_SAMPLES_1, size);
++		rb->create_texture(scope, SNAME("payload"), RD::DATA_FORMAT_R32G32B32A32_UINT, usage, RD::TEXTURE_SAMPLES_1, size);
++		rb->create_texture(scope, SNAME("attributes"), RD::DATA_FORMAT_R32G32B32A32_UINT, usage, RD::TEXTURE_SAMPLES_1, size);
+ 		rb->create_texture(scope, SNAME("stats"), RD::DATA_FORMAT_R32_UINT, usage, RD::TEXTURE_SAMPLES_1, Size2i(4, 1));
+ 	}
+ 	RID depth = rb->get_texture(scope, SNAME("depth"));
+ 	RID payload = rb->get_texture(scope, SNAME("payload"));
+ 	RID stats = rb->get_texture(scope, SNAME("stats"));
++	RID attributes = rb->get_texture(scope, SNAME("attributes"));
+ 	rd->texture_clear(depth, Color(0, 0, 0, 0), 0, 1, 0, 1);
+ 	rd->texture_clear(payload, Color(0, 0, 0, 0), 0, 1, 0, 1);
+ 	rd->texture_clear(stats, Color(0, 0, 0, 0), 0, 1, 0, 1);
++	rd->buffer_clear(bounds_buffer, 0, (MAX_OBJECTS + 1) * 4 * sizeof(uint32_t));
+ 
+ 	const Projection camera = p_render_data->scene_data->get_cam_projection() * Projection(p_render_data->scene_data->cam_transform.affine_inverse());
+ 	UniformSetCacheRD *cache = UniformSetCacheRD::get_singleton();
+@@ -156,13 +162,36 @@ void RenderSoftwareRaster::render(const RenderDataRD *p_render_data) {
+ 			push.instance_count = indirect ? 0xFFFFFFFF : max_instances;
+ 			push.stride = mesh_storage->multimesh_get_stride(item.multimesh);
+ 			push.base_offset = mesh_storage->multimesh_get_current_offset(item.multimesh) * push.stride;
+-			push.object_id = object;
++			push.object_id = object + 1;
+ 			push.width = size.width;
+ 			push.height = size.height;
+ 			push.triangle_count = index_count / 3;
+ 			const uint32_t vertex_count = mesh_storage->mesh_surface_get_vertex_count(surface);
+ 			const bool index_16 = vertex_count <= 65536 && vertex_count > 0; // As the mesh storage creates the index buffer.
+ 			push.flags = (index_16 ? 1 : 0) | (compressed ? 2 : 0);
++			// Normals and tangents follow the positions in the vertex buffer; colour and UV are in the attribute buffer.
++			uint32_t offsets[RSE::ARRAY_MAX];
++			uint32_t vertex_size = 0, normal_size = 0, attrib_size = 0, skin_size = 0;
++			RenderingServer::get_singleton()->mesh_surface_make_offsets_from_format(format, vertex_count, index_count, offsets, vertex_size, normal_size, attrib_size, skin_size);
++			const RID attribute_buffer = mesh_storage->mesh_surface_get_attribute_buffer(surface);
++			if (format & RSE::ARRAY_FORMAT_NORMAL) {
++				push.flags |= 4;
++				const uint32_t normal_word = offsets[RSE::ARRAY_NORMAL] / 4;
++				memcpy(&push.position_scale[3], &normal_word, 4);
++			}
++			if (format & RSE::ARRAY_FORMAT_TANGENT) {
++				push.flags |= 8;
++			}
++			uint32_t attrib_packed = (attrib_size / 4) << 16;
++			if (attribute_buffer.is_valid() && (format & RSE::ARRAY_FORMAT_COLOR)) {
++				push.flags |= 16;
++				attrib_packed |= (offsets[RSE::ARRAY_COLOR] / 4) << 8;
++			}
++			if (attribute_buffer.is_valid() && (format & RSE::ARRAY_FORMAT_TEX_UV)) {
++				push.flags |= 32;
++				attrib_packed |= offsets[RSE::ARRAY_TEX_UV] / 4;
++			}
++			memcpy(&push.position_offset[3], &attrib_packed, 4);
+ 
+ 			RID set = cache->get_cache(shader_rd[mode], 0,
+ 					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, vertex_buffer),
+@@ -171,7 +200,10 @@ void RenderSoftwareRaster::render(const RenderDataRD *p_render_data) {
+ 					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, commands.is_valid() ? commands : dummy_buffer),
+ 					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, depth),
+ 					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, payload),
+-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, stats));
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, stats),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, attributes),
++					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, attribute_buffer.is_valid() ? attribute_buffer : dummy_buffer),
++					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, bounds_buffer));
+ 			if (set.is_null()) {
+ 				continue;
+ 			}
+@@ -192,6 +224,7 @@ void RenderSoftwareRaster::render(const RenderDataRD *p_render_data) {
+ RenderSoftwareRaster::~RenderSoftwareRaster() {
+ 	if (initialized) {
+ 		RD::get_singleton()->free_rid(dummy_buffer);
++		RD::get_singleton()->free_rid(bounds_buffer);
+ 		shader.version_free(version);
+ 	}
+ }
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h
+index dd749bea0..d0cdf9e22 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h
+@@ -34,8 +34,11 @@
+ // Mariner V5: software rasterizer of small triangles (MultiMesh.software_raster) for Forward+. The multimeshes
+ // flagged for it are left out of the hardware passes of the camera; their triangles are rasterized by compute into
+ // the visibility buffer of the viewport (named textures "mariner_swraster": "depth" R32UI (reverse Z float bits, 0
+-// empty), "payload" RG32UI (object << 24 | instance, triangle), "stats" R32UI 4x1 (triangles, pixels, too large,
+-// crossing the near plane)), which a material with render_mode visibility_resolve shades (V5-T2).
++// empty), "payload" RGBA32UI (object << 24 | instance (objects from 1), triangle, vertex colour RGBA8, bit 0: negative
++// binormal), "attributes" RGBA32UI (normal, tangent: octahedral snorm16 x 2 in object space; UV as float bits),
++// "stats" R32UI 4x1 (triangles, pixels, too large, crossing the near plane)). A material with render_mode
++// visibility_resolve shades it (V5-T2): its surface is drawn as one full screen triangle in the depth prepass and the
++// opaque pass, the fragment function gets VERTEX, NORMAL, TANGENT, UV, COLOR of the pixel from these textures.
+ 
+ #include "core/math/projection.h"
+ #include "core/templates/local_vector.h"
+@@ -60,6 +63,7 @@ private:
+ 	RID shader_rd[2];
+ 	RID pipeline[2];
+ 	RID dummy_buffer; // Commands of a non indirect multimesh.
++	RID bounds_buffer; // The screen rectangle of each object (see sw_raster.glsl), for the resolve draws.
+ 	bool initialized = false;
+ 	LocalVector<Item> items;
+ 
+@@ -67,12 +71,14 @@ private:
+ 
+ public:
+ 	enum {
+-		MAX_OBJECTS = 256, // Object ids fit in 8 bits of the payload.
++		MAX_OBJECTS = 127, // Object ids 1-127: 7 bits of the instance flags of the resolve draw (8 in the payload).
+ 	};
+ 
+ 	void clear() { items.clear(); }
+-	void add(RID p_multimesh, const Transform3D &p_transform);
++	// Returns the object id of the multimesh in the payload (1 and up), 0 when it is not drawn.
++	uint32_t add(RID p_multimesh, const Transform3D &p_transform);
+ 	bool has_items() const { return !items.is_empty(); }
++	RID get_bounds_buffer() const { return bounds_buffer; }
+ 	uint32_t get_item_count() const { return items.size(); }
+ 	// Rasterizes the items of the frame into the visibility buffer of the viewport (cleared first).
+ 	void render(const RenderDataRD *p_render_data);
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+index 590b4a509..72796cb68 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+@@ -67,6 +67,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
+ 	uses_transparent_motion_vectors = false;
+ 	uses_opaque_late = false;
+ 	uses_surface_decal = false;
++	uses_visibility_resolve = false;
+ 	uses_alpha_fringe = false;
+ 	uses_discard = false;
+ 	uses_roughness = false;
+@@ -136,6 +137,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
+ 	actions.render_mode_flags["motion_vectors_transparent"] = &uses_transparent_motion_vectors;
+ 	actions.render_mode_flags["opaque_late"] = &uses_opaque_late;
+ 	actions.render_mode_flags["surface_decal"] = &uses_surface_decal; // Mariner GB2.
++	actions.render_mode_flags["visibility_resolve"] = &uses_visibility_resolve; // Mariner V5-T2.
+ 	actions.render_mode_flags["alpha_fringe"] = &uses_alpha_fringe;
+ 	actions.usage_flag_pointers["PREVIOUS_FRAME"] = &uses_time; // animated: include in the motion pass
+ 
+@@ -978,6 +980,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
+ 		actions.render_mode_defines["cull_disabled"] = "#define DO_SIDE_CHECK\n";
+ 		actions.render_mode_defines["particle_trails"] = "#define USE_PARTICLE_TRAILS\n";
+ 		actions.render_mode_defines["depth_prepass_alpha"] = "#define USE_OPAQUE_PREPASS\n";
++		actions.render_mode_defines["visibility_resolve"] = "#define USE_VISIBILITY_RESOLVE\n"; // Mariner V5-T2.
+ 		actions.render_mode_defines["alpha_fringe"] = "#define ALPHA_FRINGE_USED\n";
+ 
+ 		bool force_lambert = GLOBAL_GET("rendering/shading/overrides/force_lambert_over_burley");
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
+index cf5a8dfd4..3016dea34 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
+@@ -281,6 +281,7 @@ public:
+ 		bool uses_transparent_motion_vectors = false; // Mariner: render_mode motion_vectors_transparent
+ 		bool uses_opaque_late = false; // Mariner: render_mode opaque_late
+ 		bool uses_surface_decal = false; // Mariner GB2: render_mode surface_decal - drawn only into the decal buffer
++		bool uses_visibility_resolve = false; // Mariner V5-T2: render_mode visibility_resolve - shades the software raster
+ 		bool uses_alpha_fringe = false; // Mariner AA: render_mode alpha_fringe (also drawn in the transparent pass: the edge)
+ 		bool uses_vertex_time = false;
+ 		bool uses_fragment_time = false;
+@@ -319,7 +320,7 @@ public:
+ 
+ 		_FORCE_INLINE_ bool uses_shared_shadow_material() const {
+ 			bool backface_culling = cull_mode == RSE::CULL_MODE_BACK;
+-			return !uses_particle_trails && !writes_modelview_or_projection && !writes_depth && !uses_vertex && !uses_position && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && backface_culling && !uses_point_size && !uses_world_coordinates && !wireframe && !uses_z_clip_scale && !stencil_enabled;
++			return !uses_visibility_resolve && !uses_particle_trails && !writes_modelview_or_projection && !writes_depth && !uses_vertex && !uses_position && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && backface_culling && !uses_point_size && !uses_world_coordinates && !wireframe && !uses_z_clip_scale && !stencil_enabled;
+ 		}
+ 
+ 		virtual void set_code(const String &p_Code);
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index 512c9e2fb..ffcc44989 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -792,6 +792,30 @@ void main() {
+ 
+ 	instance_index_interp = instance_index;
+ 
++#ifdef USE_VISIBILITY_RESOLVE
++	// Mariner V5-T2: the visibility resolve of the software raster - the object's screen rectangle (from the raster, in
++	// whole 2x2 quads) as two triangles; the fragment stage takes the surface of each pixel from the visibility buffer
++	// (vertex() is not run here; it is in the other passes).
++#if !defined(MODE_RENDER_SDF)
++	if (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_VISIBILITY_RESOLVE)) {
++		uint object = (instances.data[instance_index].flags >> INSTANCE_FLAGS_VISIBILITY_RESOLVE_OBJECT_SHIFT) & 0x7Fu;
++		uvec4 rect = uvec4(sw_raster_bounds.data[object * 4u], sw_raster_bounds.data[object * 4u + 1u], sw_raster_bounds.data[object * 4u + 2u], sw_raster_bounds.data[object * 4u + 3u]);
++		vertex_interp = vec3(0.0);
++		if (rect.z == 0u) {
++			gl_Position = vec4(2.0, 2.0, 0.5, 1.0); // Nothing drawn: degenerate.
++			return;
++		}
++		vec2 lo = vec2(uvec2(~rect.x, ~rect.y) & uvec2(~1u));
++		vec2 hi = vec2((rect.zw + 1u) & uvec2(~1u));
++		const uint corners[6] = uint[](0u, 1u, 2u, 2u, 1u, 3u);
++		uint c = corners[gl_VertexIndex % 6];
++		vec2 p = vec2((c & 1u) != 0u ? hi.x : lo.x, (c & 2u) != 0u ? hi.y : lo.y);
++		gl_Position = vec4(p / scene_data_block.data.viewport_size * 2.0 - 1.0, 0.5, 1.0);
++		return;
++	}
++#endif
++#endif
++
+ #ifdef MOTION_VECTORS
+ 	// Previous vertex.
+ 	vec3 prev_vertex;
+@@ -900,33 +924,78 @@ void main() {
+ 
+ /* Varyings */
+ 
++#ifdef USE_VISIBILITY_RESOLVE
++layout(location = 0) in vec3 vertex_interp_vs;
++vec3 vertex_interp;
++#else
+ layout(location = 0) in vec3 vertex_interp;
++#endif
+ 
+ #ifdef NORMAL_USED
++#ifdef USE_VISIBILITY_RESOLVE
++layout(location = 1) in vec3 normal_interp_vs;
++vec3 normal_interp;
++#else
+ layout(location = 1) in vec3 normal_interp;
+ #endif
++#endif
+ 
+ #if defined(COLOR_USED)
++#ifdef USE_VISIBILITY_RESOLVE
++layout(location = 2) in vec4 color_interp_vs;
++vec4 color_interp;
++#else
+ layout(location = 2) in vec4 color_interp;
+ #endif
++#endif
+ 
+ #ifdef UV_USED
++#ifdef USE_VISIBILITY_RESOLVE
++layout(location = 3) in vec2 uv_interp_vs;
++vec2 uv_interp;
++#else
+ layout(location = 3) in vec2 uv_interp;
+ #endif
++#endif
+ 
+ #if defined(UV2_USED) || defined(USE_LIGHTMAP)
++#ifdef USE_VISIBILITY_RESOLVE
++layout(location = 4) in vec2 uv2_interp_vs;
++vec2 uv2_interp;
++#else
+ layout(location = 4) in vec2 uv2_interp;
+ #endif
++#endif
+ 
+ #ifdef TANGENT_USED
++#ifdef USE_VISIBILITY_RESOLVE
++layout(location = 5) in vec3 tangent_interp_vs;
++vec3 tangent_interp;
++#else
+ layout(location = 5) in vec3 tangent_interp;
++#endif
++#ifdef USE_VISIBILITY_RESOLVE
++layout(location = 6) in vec3 binormal_interp_vs;
++vec3 binormal_interp;
++#else
+ layout(location = 6) in vec3 binormal_interp;
+ #endif
++#endif
+ 
+ #ifdef MOTION_VECTORS
++#ifdef USE_VISIBILITY_RESOLVE
++layout(location = 7) in vec4 screen_position_vs;
++vec4 screen_position;
++#else
+ layout(location = 7) in vec4 screen_position;
++#endif
++#ifdef USE_VISIBILITY_RESOLVE
++layout(location = 8) in vec4 prev_screen_position_vs;
++vec4 prev_screen_position;
++#else
+ layout(location = 8) in vec4 prev_screen_position;
+ #endif
++#endif
+ 
+ #ifdef MODE_DUAL_PARABOLOID
+ 
+@@ -934,7 +1003,14 @@ layout(location = 9) in float dp_clip;
+ 
+ #endif
+ 
++#ifdef USE_VISIBILITY_RESOLVE
++layout(location = 10) in flat uint instance_index_interp_vs;
++uint instance_index_interp;
++bool vr_miss = false; // Mariner V5-T2 (visibility_resolve()).
++float vr_depth = 0.0;
++#else
+ layout(location = 10) in flat uint instance_index_interp;
++#endif
+ 
+ #ifdef USE_LIGHTMAP
+ // w0, w1, w2, and w3 are the four cubic B-spline basis functions
+@@ -1467,6 +1543,11 @@ void fragment_shader(in SceneData scene_data) {
+ 	{
+ #CODE : FRAGMENT
+ 	}
++#ifdef USE_VISIBILITY_RESOLVE
++	if (vr_miss) {
++		discard; // Mariner V5-T2: a pixel of another surface (its quad's neighbours gave the derivatives).
++	}
++#endif
+ 
+ 	float roughness = roughness_highp;
+ 	float metallic = metallic_highp;
+@@ -3560,7 +3641,132 @@ void fragment_shader(in SceneData scene_data) {
+ #endif
+ }
+ 
++#ifdef USE_VISIBILITY_RESOLVE
++// Mariner V5-T2: render_mode visibility_resolve. Outside the resolve draw (shadows, probes, other renderers' passes)
++// the varyings are the vertex stage's; in it (INSTANCE_FLAGS_VISIBILITY_RESOLVE: the camera's depth prepass and opaque
++// pass of a MultiMesh.software_raster) each pixel of the full screen triangle takes the surface of the software
++// raster where it is this object's: the depth (gl_FragDepth), VERTEX from it, NORMAL / TANGENT / BINORMAL from the
++// mesh's (instance and node transforms), UV, COLOR (vertex colour times the instance colour). A 2x2 quad with none of
++// the object's pixels is discarded at once; the other pixels of a quad copy a covered neighbour (sound derivatives)
++// and are discarded after the fragment function.
++
++// One view (the resolve is not drawn in multiview passes): the members themselves, not the per-view macros.
++#undef projection_matrix
++#undef inv_projection_matrix
++void visibility_resolve() {
++	uint ii = instance_index_interp_vs;
++	instance_index_interp = ii;
++#if !defined(MODE_RENDER_SDF)
++	if (bool(instances.data[ii].flags & INSTANCE_FLAGS_VISIBILITY_RESOLVE)) {
++		uint object = (instances.data[ii].flags >> INSTANCE_FLAGS_VISIBILITY_RESOLVE_OBJECT_SHIFT) & 0x7Fu;
++		ivec2 size = textureSize(usampler2D(sw_raster_payload, SAMPLER_NEAREST_CLAMP), 0);
++		ivec2 px = ivec2(gl_FragCoord.xy);
++		ivec2 quad = px & ivec2(~1);
++		ivec2 src = ivec2(-1);
++		uvec4 payload = uvec4(0u);
++		for (int k = 0; k < 4; k++) {
++			ivec2 p = min(quad + ivec2(k & 1, k >> 1), size - 1);
++			uvec4 v = texelFetch(usampler2D(sw_raster_payload, SAMPLER_NEAREST_CLAMP), p, 0);
++			if ((v.x >> 24u) == object && (src.x < 0 || p == px)) {
++				src = p;
++				payload = v;
++			}
++		}
++		if (src.x < 0) {
++			discard;
++		}
++		vr_miss = src != px;
++		vr_depth = uintBitsToFloat(texelFetch(usampler2D(sw_raster_depth, SAMPLER_NEAREST_CLAMP), src, 0).r);
++		uvec4 attributes = texelFetch(usampler2D(sw_raster_attributes, SAMPLER_NEAREST_CLAMP), src, 0);
++
++		SceneData sd = scene_data_block.data;
++		vec2 screen_uv = (vec2(px) + 0.5) * sd.screen_pixel_size;
++		vec4 view = sd.inv_projection_matrix * vec4(screen_uv * 2.0 - 1.0, vr_depth, 1.0);
++		vertex_interp = view.xyz / view.w;
++
++		// The instance's transform after the multimesh layout of the vertex stage, then the node's.
++		uint stride = 3u + (sc_multimesh_has_color() ? 1u : 0u) + (sc_multimesh_has_custom_data() ? 1u : 0u) + (sc_multimesh_has_custom_data2() ? 1u : 0u);
++		uint offset = stride * ((payload.x & 0xFFFFFFu) + draw_call.multimesh_motion_vectors_current_offset);
++		mat4 instance_matrix = transpose(mat4(transforms.data[offset + 0u], transforms.data[offset + 1u], transforms.data[offset + 2u], vec4(0.0, 0.0, 0.0, 1.0)));
++		mat4 node_matrix = transpose(mat4(instances.data[ii].transform[0], instances.data[ii].transform[1], instances.data[ii].transform[2], vec4(0.0, 0.0, 0.0, 1.0)));
++		mat4 view_matrix = transpose(mat4(sd.view_matrix[0], sd.view_matrix[1], sd.view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
++		// As the vertex stage: the node's normal matrix, the instance's basis as it is.
++		mat3 node_normal = bool(instances.data[ii].flags & INSTANCE_FLAGS_NON_UNIFORM_SCALE) ? transpose(inverse(mat3(node_matrix))) : mat3(node_matrix);
++		mat3 normal_matrix = mat3(view_matrix) * node_normal * mat3(instance_matrix);
++		vec3 n = oct_to_vec3(unpackSnorm2x16(attributes.x));
++		vec3 tng = oct_to_vec3(unpackSnorm2x16(attributes.y));
++		vec3 bin = cross(n, tng) * ((payload.w & 1u) != 0u ? -1.0 : 1.0);
++#ifdef NORMAL_USED
++		normal_interp = normalize(normal_matrix * n);
++#endif
++#ifdef TANGENT_USED
++		tangent_interp = normalize(normal_matrix * tng);
++		binormal_interp = normalize(normal_matrix * bin);
++#endif
++#if defined(COLOR_USED)
++		color_interp = unpackUnorm4x8(payload.z);
++		if (sc_multimesh_has_color()) {
++			color_interp *= transforms.data[offset + 3u];
++		}
++#endif
++#ifdef UV_USED
++		uv_interp = vec2(uintBitsToFloat(attributes.z), uintBitsToFloat(attributes.w));
++		vec4 uv_scale = instances.data[ii].uv_scale;
++		if (uv_scale != vec4(0.0)) { // Compressed.
++			uv_interp = (uv_interp - 0.5) * uv_scale.xy;
++		}
++#endif
++#if defined(UV2_USED) || defined(USE_LIGHTMAP)
++		uv2_interp = vec2(0.0);
++#endif
++#ifdef MOTION_VECTORS
++		// Static instances: the camera's motion.
++		screen_position = sd.projection_matrix * vec4(vertex_interp, 1.0);
++		vec4 world = transpose(mat4(sd.inv_view_matrix[0], sd.inv_view_matrix[1], sd.inv_view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0))) * vec4(vertex_interp, 1.0);
++		SceneData pd = scene_data_block.prev_data;
++		mat4 prev_view = transpose(mat4(pd.view_matrix[0], pd.view_matrix[1], pd.view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
++		prev_screen_position = pd.projection_matrix * (prev_view * world);
++#endif
++		return;
++	}
++#endif // !MODE_RENDER_SDF
++	vertex_interp = vertex_interp_vs;
++#ifdef NORMAL_USED
++	normal_interp = normal_interp_vs;
++#endif
++#if defined(COLOR_USED)
++	color_interp = color_interp_vs;
++#endif
++#ifdef UV_USED
++	uv_interp = uv_interp_vs;
++#endif
++#if defined(UV2_USED) || defined(USE_LIGHTMAP)
++	uv2_interp = uv2_interp_vs;
++#endif
++#ifdef TANGENT_USED
++	tangent_interp = tangent_interp_vs;
++	binormal_interp = binormal_interp_vs;
++#endif
++#ifdef MOTION_VECTORS
++	screen_position = screen_position_vs;
++	prev_screen_position = prev_screen_position_vs;
++#endif
++	vr_depth = gl_FragCoord.z;
++}
++#ifdef USE_MULTIVIEW
++#define projection_matrix scene_data.projection_matrix_view[ViewIndex]
++#define inv_projection_matrix scene_data.inv_projection_matrix_view[ViewIndex]
++#else
++#define projection_matrix scene_data.projection_matrix
++#define inv_projection_matrix scene_data.inv_projection_matrix
++#endif
++#endif // USE_VISIBILITY_RESOLVE
++
+ void main() {
++#ifdef USE_VISIBILITY_RESOLVE
++	visibility_resolve();
++	gl_FragDepth = vr_depth; // DEPTH of the fragment function overrides it.
++#endif
+ #ifdef UBERSHADER
+ 	bool front_facing = gl_FrontFacing;
+ 	if (uc_cull_mode() == POLYGON_CULL_BACK && !front_facing) {
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+index 0661735e4..a22adb6e3 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+@@ -185,6 +185,10 @@ layout(constant_id = 2) const bool sc_emulate_point_size = false;
+ 
+ layout(set = 0, binding = 2) uniform sampler shadow_sampler;
+ 
++// Mariner V5-T2: the instance is drawn as the visibility resolve of the software raster (one full screen triangle),
++// its object id in the payload in bits 17-23 (a multimesh: no particle trails).
++#define INSTANCE_FLAGS_VISIBILITY_RESOLVE (1 << 0)
++#define INSTANCE_FLAGS_VISIBILITY_RESOLVE_OBJECT_SHIFT 17
+ #define INSTANCE_FLAGS_DYNAMIC (1 << 3)
+ #define INSTANCE_FLAGS_NON_UNIFORM_SCALE (1 << 4)
+ #define INSTANCE_FLAGS_USE_GI_BUFFERS (1 << 5)
+@@ -524,6 +528,15 @@ ddgi_screen_probes;
+ layout(set = 1, binding = 60) uniform texture2D ddgi_screen_radiance; // Mariner L2: the probes' filtered radiance, 8x8 octahedral each.
+ layout(set = 1, binding = 61) uniform texture2D ddgi_reflection_buffer; // Mariner L2: traced reflections (rgb), weight (a).
+ 
++// Mariner V5-T2: the visibility buffer of the software raster (render_mode visibility_resolve; see render_sw_raster.h).
++layout(set = 1, binding = 62) uniform utexture2D sw_raster_depth;
++layout(set = 1, binding = 63) uniform utexture2D sw_raster_payload;
++layout(set = 1, binding = 64) uniform utexture2D sw_raster_attributes;
++layout(set = 1, binding = 65, std430) restrict readonly buffer SwRasterBounds {
++	uint data[]; // Per object id: ~min x, ~min y, max x + 1, max y + 1 of its pixels (0: none).
++}
++sw_raster_bounds;
++
+ // Mariner L2: a texel of a probe's 8x8 octahedral map, wrapped across the map's edges (a texel past an edge is the
+ // interior texel it mirrors, as the octahedral border of the DDGI tiles), then bilinear between four of them.
+ vec3 ddgi_screen_radiance_texel(ivec2 p_probe, ivec2 p_t) {
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster.glsl
+index 1baa1bff9..1f2fdbcc1 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster.glsl
+@@ -9,7 +9,9 @@
+ // triangle of an instance: the triangle is transformed, culled (behind the camera, outside the screen, too large for
+ // this path) and its pixels walked with edge functions. Two passes over the same triangles:
+ //   MODE_DEPTH    atomicMax of the depth (reverse Z: larger is nearer) into the visibility depth;
+-//   MODE_PAYLOAD  where the triangle's depth is the stored one, its object, instance and triangle into the payload.
++//   MODE_PAYLOAD  where the triangle's depth is the stored one, its object, instance and triangle into the payload
++//                 and the mesh attributes there (perspective correct) into the attributes, for render_mode
++//                 visibility_resolve (V5-T2): normal and tangent of the mesh (object space), UV, vertex colour.
+ // 32-bit atomics only (Vulkan and Direct3D 12 alike).
+ 
+ #define MAX_PIXELS_ACROSS 32 // Larger triangles are not drawn by this path.
+@@ -37,13 +39,28 @@ layout(set = 0, binding = 3, std430) restrict readonly buffer Commands {
+ commands;
+ 
+ layout(set = 0, binding = 4, r32ui) uniform restrict uimage2D depth_image;
+-layout(set = 0, binding = 5, rg32ui) uniform restrict uimage2D payload_image;
++// x: object << 24 | instance, y: triangle, z: vertex colour (RGBA8), w: bit 0 - the binormal is negative.
++layout(set = 0, binding = 5, rgba32ui) uniform restrict uimage2D payload_image;
+ layout(set = 0, binding = 6, r32ui) uniform restrict uimage2D stats_image; // Triangles drawn, pixels, too large, near.
++// x: normal, y: tangent (octahedral, snorm 16 x 2, object space), zw: UV (float bits, as stored: compressed 0-1).
++layout(set = 0, binding = 7, rgba32ui) uniform restrict uimage2D attribute_image;
++
++layout(set = 0, binding = 8, std430) restrict readonly buffer Attributes {
++	uint data[];
++}
++attributes;
++
++// Per object (4 words at object id * 4), the screen rectangle of its triangles (MODE_DEPTH): ~min x, ~min y, max x + 1,
++// max y + 1 (all by atomicMax from 0: 0 - nothing), for the resolve draw.
++layout(set = 0, binding = 9, std430) restrict buffer Bounds {
++	uint data[];
++}
++bounds;
+ 
+ layout(push_constant, std430) uniform Params {
+ 	mat4 view_projection; // Camera projection * view * the multimesh node's transform.
+-	vec4 position_scale; // Compressed positions: AABB size (xyz).
+-	vec4 position_offset; // AABB position (xyz).
++	vec4 position_scale; // Compressed positions: AABB size (xyz); w: the normal stream's first word (uint bits).
++	vec4 position_offset; // AABB position (xyz); w: attribute stride << 16 | colour word << 8 | UV word (uint bits).
+ 	uint instance_count; // 0xFFFFFFFF: from the indirect command.
+ 	uint stride; // Floats per instance.
+ 	uint base_offset; // Floats to the first instance of this frame.
+@@ -57,6 +74,82 @@ params;
+ 
+ #define FLAG_INDEX_16 1u
+ #define FLAG_COMPRESSED 2u
++#define FLAG_NORMAL 4u
++#define FLAG_TANGENT 8u
++#define FLAG_COLOR 16u
++#define FLAG_UV 32u
++
++#define M_PI 3.14159265359
++
++vec3 oct_to_vec3(vec2 e) {
++	vec3 v = vec3(e.xy, 1.0 - abs(e.x) - abs(e.y));
++	float t = max(-v.z, 0.0);
++	v.xy += t * -sign(v.xy);
++	return normalize(v);
++}
++
++vec2 vec3_to_oct_snorm(vec3 n) {
++	n /= (abs(n.x) + abs(n.y) + abs(n.z));
++	if (n.z < 0.0) {
++		n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
++	}
++	return n.xy;
++}
++
++// The vertex shader's _unpack_vertex_attributes() for one vertex of the mesh: normal, tangent, binormal sign.
++void vertex_tbn(uint i, out vec3 r_normal, out vec3 r_tangent, out float r_sign) {
++	r_normal = vec3(0.0, 0.0, 1.0);
++	r_tangent = vec3(1.0, 0.0, 0.0);
++	r_sign = 1.0;
++	if ((params.flags & FLAG_NORMAL) == 0u) {
++		return;
++	}
++	uint normal_base = floatBitsToUint(params.position_scale.w);
++	if ((params.flags & FLAG_COMPRESSED) != 0u) {
++		// Axis (octahedral) in the normal stream, the tangent's angle around it in the position's w.
++		vec3 axis = oct_to_vec3(unpackUnorm2x16(vertices.data[normal_base + i]) * 2.0 - 1.0);
++		float angle = float(vertices.data[i * 2u + 1u] >> 16u) / 65535.0;
++		r_sign = angle > 0.5 ? 1.0 : -1.0;
++		angle = abs(angle * 2.0 - 1.0) * M_PI;
++		float c = cos(angle);
++		float s = sin(angle);
++		vec3 omc_axis = (1.0 - c) * axis;
++		vec3 s_axis = s * axis;
++		r_tangent = omc_axis.xxx * axis + vec3(c, -s_axis.z, s_axis.y);
++		r_normal = omc_axis.zzz * axis + vec3(-s_axis.y, s_axis.x, c);
++		return;
++	}
++	uint words = (params.flags & FLAG_TANGENT) != 0u ? 2u : 1u;
++	r_normal = oct_to_vec3(unpackUnorm2x16(vertices.data[normal_base + i * words]) * 2.0 - 1.0);
++	if ((params.flags & FLAG_TANGENT) != 0u) {
++		vec2 st = unpackUnorm2x16(vertices.data[normal_base + i * 2u + 1u]) * 2.0 - 1.0;
++		r_tangent = oct_to_vec3(vec2(st.x, abs(st.y) * 2.0 - 1.0));
++		r_sign = st.y < 0.0 ? -1.0 : 1.0;
++	} else {
++		vec3 t = abs(r_normal.x) < 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
++		r_tangent = normalize(t - r_normal * dot(t, r_normal));
++	}
++}
++
++vec2 vertex_uv(uint i) {
++	if ((params.flags & FLAG_UV) == 0u) {
++		return vec2(0.0);
++	}
++	uint packed = floatBitsToUint(params.position_offset.w);
++	uint base = i * (packed >> 16u) + (packed & 0xFFu);
++	if ((params.flags & FLAG_COMPRESSED) != 0u) {
++		return unpackUnorm2x16(attributes.data[base]);
++	}
++	return vec2(uintBitsToFloat(attributes.data[base]), uintBitsToFloat(attributes.data[base + 1u]));
++}
++
++vec4 vertex_color(uint i) {
++	if ((params.flags & FLAG_COLOR) == 0u) {
++		return vec4(1.0);
++	}
++	uint packed = floatBitsToUint(params.position_offset.w);
++	return unpackUnorm4x8(attributes.data[i * (packed >> 16u) + ((packed >> 8u) & 0xFFu)]);
++}
+ 
+ vec3 vertex_position(uint i) {
+ 	if ((params.flags & FLAG_COMPRESSED) != 0u) {
+@@ -80,8 +173,7 @@ float edge(vec2 a, vec2 b, vec2 p) {
+ 	return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+ }
+ 
+-void main() {
+-	uint id = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x;
++void rasterize(uint id, inout uvec4 r_bounds) {
+ 	uint instance = id / params.triangle_count;
+ 	uint triangle = id % params.triangle_count;
+ 	uint count = params.instance_count == 0xFFFFFFFFu ? commands.data[1] : params.instance_count;
+@@ -95,8 +187,10 @@ void main() {
+ 	vec4 r2 = vec4(instances.data[base + 8u], instances.data[base + 9u], instances.data[base + 10u], instances.data[base + 11u]);
+ 
+ 	vec4 clip[3];
++	uint vi[3];
+ 	for (uint k = 0u; k < 3u; k++) {
+-		vec4 p = vec4(vertex_position(vertex_index(triangle * 3u + k)), 1.0);
++		vi[k] = vertex_index(triangle * 3u + k);
++		vec4 p = vec4(vertex_position(vi[k]), 1.0);
+ 		vec4 w = vec4(dot(r0, p), dot(r1, p), dot(r2, p), 1.0);
+ 		clip[k] = params.view_projection * w;
+ 	}
+@@ -111,6 +205,8 @@ void main() {
+ 	vec2 s1 = (clip[1].xy / clip[1].w * 0.5 + 0.5) * size;
+ 	vec2 s2 = (clip[2].xy / clip[2].w * 0.5 + 0.5) * size;
+ 	vec3 z = vec3(clip[0].z / clip[0].w, clip[1].z / clip[1].w, clip[2].z / clip[2].w);
++	vec3 inv_w = 1.0 / vec3(clip[0].w, clip[1].w, clip[2].w); // Perspective correct attributes.
++	uvec3 order = uvec3(0u, 1u, 2u);
+ 	float area = edge(s0, s1, s2);
+ 	if (abs(area) < 1e-8) {
+ 		return;
+@@ -120,6 +216,8 @@ void main() {
+ 		s1 = s2;
+ 		s2 = t;
+ 		z = z.xzy;
++		inv_w = inv_w.xzy;
++		order = order.xzy;
+ 		area = -area;
+ 	}
+ 	vec2 lo = floor(min(s0, min(s1, s2)) - 0.5);
+@@ -138,8 +236,24 @@ void main() {
+ 	if (max(z.x, max(z.y, z.z)) <= 0.0) {
+ 		return; // Beyond the far plane.
+ 	}
++	r_bounds = max(r_bounds, uvec4(~uint(lo.x), ~uint(lo.y), uint(hi.x) + 1u, uint(hi.y) + 1u));
+ 	float inv_area = 1.0 / area;
+ 	uint pixels = 0u;
++#ifdef MODE_PAYLOAD
++	vec3 n[3];
++	vec3 t[3];
++	float binormal_sign = 1.0;
++	vec2 uv[3];
++	vec4 color[3];
++	for (uint k = 0u; k < 3u; k++) {
++		uint v = vi[order[k]];
++		float s;
++		vertex_tbn(v, n[k], t[k], s);
++		binormal_sign = k == 0u ? s : binormal_sign; // Per triangle (MikkTSpace: constant over it).
++		uv[k] = vertex_uv(v);
++		color[k] = vertex_color(v);
++	}
++#endif
+ 	for (float y = lo.y; y <= hi.y; y += 1.0) {
+ 		for (float x = lo.x; x <= hi.x; x += 1.0) {
+ 			vec2 p = vec2(x, y) + 0.5;
+@@ -160,7 +274,15 @@ void main() {
+ 			pixels++;
+ #else
+ 			if (imageLoad(depth_image, px).r == du) {
+-				imageStore(payload_image, px, uvec4((params.object_id << 24u) | (instance & 0xFFFFFFu), triangle, 0u, 0u));
++				vec3 b = vec3(w0, w1, w2) * inv_w;
++				b /= b.x + b.y + b.z;
++				vec3 normal = normalize(n[0] * b.x + n[1] * b.y + n[2] * b.z);
++				vec3 tangent = t[0] * b.x + t[1] * b.y + t[2] * b.z;
++				tangent = normalize(tangent - normal * dot(normal, tangent) + vec3(1e-7, 0.0, 0.0));
++				vec2 tex = uv[0] * b.x + uv[1] * b.y + uv[2] * b.z;
++				vec4 col = color[0] * b.x + color[1] * b.y + color[2] * b.z;
++				imageStore(payload_image, px, uvec4((params.object_id << 24u) | (instance & 0xFFFFFFu), triangle, packUnorm4x8(col), binormal_sign < 0.0 ? 1u : 0u));
++				imageStore(attribute_image, px, uvec4(packSnorm2x16(vec3_to_oct_snorm(normal)), packSnorm2x16(vec3_to_oct_snorm(tangent)), floatBitsToUint(tex.x), floatBitsToUint(tex.y)));
+ 			}
+ #endif
+ 		}
+@@ -170,3 +292,29 @@ void main() {
+ 	imageAtomicAdd(stats_image, ivec2(1, 0), pixels);
+ #endif
+ }
++
++shared uint group_bounds[4];
++
++void main() {
++	if (gl_LocalInvocationIndex < 4u) {
++		group_bounds[gl_LocalInvocationIndex] = 0u;
++	}
++	memoryBarrierShared();
++	barrier();
++	uvec4 b = uvec4(0u);
++	rasterize((gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x, b);
++#ifdef MODE_DEPTH
++	// The object's screen rectangle: reduced in the work group, then 4 atomics per group.
++	if (b.z != 0u) {
++		atomicMax(group_bounds[0], b.x);
++		atomicMax(group_bounds[1], b.y);
++		atomicMax(group_bounds[2], b.z);
++		atomicMax(group_bounds[3], b.w);
++	}
++	memoryBarrierShared();
++	barrier();
++	if (gl_LocalInvocationIndex < 4u && group_bounds[gl_LocalInvocationIndex] != 0u) {
++		atomicMax(bounds.data[params.object_id * 4u + gl_LocalInvocationIndex], group_bounds[gl_LocalInvocationIndex]);
++	}
++#endif
++}
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+index 93760f8d2..af989d240 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+@@ -410,9 +410,10 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
+ 	const BitField<RD::BufferCreationBits> as_storage_flag = use_as_storage ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
+ 	// Raytracing scene: vertex / attribute / index buffers are read by acceleration structure builds and by
+ 	// hit shaders through device addresses.
+-	// Mariner V5: always readable as storage buffers (the software rasterizer reads positions and indices).
++	// Mariner V5: always readable as storage buffers (the software rasterizer reads positions, normals, UV, colours
++	// and indices).
+ 	const BitField<RD::BufferCreationBits> vertex_flags = _raytracing_buffer_bits(true);
+-	const BitField<RD::BufferCreationBits> attribute_flags = _raytracing_buffer_bits(false);
++	const BitField<RD::BufferCreationBits> attribute_flags = _raytracing_buffer_bits(true);
+ 	const BitField<RD::BufferCreationBits> index_flags = _raytracing_buffer_bits(true);
+ 
+ 	if (new_surface.vertex_data.size()) {
+diff --git a/servers/rendering/shader_types.cpp b/servers/rendering/shader_types.cpp
+index 93af248ad..1b6ce7123 100644
+--- a/servers/rendering/shader_types.cpp
++++ b/servers/rendering/shader_types.cpp
+@@ -284,6 +284,7 @@ ShaderTypes::ShaderTypes() {
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("motion_vectors_transparent") }); // Mariner: transparent pass writes motion vectors
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("opaque_late") }); // Mariner: late opaque pass, screen/depth textures = scene before it
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("surface_decal") }); // Mariner GB2: a surface decal (Forward+), drawn into the decal buffer
++		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("visibility_resolve") }); // Mariner V5-T2: shades MultiMesh.software_raster (Forward+)
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("depth_test"), { "default", "disabled", "inverted" } });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("sss_mode_skin") });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("cull"), "back", "front", "disabled" });
+diff --git a/tests/mariner/test_mariner_v5.cpp b/tests/mariner/test_mariner_v5.cpp
+index d842030ce..9a269c291 100644
+--- a/tests/mariner/test_mariner_v5.cpp
++++ b/tests/mariner/test_mariner_v5.cpp
+@@ -36,10 +36,13 @@ TEST_FORCE_LINK(test_mariner_v5)
+ #include "core/object/method_bind.h"
+ #include "scene/resources/multimesh.h"
+ #include "servers/rendering/rendering_server.h"
++#include "servers/rendering/shader_language.h"
++#include "servers/rendering/shader_types.h"
+ 
+ // Mariner engine patch V5: the software rasterizer of small triangles. Here: the MultiMesh property and the
+-// RenderingServer methods. The rasterization itself (visible instance per pixel = the hardware rasterizer's, depth
+-// test, the stats) is checked on lavapipe by engine/tests/v5/sw_raster.gd.
++// RenderingServer methods, render_mode visibility_resolve (V5-T2). The rasterization itself (visible instance per
++// pixel = the hardware rasterizer's, depth test, the stats) is checked on lavapipe by engine/tests/v5/sw_raster.gd,
++// the resolve (the attributes and the lit picture = the hardware path's) by engine/tests/v5/sw_resolve.gd.
+ 
+ namespace TestMarinerV5 {
+ 
+@@ -66,4 +69,28 @@ TEST_CASE("[Mariner][V5] MultiMesh.software_raster and the RenderingServer metho
+ 	CHECK_FALSE(RS::get_singleton()->multimesh_get_software_raster(mm->get_rid()));
+ }
+ 
++static Error compile_spatial(const String &p_code, String *r_error) {
++	ShaderLanguage sl;
++	ShaderLanguage::ShaderCompileInfo info;
++	info.functions = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL);
++	info.render_modes = ShaderTypes::get_singleton()->get_modes(RSE::SHADER_SPATIAL);
++	info.stencil_modes = ShaderTypes::get_singleton()->get_stencil_modes(RSE::SHADER_SPATIAL);
++	info.shader_types = ShaderTypes::get_singleton()->get_types();
++	ERR_PRINT_OFF;
++	const Error err = sl.compile(p_code, info);
++	ERR_PRINT_ON;
++	*r_error = sl.get_error_text();
++	return err;
++}
++
++TEST_CASE("[Mariner][V5] render_mode visibility_resolve") {
++	bool found = false;
++	for (const ShaderLanguage::ModeInfo &mode : ShaderTypes::get_singleton()->get_modes(RSE::SHADER_SPATIAL)) {
++		found = found || mode.name == "visibility_resolve";
++	}
++	CHECK(found);
++	String error;
++	CHECK_MESSAGE(compile_spatial("shader_type spatial;\nrender_mode visibility_resolve;\nvoid fragment() {\n\tALBEDO = COLOR.rgb * vec3(UV, 1.0);\n\tNORMAL_MAP = vec3(0.5, 0.5, 1.0);\n}\n", &error) == OK, error);
++}
++
+ } // namespace TestMarinerV5
+-- 
+2.43.0
+

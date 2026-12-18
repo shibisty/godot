@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mariner <mariner@localhost>
+Date: Fri, 18 Dec 2026 02:43:50 +0200
+Subject: [PATCH] Mariner V5-B: the visibility resolve writes gl_ClipDistance
+
+The forward clustered vertex stage declares gl_ClipDistance[0] whenever the GPU has clip distances (G6, USE_CLIP_PLANE),
+and vertex_shader() writes it; the resolve's screen rectangle (V5-T2) returned from main() before that, leaving it
+undefined. On NVIDIA (Vulkan) it held whatever the registers did, so the rectangle or one of its two triangles was
+clipped at random: in a quarter to three quarters of the frames a software rasterized view lost its objects, depending
+on what was drawn before (an earlier viewport with a MultiMesh made it likely, a shadow pass hid it). lavapipe and D3D12
+gave 0 there.
+
+The rectangle now writes 1.0; the clip plane of planar reflections is tested per pixel in the resolve's fragment stage
+on the reconstructed position. The e2e scenes v5/sw_resolve and v5/sw_split check every one of 24 frames.
+---
+ .../forward_clustered/scene_forward_clustered.glsl    | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index 899c5a6147..a3652df18f 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -801,6 +801,12 @@ void main() {
+ 		uint object = (instances.data[instance_index].flags >> INSTANCE_FLAGS_VISIBILITY_RESOLVE_OBJECT_SHIFT) & 0x7Fu;
+ 		uvec4 rect = uvec4(sw_raster_bounds.data[object * 4u], sw_raster_bounds.data[object * 4u + 1u], sw_raster_bounds.data[object * 4u + 2u], sw_raster_bounds.data[object * 4u + 3u]);
+ 		vertex_interp = vec3(0.0);
++#ifdef USE_CLIP_PLANE
++		// V5-B: gl_ClipDistance is declared whenever the GPU has clip distances (G6); left unwritten, it is undefined -
++		// on NVIDIA whatever the registers held, and the rectangle (or one of its triangles) was clipped at random. The
++		// resolve's own clip plane test is per pixel, in the fragment stage.
++		gl_ClipDistance[0] = 1.0;
++#endif
+ 		if (rect.z == 0u) {
+ 			gl_Position = vec4(2.0, 2.0, 0.5, 1.0); // Nothing drawn: degenerate.
+ 			return;
+@@ -3823,6 +3829,11 @@ void visibility_resolve() {
+ 		vec2 screen_uv = (vec2(px) + 0.5) * sd.screen_pixel_size;
+ 		vec4 view = sd.inv_projection_matrix * vec4(screen_uv * 2.0 - 1.0, vr_depth, 1.0);
+ 		vertex_interp = view.xyz / view.w;
++#ifdef USE_CLIP_PLANE
++		if (dot(vec4(vertex_interp, 1.0), sd.clip_plane) < 0.0) {
++			discard; // Mariner G6: behind the camera's clip plane (as gl_ClipDistance does for the other draws).
++		}
++#endif
+ 
+ 		// The instance's transform after the multimesh layout of the vertex stage, then the node's.
+ 		uint stride = 3u + (sc_multimesh_has_color() ? 1u : 0u) + (sc_multimesh_has_custom_data() ? 1u : 0u) + (sc_multimesh_has_custom_data2() ? 1u : 0u);

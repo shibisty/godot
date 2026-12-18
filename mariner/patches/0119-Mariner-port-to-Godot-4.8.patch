@@ -1,0 +1,2611 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mariner <mariner@localhost>
+Date: Thu, 17 Dec 2026 20:42:40 +0200
+Subject: [PATCH 119/119] Mariner: port to Godot 4.8
+
+The series 0001-0118 was written on 4.7.2-stable. This patch holds what the move to 4.8-stable took beyond
+replaying it (U3, 16.12.2026), so that the series applied to 4.8-stable gives the fork's 4.8 tree:
+
+* user decisions D1-D3: 4.8's own contact shadows, texture streaming and multi-bounce AO are kept, the fork's
+  E11 and E17 (patches 0017 and 0030 are dropped from the series) and M3 are removed with their settings, API
+  and tests;
+* places 4.8 took first: specialization bits (Mobile packed_2 bits 2-3, Forward+ packed_1 bits 8-9), scene data
+  flags (E21, GB3, GB4 -> 9-11), screen effect flags (E18, E20 -> 5-8), bindings (E10b object shadow -> 67),
+  BaseMaterial3D.FEATURE_* and RD::SUPPORTS_* values after 4.8's own (mesh shaders 16, 17), VisualShader outputs;
+* what 4.8 itself asked for: servers/rendering/SCsub file list, SPIR-V 1.4 for GL_EXT_mesh_shader sources, cache
+  variants loaded on the compile pool (0050), the multiview flag of pass uniform sets, start_playback_stream with
+  p_paused (AU1), the sheen albedo fit (M6, 4.8 dropped the cloth term of the DFG LUT), E20c late shadow flag in
+  the new layout;
+* conflicts of the replay resolved as in the fork tree, test values for the new constants.
+---
+ doc/classes/BaseMaterial3D.xml                |   4 +
+ doc/classes/DirectionalLight3D.xml            |   4 +
+ doc/classes/ProjectSettings.xml               |   4 +
+ doc/classes/RenderingDevice.xml               |   3 +
+ doc/classes/RenderingServer.xml               |   9 ++
+ .../rendering_shader_container_d3d12.cpp      |   5 +
+ drivers/gles3/rasterizer_scene_gles3.cpp      |  44 +++----
+ drivers/gles3/shaders/scene.glsl              |  32 +++++-
+ .../metal/rendering_device_driver_metal.cpp   |  12 ++
+ .../vulkan/rendering_device_driver_vulkan.cpp |   5 +-
+ .../rendering_shader_container_vulkan.cpp     |   3 +-
+ .../planar_reflection_3d_gizmo_plugin.cpp     |   1 +
+ editor/shader/shader_text_editor.cpp          |   5 +
+ main/main.cpp                                 |  38 +++----
+ modules/glslang/register_types.cpp            |   5 +
+ modules/visual_shader/visual_shader.cpp       |   1 +
+ scene/3d/audio_stream_player_3d.cpp           |   2 +-
+ scene/3d/light_3d.cpp                         |  30 +++--
+ scene/3d/light_3d.h                           |   7 +-
+ scene/resources/material.cpp                  |  34 ++++++
+ scene/resources/material.h                    |   1 +
+ servers/audio/audio_server.cpp                |   6 +-
+ servers/audio/audio_server.h                  |   3 +-
+ servers/rendering/SCsub                       |   1 +
+ .../render_forward_clustered.cpp              | 107 +++++++++---------
+ .../render_forward_clustered.h                |  10 +-
+ .../scene_shader_forward_clustered.h          |   2 +
+ .../forward_mobile/render_forward_mobile.cpp  |  10 +-
+ .../scene_shader_forward_mobile.h             |   5 +-
+ .../renderer_rd/renderer_compositor_rd.cpp    |  15 ++-
+ .../renderer_rd/renderer_compositor_rd.h      |   2 +-
+ .../renderer_rd/renderer_scene_render_rd.cpp  |  67 +++--------
+ servers/rendering/renderer_rd/shader_rd.cpp   |  19 ++--
+ .../scene_forward_clustered.glsl              |  48 +++++---
+ .../scene_forward_clustered_inc.glsl          |  24 ++--
+ .../forward_mobile/scene_forward_mobile.glsl  |  12 +-
+ .../renderer_rd/shaders/scene_data_inc.glsl   |  19 ++--
+ .../renderer_rd/storage_rd/light_storage.cpp  |  37 +-----
+ .../renderer_rd/storage_rd/light_storage.h    |  13 ---
+ .../renderer_rd/storage_rd/mesh_storage.cpp   |  38 +------
+ .../renderer_rd/storage_rd/mesh_storage.h     |   1 -
+ .../storage_rd/render_scene_buffers_rd.cpp    |   2 +-
+ .../storage_rd/render_scene_data_rd.h         |  19 ++--
+ servers/rendering/renderer_scene_cull.cpp     |  15 ++-
+ servers/rendering/renderer_viewport.cpp       |   2 +-
+ servers/rendering/rendering_device.cpp        |  19 +++-
+ servers/rendering/rendering_device.h          |  13 ++-
+ servers/rendering/rendering_device_binds.cpp  |   3 +-
+ servers/rendering/rendering_device_commons.h  |   6 +-
+ servers/rendering/rendering_device_graph.h    |   1 +
+ servers/rendering/rendering_server.cpp        |  12 +-
+ servers/rendering/rendering_server.h          |   3 +-
+ servers/rendering/rendering_server_default.h  |   1 -
+ servers/rendering/storage/light_storage.h     |   3 -
+ servers/rendering/storage/material_storage.h  |   1 +
+ tests/mariner/test_mariner_aa1.cpp            |  10 +-
+ tests/mariner/test_mariner_async_compute.cpp  |   4 +-
+ tests/mariner/test_mariner_ddgi.cpp           |   6 +-
+ tests/mariner/test_mariner_e13b.cpp           |   2 +-
+ tests/mariner/test_mariner_e14.cpp            |   2 +-
+ tests/mariner/test_mariner_e14c.cpp           |   2 +-
+ tests/mariner/test_mariner_e15.cpp            |   4 +-
+ tests/mariner/test_mariner_f.cpp              |   5 +-
+ tests/mariner/test_mariner_framegen.cpp       |   2 +-
+ tests/mariner/test_mariner_g1.cpp             |   4 +-
+ tests/mariner/test_mariner_g2.cpp             |   2 +-
+ tests/mariner/test_mariner_g3.cpp             |   2 +-
+ tests/mariner/test_mariner_g4.cpp             |   2 +-
+ tests/mariner/test_mariner_g4b.cpp            |   2 +-
+ tests/mariner/test_mariner_hiz.cpp            |   2 +-
+ tests/mariner/test_mariner_l1.cpp             |   4 +-
+ tests/mariner/test_mariner_mesh_shaders.cpp   |  11 +-
+ tests/mariner/test_mariner_pathtracing.cpp    |   2 +-
+ tests/mariner/test_mariner_raytracing.cpp     |   2 +-
+ tests/mariner/test_mariner_second_gpu.cpp     |   6 +-
+ tests/mariner/test_mariner_shadow_cache.cpp   |   8 +-
+ tests/mariner/test_mariner_v4.cpp             |   2 +-
+ tests/mariner/test_mariner_v5.cpp             |   4 +-
+ 78 files changed, 461 insertions(+), 417 deletions(-)
+
+diff --git a/doc/classes/BaseMaterial3D.xml b/doc/classes/BaseMaterial3D.xml
+index 38d4d7b493..f9ad0fb9bf 100644
+--- a/doc/classes/BaseMaterial3D.xml
++++ b/doc/classes/BaseMaterial3D.xml
+@@ -870,6 +870,10 @@
+ 		<constant name="FEATURE_BENT_NORMAL_MAPPING" value="12" enum="Feature">
+ 			Constant for setting [member bent_normal_enabled].
+ 		</constant>
++		<constant name="FEATURE_PARTICLES_ANIMATION" value="13" enum="Feature">
++			Constant for setting [member particles_anim_enabled].
++		</constant>
++		<constant name="FEATURE_MAX" value="14" enum="Feature">
+ 		<constant name="FEATURE_SHEEN" value="13" enum="Feature">
+ 			Constant for setting [member sheen_enabled].
+ 		</constant>
+diff --git a/doc/classes/DirectionalLight3D.xml b/doc/classes/DirectionalLight3D.xml
+index 5c8a4e7f8b..b28faa7a06 100644
+--- a/doc/classes/DirectionalLight3D.xml
++++ b/doc/classes/DirectionalLight3D.xml
+@@ -12,6 +12,10 @@
+ 		<link title="Faking global illumination">$DOCS_URL/tutorials/3d/global_illumination/faking_global_illumination.html</link>
+ 	</tutorials>
+ 	<members>
++		<member name="contact_shadow_length" type="float" setter="set_contact_shadow_length" getter="get_contact_shadow_length" default="0.0">
++			Length in meters of the screen space contact shadow rays of this light (0 disables them). A short ray towards the light per pixel of the depth pre-pass finds occluders the shadow map is too coarse for: gaps under objects, ropes, rivets, grass at the feet. Only for opaque surfaces, only within the screen, only for a light with shadows; the first such directional light uses them. Forward+ only; see also [member ProjectSettings.rendering/lights_and_shadows/contact_shadows/steps].
++			[b]Note:[/b] Mariner fork (patch E11).
++		</member>
+ 		<member name="directional_shadow_blend_splits" type="bool" setter="set_blend_splits" getter="is_blend_splits_enabled" default="false">
+ 			If [code]true[/code], shadow detail is sacrificed in exchange for smoother transitions between splits. Enabling shadow blend splitting also has a moderate performance cost. This is ignored when [member directional_shadow_mode] is [constant SHADOW_ORTHOGONAL].
+ 		</member>
+diff --git a/doc/classes/ProjectSettings.xml b/doc/classes/ProjectSettings.xml
+index b507cc9ba6..4ff95ba9ec 100644
+--- a/doc/classes/ProjectSettings.xml
++++ b/doc/classes/ProjectSettings.xml
+@@ -3231,6 +3231,10 @@
+ 		<member name="rendering/lights_and_shadows/directional_shadow/translucent_shadow_size" type="int" setter="" getter="" default="1024">
+ 			Size (in pixels) of the map of translucent shadows (see [member GeometryInstance3D.shadow_translucent]). It is fitted to the bounds of the translucent casters in the shadowed range of the first directional light every frame, so its texels are spread over those casters only.
+ 		</member>
++		<member name="rendering/lights_and_shadows/multi_bounce_occlusion/enabled" type="bool" setter="" getter="" default="false">
++			If [code]true[/code], approximates local multi-bounce global illumination in ambient occlusion by integrating albedo information.
++			[b]Note:[/b] Multi-bounce occlusion is only supported in the Forward+ rendering method.
++		</member>
+ 		<member name="rendering/lights_and_shadows/positional_shadow/atlas_16_bits" type="bool" setter="" getter="" default="true">
+ 			Use 16 bits for the omni/spot shadow depth map. Enabling this results in shadows having less precision and may result in shadow acne, but can lead to performance improvements on some devices.
+ 		</member>
+diff --git a/doc/classes/RenderingDevice.xml b/doc/classes/RenderingDevice.xml
+index a0aa013a7f..8bb9ef883b 100644
+--- a/doc/classes/RenderingDevice.xml
++++ b/doc/classes/RenderingDevice.xml
+@@ -2972,6 +2972,9 @@
+ 		<constant name="SUPPORTS_HDR_OUTPUT" value="13" enum="Features">
+ 			Support for high dynamic range (HDR) output.
+ 		</constant>
++		<constant name="SUPPORTS_RASTERIZATION_RATE_MAP" value="14" enum="Features">
++			Support for rasterization rate maps. The current implementation targets Metal on Apple platforms. This allows for foveated rendering, which is used by the visionOS XR module.
++		</constant>
+ 		<constant name="SUPPORTS_MESH_SHADER" value="14" enum="Features">
+ 			Support for task and mesh shaders ([constant SHADER_STAGE_TASK], [constant SHADER_STAGE_MESH], [method draw_list_draw_mesh_tasks]). Available on Vulkan devices with [code]VK_EXT_mesh_shader[/code] (NVIDIA Turing and newer, AMD RDNA2 and newer, Intel Arc). On Direct3D 12 with mesh shader tier 1 (shader model 6.5): the stages of mesh pipelines are translated to HLSL (SPIRV-Cross) and compiled by the DirectX Shader Compiler, [code]dxcompiler.dll[/code] next to the executable ([code]dxil.dll[/code] beside it validates the output); without it, this is [code]false[/code]. Specialization constants of mesh pipelines keep their default values on Direct3D 12. Not supported on Metal and OpenGL.
+ 		</constant>
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index 319afa285b..e0e5f268d3 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -2515,6 +2515,15 @@
+ 				If [code]true[/code], this directional light will blend between shadow map splits resulting in a smoother transition between them. Equivalent to [member DirectionalLight3D.directional_shadow_blend_splits].
+ 			</description>
+ 		</method>
++		<method name="light_directional_set_contact_shadow">
++			<return type="void" />
++			<param index="0" name="light" type="RID" />
++			<param index="1" name="length" type="float" />
++			<description>
++				Sets the length in meters of the screen space contact shadow rays of a directional light (0 disables them). Equivalent to [member DirectionalLight3D.contact_shadow_length].
++				[b]Note:[/b] Mariner fork (patch E11).
++			</description>
++		</method>
+ 		<method name="light_directional_set_object_shadow">
+ 			<return type="void" />
+ 			<param index="0" name="light" type="RID" />
+diff --git a/drivers/d3d12/rendering_shader_container_d3d12.cpp b/drivers/d3d12/rendering_shader_container_d3d12.cpp
+index 36b3b5409a..e916c2c424 100644
+--- a/drivers/d3d12/rendering_shader_container_d3d12.cpp
++++ b/drivers/d3d12/rendering_shader_container_d3d12.cpp
+@@ -580,6 +580,11 @@ bool RenderingShaderContainerD3D12::_convert_nir_to_dxil(const HashMap<int, nir_
+ 			nir_to_dxil_options.shader_model_max = MAX(nir_to_dxil_options.shader_model_max, SHADER_MODEL_6_5);
+ 		}
+ 
++		// For buffer device address, minimum 6.6 is required.
++		if (reflection_data.has_physical_storage_buffer_addresses) {
++			nir_to_dxil_options.shader_model_max = MAX(nir_to_dxil_options.shader_model_max, SHADER_MODEL_6_6);
++		}
++
+ 		dxil_logger logger = {};
+ 		logger.log = [](void *p_priv, const char *p_msg) {
+ #ifdef DEBUG_ENABLED
+diff --git a/drivers/gles3/rasterizer_scene_gles3.cpp b/drivers/gles3/rasterizer_scene_gles3.cpp
+index ef0be81bb7..3348866b22 100644
+--- a/drivers/gles3/rasterizer_scene_gles3.cpp
++++ b/drivers/gles3/rasterizer_scene_gles3.cpp
+@@ -2828,14 +2828,8 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
+ 		glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+ 		glViewport(0, 0, rb->internal_size.x, rb->internal_size.y);
+ 
+-		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, spec_constant, use_wireframe);
+-		if (use_clip_distance) {
+-			glEnable(GL_CLIP_DISTANCE0);
+-		}
+-		_render_list_template<PASS_MODE_DEPTH>(&render_list_params, &render_data, 0, render_list[RENDER_LIST_OPAQUE].elements.size());
+-		if (use_clip_distance) {
+-			glDisable(GL_CLIP_DISTANCE0);
+-		}
++		// Do depth prepass if it's explicitly enabled
++		bool use_depth_prepass = config->use_depth_prepass;
+ 
+ 		// Forcibly enable depth prepass if opaque stencil writes are used.
+ 		use_depth_prepass = use_depth_prepass || scene_state.used_opaque_stencil;
+@@ -2871,7 +2865,13 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
+ 					SceneShaderGLES3::DISABLE_LIGHT_SPOT | SceneShaderGLES3::DISABLE_LIGHT_AREA;
+ 
+ 			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, spec_constant, use_wireframe);
++			if (use_clip_distance) {
++				glEnable(GL_CLIP_DISTANCE0);
++			}
+ 			_render_list_template<PASS_MODE_DEPTH>(&render_list_params, &render_data, 0, render_list[RENDER_LIST_OPAQUE].elements.size());
++			if (use_clip_distance) {
++				glDisable(GL_CLIP_DISTANCE0);
++			}
+ 
+ 			glColorMask(1, 1, 1, 1);
+ 
+@@ -2990,13 +2990,13 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
+ 		// Render Opaque Objects.
+ 		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, spec_constant_base_flags, use_wireframe);
+ 
+-	if (use_clip_distance) {
+-		glEnable(GL_CLIP_DISTANCE0);
+-	}
+-	_render_list_template<PASS_MODE_COLOR>(&render_list_params, &render_data, 0, render_list[RENDER_LIST_OPAQUE].elements.size());
+-	if (use_clip_distance) {
+-		glDisable(GL_CLIP_DISTANCE0);
+-	}
++		if (use_clip_distance) {
++			glEnable(GL_CLIP_DISTANCE0);
++		}
++		_render_list_template<PASS_MODE_COLOR>(&render_list_params, &render_data, 0, render_list[RENDER_LIST_OPAQUE].elements.size());
++		if (use_clip_distance) {
++			glDisable(GL_CLIP_DISTANCE0);
++		}
+ 
+ 		scene_state.enable_gl_depth_draw(false);
+ 		scene_state.enable_gl_stencil_test(false);
+@@ -3056,13 +3056,13 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
+ 		//Render transparent pass
+ 		RenderListParameters render_list_params_alpha(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, spec_constant_base_flags, use_wireframe);
+ 
+-	if (use_clip_distance) {
+-		glEnable(GL_CLIP_DISTANCE0);
+-	}
+-	_render_list_template<PASS_MODE_COLOR_TRANSPARENT>(&render_list_params_alpha, &render_data, 0, render_list[RENDER_LIST_ALPHA].elements.size(), true);
+-	if (use_clip_distance) {
+-		glDisable(GL_CLIP_DISTANCE0);
+-	}
++		if (use_clip_distance) {
++			glEnable(GL_CLIP_DISTANCE0);
++		}
++		_render_list_template<PASS_MODE_COLOR_TRANSPARENT>(&render_list_params_alpha, &render_data, 0, render_list[RENDER_LIST_ALPHA].elements.size(), true);
++		if (use_clip_distance) {
++			glDisable(GL_CLIP_DISTANCE0);
++		}
+ 
+ 		scene_state.enable_gl_stencil_test(false);
+ 
+diff --git a/drivers/gles3/shaders/scene.glsl b/drivers/gles3/shaders/scene.glsl
+index 061f086555..9fd5406216 100644
+--- a/drivers/gles3/shaders/scene.glsl
++++ b/drivers/gles3/shaders/scene.glsl
+@@ -180,9 +180,10 @@ layout(location = 21) in highp uvec4 prev_instance_color_custom_data;
+ 
+ #define FLAGS_NON_UNIFORM_SCALE (1 << 4)
+ 
+-layout(std140) uniform GlobalShaderUniformData { //ubo:1
+-	vec4 global_shader_uniforms[MAX_GLOBAL_SHADER_UNIFORMS];
+-};
++uniform highp sampler2D global_shader_parameters_texture; //texunit:-1
++
++#define GLOBAL_SHADER_UNIFORM_TEXTURE_WIDTH_MASK ((1 << GLOBAL_SHADER_UNIFORM_TEXTURE_WIDTH_SHIFT) - 1)
++#define global_shader_uniforms(m_index) texelFetch(global_shader_parameters_texture, ivec2(int(m_index) & GLOBAL_SHADER_UNIFORM_TEXTURE_WIDTH_MASK, int(m_index) >> GLOBAL_SHADER_UNIFORM_TEXTURE_WIDTH_SHIFT), 0)
+ 
+ struct SceneData {
+ 	highp mat4 projection_matrix;
+@@ -1172,8 +1173,29 @@ uniform samplerCube refprobe2_texture; // texunit:-9
+ 
+ #endif // DISABLE_REFLECTION_PROBE
+ 
+-layout(std140) uniform GlobalShaderUniformData { //ubo:1
+-	vec4 global_shader_uniforms[MAX_GLOBAL_SHADER_UNIFORMS];
++#ifdef USE_DECALS
++uniform sampler2D decal_atlas; // texunit:-12
++
++uniform uint decal_count;
++uniform uint decals0;
++uniform uint decals1;
++
++struct DecalData {
++	mat4 xform; //to decal transform
++	vec3 inv_extents;
++	float albedo_mix;
++	vec4 albedo_rect;
++	vec4 normal_rect;
++	vec4 orm_rect;
++	vec4 emission_rect;
++	vec4 modulate;
++	float emission_energy;
++	uint mask;
++	float upper_fade;
++	float lower_fade;
++	mat3x4 normal_xform;
++	vec3 normal;
++	float normal_fade;
+ };
+ 
+ layout(std140) uniform DecalDataBlock { // ubo:15
+diff --git a/drivers/metal/rendering_device_driver_metal.cpp b/drivers/metal/rendering_device_driver_metal.cpp
+index 9339a63f19..784c9e51e8 100644
+--- a/drivers/metal/rendering_device_driver_metal.cpp
++++ b/drivers/metal/rendering_device_driver_metal.cpp
+@@ -2823,6 +2823,18 @@ bool RenderingDeviceDriverMetal::has_feature(Features p_feature) {
+ 			return true;
+ 		case SUPPORTS_CLIP_DISTANCE: // Mariner G6: [[clip_distance]].
+ 			return true;
++		case SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE:
++			return device_properties->features.supports_msaa_depth_resolve;
++		case SUPPORTS_RASTERIZATION_RATE_MAP: {
++			bool is_supported = device->supportsRasterizationRateMap(1);
++#if defined(VISIONOS_ENABLED)
++			// We need to support 2 layers on visionOS. Using more than 2 layers shouldn't be needed.
++			is_supported &= device->supportsRasterizationRateMap(2);
++#endif
++			return is_supported;
++		}
++		case SUPPORTS_GPU_MAPPABLE_BUFFER:
++			return true;
+ 		default:
+ 			return false;
+ 	}
+diff --git a/drivers/vulkan/rendering_device_driver_vulkan.cpp b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+index 30acbc10aa..5274b0fb30 100644
+--- a/drivers/vulkan/rendering_device_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+@@ -605,7 +605,6 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
+ 	_register_requested_device_extension(VK_KHR_RAY_QUERY_EXTENSION_NAME, false);
+ 	_register_requested_device_extension(VK_NV_RAY_TRACING_VALIDATION_EXTENSION_NAME, false);
+ 	_register_requested_device_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, false);
+-	_register_requested_device_extension(VK_KHR_RAY_QUERY_EXTENSION_NAME, false);
+ 	_register_requested_device_extension(VK_KHR_SPIRV_1_4_EXTENSION_NAME, false);
+ 
+ 	// Mariner E7: mesh shaders. VK_EXT_mesh_shader needs SPIR-V 1.4 (core in Vulkan 1.2), so it's only requested on
+@@ -6960,7 +6959,7 @@ void RenderingDeviceDriverVulkan::acceleration_structure_instance_write(uint8_t
+ 
+ 	if (p_instance.blas) {
+ 		const AccelerationStructureInfo *blas_info = (const AccelerationStructureInfo *)p_instance.blas.id;
+-		vk_instance->accelerationStructureReference = blas_info->cached_device_address;
++		vk_instance.accelerationStructureReference = blas_info->cached_device_address;
+ 	} else {
+ 		vk_instance.accelerationStructureReference = 0;
+ 	}
+@@ -8088,6 +8087,8 @@ bool RenderingDeviceDriverVulkan::has_feature(Features p_feature) {
+ 			return mesh_shader_capabilities.is_supported();
+ 		case SUPPORTS_MESH_SHADER_INDIRECT_COUNT:
+ 			return mesh_shader_capabilities.is_supported() && mesh_shader_capabilities.draw_indirect_count_supported;
++		case SUPPORTS_GPU_MAPPABLE_BUFFER:
++			return device_local_host_visible_host_coherent_memory_support;
+ 		default:
+ 			return false;
+ 	}
+diff --git a/drivers/vulkan/rendering_shader_container_vulkan.cpp b/drivers/vulkan/rendering_shader_container_vulkan.cpp
+index 956ce4132f..e540815e71 100644
+--- a/drivers/vulkan/rendering_shader_container_vulkan.cpp
++++ b/drivers/vulkan/rendering_shader_container_vulkan.cpp
+@@ -101,7 +101,8 @@ RenderingDeviceCommons::ShaderLanguageVersion RenderingShaderContainerFormatVulk
+ }
+ 
+ RenderingDeviceCommons::ShaderSpirvVersion RenderingShaderContainerFormatVulkan::get_shader_spirv_version(ShaderStage p_stage) const {
+-	if (p_stage >= SHADER_STAGE_RAYGEN && p_stage <= SHADER_STAGE_INTERSECTION) {
++	// Mariner E7: EXT mesh shading needs SPIR-V 1.4 as well.
++	if ((p_stage >= SHADER_STAGE_RAYGEN && p_stage <= SHADER_STAGE_INTERSECTION) || p_stage == SHADER_STAGE_TASK || p_stage == SHADER_STAGE_MESH) {
+ 		return SHADER_SPIRV_VERSION_1_4;
+ 	} else {
+ 		return SHADER_SPIRV_VERSION_1_3;
+diff --git a/editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.cpp b/editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.cpp
+index d40108ecfe..a6dda41c6a 100644
+--- a/editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.cpp
++++ b/editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.cpp
+@@ -33,6 +33,7 @@
+ #include "core/math/geometry_3d.h"
+ #include "editor/editor_undo_redo_manager.h"
+ #include "editor/scene/3d/node_3d_editor_plugin.h"
++#include "editor/scene/3d/node_3d_editor_viewport.h"
+ #include "editor/settings/editor_settings.h"
+ #include "scene/3d/planar_reflection_3d.h"
+ 
+diff --git a/editor/shader/shader_text_editor.cpp b/editor/shader/shader_text_editor.cpp
+index 9b0cd027cb..b4a7cb923a 100644
+--- a/editor/shader/shader_text_editor.cpp
++++ b/editor/shader/shader_text_editor.cpp
+@@ -168,6 +168,11 @@ HashMap<String, String> TextShaderPreview::builtin_spatial_types = {
+ 	{ "RIM_TINT", "float" },
+ 	{ "CLEARCOAT", "float" },
+ 	{ "CLEARCOAT_ROUGHNESS", "float" },
++	{ "SHEEN", "vec3" }, // Mariner M6, F5.
++	{ "SHEEN_ROUGHNESS", "float" },
++	{ "IRIDESCENCE", "float" },
++	{ "IRIDESCENCE_IOR", "float" },
++	{ "IRIDESCENCE_THICKNESS", "float" },
+ 	{ "ANISOTROPY", "float" },
+ 	{ "SSS_STRENGTH", "float" },
+ 	{ "SSS_TRANSMITTANCE_DEPTH", "float" },
+diff --git a/main/main.cpp b/main/main.cpp
+index 79ac73aa5d..cfc944744b 100644
+--- a/main/main.cpp
++++ b/main/main.cpp
+@@ -615,6 +615,7 @@ void Main::print_help(const char *p_binary) {
+ #endif
+ 	print_help_option("--debug-shaders, --generate-spirv-debug-info", "Generate SPIR-V debug information (Vulkan only). This allows source-level shader debugging with RenderDoc. In builds with NVIDIA Nsight Aftermath (use_aftermath=yes), also enables GPU crash dumps.\n");
+ 	print_help_option("--gpu-markers", "Emit GPU begin/end event markers for tools such as Nsight Graphics, PIX and RenderDoc (Vulkan: debug utils; D3D12: PIX V2 BeginEvent/EndEvent).\n");
++	print_help_option("--clear-shader-cache", "Clear the shader_cache directory at launch, so it's re-generated.\n");
+ #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 	print_help_option("--extra-gpu-memory-tracking", "Enables additional memory tracking (see class reference for `RenderingDevice.get_driver_and_device_memory_report()` and linked methods). Currently only implemented for Vulkan. Enabling this feature may cause crashes on some systems due to buggy drivers or bugs in the Vulkan Loader. See https://github.com/godotengine/godot/issues/95967\n", CLI_OPTION_AVAILABILITY_TEMPLATE_DEBUG);
+ 	print_help_option("--accurate-breadcrumbs", "Force barriers between breadcrumbs. Useful for narrowing down a command causing GPU resets. Currently only implemented for Vulkan.\n", CLI_OPTION_AVAILABILITY_TEMPLATE_DEBUG);
+@@ -1340,6 +1341,8 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
+ 			Engine::singleton->generate_spirv_debug_info = true;
+ 		} else if (arg == "--gpu-markers") {
+ 			Engine::singleton->use_gpu_markers = true;
++		} else if (arg == "--clear-shader-cache") {
++			clear_shader_cache = true;
+ #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 		} else if (arg == "--extra-gpu-memory-tracking") {
+ 			Engine::singleton->extra_gpu_memory_tracking = true;
+@@ -5466,30 +5469,19 @@ void Main::cleanup(bool p_force) {
+ 		memdelete(aftermath);
+ 		aftermath = nullptr;
+ 	}
+-	if (input) {
+-		memdelete(input);
+-	}
++	memdelete(input);
++	input = nullptr;
+ 
+-	if (packed_data) {
+-		memdelete(packed_data);
+-	}
+-	if (performance) {
+-		memdelete(performance);
+-	}
+-	if (input_map) {
+-		memdelete(input_map);
+-	}
+-	if (translation_server) {
+-		memdelete(translation_server);
+-	}
+-	if (tsman) {
+-		memdelete(tsman);
+-	}
+-#ifndef PHYSICS_3D_DISABLED
+-	if (physics_server_3d_manager) {
+-		memdelete(physics_server_3d_manager);
+-	}
+-#endif // PHYSICS_3D_DISABLED
++	memdelete(packed_data);
++	packed_data = nullptr;
++	memdelete(performance);
++	performance = nullptr;
++	memdelete(input_map);
++	input_map = nullptr;
++	memdelete(translation_server);
++	translation_server = nullptr;
++	memdelete(tsman);
++	tsman = nullptr;
+ #ifndef PHYSICS_2D_DISABLED
+ 	PhysicsServer2DManager::finalize_server_manager();
+ #endif // PHYSICS_2D_DISABLED
+diff --git a/modules/glslang/register_types.cpp b/modules/glslang/register_types.cpp
+index 76b6ec5216..6e5b67aedd 100644
+--- a/modules/glslang/register_types.cpp
++++ b/modules/glslang/register_types.cpp
+@@ -67,6 +67,11 @@ Vector<uint8_t> compile_glslang_shader(RenderingDeviceCommons::ShaderStage p_sta
+ 
+ 	// The enum values can be converted directly.
+ 	glslang::EShTargetClientVersion ClientVersion = (glslang::EShTargetClientVersion)p_language_version;
++	// Mariner E7 (4.8 targets SPIR-V 1.3 outside ray tracing stages): mesh shading needs SPIR-V 1.4, also in the
++	// fragment stage of a mesh pipeline when it reads per-primitive data.
++	if (p_spirv_version < RenderingDeviceCommons::SHADER_SPIRV_VERSION_1_4 && p_source_code.contains("GL_EXT_mesh_shader")) {
++		p_spirv_version = RenderingDeviceCommons::SHADER_SPIRV_VERSION_1_4;
++	}
+ 	glslang::EShTargetLanguageVersion TargetVersion = (glslang::EShTargetLanguageVersion)p_spirv_version;
+ 
+ 	glslang::TShader shader(stages[p_stage]);
+diff --git a/modules/visual_shader/visual_shader.cpp b/modules/visual_shader/visual_shader.cpp
+index c6e01eb9b4..d09fcc6e2b 100644
+--- a/modules/visual_shader/visual_shader.cpp
++++ b/modules/visual_shader/visual_shader.cpp
+@@ -3387,6 +3387,7 @@ const VisualShaderNodeOutput::Port VisualShaderNodeOutput::ports[] = {
+ 
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_SCALAR, "Depth", "DEPTH" },
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_VECTOR_3D, "Bent Normal Map", "BENT_NORMAL_MAP" },
++	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_VECTOR_3D, "Light Vertex", "LIGHT_VERTEX" },
+ 	// Mariner M6, F5 (appended: ports are stored by index).
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_VECTOR_3D, "Sheen", "SHEEN" },
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_SCALAR, "Sheen Roughness", "SHEEN_ROUGHNESS" },
+diff --git a/scene/3d/audio_stream_player_3d.cpp b/scene/3d/audio_stream_player_3d.cpp
+index 0d19fdba9e..b4ff94521f 100644
+--- a/scene/3d/audio_stream_player_3d.cpp
++++ b/scene/3d/audio_stream_player_3d.cpp
+@@ -307,7 +307,7 @@ void AudioStreamPlayer3D::_notification(int p_what) {
+ 				if (propagation_delay && nearest_listener_distance > 0.0f) {
+ 					delay = nearest_listener_distance / AudioServer::get_singleton()->get_speed_of_sound();
+ 				}
+-				AudioServer::get_singleton()->start_playback_stream(setplayback, bus_map, setplay.get(), actual_pitch_scale, linear_attenuation, attenuation_filter_cutoff_hz, delay, air_cutoff_hz, lowpass_cutoff_hz, peak_eq_hz, peak_eq_db, peak_eq_q);
++				AudioServer::get_singleton()->start_playback_stream(setplayback, bus_map, setplay.get(), actual_pitch_scale, linear_attenuation, attenuation_filter_cutoff_hz, false, delay, air_cutoff_hz, lowpass_cutoff_hz, peak_eq_hz, peak_eq_db, peak_eq_q);
+ 				setplayback.unref();
+ 				setplay.set(-1);
+ 			}
+diff --git a/scene/3d/light_3d.cpp b/scene/3d/light_3d.cpp
+index 3c03d632ca..10c616021a 100644
+--- a/scene/3d/light_3d.cpp
++++ b/scene/3d/light_3d.cpp
+@@ -202,6 +202,15 @@ bool Light3D::is_restir() const {
+ 	return restir;
+ }
+ 
++void Light3D::set_allow_contact_shadows(bool p_enable) {
++	allow_contact_shadows = p_enable;
++	RS::get_singleton()->light_set_allow_contact_shadows(light, p_enable);
++}
++
++bool Light3D::get_allow_contact_shadows() const {
++	return allow_contact_shadows;
++}
++
+ AABB Light3D::get_aabb() const {
+ 	if (type == RSE::LIGHT_DIRECTIONAL) {
+ 		return AABB(Vector3(-1, -1, -1), Vector3(2, 2, 2));
+@@ -392,6 +401,9 @@ void Light3D::_validate_property(PropertyInfo &p_property) const {
+ 		p_property.usage = PROPERTY_USAGE_NONE;
+ 	} else if (get_light_type() != RSE::LIGHT_OMNI && get_light_type() != RSE::LIGHT_SPOT && p_property.name == "light_restir") {
+ 		p_property.usage = PROPERTY_USAGE_NONE; // Mariner E20: omni and spot lights only.
++	} else if (get_light_type() != RSE::LIGHT_DIRECTIONAL && (p_property.name == "shadow_contact_shadows_allow" || p_property.name == "shadow_contact_shadows_blur")) {
++		// Contact shadows are currently only supported on DirectionalLight3D.
++		p_property.usage = PROPERTY_USAGE_NONE;
+ 	}
+ }
+ 
+@@ -660,15 +672,6 @@ int DirectionalLight3D::get_object_shadow_from_cascade() const {
+ 	return object_shadow_from_cascade;
+ }
+ 
+-void DirectionalLight3D::set_contact_shadow_length(float p_length) {
+-	contact_shadow_length = MAX(0.0f, p_length);
+-	RS::get_singleton()->light_directional_set_contact_shadow(light, contact_shadow_length);
+-}
+-
+-float DirectionalLight3D::get_contact_shadow_length() const {
+-	return contact_shadow_length;
+-}
+-
+ void DirectionalLight3D::set_restir_shadow_mode(RestirShadowMode p_mode) {
+ 	restir_shadow_mode = p_mode;
+ 	RS::get_singleton()->light_directional_set_restir_shadow_mode(light, int(p_mode));
+@@ -716,11 +719,10 @@ void DirectionalLight3D::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_object_shadow_size"), &DirectionalLight3D::get_object_shadow_size);
+ 	ClassDB::bind_method(D_METHOD("set_object_shadow_from_cascade", "cascade"), &DirectionalLight3D::set_object_shadow_from_cascade);
+ 	ClassDB::bind_method(D_METHOD("get_object_shadow_from_cascade"), &DirectionalLight3D::get_object_shadow_from_cascade);
+-	ClassDB::bind_method(D_METHOD("set_contact_shadow_length", "length"), &DirectionalLight3D::set_contact_shadow_length);
+-	ClassDB::bind_method(D_METHOD("get_contact_shadow_length"), &DirectionalLight3D::get_contact_shadow_length);
+ 	ClassDB::bind_method(D_METHOD("set_restir_shadow_mode", "mode"), &DirectionalLight3D::set_restir_shadow_mode);
+ 	ClassDB::bind_method(D_METHOD("get_restir_shadow_mode"), &DirectionalLight3D::get_restir_shadow_mode);
+ 
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "sky_mode", PROPERTY_HINT_ENUM, "Light and Sky,Light Only,Sky Only"), "set_sky_mode", "get_sky_mode");
+ 	ADD_GROUP("Directional Shadow", "directional_shadow_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "directional_shadow_mode", PROPERTY_HINT_ENUM, "Orthogonal (Fast),PSSM 2 Splits (Average),PSSM 4 Splits (Slow)"), "set_shadow_mode", "get_shadow_mode");
+ 	ADD_PROPERTYI(PropertyInfo(Variant::FLOAT, "directional_shadow_split_1", PROPERTY_HINT_RANGE, "0,1,0.001"), "set_param", "get_param", PARAM_SHADOW_SPLIT_1_OFFSET);
+@@ -731,19 +733,13 @@ void DirectionalLight3D::_bind_methods() {
+ 	ADD_PROPERTYI(PropertyInfo(Variant::FLOAT, "directional_shadow_max_distance", PROPERTY_HINT_RANGE, "0,8192,0.1,or_greater,exp"), "set_param", "get_param", PARAM_SHADOW_MAX_DISTANCE);
+ 	ADD_PROPERTYI(PropertyInfo(Variant::FLOAT, "directional_shadow_pancake_size", PROPERTY_HINT_RANGE, "0,1024,0.1,or_greater,exp"), "set_param", "get_param", PARAM_SHADOW_PANCAKE_SIZE);
+ 
+-	ADD_PROPERTY(PropertyInfo(Variant::INT, "sky_mode", PROPERTY_HINT_ENUM, "Light and Sky,Light Only,Sky Only"), "set_sky_mode", "get_sky_mode");
+-
+ 	ADD_GROUP("Object Shadow", "object_shadow_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "object_shadow_layers", PROPERTY_HINT_LAYERS_3D_RENDER), "set_object_shadow_layers", "get_object_shadow_layers");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "object_shadow_size", PROPERTY_HINT_ENUM, "512:512,1024:1024,2048:2048,4096:4096,8192:8192"), "set_object_shadow_size", "get_object_shadow_size");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "object_shadow_from_cascade", PROPERTY_HINT_RANGE, "0,4,1"), "set_object_shadow_from_cascade", "get_object_shadow_from_cascade");
+ 
+-	ADD_GROUP("Contact Shadow", "contact_shadow_");
+-	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "contact_shadow_length", PROPERTY_HINT_RANGE, "0,10,0.01,or_greater,suffix:m"), "set_contact_shadow_length", "get_contact_shadow_length");
+-
+ 	ADD_GROUP("ReSTIR Shadow", "restir_shadow_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "restir_shadow_mode", PROPERTY_HINT_ENUM, "Replace,Beyond Shadow Maps"), "set_restir_shadow_mode", "get_restir_shadow_mode");
+-
+ 	BIND_ENUM_CONSTANT(SHADOW_ORTHOGONAL);
+ 	BIND_ENUM_CONSTANT(SHADOW_PARALLEL_2_SPLITS);
+ 	BIND_ENUM_CONSTANT(SHADOW_PARALLEL_4_SPLITS);
+diff --git a/scene/3d/light_3d.h b/scene/3d/light_3d.h
+index dda9cd82a9..7ae7102ef8 100644
+--- a/scene/3d/light_3d.h
++++ b/scene/3d/light_3d.h
+@@ -155,6 +155,9 @@ public:
+ 	void set_clip_volume_size(const Vector3 &p_size);
+ 	Vector3 get_clip_volume_size() const;
+ 
++	void set_allow_contact_shadows(bool p_enable);
++	bool get_allow_contact_shadows() const;
++
+ 	void set_bake_mode(BakeMode p_mode);
+ 	BakeMode get_bake_mode() const;
+ 
+@@ -206,7 +209,6 @@ private:
+ 	int object_shadow_size = 2048;
+ 	int object_shadow_from_cascade = 1;
+ 	void _update_object_shadow();
+-	float contact_shadow_length = 0.0; // Mariner E11.
+ 	RestirShadowMode restir_shadow_mode = RESTIR_SHADOW_REPLACE; // Mariner E20d.
+ 
+ protected:
+@@ -230,9 +232,6 @@ public:
+ 	void set_object_shadow_from_cascade(int p_cascade);
+ 	int get_object_shadow_from_cascade() const;
+ 
+-	void set_contact_shadow_length(float p_length);
+-	float get_contact_shadow_length() const;
+-
+ 	void set_restir_shadow_mode(RestirShadowMode p_mode);
+ 	RestirShadowMode get_restir_shadow_mode() const;
+ 
+diff --git a/scene/resources/material.cpp b/scene/resources/material.cpp
+index 658aa9d0e7..fe6cbb2a75 100644
+--- a/scene/resources/material.cpp
++++ b/scene/resources/material.cpp
+@@ -2818,6 +2818,39 @@ void fragment() {)";
+ 		code += "\n	// Box impostor (Mariner G5b): the ray left the face or reached the bottom of the relief.\n	if (impostor_miss) {\n		discard;\n	}\n";
+ 	}
+ 
++	bool streaming_enabled = false;
++#ifdef MODULE_TEXTURE_STREAMING_ENABLED
++	streaming_enabled = GLOBAL_GET_CACHED(bool, "rendering/textures/streaming/enabled");
++#endif
++	if (streaming_enabled && flags[FLAG_UV1_USE_TRIPLANAR]) {
++		code += R"(
++	// Texture streaming feedback for triplanar.
++	// Keep in sync with visual shader.
++	{
++		vec3 pos_ddx = dFdx(uv1_triplanar_pos);
++		vec3 pos_ddy = dFdy(uv1_triplanar_pos);
++		vec2 uv_ddx;
++		vec2 uv_ddy;
++		if (uv1_power_normal.x >= uv1_power_normal.y && uv1_power_normal.x >= uv1_power_normal.z) {
++			uv_ddx = pos_ddx.zy;
++			uv_ddy = pos_ddy.zy;
++		} else if (uv1_power_normal.y >= uv1_power_normal.z) {
++			uv_ddx = pos_ddx.xz;
++			uv_ddy = pos_ddy.xz;
++		} else {
++			uv_ddx = pos_ddx.xy;
++			uv_ddy = pos_ddy.xy;
++		}
++
++		float uv_ddx_sq = dot(uv_ddx, uv_ddx);
++		float uv_ddy_sq = dot(uv_ddy, uv_ddy);
++		const float MAX_ANISOTROPY = 16.0;
++		float footprint_sq = max(min(uv_ddx_sq, uv_ddy_sq), max(uv_ddx_sq, uv_ddy_sq) / (MAX_ANISOTROPY * MAX_ANISOTROPY));
++		STREAMING_LOD = 0.5 * log2(max(footprint_sq, 1e-30)) + 12.0;
++	}
++)";
++	}
++
+ 	code += "}\n";
+ 
+ 	// We must create the shader outside the shader_map_mutex to avoid potential deadlocks with
+@@ -5274,6 +5307,7 @@ void BaseMaterial3D::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(FEATURE_REFRACTION);
+ 	BIND_ENUM_CONSTANT(FEATURE_DETAIL);
+ 	BIND_ENUM_CONSTANT(FEATURE_BENT_NORMAL_MAPPING);
++	BIND_ENUM_CONSTANT(FEATURE_PARTICLES_ANIMATION);
+ 	BIND_ENUM_CONSTANT(FEATURE_SHEEN);
+ 	BIND_ENUM_CONSTANT(FEATURE_IRIDESCENCE);
+ 	BIND_ENUM_CONSTANT(FEATURE_WETNESS); // Mariner G4.
+diff --git a/scene/resources/material.h b/scene/resources/material.h
+index 541e0fcf59..559dfe55d4 100644
+--- a/scene/resources/material.h
++++ b/scene/resources/material.h
+@@ -256,6 +256,7 @@ public:
+ 		FEATURE_REFRACTION,
+ 		FEATURE_DETAIL,
+ 		FEATURE_BENT_NORMAL_MAPPING,
++		FEATURE_PARTICLES_ANIMATION,
+ 		FEATURE_SHEEN, // Mariner M6.
+ 		FEATURE_IRIDESCENCE, // Mariner F5.
+ 		FEATURE_WETNESS, // Mariner G4.
+diff --git a/servers/audio/audio_server.cpp b/servers/audio/audio_server.cpp
+index 98e0829ae3..e3f61da3ea 100644
+--- a/servers/audio/audio_server.cpp
++++ b/servers/audio/audio_server.cpp
+@@ -202,12 +202,12 @@ void AudioServer::_mix_step() {
+ 			delay_frames = (unsigned int)MIN(playback->start_delay_frames, (uint64_t)buffer_size);
+ 			playback->start_delay_frames -= delay_frames;
+ 			for (unsigned int i = 0; i < delay_frames; i++) {
+-				buf[LOOKAHEAD_BUFFER_SIZE + i] = AudioFrame(0, 0);
++				buf[AuSC::LOOKAHEAD_BUFFER_SIZE + i] = AudioFrame(0, 0);
+ 			}
+ 		}
+ 		unsigned int mixed_frames = delay_frames;
+ 		if (delay_frames < buffer_size) {
+-			mixed_frames += playback->stream_playback->mix(&buf[LOOKAHEAD_BUFFER_SIZE + delay_frames], playback->pitch_scale.get(), buffer_size - delay_frames);
++			mixed_frames += playback->stream_playback->mix(&buf[AuSC::LOOKAHEAD_BUFFER_SIZE + delay_frames], playback->pitch_scale.get(), buffer_size - delay_frames);
+ 		}
+ 
+ 		if (tag_used_audio_streams && playback->stream_playback->is_playing()) {
+@@ -1178,7 +1178,7 @@ void AudioServer::start_playback_stream(Ref<AudioStreamPlayback> p_playback, con
+ 	start_playback_stream(p_playback, map, p_start_time, p_pitch_scale, 0, 0, p_paused);
+ }
+ 
+-void AudioServer::start_playback_stream(Ref<AudioStreamPlayback> p_playback, const HashMap<StringName, Vector<AudioFrame>> &p_bus_volumes, float p_start_time, float p_pitch_scale, float p_highshelf_gain, float p_attenuation_cutoff_hz, float p_start_delay, float p_air_cutoff_hz, float p_lowpass_cutoff_hz, float p_peak_hz, float p_peak_db, float p_peak_q) {
++void AudioServer::start_playback_stream(Ref<AudioStreamPlayback> p_playback, const HashMap<StringName, Vector<AudioFrame>> &p_bus_volumes, float p_start_time, float p_pitch_scale, float p_highshelf_gain, float p_attenuation_cutoff_hz, bool p_paused, float p_start_delay, float p_air_cutoff_hz, float p_lowpass_cutoff_hz, float p_peak_hz, float p_peak_db, float p_peak_q) {
+ 	ERR_FAIL_COND(p_playback.is_null());
+ 
+ 	AudioStreamPlaybackListNode *playback_node = new AudioStreamPlaybackListNode();
+diff --git a/servers/audio/audio_server.h b/servers/audio/audio_server.h
+index 8f92a67d08..246c0825de 100644
+--- a/servers/audio/audio_server.h
++++ b/servers/audio/audio_server.h
+@@ -33,6 +33,7 @@
+ #include "core/templates/safe_list.h"
+ #include "core/variant/variant.h"
+ #include "servers/audio/audio_air.h"
++#include "servers/audio/audio_bus_layout.h"
+ #include "servers/audio/audio_effect.h"
+ #include "servers/audio/audio_filter_sw.h"
+ #include "servers/audio/audio_frame.h"
+@@ -314,7 +315,7 @@ public:
+ 	// Convenience method.
+ 	void start_playback_stream(Ref<AudioStreamPlayback> p_playback, const StringName &p_bus, Vector<AudioFrame> p_volume_db_vector, float p_start_time = 0, float p_pitch_scale = 1, bool p_paused = false);
+ 	// Expose all parameters.
+-	void start_playback_stream(Ref<AudioStreamPlayback> p_playback, const HashMap<StringName, Vector<AudioFrame>> &p_bus_volumes, float p_start_time = 0, float p_pitch_scale = 1, float p_highshelf_gain = 0, float p_attenuation_cutoff_hz = 0, float p_start_delay = 0, float p_air_cutoff_hz = 0, float p_lowpass_cutoff_hz = 0, float p_peak_hz = 0, float p_peak_db = 0, float p_peak_q = 1);
++	void start_playback_stream(Ref<AudioStreamPlayback> p_playback, const HashMap<StringName, Vector<AudioFrame>> &p_bus_volumes, float p_start_time = 0, float p_pitch_scale = 1, float p_highshelf_gain = 0, float p_attenuation_cutoff_hz = 0, bool p_paused = false, float p_start_delay = 0, float p_air_cutoff_hz = 0, float p_lowpass_cutoff_hz = 0, float p_peak_hz = 0, float p_peak_db = 0, float p_peak_q = 1);
+ 	void stop_playback_stream(Ref<AudioStreamPlayback> p_playback);
+ 
+ 	void set_playback_bus_exclusive(Ref<AudioStreamPlayback> p_playback, const StringName &p_bus, Vector<AudioFrame> p_volumes);
+diff --git a/servers/rendering/SCsub b/servers/rendering/SCsub
+index b7d8d266b1..6a67f52f2b 100644
+--- a/servers/rendering/SCsub
++++ b/servers/rendering/SCsub
+@@ -9,6 +9,7 @@ env.add_source_files(env.servers_sources, "renderer_canvas_render.cpp")
+ env.add_source_files(env.servers_sources, "renderer_compositor.cpp")
+ env.add_source_files(env.servers_sources, "renderer_geometry_instance.cpp")
+ env.add_source_files(env.servers_sources, "renderer_scene_cull.cpp")
++env.add_source_files(env.servers_sources, "renderer_scene_hiz_occlusion.cpp")  # Mariner E13.
+ env.add_source_files(env.servers_sources, "renderer_scene_occlusion_cull.cpp")
+ env.add_source_files(env.servers_sources, "renderer_scene_render.cpp")
+ env.add_source_files(env.servers_sources, "renderer_viewport.cpp")
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index ea0e3c1dbb..6343227112 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -544,6 +544,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
+ 		pipeline_specialization.multimesh_has_color = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_HAS_COLOR);
+ 		pipeline_specialization.multimesh_has_custom_data = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA);
+ 		pipeline_specialization.multimesh_has_custom_data2 = !(surf->owner->base_flags & INSTANCE_DATA_FLAG_PARTICLES) && bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA2); // Mariner E14c.
++		pipeline_specialization.material_feedback = p_params->use_material_feedback && surf->material->material_feedback_rid.is_valid();
+ 
+ 		if constexpr (p_pass_mode == PASS_MODE_COLOR) {
+ 			pipeline_specialization.use_light_soft_shadows = element_info.uses_softshadow;
+@@ -957,26 +958,27 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
+ 		// Mariner: p_no_ss_effects - late opaque pass; SSAO/SSIL/SSR were computed before it without its geometry.
+ 		scene_state.ubo.ss_effects_flags = 0;
+ 		if (p_no_ss_effects && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED && p_render_data->restir_active && p_render_data->render_buffers.is_valid() && p_render_data->render_buffers->restir.shadow_late_mask.is_valid()) {
+-			scene_state.ubo.ss_effects_flags = (1 << 7); // Mariner E20c: ray traced directional shadows of the late surfaces.
++			scene_state.ubo.ss_effects_flags = SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW; // Mariner E20c: ray traced directional shadows of the late surfaces.
+ 		}
+ 	} else if (p_render_data->reflection_probe.is_null() && is_environment(p_render_data->environment)) {
+ 		scene_state.ubo.ssao_ao_affect = environment_get_ssao_ao_channel_affect(p_render_data->environment);
+ 		scene_state.ubo.ssao_light_affect = environment_get_ssao_direct_light_affect(p_render_data->environment);
+ 		uint32_t ss_flags = 0;
+ 		if (p_opaque_render_buffers) {
+-			ss_flags |= environment_get_ssao_enabled(p_render_data->environment) ? (1 << 0) : 0;
+-			ss_flags |= environment_get_ssil_enabled(p_render_data->environment) ? (1 << 1) : 0;
+-			ss_flags |= environment_get_ssr_enabled(p_render_data->environment) ? (1 << 2) : 0;
++			ss_flags |= environment_get_ssao_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO : 0;
++			ss_flags |= environment_get_ssil_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSIL : 0;
++			ss_flags |= environment_get_ssr_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSR : 0;
++			ss_flags |= bool(GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/contact_shadow/enabled")) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS : 0;
+ 			if (_gtao_active(p_render_data)) {
+ 				// Mariner E18: the AO texture holds the bent normal (rgb) and the visibility (a).
+-				ss_flags |= (1 << 4);
+-				ss_flags |= environment_get_ssao_bent_normals(p_render_data->environment) ? (1 << 5) : 0;
++				ss_flags |= SCREEN_SPACE_EFFECTS_FLAGS_USE_GTAO;
++				ss_flags |= environment_get_ssao_bent_normals(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_GTAO_BENT_NORMALS : 0;
+ 			}
+ 			if (p_render_data->restir_active) {
+-				ss_flags |= (1 << 6); // Mariner E20: the Light3D.light_restir lights come from the ReSTIR textures.
++				ss_flags |= SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR; // Mariner E20: the Light3D.light_restir lights come from the ReSTIR textures.
+ 				const RendererRD::LightStorage::DirectionalRtShadow *rt_shadows = nullptr;
+ 				if (RendererRD::LightStorage::get_singleton()->get_directional_rt_shadows(&rt_shadows) > 0) {
+-					ss_flags |= (1 << 7); // Mariner E20b: ray traced directional shadows (restir_shadow_mask).
++					ss_flags |= SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW; // Mariner E20b: ray traced directional shadows (restir_shadow_mask).
+ 				}
+ 			}
+ 
+@@ -1126,8 +1128,9 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
+ 
+ 		RenderElementInfo &element_info = rl->element_info[p_offset + i];
+ 
+-		element_info.value = uint32_t(surface->sort.sort_key1 & 0xFFF);
+-		element_info.visibility_resolve = visibility_resolve;
++		// Manually bit shift and OR the "uses_lightmap_specular" value to avoid redundant memory stores generated by the compiler.
++		element_info.value = uint32_t(surface->sort.sort_key1 & 0xFFF) | (uint32_t(surface->uses_lightmap_specular) << 12);
++		element_info.visibility_resolve = visibility_resolve; // Mariner V5-T2.
+ 
+ 		if (cant_repeat) {
+ 			prev_surface = nullptr;
+@@ -2701,25 +2704,16 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 
+ 	bool debug_voxelgis = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_ALBEDO || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_LIGHTING || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_EMISSION;
+ 	bool debug_sdfgi_probes = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_SDFGI_PROBES;
+-	bool force_depth_pre_pass = scene_state.used_opaque_stencil || needs_gbuffer || using_ddgi_screen_probes; // Mariner GB1: the G-buffer comes from the prepass; L1: the screen probes from its depth and normals.
+-	bool depth_pre_pass = (force_depth_pre_pass || bool(GLOBAL_GET_CACHED(bool, "rendering/driver/depth_prepass/enable"))) && depth_framebuffer.is_valid() && !using_pathtracing;
++	bool force_depth_pre_pass = scene_state.used_opaque_stencil || using_ssao || using_ssr || using_sscs || using_ssil || needs_gbuffer || using_ddgi_screen_probes; // Mariner GB1: the G-buffer comes from the prepass; L1: the screen probes from its depth and normals.
++	bool depth_pre_pass = (force_depth_pre_pass || scene_shader.depth_prepass_enabled) && depth_framebuffer.is_valid() && !using_pathtracing;
+ 
+ 	SceneShaderForwardClustered::ShaderSpecialization base_specialization = scene_shader.default_specialization;
+ 	base_specialization.use_depth_fog = p_render_data->environment.is_valid() && environment_get_fog_mode(p_render_data->environment) == RSE::EnvironmentFogMode::ENV_FOG_MODE_DEPTH;
+ 
+-	bool using_ssao = depth_pre_pass && !is_reflection_probe && p_render_data->environment.is_valid() && environment_get_ssao_enabled(p_render_data->environment);
+-
+-	// Mariner E11: screen space contact shadows of a directional light, from the depth pre-pass, for the opaque pass.
+-	Vector3 contact_direction;
+-	float contact_length = 0.0;
+-	const bool using_contact_shadows = depth_pre_pass && rb.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && contact_shadows && RendererRD::LightStorage::get_singleton()->get_directional_contact_shadow(contact_direction, contact_length);
+-	contact_shadow_mask = RID();
+-
+ 	// Mariner E13: the depth reduced for occlusion culling of the next frames (Viewport.use_hiz_occlusion_culling).
+ 	// Mariner E22: the depth of the largest perspective view of the frame feeds the screen space collision of particles.
+ 	const bool using_particles_collision = depth_pre_pass && rb.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && RendererRD::ParticlesStorage::get_singleton()->screen_collision_wanted() && !p_render_data->scene_data->cam_projection.is_orthogonal();
+ 	const bool using_hiz_occlusion = depth_pre_pass && rb.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && rb->hiz_occlusion.enabled && hiz_occlusion_depth && !p_render_data->scene_data->cam_projection.is_orthogonal();
+-
+ 	if (depth_pre_pass) { //depth pre pass
+ 		bool needs_pre_resolve = _needs_post_prepass_render(p_render_data, using_sdfgi || using_voxelgi);
+ 		if (needs_pre_resolve) {
+@@ -2739,8 +2733,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 
+ 		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, nullptr, is_multiview, RID(), samplers, depth_prepass_uniform_buffer_index);
+ 
+-		bool finish_depth = using_ssao || using_ssil || using_sdfgi || using_voxelgi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth || using_contact_shadows || using_hiz_occlusion || using_particles_collision;
+-		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
++		bool finish_depth = using_ssao || using_ssil || using_sdfgi || using_voxelgi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth || using_hiz_occlusion || using_particles_collision;
++		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
+ 		_apply_view_cull(render_list_params); // Mariner E25a.
+ 		_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
+ 
+@@ -2782,7 +2776,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 				rb->create_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_SURFACE_DECALS_1, RD::DATA_FORMAT_R8G8B8A8_UNORM, usage, RD::TEXTURE_SAMPLES_1);
+ 			}
+ 			RID decal_fb = FramebufferCacheRD::get_singleton()->get_cache(rb->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_SURFACE_DECALS_0), rb->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_SURFACE_DECALS_1));
+-			RID decal_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_SURFACE_DECAL, p_render_data, RID(), samplers, depth_prepass_uniform_buffer_index);
++			RID decal_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_SURFACE_DECAL, p_render_data, is_multiview, RID(), samplers, depth_prepass_uniform_buffer_index);
+ 			RenderList &decal_list = render_list[RENDER_LIST_SURFACE_DECAL];
+ 			RenderListParameters decal_params(decal_list.elements.ptr(), decal_list.element_info.ptr(), decal_list.elements.size(), reverse_cull, PASS_MODE_SURFACE_DECAL, 0, false, p_render_data->directional_light_soft_shadows, decal_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, 0, base_specialization);
+ 			Vector<Color> decal_clear;
+@@ -2812,16 +2806,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 	RID normal_roughness_views[RendererSceneRender::MAX_RENDER_VIEWS];
+ 	RID voxel_gi_views[RendererSceneRender::MAX_RENDER_VIEWS];
+ 
+-
+-	if (using_contact_shadows) {
+-		RENDER_TIMESTAMP("Contact Shadows");
+-		RD::get_singleton()->draw_command_begin_label("Contact Shadows");
+-		const StringName scope = SNAME("mariner_contact_shadows");
+-		const StringName name = SNAME("mask");
+-		const Size2i size = rb->get_internal_size();
+-		if (!rb->has_texture(scope, name) || rb->get_texture_format(scope, name).width != uint32_t(size.width) || rb->get_texture_format(scope, name).height != uint32_t(size.height)) {
+-			if (rb->has_texture(scope, name)) {
+-				rb->clear_context(scope);
++	if (rb_data.is_valid()) {
++		if (rb_data->has_normal_roughness()) {
++			for (uint32_t v = 0; v < rb->get_view_count(); v++) {
++				normal_roughness_views[v] = rb_data->get_normal_roughness(v);
+ 			}
+ 		}
+ 		if (rb_data->has_voxelgi()) {
+@@ -3021,7 +3009,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 
+ 			uint32_t opaque_color_pass_flags = using_motion_pass ? (color_pass_flags & ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS)) : color_pass_flags;
+ 			RID opaque_framebuffer = using_motion_pass ? rb_data->get_color_pass_fb(opaque_color_pass_flags) : color_framebuffer;
+-			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
++			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
+ 			_apply_view_cull(render_list_params); // Mariner E25a.
+ 			_render_list_with_draw_list(&render_list_params, opaque_framebuffer, RD::DrawFlags(load_color ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_COLOR_ALL) | (depth_pre_pass ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_DEPTH), c, 0.0f, 0u, p_render_data->render_region);
+ 		}
+@@ -3048,7 +3036,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 
+ 			rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_MOTION, p_render_data, is_multiview, radiance_texture, samplers, opaque_pass_uniform_buffer_index, true);
+ 
+-			RenderListParameters render_list_params(render_list[RENDER_LIST_MOTION].elements.ptr(), render_list[RENDER_LIST_MOTION].element_info.ptr(), render_list[RENDER_LIST_MOTION].elements.size(), reverse_cull, PASS_MODE_COLOR, color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
++			RenderListParameters render_list_params(render_list[RENDER_LIST_MOTION].elements.ptr(), render_list[RENDER_LIST_MOTION].element_info.ptr(), render_list[RENDER_LIST_MOTION].elements.size(), reverse_cull, PASS_MODE_COLOR, color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
+ 			_apply_view_cull(render_list_params); // Mariner E25a.
+ 			_render_list_with_draw_list(&render_list_params, color_framebuffer);
+ 
+@@ -3072,7 +3060,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 		RenderList &late_list = render_list[RENDER_LIST_OPAQUE_LATE];
+ 		bool late_wireframe = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME;
+ 		if (depth_pre_pass) {
+-			RID late_depth_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE_LATE, nullptr, RID(), samplers, depth_prepass_uniform_buffer_index);
++			RID late_depth_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE_LATE, nullptr, is_multiview, RID(), samplers, depth_prepass_uniform_buffer_index);
+ 			RenderListParameters late_depth_params(late_list.elements.ptr(), late_list.element_info.ptr(), late_list.elements.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, late_depth_uniform_set, late_wireframe, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
+ 			_apply_view_cull(late_depth_params); // Mariner E25a.
+ 			_render_list_with_draw_list(&late_depth_params, depth_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
+@@ -3087,7 +3075,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 		}
+ 
+ 		uint32_t late_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, true, using_motion_pass, false, true);
+-		RID late_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE_LATE, p_render_data, radiance_texture, samplers, late_uniform_buffer_index, true);
++		RID late_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE_LATE, p_render_data, is_multiview, radiance_texture, samplers, late_uniform_buffer_index, true);
+ 		RenderListParameters late_params(late_list.elements.ptr(), late_list.element_info.ptr(), late_list.elements.size(), reverse_cull, PASS_MODE_COLOR, color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, late_uniform_set, late_wireframe, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
+ 		_apply_view_cull(late_params); // Mariner E25a.
+ 		_render_list_with_draw_list(&late_params, color_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
+@@ -3279,7 +3267,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 		}
+ 
+ 		RID alpha_framebuffer = rb_data.is_valid() ? rb_data->get_color_pass_fb(transparent_color_pass_flags) : color_only_framebuffer;
+-		RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR, transparent_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
++		RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR, transparent_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
+ 		_apply_view_cull(render_list_params); // Mariner E25a.
+ 		_render_list_with_draw_list(&render_list_params, alpha_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
+ 	}
+@@ -3287,7 +3275,15 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 	RD::get_singleton()->draw_command_end_label();
+ 
+ 	if (rb_data.is_valid() && use_msaa) {
++		RENDER_TIMESTAMP("> Resolve MSAA (Post-Transparent)");
++		RD::get_singleton()->draw_command_begin_label("Resolve MSAA (Post-Transparent)");
++
++		bool compositor_needs_resolved_depth = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH, RSE::CompositorEffectCallbackType::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT);
++		bool using_dof = RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
++		bool resolve_transparent_depth = (using_taa || using_upscaling || using_dof || compositor_needs_resolved_depth);
+ 		bool resolve_velocity_buffer = (using_taa || using_upscaling || ce_needs_motion_vectors || using_motion_blur) && rb->has_velocity_buffer(true);
++
++		RENDER_TIMESTAMP("Resolve Color");
+ 		for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+ 			RD::get_singleton()->texture_resolve_multisample(rb->get_color_msaa(v), rb->get_internal_texture(v));
+ 		}
+@@ -4779,7 +4775,7 @@ void RenderForwardClustered::_render_translucent_shadow() {
+ 	render_list[RENDER_LIST_SECONDARY].sort_by_key();
+ 	_fill_instance_data(RENDER_LIST_SECONDARY);
+ 
+-	RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_SECONDARY, nullptr, RID(), RendererRD::MaterialStorage::get_singleton()->samplers_rd_get_default(), uniform_buffer_index);
++	RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_SECONDARY, nullptr, false, RID(), RendererRD::MaterialStorage::get_singleton()->samplers_rd_get_default(), uniform_buffer_index);
+ 
+ 	RenderListParameters render_list_params(render_list[RENDER_LIST_SECONDARY].elements.ptr(), render_list[RENDER_LIST_SECONDARY].element_info.ptr(), render_list[RENDER_LIST_SECONDARY].elements.size(), true, pass_mode, 0, true, false, rp_uniform_set);
+ 	Vector<Color> clear = {
+@@ -5195,7 +5191,7 @@ void RenderForwardClustered::_render_opaque_late_copy(const RenderDataRD *p_rend
+ 	rb->set_opaque_late_frame(RSG::rasterizer->get_frame_number());
+ }
+ 
+-RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, bool p_use_directional_shadow_atlas) {
++RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, bool p_use_directional_shadow_atlas) {
+ 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
+ 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
+ 
+@@ -5589,14 +5585,9 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
+ 		uniforms.push_back(u);
+ 	}
+ 	{
+-		// Mariner E10b: directional object shadow (not while drawing shadows: it may be the attachment).
+ 		RD::Uniform u;
+ 		u.binding = 37;
+ 		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+-		const RID object_shadow = RendererRD::LightStorage::get_singleton()->directional_object_shadow_get_current_texture();
+-		u.append_id(p_use_directional_shadow_atlas && object_shadow.is_valid() ? object_shadow : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_DEPTH));
+-		uniforms.push_back(u);
+-	}
+ 
+ 		RID sscs;
+ 		if (rb_data.is_valid()) {
+@@ -5622,7 +5613,15 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
+ 		uniforms.push_back(u);
+ 	}
+ #endif // MODULE_TEXTURE_STREAMING_ENABLED
+-
++	{
++		// Mariner E10b: directional object shadow (not while drawing shadows: it may be the attachment).
++		RD::Uniform u;
++		u.binding = 67;
++		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
++		const RID object_shadow = RendererRD::LightStorage::get_singleton()->directional_object_shadow_get_current_texture();
++		u.append_id(p_use_directional_shadow_atlas && object_shadow.is_valid() ? object_shadow : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_DEPTH));
++		uniforms.push_back(u);
++	}
+ 	{
+ 		// Mariner E12: DDGI probes of the viewport when they were updated this frame (color passes), else inactive.
+ 		const bool use_ddgi = rb.is_valid() && p_render_data != nullptr && p_render_data->reflection_probe.is_null() && rb->ddgi.active && rb->ddgi.frame == RSG::rasterizer->get_frame_number();
+@@ -5783,7 +5782,7 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
+ 		uniforms.push_back(b);
+ 	}
+ 
+-	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);
++	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.get_default_shader_rd(is_multiview), RENDER_PASS_UNIFORM_SET, uniforms);
+ }
+ 
+ RID RenderForwardClustered::_setup_sdfgi_render_pass_uniform_set(RID p_albedo_texture, RID p_emission_texture, RID p_emission_aniso_texture, RID p_geom_facing_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index) {
+@@ -7199,15 +7198,16 @@ RenderForwardClustered::RenderForwardClustered() {
+ 			defines += "\n#define USE_VERTEX_LIGHTING\n";
+ 		}
+ 
+-		// Mariner M1-M3.
++		// Mariner M1, M2 (multi-bounce occlusion: 4.8's, below).
+ 		if (GLOBAL_GET("rendering/shading/overrides/multiscatter_diffuse")) {
+ 			defines += "\n#define DIFFUSE_MULTISCATTER\n";
+ 		}
+ 		if (GLOBAL_GET("rendering/shading/overrides/micro_shadowing")) {
+ 			defines += "\n#define MICRO_SHADOWING\n";
+ 		}
+-		if (GLOBAL_GET("rendering/shading/overrides/multi_bounce_ao")) {
+-			defines += "\n#define MULTI_BOUNCE_AO\n";
++		bool multi_bounce_occlusion = GLOBAL_GET("rendering/lights_and_shadows/multi_bounce_occlusion/enabled");
++		if (multi_bounce_occlusion) {
++			defines += "\n#define MULTI_BOUNCE_OCCLUSION_ENABLED\n";
+ 		}
+ 		bool specular_occlusion = GLOBAL_GET("rendering/reflections/specular_occlusion/enabled");
+ 		if (!specular_occlusion) {
+@@ -7342,7 +7342,6 @@ RenderForwardClustered::RenderForwardClustered() {
+ 	fsr2_effect = memnew(RendererRD::FSR2Effect);
+ 	dlss_effect = memnew(RendererRD::DLSSEffect);
+ 	ss_effects = memnew(RendererRD::SSEffects);
+-	contact_shadows = memnew(RendererRD::ContactShadows); // Mariner E11.
+ 	hiz_occlusion_depth = memnew(RendererRD::HiZOcclusionDepth); // Mariner E13.
+ 	particles_screen_collision = memnew(RendererRD::ParticlesScreenCollision); // Mariner E22.
+ 	overhead_map = memnew(RendererRD::OverheadMap); // Mariner G1a.
+@@ -7364,10 +7363,6 @@ bool RenderForwardClustered::pathtracing_is_supported() const {
+ 
+ RenderForwardClustered::~RenderForwardClustered() {
+ 	_directional_shadow_cache_free(); // Mariner E10.
+-	if (contact_shadows) {
+-		memdelete(contact_shadows); // Mariner E11.
+-		contact_shadows = nullptr;
+-	}
+ 	for (RID rid : { scene_state.occlusion_depth_buffer, scene_state.occlusion_header_buffer }) {
+ 		if (rid.is_valid()) {
+ 			RD::get_singleton()->free_rid(rid); // Mariner E25b.
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index 97f70639e6..ec6be023de 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -294,6 +294,7 @@ private:
+ 		const HashMap<RID, RendererRD::MeshStorage::MultiMeshShadowCull> *cull_data = nullptr;
+ 		// Mariner V3: this shadow pass's cluster LOD requests by surface cache (their cuts in the shared index buffer).
+ 		const HashMap<uint64_t, uint32_t> *cluster_requests = nullptr;
++		bool use_material_feedback = false;
+ 
+ 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false) {
+ 			elements = p_elements;
+@@ -357,6 +358,10 @@ private:
+ 		SCREEN_SPACE_EFFECTS_FLAGS_USE_SSR = (1 << 2),
+ 		SCREEN_SPACE_EFFECTS_FLAGS_RESOLVE_SSR = (1 << 3),
+ 		SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS = (1 << 4),
++		SCREEN_SPACE_EFFECTS_FLAGS_USE_GTAO = (1 << 5), // Mariner E18.
++		SCREEN_SPACE_EFFECTS_FLAGS_GTAO_BENT_NORMALS = (1 << 6),
++		SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR = (1 << 7), // Mariner E20.
++		SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW = (1 << 8), // Mariner E20b.
+ 	};
+ 
+ 	struct SceneState {
+@@ -587,6 +592,9 @@ private:
+ 				uint32_t uses_projector : 1;
+ 				uint32_t uses_forward_gi : 1;
+ 				uint32_t uses_lightmap : 1;
++
++				// This value is not part of the sort key as there are no more available bits.
++				uint32_t uses_lightmap_specular : 1;
+ 				uint32_t visibility_resolve : 1; // Mariner V5-T2: one full screen triangle (set by _fill_instance_data).
+ 			};
+ 			uint32_t value;
+@@ -910,13 +918,11 @@ private:
+ 	RendererRD::GTAO *gtao = nullptr; // Mariner E18, created on first use.
+ 	bool _gtao_active(const RenderDataRD *p_render_data) const;
+ 	void _process_gtao(Ref<RenderSceneBuffersRD> p_render_buffers, const RenderDataRD *p_render_data, RID p_normal_roughness);
+-	RendererRD::ContactShadows *contact_shadows = nullptr; // Mariner E11.
+ 	RendererRD::HiZOcclusionDepth *hiz_occlusion_depth = nullptr; // Mariner E13.
+ 	RendererRD::ParticlesScreenCollision *particles_screen_collision = nullptr; // Mariner E22.
+ 	RendererRD::OverheadMap *overhead_map = nullptr; // Mariner G1a.
+ 	RendererRD::MultiMeshShadowCull *multimesh_shadow_cull = nullptr; // Mariner E14b.
+ 	uint32_t _indirect_lod_buckets(RID p_multimesh, float p_threshold, LocalVector<float> &r_limits, RendererRD::MeshStorage::MultiMeshShadowCull &r_lods, uint32_t *r_lod_counts) const; // Mariner E25c.
+-	RID contact_shadow_mask; // Mariner E11: the mask of the frame being drawn (for the opaque pass), else null.
+ 	// Mariner E21: the translucent shadow map of this frame, drawn after the shadow passes.
+ 	struct TranslucentShadowJob {
+ 		bool valid = false;
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
+index cc56524b5d..b6701fa2b3 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
+@@ -141,6 +141,8 @@ public:
+ 				uint32_t multimesh_has_custom_data : 1;
+ 				uint32_t fog_use_legacy_blending : 1;
+ 				uint32_t cluster_has_area_light : 1;
++				uint32_t use_lightmap_specular : 1;
++				uint32_t material_feedback : 1;
+ 				uint32_t multimesh_has_custom_data2 : 1; // Mariner E14c.
+ 				uint32_t alpha_fringe_pass : 1; // Mariner AA: render_mode alpha_fringe, drawing the edge (transparent pass).
+ 			};
+diff --git a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
+index 1ac4a0e880..31cdfbfccc 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
++++ b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
+@@ -1337,7 +1337,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
+ 
+ 				rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
+ 
+-				RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count);
++				RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
+ 				render_list_params.alpha_list = true; // Mariner AA.
+ 				render_list_params.framebuffer_format = fb_format;
+ 				render_list_params.subpass = RD::get_singleton()->draw_list_get_current_pass(); // Should now always be 0.
+@@ -1407,7 +1407,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
+ 				// this may be needed if we re-introduced steps that change info, not sure which do so in the previous implementation
+ 				//_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false);
+ 
+-				RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count);
++				RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
+ 				render_list_params.alpha_list = true; // Mariner AA.
+ 				render_list_params.framebuffer_format = fb_format;
+ 				render_list_params.subpass = RD::get_singleton()->draw_list_get_current_pass(); // Should now always be 0.
+@@ -2529,6 +2529,7 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
+ 		pipeline_specialization.multimesh_has_color = bool(inst->flags_cache & INSTANCE_DATA_FLAG_MULTIMESH_HAS_COLOR);
+ 		pipeline_specialization.multimesh_has_custom_data = bool(inst->flags_cache & INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA);
+ 		pipeline_specialization.multimesh_has_custom_data2 = !(inst->flags_cache & INSTANCE_DATA_FLAG_PARTICLES) && bool(inst->flags_cache & INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA2); // Mariner E14c.
++		pipeline_specialization.material_feedback = p_params->use_material_feedback && surf->material->material_feedback_rid.is_valid();
+ 
+ 		SceneState::PushConstant push_constant;
+ 		push_constant.base_index = i + p_params->element_offset;
+@@ -3658,16 +3659,13 @@ RenderForwardMobile::RenderForwardMobile() {
+ 	if (RD::get_singleton()->has_feature(RD::SUPPORTS_CLIP_DISTANCE)) {
+ 		defines += "\n#define USE_CLIP_PLANE\n"; // Mariner G6.
+ 	}
+-	// Mariner M1-M3.
++	// Mariner M1, M2 (M3 multi-bounce AO: 4.8's rendering/lights_and_shadows/multi_bounce_occlusion, Forward+ only).
+ 	if (GLOBAL_GET("rendering/shading/overrides/multiscatter_diffuse")) {
+ 		defines += "\n#define DIFFUSE_MULTISCATTER\n";
+ 	}
+ 	if (GLOBAL_GET("rendering/shading/overrides/micro_shadowing")) {
+ 		defines += "\n#define MICRO_SHADOWING\n";
+ 	}
+-	if (GLOBAL_GET("rendering/shading/overrides/multi_bounce_ao")) {
+-		defines += "\n#define MULTI_BOUNCE_AO\n";
+-	}
+ 
+ 	bool force_vertex_shading = GLOBAL_GET("rendering/shading/overrides/force_vertex_shading");
+ 	if (force_vertex_shading) {
+diff --git a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h
+index 671325f74d..eaa36102f8 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h
++++ b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h
+@@ -110,7 +110,6 @@ public:
+ 				uint32_t scene_use_reflection_color : 1;
+ 				uint32_t scene_use_reflection_cubemap : 1;
+ 				uint32_t scene_roughness_limiter_enabled : 1;
+-				uint32_t multimesh_has_custom_data2 : 1; // Mariner E14c (was padding).
+ 
+ 				uint32_t soft_shadow_samples : 6;
+ 				uint32_t penumbra_shadow_samples : 6;
+@@ -130,7 +129,7 @@ public:
+ 				uint32_t directional_lights : 2;
+ 				uint32_t decals : 1;
+ 				uint32_t directional_light_blend_splits : 8;
+-				uint32_t alpha_fringe_pass : 1; // Mariner AA: render_mode alpha_fringe, drawing the edge (alpha list; was padding).
++				uint32_t use_lightmap_specular : 1;
+ 			};
+ 		};
+ 
+@@ -141,6 +140,8 @@ public:
+ 				// `2.0` if `true`, `1.0` if `false`.
+ 				uint32_t luminance_multiplier : 1;
+ 				uint32_t material_feedback : 1;
++				uint32_t multimesh_has_custom_data2 : 1; // Mariner E14c.
++				uint32_t alpha_fringe_pass : 1; // Mariner AA: render_mode alpha_fringe, drawing the edge (alpha list).
+ 			};
+ 		};
+ 	};
+diff --git a/servers/rendering/renderer_rd/renderer_compositor_rd.cpp b/servers/rendering/renderer_rd/renderer_compositor_rd.cpp
+index dbafec86ad..99ca119e76 100644
+--- a/servers/rendering/renderer_rd/renderer_compositor_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_compositor_rd.cpp
+@@ -41,7 +41,7 @@
+ #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
+ #include "servers/rendering/rendering_server_types.h"
+ 
+-RID RendererCompositorRD::_get_render_target_blit_uniform_set(RID p_rd_texture) {
++RID RendererCompositorRD::_get_render_target_blit_uniform_set(RID p_rd_texture, BlitMode p_mode) {
+ 	HashMap<RID, RID>::Iterator it = render_target_descriptors.find(p_rd_texture);
+ 	if (it == render_target_descriptors.end() || !RD::get_singleton()->uniform_set_is_valid(it->value)) {
+ 		Vector<RD::Uniform> uniforms;
+@@ -51,7 +51,7 @@ RID RendererCompositorRD::_get_render_target_blit_uniform_set(RID p_rd_texture)
+ 		u.append_id(blit.sampler);
+ 		u.append_id(p_rd_texture);
+ 		uniforms.push_back(u);
+-		RID uniform_set = RD::get_singleton()->uniform_set_create(uniforms, blit.shader.version_get_shader(blit.shader_version, BLIT_MODE_NORMAL), 0);
++		RID uniform_set = RD::get_singleton()->uniform_set_create(uniforms, blit.shader.version_get_shader(blit.shader_version, p_mode), 0);
+ 
+ 		it = render_target_descriptors.insert(p_rd_texture, uniform_set);
+ 	}
+@@ -136,10 +136,9 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
+ 		RID rd_texture = texture_storage->render_target_get_rd_texture(p_render_targets[i].render_target);
+ 		ERR_CONTINUE(rd_texture.is_null());
+ 
+-		RID uniform_set = _get_render_target_blit_uniform_set(rd_texture);
+-
+ 		Size2 screen_size(RD::get_singleton()->screen_get_width(p_screen), RD::get_singleton()->screen_get_height(p_screen));
+ 		BlitMode mode = _set_blit_push_constant(p_render_targets[i], screen_size, RD::get_singleton()->screen_get_pre_rotation_degrees(p_screen), color_space, reference_multiplier, output_max_value);
++		RID uniform_set = _get_render_target_blit_uniform_set(rd_texture, mode);
+ 
+ 		RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, blit_pipelines.pipelines[mode]);
+ 		RD::get_singleton()->draw_list_bind_index_array(draw_list, blit.array);
+@@ -198,8 +197,8 @@ void RendererCompositorRD::frame_generation_capture_hudless(DisplayServerEnums::
+ 	const float reference_multiplier = _compute_reference_multiplier(color_space, reference_luminance, linear_luminance_scale);
+ 
+ 	BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(rd->framebuffer_get_format(hudless.framebuffer));
+-	RID uniform_set = _get_render_target_blit_uniform_set(rd_texture);
+ 	BlitMode mode = _set_blit_push_constant(p_blit, Size2(screen_size), rd->screen_get_pre_rotation_degrees(p_screen), color_space, reference_multiplier, output_max_value);
++	RID uniform_set = _get_render_target_blit_uniform_set(rd_texture, mode);
+ 
+ 	rd->draw_command_begin_label("Frame Generation HUD-less Color");
+ 	// Cleared like the screen (draw_list_begin_for_screen() clears to opaque black).
+@@ -305,8 +304,8 @@ void RendererCompositorRD::fsr3_frame_generation_capture(DisplayServerEnums::Win
+ 	const float reference_multiplier = _compute_reference_multiplier(color_space, reference_luminance, linear_luminance_scale);
+ 
+ 	BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(rd->framebuffer_get_format(fg.hudless_framebuffer));
+-	RID uniform_set = _get_render_target_blit_uniform_set(rd_texture);
+ 	BlitMode mode = _set_blit_push_constant(p_blit, Size2(screen_size), rd->screen_get_pre_rotation_degrees(p_screen), color_space, reference_multiplier, output_max_value);
++	RID uniform_set = _get_render_target_blit_uniform_set(rd_texture, mode);
+ 
+ 	rd->draw_command_begin_label("FSR3 Frame Generation HUD-less Color");
+ 	Color clear_color(0, 0, 0, 1);
+@@ -343,8 +342,8 @@ void RendererCompositorRD::_fsr3_frame_generation_present(DisplayServerEnums::Wi
+ 	// 1. The finished frame (with the UI), blitted exactly like the screen will get it.
+ 	{
+ 		BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(rd->framebuffer_get_format(fg.final_framebuffer));
+-		RID uniform_set = _get_render_target_blit_uniform_set(rd_texture);
+ 		BlitMode mode = _set_blit_push_constant(p_blit, Size2(screen_size), rd->screen_get_pre_rotation_degrees(p_screen), color_space, reference_multiplier, output_max_value);
++		RID uniform_set = _get_render_target_blit_uniform_set(rd_texture, mode);
+ 		rd->draw_command_begin_label("FSR3 Frame Generation Final Color");
+ 		Color clear_color(0, 0, 0, 1);
+ 		RD::DrawListID draw_list = rd->draw_list_begin(fg.final_framebuffer, RD::DRAW_CLEAR_COLOR_0, VectorView<Color>(&clear_color, 1));
+@@ -388,7 +387,7 @@ void RendererCompositorRD::_fsr3_frame_generation_present(DisplayServerEnums::Wi
+ 		return; // No free image in time (or the driver can't): this frame goes alone.
+ 	}
+ 	BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(rd->screen_get_framebuffer_format(p_screen));
+-	RID uniform_set = _get_render_target_blit_uniform_set(fg.output);
++	RID uniform_set = _get_render_target_blit_uniform_set(fg.output, BLIT_MODE_NORMAL);
+ 	// Already in the swap chain's encoding: copy as is (full screen, no conversion).
+ 	blit.push_constant = {};
+ 	blit.push_constant.src_rect[2] = 1.0f;
+diff --git a/servers/rendering/renderer_rd/renderer_compositor_rd.h b/servers/rendering/renderer_rd/renderer_compositor_rd.h
+index 50018aef5e..66e282f7e9 100644
+--- a/servers/rendering/renderer_rd/renderer_compositor_rd.h
++++ b/servers/rendering/renderer_rd/renderer_compositor_rd.h
+@@ -140,7 +140,7 @@ protected:
+ 	void _fsr3_frame_generation_free(FSR3FrameGenerationScreen &p_screen);
+ 	void _fsr3_frame_generation_present(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen &p_blit);
+ 
+-	RID _get_render_target_blit_uniform_set(RID p_rd_texture);
++	RID _get_render_target_blit_uniform_set(RID p_rd_texture, BlitMode p_mode);
+ 	BlitMode _set_blit_push_constant(const RenderingServerTypes::BlitToScreen &p_blit, Size2 p_screen_size, int p_screen_rotation_degrees, RD::ColorSpace p_color_space, float p_reference_multiplier, float p_output_max_value);
+ 
+ 	double time = 0.0;
+diff --git a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+index 4c0011c319..35b84c0416 100644
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+@@ -652,9 +652,9 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
+ 			const double speed_bright = RSG::camera_attributes->camera_attributes_get_auto_exposure_adjust_speed(p_render_data->camera_attributes);
+ 			const float adapt_bright = float(1.0 - Math::exp(-speed_bright * time_step));
+ 			const float adapt_dark = float(1.0 - Math::exp(-double(histogram.speed_dark) * time_step));
+-			luminance->luminance_histogram_exposure(rb->get_internal_texture(), rb->get_internal_size(), luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, histogram.low_percentile, histogram.high_percentile, histogram.center_weight, adapt_bright, adapt_dark, set_immediate);
++			luminance->luminance_histogram_exposure(rb->get_internal_texture(0), rb->get_internal_size(), luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, histogram.low_percentile, histogram.high_percentile, histogram.center_weight, adapt_bright, adapt_dark, set_immediate);
+ 		} else {
+-			luminance->luminance_reduction(rb->get_internal_texture(), rb->get_internal_size(), luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, step, set_immediate);
++			luminance->luminance_reduction(rb->get_internal_texture(0), rb->get_internal_size(), luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, step, set_immediate);
+ 		}
+ 
+ 		// Swap final reduce with prev luminance.
+@@ -2031,54 +2031,21 @@ void RendererSceneRenderRD::init() {
+ }
+ 
+ RendererSceneRenderRD::~RendererSceneRenderRD() {
+-	if (forward_id_storage) {
+-		memdelete(forward_id_storage);
+-	}
+-
+-	if (cas) {
+-		memdelete(cas); // Mariner E23.
+-		cas = nullptr;
+-	}
+-	if (lens_flare) {
+-		memdelete(lens_flare); // Mariner E15b.
+-		lens_flare = nullptr;
+-	}
+-	if (motion_blur) {
+-		memdelete(motion_blur); // Mariner E15a.
+-		motion_blur = nullptr;
+-	}
+-	if (gather_dof) {
+-		memdelete(gather_dof); // Mariner F2.
+-		gather_dof = nullptr;
+-	}
+-	if (bokeh_dof) {
+-		memdelete(bokeh_dof);
+-	}
+-	if (copy_effects) {
+-		memdelete(copy_effects);
+-	}
+-	if (hiz_pyramid) {
+-		memdelete(hiz_pyramid); // Mariner E13b.
+-		hiz_pyramid = nullptr;
+-	}
+-	if (debug_effects) {
+-		memdelete(debug_effects);
+-	}
+-	if (luminance) {
+-		memdelete(luminance);
+-	}
+-	if (smaa) {
+-		memdelete(smaa);
+-	}
+-	if (tone_mapper) {
+-		memdelete(tone_mapper);
+-	}
+-	if (vrs) {
+-		memdelete(vrs);
+-	}
+-	if (fsr) {
+-		memdelete(fsr);
+-	}
++	memdelete(forward_id_storage);
++
++	memdelete(cas); // Mariner E23.
++	memdelete(lens_flare); // Mariner E15b.
++	memdelete(motion_blur); // Mariner E15a.
++	memdelete(gather_dof); // Mariner F2.
++	memdelete(hiz_pyramid); // Mariner E13b.
++	memdelete(bokeh_dof);
++	memdelete(copy_effects);
++	memdelete(debug_effects);
++	memdelete(luminance);
++	memdelete(smaa);
++	memdelete(tone_mapper);
++	memdelete(vrs);
++	memdelete(fsr);
+ #ifdef METAL_ENABLED
+ 	memdelete(mfx_spatial);
+ #endif
+diff --git a/servers/rendering/renderer_rd/shader_rd.cpp b/servers/rendering/renderer_rd/shader_rd.cpp
+index b03c79d03e..84fa96a98b 100644
+--- a/servers/rendering/renderer_rd/shader_rd.cpp
++++ b/servers/rendering/renderer_rd/shader_rd.cpp
+@@ -622,6 +622,15 @@ String ShaderRD::_get_cache_file_path(Version *p_version, int p_group, const Str
+ 	return shader_cache_dir.path_join(relative_path);
+ }
+ 
++// Mariner fix: shader variants compile on their own thread pool. version_get_shader() waits for the compile group of
++// a version while holding the version mutex; pipeline compilation tasks of the same shader on the main pool block on
++// that mutex, so when they take every main pool thread the queued compile tasks never run (deadlock at startup, seen
++// with 2 worker threads). Same approach as upstream PR #103506, kept separate from the main pool.
++static WorkerThreadPool *_get_compilation_pool() {
++	static WorkerThreadPool *pool = WorkerThreadPool::get_named_pool(SNAME("ShaderCompilationPool")); // Thread-safe initialization (C++11).
++	return pool;
++}
++
+ void ShaderRD::_load_variant_from_cache(uint32_t p_variant, CompileData p_data) {
+ 	uint32_t variant = group_to_variant_map[p_data.group][p_variant];
+ 	if (!variants_enabled[variant]) {
+@@ -698,7 +707,7 @@ bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
+ 	// Set before spawning the group task. If a cached shader fails to load, this will be set to `false`, allowing the recompiled shader to be resaved to the cache.
+ 	p_version->group_loaded_from_cache.write[p_group] = true;
+ 
+-	WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &ShaderRD::_load_variant_from_cache, compile_data, variant_count, -1, true, "LoadVariantFromCache");
++	WorkerThreadPool::GroupID group_task = _get_compilation_pool()->add_template_group_task(this, &ShaderRD::_load_variant_from_cache, compile_data, variant_count, -1, true, "LoadVariantFromCache"); // Mariner fix: the pool _compile_version_end() waits on.
+ 	p_version->group_compilation_tasks.write[p_group] = group_task;
+ 
+ 	return true;
+@@ -729,14 +738,6 @@ void ShaderRD::_allocate_placeholders(Version *p_version, int p_group) {
+ 
+ // Try to compile all variants for a given group.
+ // Will skip variants that are disabled.
+-// Mariner fix: shader variants compile on their own thread pool. version_get_shader() waits for the compile group of
+-// a version while holding the version mutex; pipeline compilation tasks of the same shader on the main pool block on
+-// that mutex, so when they take every main pool thread the queued compile tasks never run (deadlock at startup, seen
+-// with 2 worker threads). Same approach as upstream PR #103506, kept separate from the main pool.
+-static WorkerThreadPool *_get_compilation_pool() {
+-	static WorkerThreadPool *pool = WorkerThreadPool::get_named_pool(SNAME("ShaderCompilationPool")); // Thread-safe initialization (C++11).
+-	return pool;
+-}
+ 
+ void ShaderRD::_compile_version_start(Version *p_version, int p_group) {
+ 	if (!group_enabled[p_group]) {
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index 2afd0d8f5b..899c5a6147 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -930,6 +930,25 @@ layout(depth_less) out float gl_FragDepth;
+ 
+ /* Varyings */
+ 
++#if defined(TEXTURE_STREAMING) && !defined(MODE_RENDER_DEPTH) && (defined(UV_USED) || defined(STREAMING_LOD_USED))
++// Since material feedback writes to a ssbo buffer, early fragment tests likely get disabled by the
++// driver so unless we want really bad performance, we need to force enable it again.
++//
++// To Early-Z, or Not To Early-Z
++//  - https://therealmjp.github.io/posts/to-earlyz-or-not-to-earlyz/#uavsstorage-texturesstorage-buffers
++#if defined(ALPHA_SCISSOR_USED) || defined(ALPHA_HASH_USED) || defined(ENABLE_CLIP_ALPHA) || defined(UBERSHADER) || defined(DISCARD_USED)
++#define TEXTURE_STREAMING_MAY_DISCARD
++#endif
++
++#if defined(DEPTH_TEST_DISABLED_USED) || defined(DEPTH_DRAW_NEVER_USED) || (defined(TEXTURE_STREAMING_DEPTH_PREPASS) && !defined(DEPTH_DRAW_ALWAYS_USED))
++#define TEXTURE_STREAMING_NO_DEPTH_WRITE
++#endif
++
++#if !defined(DEPTH_USED) && (!defined(TEXTURE_STREAMING_MAY_DISCARD) || (defined(TEXTURE_STREAMING_NO_DEPTH_WRITE) && !defined(STENCIL_WRITE_USED)))
++layout(early_fragment_tests) in;
++#endif
++#endif // TEXTURE_STREAMING
++
+ #ifdef USE_VISIBILITY_RESOLVE
+ layout(location = 0) in vec3 vertex_interp_vs;
+ vec3 vertex_interp;
+@@ -2601,17 +2620,20 @@ void fragment_shader(in SceneData scene_data) {
+ 
+ 	//finalize ambient light here
+ 	{
+-#ifdef MULTI_BOUNCE_AO
+-		bool multi_bounce_ao = true; // Mariner M3: for every kind of occlusion.
++#ifdef MULTI_BOUNCE_OCCLUSION_ENABLED
++		bool multi_bounce_ao = true;
+ #else
+-		bool multi_bounce_ao = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_GTAO);
++		bool multi_bounce_ao = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_GTAO); // Mariner E18.
+ #endif
+ 		if (multi_bounce_ao) {
+-			// Mariner E18: multiple bounces brighten the occlusion of light surfaces (Jimenez et al. 2016).
+-			vec3 a = 2.0404 * albedo - 0.3324;
+-			vec3 b = -4.7951 * albedo + 0.6417;
+-			vec3 c = 2.7552 * albedo + 0.6903;
+-			ambient_light *= max(vec3(ao), ((ao * a + b) * ao + c) * ao);
++			// Apply multi-bounce ambient-occlusion approximation to ambient light:
++			// https://blog.selfshadow.com/publications/s2016-shading-course/activision/s2016_pbs_activision_occlusion.pdf#page=78
++			vec3 a = vec3(2.0404) * albedo - vec3(0.3324);
++			vec3 b = vec3(-4.7951) * albedo + vec3(0.6417);
++			vec3 c = vec3(2.7552) * albedo + vec3(0.6903);
++			vec3 x = vec3(ao);
++			vec3 bounce_occlusion = max(x, ((x * a + b) * x + c) * x);
++			ambient_light *= bounce_occlusion;
+ 		} else {
+ 			ambient_light *= ao;
+ 		}
+@@ -3061,11 +3083,6 @@ void fragment_shader(in SceneData scene_data) {
+ 						}
+ 					}
+ 
+-					// Mariner E11: screen space contact shadow (the mask of the depth pre-pass).
+-					if (directional_lights.data[i].contact_shadow_params.x > 0.5) {
+-						shadow = min(shadow, texelFetch(sampler2D(contact_shadow_mask, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0).r);
+-					}
+-
+ 					// Mariner E20b/E20c: ray traced shadow (Light3D.light_restir) in place of the shadow maps - opaque and late
+ 					// opaque passes (water), at any distance; transparent materials keep the shadow maps.
+ 					if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW) && directional_lights.data[i].contact_shadow_params.y > 0.5) {
+@@ -3692,7 +3709,10 @@ void fragment_shader(in SceneData scene_data) {
+ 	{
+ 		// Mariner M6: the sheen layer takes its directional albedo from the base layer (energy conservation, the cloth
+ 		// term of the DFG table), then adds its direct light and its ambient light (irradiance; the lobe is wide).
+-		float sheen_e = min(prefiltered_dfg(sheen_roughness, clamp(dot(normal, view), 0.0001, 1.0)).z, 1.0);
++		// Directional albedo of the Charlie sheen lobe (4.8 dropped the cloth term from the DFG LUT): a fit to the
++		// integral the LUT held (mean error 0.015, at most 0.19 at grazing angles of very smooth sheen).
++		float sheen_nov = clamp(dot(normal, view), 0.0001, 1.0);
++		float sheen_e = clamp((2.1317 + sheen_roughness * (-3.3635 + 1.8723 * sheen_roughness)) * exp(-(1.7267 / (sheen_roughness + 0.075) - 0.2268) * sheen_nov) - 0.0305 * sheen_roughness * (1.0 - sheen_nov), 0.0, 1.0);
+ 		float sheen_scaling = clamp(1.0 - max(sheen_color.r, max(sheen_color.g, sheen_color.b)) * sheen_e, 0.0, 1.0);
+ 		diffuse_light *= sheen_scaling;
+ 		ambient_light *= sheen_scaling;
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+index 91a82392db..78dbed7669 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+@@ -136,7 +136,7 @@ bool sc_multimesh_has_color() {
+ 
+ // Mariner E14c.
+ bool sc_multimesh_has_custom_data2() {
+-	return ((sc_packed_1() >> 6) & 1U) != 0;
++	return ((sc_packed_1() >> 8) & 1U) != 0;
+ }
+ 
+ bool sc_multimesh_has_custom_data() {
+@@ -151,11 +151,18 @@ bool sc_cluster_has_area_light() {
+ 	return ((sc_packed_1() >> 5) & 1U) != 0;
+ }
+ 
+-// Mariner AA: render_mode alpha_fringe, drawing the edge (transparent pass).
+-bool sc_alpha_fringe_pass() {
++bool sc_use_lightmap_specular() {
++	return ((sc_packed_1() >> 6) & 1U) != 0;
++}
++
++bool sc_material_feedback() {
+ 	return ((sc_packed_1() >> 7) & 1U) != 0;
+ }
+ 
++// Mariner AA: render_mode alpha_fringe, drawing the edge (transparent pass).
++bool sc_alpha_fringe_pass() {
++	return ((sc_packed_1() >> 9) & 1U) != 0;
++}
+ float sc_luminance_multiplier() {
+ 	// Not used in clustered renderer but we share some code with the mobile renderer that requires this.
+ 	return 1.0;
+@@ -207,10 +214,11 @@ layout(set = 0, binding = 2) uniform sampler shadow_sampler;
+ #define SCREEN_SPACE_EFFECTS_FLAGS_USE_SSIL (1 << 1)
+ #define SCREEN_SPACE_EFFECTS_FLAGS_USE_SSR (1 << 2)
+ #define SCREEN_SPACE_EFFECTS_FLAGS_RESOLVE_SSR (1 << 3)
+-#define SCREEN_SPACE_EFFECTS_FLAGS_USE_GTAO (1 << 4) // Mariner E18: ao_buffer holds the world bent normal (rgb) and the visibility (a).
+-#define SCREEN_SPACE_EFFECTS_FLAGS_GTAO_BENT_NORMALS (1 << 5)
+-#define SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR (1 << 6) // Mariner E20: Light3D.light_restir lights come from restir_diffuse / restir_specular.
+-#define SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW (1 << 7) // Mariner E20b/c: shadows of Light3D.light_restir directional lights from restir_shadow_mask.
++#define SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS (1 << 4)
++#define SCREEN_SPACE_EFFECTS_FLAGS_USE_GTAO (1 << 5) // Mariner E18: ao_buffer holds the world bent normal (rgb) and the visibility (a).
++#define SCREEN_SPACE_EFFECTS_FLAGS_GTAO_BENT_NORMALS (1 << 6)
++#define SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR (1 << 7) // Mariner E20: Light3D.light_restir lights come from restir_diffuse / restir_specular.
++#define SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW (1 << 8) // Mariner E20b/c: shadows of Light3D.light_restir directional lights from restir_shadow_mask.
+ 
+ layout(set = 0, binding = 3, std430) restrict readonly buffer OmniLights {
+ 	LightData data[];
+@@ -501,7 +509,7 @@ layout(set = 1, binding = 36) uniform texture2D ssr_mip_level_buffer;
+ layout(set = 1, binding = 37) uniform texture2DArray sscs_buffer;
+ #endif // USE_MULTIVIEW
+ 
+-layout(set = 1, binding = 37) uniform texture2D directional_object_shadow; // Mariner E10b.
++layout(set = 1, binding = 67) uniform texture2D directional_object_shadow; // Mariner E10b (37 and 38 are 4.8's SSCS and material feedback).
+ 
+ // Mariner E12: DDGI probes (parameters with DDGI_FLAG_ACTIVE clear when the environment has none this frame).
+ #include "../ddgi_data_inc.glsl"
+diff --git a/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl b/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
+index 12c7acf3f3..ed9432882e 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
+@@ -1991,17 +1991,7 @@ void main() {
+ 	} //Reflection probes
+ 
+ 	// finalize ambient light here
+-#ifdef MULTI_BOUNCE_AO
+-	{
+-		// Mariner M3: multiple bounces brighten the occlusion of light surfaces (Jimenez et al. 2016).
+-		hvec3 a = half(2.0404) * albedo - half(0.3324);
+-		hvec3 b = half(-4.7951) * albedo + half(0.6417);
+-		hvec3 c = half(2.7552) * albedo + half(0.6903);
+-		ambient_light *= max(hvec3(ao), ((ao * a + b) * ao + c) * ao);
+-	}
+-#else
+ 	ambient_light *= ao;
+-#endif
+ #ifndef SPECULAR_OCCLUSION_DISABLED
+ #ifdef BENT_NORMAL_MAP_USED
+ 	// Simplified bent normal occlusion.
+@@ -2503,7 +2493,7 @@ void main() {
+ 	{
+ 		// Mariner M6: as Forward+, with a fit of the cloth directional albedo instead of the DFG table (error < 0.16).
+ 		float sheen_nov = clamp(dot(vec3(normal), vec3(view)), 0.0001, 1.0);
+-		float sheen_e = min(1.0, (1.5034 - 1.0391 * sheen_roughness) * exp(-(12.483 / (sheen_roughness + 0.9523) - 5.2267) * sheen_nov));
++		float sheen_e = clamp((2.1317 + sheen_roughness * (-3.3635 + 1.8723 * sheen_roughness)) * exp(-(1.7267 / (sheen_roughness + 0.075) - 0.2268) * sheen_nov) - 0.0305 * sheen_roughness * (1.0 - sheen_nov), 0.0, 1.0); // As in Forward+.
+ 		half sheen_scaling = half(clamp(1.0 - max(sheen_color.r, max(sheen_color.g, sheen_color.b)) * sheen_e, 0.0, 1.0));
+ 		diffuse_light *= sheen_scaling;
+ 		ambient_light *= sheen_scaling;
+diff --git a/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl b/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl
+index 2eec2f0079..e68f491174 100644
+--- a/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl
+@@ -5,15 +5,16 @@
+ 
+ #define SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT (1 << 0)
+ #define SCENE_DATA_FLAGS_USE_AMBIENT_CUBEMAP (1 << 1)
+-#define SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP (1 << 2)
+-#define SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER (1 << 3)
+-#define SCENE_DATA_FLAGS_USE_FOG (1 << 4)
+-#define SCENE_DATA_FLAGS_USE_UV2_MATERIAL (1 << 5)
+-#define SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS (1 << 6)
+-#define SCENE_DATA_FLAGS_IN_SHADOW_PASS (1 << 7)
+-#define SCENE_DATA_FLAGS_TRANSLUCENT_SHADOW_PASS (1 << 8) // Mariner E21.
+-#define SCENE_DATA_FLAGS_SURFACE_DECALS (1 << 9) // Mariner GB3: the opaque pass reads the decal buffer.
+-#define SCENE_DATA_FLAGS_MATERIAL_PREPASS (1 << 10) // Mariner GB4: the opaque pass reads the material from the prepass.
++#define SCENE_DATA_FLAGS_USE_REFLECTION_COLOR (1 << 2)
++#define SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP (1 << 3)
++#define SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER (1 << 4)
++#define SCENE_DATA_FLAGS_USE_FOG (1 << 5)
++#define SCENE_DATA_FLAGS_USE_UV2_MATERIAL (1 << 6)
++#define SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS (1 << 7)
++#define SCENE_DATA_FLAGS_IN_SHADOW_PASS (1 << 8)
++#define SCENE_DATA_FLAGS_TRANSLUCENT_SHADOW_PASS (1 << 9) // Mariner E21.
++#define SCENE_DATA_FLAGS_SURFACE_DECALS (1 << 10) // Mariner GB3: the opaque pass reads the decal buffer.
++#define SCENE_DATA_FLAGS_MATERIAL_PREPASS (1 << 11) // Mariner GB4: the opaque pass reads the material from the prepass.
+ 
+ struct SceneData {
+ 	mat4 projection_matrix;
+diff --git a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+index 6f814c6ba5..9ed799d755 100644
+--- a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+@@ -562,20 +562,6 @@ bool LightStorage::light_instance_has_directional_object_shadow(RID p_light_inst
+ 	return light_instance->directional_object_shadow;
+ }
+ 
+-void LightStorage::light_directional_set_contact_shadow(RID p_light, float p_length) {
+-	Light *light = light_owner.get_or_null(p_light);
+-	ERR_FAIL_NULL(light);
+-	light->directional_contact_shadow_length = MAX(0.0f, p_length);
+-	light->version++;
+-	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
+-}
+-
+-float LightStorage::light_directional_get_contact_shadow(RID p_light) const {
+-	const Light *light = light_owner.get_or_null(p_light);
+-	ERR_FAIL_NULL_V(light, 0.0);
+-	return light->directional_contact_shadow_length;
+-}
+-
+ void LightStorage::light_directional_set_restir_shadow_mode(RID p_light, int p_mode) {
+ 	Light *light = light_owner.get_or_null(p_light);
+ 	ERR_FAIL_NULL(light);
+@@ -601,15 +587,6 @@ bool LightStorage::get_frame_sun(Vector3 &r_direction, Color &r_color, float &r_
+ 	return true;
+ }
+ 
+-bool LightStorage::get_directional_contact_shadow(Vector3 &r_direction, float &r_length) const {
+-	if (!directional_contact_shadow.active) {
+-		return false;
+-	}
+-	r_direction = directional_contact_shadow.direction;
+-	r_length = directional_contact_shadow.length;
+-	return true;
+-}
+-
+ RID LightStorage::directional_object_shadow_get_texture(int p_size) {
+ 	if (directional_object_shadow.depth.is_valid() && directional_object_shadow.size == p_size && directional_object_shadow.use_16_bits == directional_shadow.use_16_bits) {
+ 		return directional_object_shadow.depth;
+@@ -947,7 +924,6 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
+ 	Transform3D inverse_transform = p_camera_transform.affine_inverse();
+ 
+ 	r_directional_light_count = 0;
+-	directional_contact_shadow.active = false; // Mariner E11: chosen below.
+ 	directional_rt_shadow_count = 0; // Mariner E20b: chosen below.
+ 	frame_sun.active = false; // Mariner E15b: chosen below.
+ 	r_positional_light_count = 0;
+@@ -1096,8 +1072,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
+ 					}
+ 
+ 					float fade_start = light->param[RSE::LIGHT_PARAM_SHADOW_FADE_START];
+-					light_data.fade_from = -light_data.shadow_split_offsets[3] * MIN(fade_start, 0.999); //using 1.0 would break smoothstep
+-					light_data.fade_to = -light_data.shadow_split_offsets[3];
++					light_data.fade_from = -light_data.shadow_split_offsets[limit] * MIN(fade_start, 0.999); //using 1.0 would break smoothstep
++					light_data.fade_to = -light_data.shadow_split_offsets[limit];
+ 
+ 					// Mariner E10b: object shadow map (pass 4), the whole texture.
+ 					if (light_instance->directional_object_shadow) {
+@@ -1135,14 +1111,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
+ 					light_data.translucent_shadow_params[3] = 1.0f / directional_translucent_shadow.size;
+ 				}
+ 
+-				// Mariner E11: the first shadowed directional light with a contact shadow length reads the mask.
+-				light_data.contact_shadow_params[0] = 0.0;
+-				if (!directional_contact_shadow.active && light_data.shadow_opacity > 0.001 && light->directional_contact_shadow_length > 0.0) {
+-					directional_contact_shadow.active = true;
+-					directional_contact_shadow.direction = direction;
+-					directional_contact_shadow.length = light->directional_contact_shadow_length;
+-					light_data.contact_shadow_params[0] = 1.0;
+-				}
++				light_data.contact_shadow_params[0] = 0.0; // Was Mariner E11 (4.8 has its own contact shadows).
+ 
+ 				// Mariner E20b: ray traced shadow (ReSTIR pass) for a shadowed directional light with light_restir.
+ 				light_data.contact_shadow_params[1] = 0.0;
+diff --git a/servers/rendering/renderer_rd/storage_rd/light_storage.h b/servers/rendering/renderer_rd/storage_rd/light_storage.h
+index d0f2c3a961..50dbf579f2 100644
+--- a/servers/rendering/renderer_rd/storage_rd/light_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/light_storage.h
+@@ -85,7 +85,6 @@ private:
+ 		uint32_t directional_object_shadow_layers = 0; // Mariner E10b.
+ 		int directional_object_shadow_size = 2048;
+ 		int directional_object_shadow_from_cascade = 1;
+-		float directional_contact_shadow_length = 0.0; // Mariner E11.
+ 		int directional_restir_shadow_mode = 0; // Mariner E20d: 0 replace the shadow maps, 1 only beyond them.
+ 		RSE::LightDirectionalSkyMode directional_sky_mode = RSE::LIGHT_DIRECTIONAL_SKY_MODE_LIGHT_AND_SKY;
+ 		Vector2 area_size = Vector2(1, 1);
+@@ -570,14 +569,8 @@ public:
+ 	virtual void light_instance_set_directional_object_shadow(RID p_light_instance, bool p_enabled) override;
+ 	virtual void light_instance_set_directional_translucent_shadow(RID p_light_instance, bool p_enabled) override;
+ 
+-	// Mariner E11.
+-	virtual void light_directional_set_contact_shadow(RID p_light, float p_length) override;
+-	virtual float light_directional_get_contact_shadow(RID p_light) const override;
+ 	virtual void light_directional_set_restir_shadow_mode(RID p_light, int p_mode) override;
+ 	virtual int light_directional_get_restir_shadow_mode(RID p_light) const override;
+-	// The directional light with contact shadows chosen by the last update_light_buffers() (the first with shadows
+-	// and a ray length): view space direction towards the light and the length. False if none.
+-	bool get_directional_contact_shadow(Vector3 &r_direction, float &r_length) const;
+ 	// Mariner E20b: ray traced shadows of directional lights (Light3D.light_restir) of the last update_light_buffers():
+ 	// the DirectionalLightData of such a light has contact_shadow_params.y = its index + 1 (channel of the mask).
+ 	enum {
+@@ -1291,12 +1284,6 @@ private:
+ 	DirectionalTranslucentShadow directional_translucent_shadow;
+ 	void _free_directional_translucent_shadow();
+ 
+-	struct DirectionalContactShadow {
+-		bool active = false;
+-		Vector3 direction;
+-		float length = 0.0;
+-	} directional_contact_shadow; // Mariner E11.
+-
+ 	// Mariner E20b: directional lights with Light3D.light_restir - shadows ray traced per pixel (ReSTIR pass).
+ 	DirectionalRtShadow directional_rt_shadows[MAX_DIRECTIONAL_RT_SHADOWS];
+ 	uint32_t directional_rt_shadow_count = 0;
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+index b55abb1162..e99f148083 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+@@ -418,11 +418,12 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
+ 	s->rt_invalidation_counter = s_next_rt_invalidation_counter++;
+ 
+ 	const bool use_as_storage = (new_surface.skin_data.size() || mesh->blend_shape_count > 0);
+-	const BitField<RD::BufferCreationBits> as_storage_flag = use_as_storage ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
++	const bool requested_storage_buffer = (new_surface.format & RSE::ARRAY_FLAG_USE_STORAGE_BUFFER);
++	const BitField<RD::BufferCreationBits> as_storage_flag = (use_as_storage || requested_storage_buffer) ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
+ 	// Raytracing scene: vertex / attribute / index buffers are read by acceleration structure builds and by
+ 	// hit shaders through device addresses.
+ 	// Mariner V5: always readable as storage buffers (the software rasterizer reads positions, normals, UV, colours
+-	// and indices).
++	// and indices) - this covers 4.8's ARRAY_FLAG_USE_STORAGE_BUFFER.
+ 	const BitField<RD::BufferCreationBits> vertex_flags = _raytracing_buffer_bits(true);
+ 	const BitField<RD::BufferCreationBits> attribute_flags = _raytracing_buffer_bits(true);
+ 	const BitField<RD::BufferCreationBits> index_flags = _raytracing_buffer_bits(true);
+@@ -775,7 +776,6 @@ RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int
+ 	}
+ 	sd.aabb = s.aabb;
+ 	sd.uv_scale = s.uv_scale;
+-	sd.uv_density = s.uv_density;
+ 	if (s.cluster_buffer.is_valid()) { // Mariner V1.
+ 		sd.cluster_index_data = s.cluster_index_buffer.is_valid() ? RD::get_singleton()->buffer_get_data(s.cluster_index_buffer) : s.cluster_index_cpu;
+ 		sd.cluster_data = RD::get_singleton()->buffer_get_data(s.cluster_buffer);
+@@ -1862,11 +1862,6 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
+ 		multimesh->uniform_set_3d = RID(); //cleared by dependency
+ 	}
+ 
+-	if (multimesh->command_buffer.is_valid()) {
+-		RD::get_singleton()->free_rid(multimesh->command_buffer);
+-		multimesh->command_buffer = RID();
+-	}
+-
+ 	if (multimesh->data_cache_dirty_regions) {
+ 		memdelete_arr(multimesh->data_cache_dirty_regions);
+ 		multimesh->data_cache_dirty_regions = nullptr;
+@@ -1909,8 +1904,10 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
+ 
+ 	if (multimesh->instances) {
+ 		uint32_t buffer_size = multimesh->instances * multimesh->stride_cache * sizeof(float);
++		LocalVector<uint8_t> zeros;
++		zeros.resize_initialized(buffer_size);
+ 		// Raytracing scene: per-instance data (transform, color, custom) is read through a device address.
+-		multimesh->buffer = RD::get_singleton()->storage_buffer_create(buffer_size, {}, 0, raytracing_buffers ? RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT : 0);
++		multimesh->buffer = RD::get_singleton()->storage_buffer_create(buffer_size, zeros.span(), 0, raytracing_buffers ? RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT : 0);
+ 	}
+ 	multimesh->rt_change_counter++;
+ 
+@@ -2179,29 +2176,6 @@ void MeshStorage::_multimesh_re_create_aabb(MultiMesh *multimesh, const float *p
+ 	multimesh->aabb = aabb;
+ }
+ 
+-void MeshStorage::_multimesh_create_indirect_command_buffer(MultiMesh *multimesh) {
+-	ERR_FAIL_COND(!multimesh->indirect);
+-	ERR_FAIL_COND(multimesh->command_buffer.is_valid());
+-	Mesh *mesh = mesh_owner.get_or_null(multimesh->mesh);
+-	ERR_FAIL_NULL(mesh);
+-	if (mesh->surface_count == 0) {
+-		return;
+-	}
+-	Vector<uint8_t> new_vector;
+-	new_vector.resize_initialized(sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE * mesh->surface_count);
+-
+-	for (uint32_t i = 0; i < mesh->surface_count; i++) {
+-		uint32_t count = mesh_surface_get_vertices_drawn_count(mesh->surfaces[i]);
+-		new_vector.set(i * sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE, static_cast<uint8_t>(count));
+-		new_vector.set(i * sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE + 1, static_cast<uint8_t>(count >> 8));
+-		new_vector.set(i * sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE + 2, static_cast<uint8_t>(count >> 16));
+-		new_vector.set(i * sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE + 3, static_cast<uint8_t>(count >> 24));
+-	}
+-
+-	RID new_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE * mesh->surface_count, new_vector, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+-	multimesh->command_buffer = new_buffer;
+-}
+-
+ void MeshStorage::_multimesh_instance_set_transform(RID p_multimesh, int p_index, const Transform3D &p_transform) {
+ 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+ 	ERR_FAIL_NULL(multimesh);
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+index 984477a7e7..b32d3fe466 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+@@ -319,7 +319,6 @@ private:
+ 	_FORCE_INLINE_ void _multimesh_mark_dirty(MultiMesh *multimesh, int p_index, bool p_aabb);
+ 	_FORCE_INLINE_ void _multimesh_mark_all_dirty(MultiMesh *multimesh, bool p_data, bool p_aabb);
+ 	_FORCE_INLINE_ void _multimesh_re_create_aabb(MultiMesh *multimesh, const float *p_data, int p_instances);
+-	_FORCE_INLINE_ void _multimesh_create_indirect_command_buffer(MultiMesh *multimesh);
+ 
+ 	/* Skeleton */
+ 
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+index 841bc9a69c..9aca4c0db5 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+@@ -501,7 +501,7 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
+ 
+ 	scaling_3d_mode = p_config->get_scaling_3d_mode();
+ 	upscaler_ready = true;
+-	msaa_3d = p_config->get_msaa_3d();
++	msaa_3d = get_nearest_supported_msaa_3d(p_config->get_msaa_3d(), can_be_storage);
+ 	screen_space_aa = p_config->get_screen_space_aa();
+ 
+ 	fsr_sharpness = p_config->get_fsr_sharpness();
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
+index 753f57a5ef..6e6d1a9814 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
+@@ -114,15 +114,16 @@ private:
+ 	enum SceneDataFlags {
+ 		SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT = 1 << 0,
+ 		SCENE_DATA_FLAGS_USE_AMBIENT_CUBEMAP = 1 << 1,
+-		SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP = 1 << 2,
+-		SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER = 1 << 3,
+-		SCENE_DATA_FLAGS_USE_FOG = 1 << 4,
+-		SCENE_DATA_FLAGS_USE_UV2_MATERIAL = 1 << 5,
+-		SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS = 1 << 6,
+-		SCENE_DATA_FLAGS_IN_SHADOW_PASS = 1 << 7, // Only used by Forward+ renderer.
+-		SCENE_DATA_FLAGS_TRANSLUCENT_SHADOW_PASS = 1 << 8, // Mariner E21: the material pass writes the transmitted colour.
+-		SCENE_DATA_FLAGS_SURFACE_DECALS = 1 << 9, // Mariner GB3: the opaque pass reads the decal buffer.
+-		SCENE_DATA_FLAGS_MATERIAL_PREPASS = 1 << 10, // Mariner GB4: the opaque pass reads the material from the prepass.
++		SCENE_DATA_FLAGS_USE_REFLECTION_COLOR = 1 << 2,
++		SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP = 1 << 3,
++		SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER = 1 << 4,
++		SCENE_DATA_FLAGS_USE_FOG = 1 << 5,
++		SCENE_DATA_FLAGS_USE_UV2_MATERIAL = 1 << 6,
++		SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS = 1 << 7,
++		SCENE_DATA_FLAGS_IN_SHADOW_PASS = 1 << 8, // Only used by Forward+ renderer.
++		SCENE_DATA_FLAGS_TRANSLUCENT_SHADOW_PASS = 1 << 9, // Mariner E21: the material pass writes the transmitted colour.
++		SCENE_DATA_FLAGS_SURFACE_DECALS = 1 << 10, // Mariner GB3: the opaque pass reads the decal buffer.
++		SCENE_DATA_FLAGS_MATERIAL_PREPASS = 1 << 11, // Mariner GB4: the opaque pass reads the material from the prepass.
+ 		SCENE_DATA_FLAGS_MAX
+ 	};
+ 
+diff --git a/servers/rendering/renderer_scene_cull.cpp b/servers/rendering/renderer_scene_cull.cpp
+index 849422da54..511e57fc3c 100644
+--- a/servers/rendering/renderer_scene_cull.cpp
++++ b/servers/rendering/renderer_scene_cull.cpp
+@@ -3107,14 +3107,16 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
+ 		is_orthogonal |= projection.is_orthogonal();
+ 	}
+ 
+-		camera_data.set_camera(transform, projection, is_orthogonal, vaspect, jitter, taa_frame_count, camera->visible_layers);
+-		camera_data.use_clip_plane = camera->use_clip_plane; // Mariner G6.
+-		camera_data.clip_plane = camera->clip_plane;
+-		camera_data.raw_output = camera->raw_output;
+-#ifndef XR_DISABLED
++	if (camera->projections.size() == 1) {
++		camera_data.set_camera(transform * camera->offsets[0], camera->projections[0], is_orthogonal, vaspect, jitter, taa_frame_count, camera->visible_layers);
++	} else if (camera->projections.size() == 2) {
++		camera_data.set_multiview_camera(transform, camera->offsets, camera->projections, is_orthogonal, vaspect, camera->visible_layers);
+ 	} else {
+ 		ERR_FAIL_MSG("Unsupported camera setup.");
+ 	}
++	camera_data.use_clip_plane = camera->use_clip_plane; // Mariner G6.
++	camera_data.clip_plane = camera->clip_plane;
++	camera_data.raw_output = camera->raw_output;
+ 
+ 	RID environment = _render_get_environment(p_camera, p_scenario);
+ 	RID compositor = _render_get_compositor(p_camera, p_scenario);
+@@ -3649,7 +3651,8 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
+ 					if (IN_FRUSTUM(cull_data.cull->shadows[j].cascades[k].frustum) && VIS_CHECK) {
+ 						uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
+ 
+-						if (((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK) && idata.flags & InstanceData::FLAG_CAST_SHADOWS && (LAYER_CHECK & cull_data.cull->shadows[j].caster_mask)) {
++						const bool is_inactive_particle = (base_type == RSE::INSTANCE_PARTICLES) && RSG::particles_storage->particles_is_inactive(idata.base_rid);
++						if (((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK) && idata.flags & InstanceData::FLAG_CAST_SHADOWS && (LAYER_CHECK & cull_data.cull->shadows[j].caster_mask) && !is_inactive_particle) {
+ 							bool is_static = false;
+ 							if (cull_data.cull->shadow_cache) {
+ 								const Instance *inst = idata.instance;
+diff --git a/servers/rendering/renderer_viewport.cpp b/servers/rendering/renderer_viewport.cpp
+index 2fc053007e..1f85773352 100644
+--- a/servers/rendering/renderer_viewport.cpp
++++ b/servers/rendering/renderer_viewport.cpp
+@@ -407,7 +407,7 @@ void RendererViewport::_draw_3d(Viewport *p_viewport) {
+ 	float screen_mesh_lod_threshold = p_viewport->mesh_lod_threshold / float(p_viewport->size.width);
+ 	RSG::scene->render_camera(p_viewport->render_buffers, p_viewport->camera, p_viewport->scenario, p_viewport->self, p_viewport->internal_size, p_viewport->jitter_phase_count, screen_mesh_lod_threshold, p_viewport->shadow_atlas, p_viewport->window_output_max_value, &p_viewport->render_info);
+ 
+-	if (xr_interface.is_null()) {
++	if (!p_viewport->use_xr) {
+ 		_capture_frame_generation_hudless(p_viewport);
+ 	}
+ 
+diff --git a/servers/rendering/rendering_device.cpp b/servers/rendering/rendering_device.cpp
+index 9d102468fa..f6fcc42c43 100644
+--- a/servers/rendering/rendering_device.cpp
++++ b/servers/rendering/rendering_device.cpp
+@@ -396,9 +396,9 @@ RID RenderingDevice::blas_create(Span<AccelerationStructureGeometry> p_geometrie
+ 
+ 			uint32_t index_stride = (index_buffer->format == INDEX_BUFFER_FORMAT_UINT32 ? sizeof(uint32_t) : sizeof(uint16_t));
+ 			ERR_FAIL_COND_V_MSG((rd_geometry.index_offset + rd_geometry.index_count * index_stride) > index_buffer->size, RID(), "The specified index offset and count are outside the range of the index buffer.");
+-			// max_index is 0xFFFFFFFF when unknown (buffer created without initial data, or release builds).
+-			ERR_FAIL_COND_V_MSG(index_buffer->max_index != 0xFFFFFFFFu && index_buffer->max_index >= rd_geometry.vertex_count, RID(), "The index buffer contains an index that is outside the specified vertex range.");
+-
++#ifdef DEBUG_ENABLED
++			ERR_FAIL_COND_V_MSG(index_buffer->max_index != 0xFFFFFFFF && index_buffer->max_index >= rd_geometry.vertex_count, RID(), "The index buffer contains an index that is outside the specified vertex range.");
++#endif
+ 			rdd_geometry.index_buffer = index_buffer->driver_id;
+ 			rdd_geometry.index_offset = rd_geometry.index_offset;
+ 			rdd_geometry.index_count = rd_geometry.index_count;
+@@ -4012,7 +4012,10 @@ RID RenderingDevice::vertex_buffer_create(uint32_t p_size_bytes, Span<uint8_t> p
+ 	if (async_shared) {
+ 		buffer.usage.set_flag(RDD::BUFFER_USAGE_ASYNC_COMPUTE_SHARED_BIT);
+ 	}
+-	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
++
++	buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
++
++	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn);
+ 	ERR_FAIL_COND_V(!buffer.driver_id, RID());
+ 
+ 	// Vertex buffers are assumed to be immutable unless they don't have initial data or they've been marked for storage explicitly.
+@@ -4512,7 +4515,10 @@ RID RenderingDevice::uniform_buffer_create(uint32_t p_size_bytes, Span<uint8_t>
+ 	if (async_shared) {
+ 		buffer.usage.set_flag(RDD::BUFFER_USAGE_ASYNC_COMPUTE_SHARED_BIT);
+ 	}
+-	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
++
++	buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
++
++	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn);
+ 	ERR_FAIL_COND_V(!buffer.driver_id, RID());
+ 
+ 	// Uniform buffers are assumed to be immutable unless they don't have initial data (or are shared with the async compute queue).
+@@ -6761,7 +6767,7 @@ void RenderingDevice::draw_list_draw_mesh_tasks_indirect_count(DrawListID p_list
+ 	_check_transfer_worker_buffer(count_buffer);
+ }
+ 
+-void RenderingDevice::draw_list_set_viewport(DrawListID p_list, const Rect2 &p_rect) {
++void RenderingDevice::draw_list_set_viewport(DrawListID p_list, const Rect2i &p_rect) {
+ 	ERR_FAIL_COND(!draw_list.active);
+ 
+ 	if (p_rect.get_area() == 0) {
+@@ -11315,6 +11321,7 @@ void RenderingDevice::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(SUPPORTS_RAY_QUERY);
+ 	BIND_ENUM_CONSTANT(SUPPORTS_RAYTRACING_PIPELINE);
+ 	BIND_ENUM_CONSTANT(SUPPORTS_HDR_OUTPUT);
++	BIND_ENUM_CONSTANT(SUPPORTS_RASTERIZATION_RATE_MAP);
+ 	BIND_ENUM_CONSTANT(SUPPORTS_MESH_SHADER);
+ 	BIND_ENUM_CONSTANT(SUPPORTS_MESH_SHADER_INDIRECT_COUNT);
+ 	BIND_ENUM_CONSTANT(SUPPORTS_CLIP_DISTANCE); // Mariner G6.
+diff --git a/servers/rendering/rendering_device.h b/servers/rendering/rendering_device.h
+index b190d201fc..9d4a47779f 100644
+--- a/servers/rendering/rendering_device.h
++++ b/servers/rendering/rendering_device.h
+@@ -1189,6 +1189,10 @@ private:
+ 		InvalidationCallback invalidated_callback = nullptr;
+ 		void *invalidated_callback_userdata = nullptr;
+ 		uint64_t created_frame = 0; // Mariner E6: frames_drawn at creation.
++
++		// Stored for uniform set re-creation during texture replacement.
++		LocalVector<Uniform> bound_uniforms;
++		bool is_linear_pool = false;
+ 	};
+ 
+ 	RID_Owner<UniformSet, true> uniform_set_owner;
+@@ -1607,7 +1611,7 @@ public:
+ 	void draw_list_draw_mesh_tasks_indirect(DrawListID p_list, RID p_buffer, uint32_t p_offset = 0, uint32_t p_draw_count = 1, uint32_t p_stride = 0);
+ 	void draw_list_draw_mesh_tasks_indirect_count(DrawListID p_list, RID p_buffer, uint32_t p_offset, RID p_count_buffer, uint32_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride = 0);
+ 
+-	void draw_list_set_viewport(DrawListID p_list, const Rect2 &p_rect);
++	void draw_list_set_viewport(DrawListID p_list, const Rect2i &p_rect);
+ 	void draw_list_enable_scissor(DrawListID p_list, const Rect2 &p_rect);
+ 	void draw_list_disable_scissor(DrawListID p_list);
+ 
+@@ -1940,6 +1944,13 @@ private:
+ 	void _async_compute_record_frame();
+ 	void _async_compute_submit_frame();
+ 
++#ifdef DEBUG_ENABLED
++	bool draw_graph_reorder_commands = true;
++	bool draw_graph_full_barriers = false;
++
++	void _configure_draw_graph_flags();
++#endif
++
+ 	/**************************/
+ 	/**** QUEUE MANAGEMENT ****/
+ 	/**************************/
+diff --git a/servers/rendering/rendering_device_binds.cpp b/servers/rendering/rendering_device_binds.cpp
+index 6cba4c5d92..3764b59127 100644
+--- a/servers/rendering/rendering_device_binds.cpp
++++ b/servers/rendering/rendering_device_binds.cpp
+@@ -213,7 +213,8 @@ Error RDShaderFile::parse_versions_from_text(const String &p_text, const String
+ 				String error;
+ #ifdef MODULE_GLSLANG_ENABLED
+ 				RD::ShaderSpirvVersion spirv_version = RD::SHADER_SPIRV_VERSION_1_3;
+-				if (i >= RD::SHADER_STAGE_RAYGEN && i <= RD::SHADER_STAGE_INTERSECTION) {
++				// Mariner E7: EXT mesh shading needs SPIR-V 1.4 as well.
++				if ((i >= RD::SHADER_STAGE_RAYGEN && i <= RD::SHADER_STAGE_INTERSECTION) || i == RD::SHADER_STAGE_TASK || i == RD::SHADER_STAGE_MESH) {
+ 					spirv_version = RD::SHADER_SPIRV_VERSION_1_4;
+ 				}
+ 				Vector<uint8_t> spirv = compile_glslang_shader(RD::ShaderStage(i), ShaderIncludeDB::parse_include_files(code), RD::SHADER_LANGUAGE_VULKAN_VERSION_1_1, spirv_version, &error);
+diff --git a/servers/rendering/rendering_device_commons.h b/servers/rendering/rendering_device_commons.h
+index 9d68125f82..fb49c2f097 100644
+--- a/servers/rendering/rendering_device_commons.h
++++ b/servers/rendering/rendering_device_commons.h
+@@ -1070,6 +1070,8 @@ public:
+ 		SUPPORTS_RAY_QUERY,
+ 		SUPPORTS_RAYTRACING_PIPELINE,
+ 		SUPPORTS_HDR_OUTPUT,
++		SUPPORTS_RASTERIZATION_RATE_MAP,
++		SUPPORTS_GPU_MAPPABLE_BUFFER,
+ 		// Mariner E7: task + mesh shaders (draw_list_draw_mesh_tasks*). Vulkan only (VK_EXT_mesh_shader).
+ 		SUPPORTS_MESH_SHADER,
+ 		// Mariner E7: GPU-side draw count (draw_list_draw_mesh_tasks_indirect_count).
+@@ -1170,9 +1172,11 @@ public:
+ 		// Mariner E5d: storage buffers declared as an array (`buffer B { ... } b[N];`) - the number of buffers bound
+ 		// (`length` stays the size of one block). 1 for everything else.
+ 		uint32_t array_count = 1;
++		TextureType texture_type = TEXTURE_TYPE_MAX;
++		DataFormat texture_format = DATA_FORMAT_MAX;
+ 
+ 		bool operator!=(const ShaderUniform &p_other) const {
+-			return binding != p_other.binding || type != p_other.type || writable != p_other.writable || unbounded != p_other.unbounded || stages != p_other.stages || length != p_other.length || array_count != p_other.array_count;
++			return binding != p_other.binding || type != p_other.type || writable != p_other.writable || unbounded != p_other.unbounded || stages != p_other.stages || length != p_other.length || array_count != p_other.array_count || texture_type != p_other.texture_type || texture_format != p_other.texture_format;
+ 		}
+ 
+ 		bool operator<(const ShaderUniform &p_other) const {
+diff --git a/servers/rendering/rendering_device_graph.h b/servers/rendering/rendering_device_graph.h
+index d097ae5129..16fc28a59f 100644
+--- a/servers/rendering/rendering_device_graph.h
++++ b/servers/rendering/rendering_device_graph.h
+@@ -889,6 +889,7 @@ private:
+ 	bool driver_buffer_clears_with_copy_engine : 1;
+ 	bool driver_texture_clears_with_copy_engine : 1;
+ 	bool driver_buffers_require_transitions : 1;
++	bool driver_textures_require_layout_transitions : 1;
+ 	// Mariner E6: this graph records the async compute queue (barriers limited to compute queue stages).
+ 	bool async_compute_queue = false;
+ 	// Mariner E6 (main graph): tracking frame of the async compute graph in this frame, -1 if none, and whether a
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index a7b5fd9d18..5a05278e04 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -2574,7 +2574,6 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("light_directional_set_shadow_mode", "light", "mode"), &RenderingServer::light_directional_set_shadow_mode);
+ 	ClassDB::bind_method(D_METHOD("light_directional_set_blend_splits", "light", "enable"), &RenderingServer::light_directional_set_blend_splits);
+ 	ClassDB::bind_method(D_METHOD("light_directional_set_object_shadow", "light", "layers", "size", "from_cascade"), &RenderingServer::light_directional_set_object_shadow);
+-	ClassDB::bind_method(D_METHOD("light_directional_set_contact_shadow", "light", "length"), &RenderingServer::light_directional_set_contact_shadow);
+ 	ClassDB::bind_method(D_METHOD("light_directional_set_restir_shadow_mode", "light", "mode"), &RenderingServer::light_directional_set_restir_shadow_mode);
+ 	ClassDB::bind_method(D_METHOD("light_directional_set_sky_mode", "light", "mode"), &RenderingServer::light_directional_set_sky_mode);
+ 
+@@ -3682,6 +3681,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("create_local_rendering_device"), &RenderingServer::create_local_rendering_device);
+ 	ClassDB::bind_method(D_METHOD("get_physical_devices"), &RenderingServer::get_physical_devices);
+ 	ClassDB::bind_method(D_METHOD("create_local_rendering_device_on", "device_index"), &RenderingServer::create_local_rendering_device_on);
++#endif // RD_ENABLED
+ 
+ 	ClassDB::bind_method(D_METHOD("is_on_render_thread"), &RenderingServer::is_on_render_thread);
+ 	ClassDB::bind_method(D_METHOD("call_on_render_thread", "callable"), &RenderingServer::call_on_render_thread);
+@@ -3794,15 +3794,13 @@ void RenderingServer::init() {
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/cache_static_after_frames", PROPERTY_HINT_RANGE, "1,600,1"), 30);
+ 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/directional_shadow/cache_light_angle_threshold", PROPERTY_HINT_RANGE, "0,5,0.01,degrees"), 0.1);
+ 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/cache_scrolling", true); // Mariner E10c.
+-	// Mariner E11: screen space contact shadows (Forward+).
+-	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/contact_shadows/steps", PROPERTY_HINT_RANGE, "4,64,1"), 16);
+-	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/contact_shadows/thickness", PROPERTY_HINT_RANGE, "0.001,0.2,0.001"), 0.02);
+-	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/contact_shadows/max_distance", PROPERTY_HINT_RANGE, "1,1000,0.1,suffix:m"), 60.0);
+ 	// Mariner L1b: a screen probe of the DDGI on a random pixel of its tile each frame (true), or on the tile's center.
+ 	GLOBAL_DEF("rendering/global_illumination/ddgi/screen_probes_jitter", false);
+ 	// Mariner L1d: hits of the screen probes' rays that were on screen take the lit color of the previous frame.
+ 	GLOBAL_DEF("rendering/global_illumination/ddgi/screen_probes_reuse_frame", true);
+ 
++	GLOBAL_DEF_RST(PropertyInfo(Variant::BOOL, "rendering/lights_and_shadows/multi_bounce_occlusion/enabled"), false);
++
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/positional_shadow/soft_shadow_filter_quality", PROPERTY_HINT_ENUM, "Hard (Fastest),Soft Very Low (Faster),Soft Low (Fast),Soft Medium (Average),Soft High (Slow),Soft Ultra (Slowest)"), 2);
+ 	GLOBAL_DEF("rendering/lights_and_shadows/positional_shadow/soft_shadow_filter_quality.mobile", 0);
+ 	GLOBAL_DEF("rendering/lights_and_shadows/positional_shadow/atlas_16_bits", true);
+@@ -3838,10 +3836,9 @@ void RenderingServer::init() {
+ 	GLOBAL_DEF_RST("rendering/shading/overrides/force_vertex_shading", false);
+ 	GLOBAL_DEF("rendering/shading/overrides/force_lambert_over_burley", false);
+ 	GLOBAL_DEF("rendering/shading/overrides/force_lambert_over_burley.mobile", true);
+-	// Mariner M1-M3.
++	// Mariner M1, M2.
+ 	GLOBAL_DEF_RST("rendering/shading/overrides/multiscatter_diffuse", true);
+ 	GLOBAL_DEF_RST("rendering/shading/overrides/micro_shadowing", true);
+-	GLOBAL_DEF_RST("rendering/shading/overrides/multi_bounce_ao", true);
+ 
+ 	GLOBAL_DEF_RST("rendering/driver/depth_prepass/enable", true);
+ 	GLOBAL_DEF_RST("rendering/driver/depth_prepass/disable_for_vendors", "PowerVR,Mali,Adreno,Apple");
+@@ -3915,6 +3912,7 @@ void RenderingServer::init() {
+ 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/raytracing/multimesh_blas_cache_ttl_frames", PROPERTY_HINT_RANGE, "1,18000,1"), 3600);
+ 
+ 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/textures/default_filters/texture_mipmap_bias", PROPERTY_HINT_RANGE, "-2,2,0.001"), 0.0f);
++
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/textures/decals/filter", PROPERTY_HINT_ENUM, "Nearest (Fast),Linear (Fast),Nearest Mipmap (Fast),Linear Mipmap (Fast),Nearest Mipmap Anisotropic (Average),Linear Mipmap Anisotropic (Average)"), RSE::DECAL_FILTER_LINEAR_MIPMAPS);
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/textures/light_projectors/filter", PROPERTY_HINT_ENUM, "Nearest (Fast),Linear (Fast),Nearest Mipmap (Fast),Linear Mipmap (Fast),Nearest Mipmap Anisotropic (Average),Linear Mipmap Anisotropic (Average)"), RSE::LIGHT_PROJECTOR_FILTER_LINEAR_MIPMAPS);
+ 
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 8fc407c5a9..9d1cfe9351 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -337,6 +337,7 @@ public:
+ 	virtual void light_set_shadow_caster_mask(RID p_light, uint32_t p_caster_mask) = 0;
+ 	virtual void light_set_restir(RID p_light, bool p_enable) = 0; // Mariner E20.
+ 	virtual void light_set_clip_volume(RID p_light, bool p_enable, const Vector3 &p_offset, const Vector3 &p_size) = 0; // Mariner G3.
++	virtual void light_set_allow_contact_shadows(RID p_light, bool p_enable) = 0;
+ 
+ 	virtual void light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mode) = 0;
+ 	virtual void light_set_max_sdfgi_cascade(RID p_light, uint32_t p_cascade) = 0;
+@@ -350,7 +351,6 @@ public:
+ 	virtual void light_directional_set_shadow_mode(RID p_light, RSE::LightDirectionalShadowMode p_mode) = 0;
+ 	virtual void light_directional_set_blend_splits(RID p_light, bool p_enable) = 0;
+ 	virtual void light_directional_set_object_shadow(RID p_light, uint32_t p_layers, int p_size, int p_from_cascade) = 0; // Mariner E10b.
+-	virtual void light_directional_set_contact_shadow(RID p_light, float p_length) = 0; // Mariner E11.
+ 	virtual void light_directional_set_restir_shadow_mode(RID p_light, int p_mode) = 0; // Mariner E20d.
+ 	virtual void light_directional_set_sky_mode(RID p_light, RSE::LightDirectionalSkyMode p_mode) = 0;
+ 
+@@ -1125,6 +1125,7 @@ public:
+ 	// Mariner E8: physical devices of the active driver and local devices on any of them.
+ 	TypedArray<Dictionary> get_physical_devices() const;
+ 	RenderingDevice *create_local_rendering_device_on(int p_device_index) const;
++#endif // RD_ENABLED
+ 
+ 	bool is_render_loop_enabled() const;
+ 	void set_render_loop_enabled(bool p_enabled);
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 65255a23f5..8b21eabbb4 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -521,7 +521,6 @@ public:
+ 	FUNC2(light_directional_set_shadow_mode, RID, RSE::LightDirectionalShadowMode)
+ 	FUNC2(light_directional_set_blend_splits, RID, bool)
+ 	FUNC4(light_directional_set_object_shadow, RID, uint32_t, int, int)
+-	FUNC2(light_directional_set_contact_shadow, RID, float)
+ 	FUNC2(light_directional_set_restir_shadow_mode, RID, int)
+ 	FUNC2(light_directional_set_sky_mode, RID, RSE::LightDirectionalSkyMode)
+ 
+diff --git a/servers/rendering/storage/light_storage.h b/servers/rendering/storage/light_storage.h
+index ac6f11cfae..37b4d67b4b 100644
+--- a/servers/rendering/storage/light_storage.h
++++ b/servers/rendering/storage/light_storage.h
+@@ -89,9 +89,6 @@ public:
+ 	// Mariner E21: shadow_transform[5] holds the translucent shadow map of the light this frame.
+ 	virtual void light_instance_set_directional_translucent_shadow(RID p_light_instance, bool p_enabled) {}
+ 
+-	// Mariner E11: screen space contact shadows of a directional light, ray length in meters (0: off).
+-	virtual void light_directional_set_contact_shadow(RID p_light, float p_length) {}
+-	virtual float light_directional_get_contact_shadow(RID p_light) const { return 0.0; }
+ 	virtual void light_directional_set_restir_shadow_mode(RID p_light, int p_mode) {} // Mariner E20d.
+ 	virtual int light_directional_get_restir_shadow_mode(RID p_light) const { return 0; }
+ 	virtual void light_directional_set_sky_mode(RID p_light, RSE::LightDirectionalSkyMode p_mode) = 0;
+diff --git a/servers/rendering/storage/material_storage.h b/servers/rendering/storage/material_storage.h
+index 4b28e35bc0..e960d23919 100644
+--- a/servers/rendering/storage/material_storage.h
++++ b/servers/rendering/storage/material_storage.h
+@@ -30,6 +30,7 @@
+ 
+ #pragma once
+ 
++#include "core/templates/local_vector.h"
+ #include "servers/rendering/rendering_server_enums.h"
+ #include "servers/rendering/rendering_server_types.h"
+ #include "servers/rendering/storage/utilities.h"
+diff --git a/tests/mariner/test_mariner_aa1.cpp b/tests/mariner/test_mariner_aa1.cpp
+index 63edb3f603..193cd0d4f7 100644
+--- a/tests/mariner/test_mariner_aa1.cpp
++++ b/tests/mariner/test_mariner_aa1.cpp
+@@ -268,14 +268,16 @@ TEST_CASE("[Mariner][AA3] BaseMaterial3D.wire_antialiasing: the generated shader
+ }
+ 
+ TEST_CASE("[Mariner][AA4] Mobile: the alpha_fringe_pass specialization bit") {
+-	// scene_forward_mobile_inc.glsl reads sc_alpha_fringe_pass() as bit 31 of packed_1.
++	// scene_forward_mobile_inc.glsl reads sc_alpha_fringe_pass() as bit 3 of packed_2 (4.8 took the padding bit 31
++	// of packed_1 for use_lightmap_specular).
+ 	RendererSceneRenderImplementation::SceneShaderForwardMobile::ShaderSpecialization specialization = {};
+ 	specialization.alpha_fringe_pass = 1;
+ 	CHECK(specialization.packed_0 == 0u);
+-	CHECK(specialization.packed_1 == (1u << 31));
++	CHECK(specialization.packed_1 == 0u);
++	CHECK(specialization.packed_2 == (1u << 3));
+ 	specialization = {};
+-	specialization.directional_light_blend_splits = 255;
+-	CHECK((specialization.packed_1 >> 31) == 0u);
++	specialization.multimesh_has_custom_data2 = 1; // Mariner E14c: bit 2 of packed_2.
++	CHECK(specialization.packed_2 == (1u << 2));
+ }
+ 
+ } // namespace TestMarinerAA1
+diff --git a/tests/mariner/test_mariner_async_compute.cpp b/tests/mariner/test_mariner_async_compute.cpp
+index 41eecd3f74..429269f02c 100644
+--- a/tests/mariner/test_mariner_async_compute.cpp
++++ b/tests/mariner/test_mariner_async_compute.cpp
+@@ -134,13 +134,13 @@ TEST_CASE("[Mariner][E6] RenderingDevice async compute methods are bound") {
+ 	};
+ 	for (const Method &m : methods) {
+ 		INFO(m.name);
+-		MethodBind *method = ClassDB::get_method("RenderingDevice", m.name);
++		const MethodBind *method = ClassDB::get_method("RenderingDevice", m.name);
+ 		REQUIRE(method != nullptr);
+ 		CHECK(method->get_argument_count() == m.arguments);
+ 		CHECK(method->get_argument_type(-1) == m.return_type);
+ 	}
+ 	// The compute list API is unchanged.
+-	MethodBind *push_constant = ClassDB::get_method("RenderingDevice", "compute_list_set_push_constant");
++	const MethodBind *push_constant = ClassDB::get_method("RenderingDevice", "compute_list_set_push_constant");
+ 	REQUIRE(push_constant != nullptr);
+ 	CHECK(push_constant->get_argument_count() == 3);
+ 	CHECK(ClassDB::has_method("RenderingDevice", "compute_list_add_barrier"));
+diff --git a/tests/mariner/test_mariner_ddgi.cpp b/tests/mariner/test_mariner_ddgi.cpp
+index 671c76e6c3..8ff5e792d7 100644
+--- a/tests/mariner/test_mariner_ddgi.cpp
++++ b/tests/mariner/test_mariner_ddgi.cpp
+@@ -89,7 +89,7 @@ TEST_CASE("[Mariner][E12] Environment DDGI properties") {
+ 		}
+ 	}
+ 
+-	MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_ddgi");
++	const MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_ddgi");
+ 	REQUIRE(m != nullptr);
+ 	CHECK(m->get_argument_count() == 9);
+ 	CHECK(m->get_argument_type(2) == Variant::VECTOR3I);
+@@ -313,7 +313,7 @@ TEST_CASE("[Mariner][E12] DDGIVolume3D: properties, probe layout and the Renderi
+ 	RenderDDGI::local_volume_layout(Transform3D(Basis().scaled(Vector3(2, 2, 2)), Vector3()), Vector3(4, 4, 4), 1.0, count, spacing, g2w);
+ 	CHECK(g2w.basis.is_orthonormal());
+ 
+-	MethodBind *m = ClassDB::get_method("RenderingServer", "scenario_set_ddgi_volume");
++	const MethodBind *m = ClassDB::get_method("RenderingServer", "scenario_set_ddgi_volume");
+ 	REQUIRE(m != nullptr);
+ 	CHECK(m->get_argument_count() == 7);
+ 	CHECK(m->get_argument_type(2) == Variant::TRANSFORM3D);
+@@ -337,7 +337,7 @@ TEST_CASE("[Mariner][E12] GeometryInstance3D raytracing mode and opacity") {
+ 	m->set_raytracing_opacity(-0.5);
+ 	CHECK(m->get_raytracing_opacity() == 0.0);
+ 	memdelete(m);
+-	MethodBind *mb = ClassDB::get_method("RenderingServer", "instance_geometry_set_raytracing");
++	const MethodBind *mb = ClassDB::get_method("RenderingServer", "instance_geometry_set_raytracing");
+ 	REQUIRE(mb != nullptr);
+ 	CHECK(mb->get_argument_count() == 3);
+ 	CHECK(int(RSE::RAYTRACING_MODE_DEFAULT) == int(GeometryInstance3D::RAYTRACING_MODE_DEFAULT));
+diff --git a/tests/mariner/test_mariner_e13b.cpp b/tests/mariner/test_mariner_e13b.cpp
+index 4585c7bc6b..6af45a80a9 100644
+--- a/tests/mariner/test_mariner_e13b.cpp
++++ b/tests/mariner/test_mariner_e13b.cpp
+@@ -43,7 +43,7 @@ namespace TestMarinerE13b {
+ TEST_CASE("[Mariner][E13b] RenderSceneBuffersRD.get_hiz") {
+ 	CHECK(ClassDB::has_method("RenderSceneBuffersRD", "get_hiz"));
+ 	CHECK(ClassDB::has_method("RenderSceneBuffersRD", "get_hiz_mipmap_count"));
+-	MethodBind *m = ClassDB::get_method("RenderSceneBuffersRD", "get_hiz");
++	const MethodBind *m = ClassDB::get_method("RenderSceneBuffersRD", "get_hiz");
+ 	REQUIRE(m != nullptr);
+ 	CHECK(m->get_argument_count() == 1);
+ 	CHECK(m->get_default_argument_count() == 1);
+diff --git a/tests/mariner/test_mariner_e14.cpp b/tests/mariner/test_mariner_e14.cpp
+index ac1cd356da..fbbdbb9701 100644
+--- a/tests/mariner/test_mariner_e14.cpp
++++ b/tests/mariner/test_mariner_e14.cpp
+@@ -183,7 +183,7 @@ static bool inside(const Vector4 p_planes[4], const Vector3 &p_point, float p_ra
+ }
+ 
+ TEST_CASE("[Mariner][E14b] API") {
+-	MethodBind *m = ClassDB::get_method("RenderingServer", "multimesh_set_indirect_shadow_culling");
++	const MethodBind *m = ClassDB::get_method("RenderingServer", "multimesh_set_indirect_shadow_culling");
+ 	REQUIRE(m != nullptr);
+ 	CHECK(m->get_argument_count() == 2);
+ 	CHECK(ClassDB::get_method("RenderingServer", "multimesh_get_shadow_command_buffer_rd_rid") != nullptr);
+diff --git a/tests/mariner/test_mariner_e14c.cpp b/tests/mariner/test_mariner_e14c.cpp
+index ba608b30f0..3eba7d8cba 100644
+--- a/tests/mariner/test_mariner_e14c.cpp
++++ b/tests/mariner/test_mariner_e14c.cpp
+@@ -77,7 +77,7 @@ TEST_CASE("[Mariner][E14c] MultiMesh.use_custom_data2") {
+ 	ERR_PRINT_ON;
+ 
+ 	CHECK(ClassDB::has_property("MultiMesh", "use_custom_data2"));
+-	MethodBind *m = ClassDB::get_method("RenderingServer", "multimesh_allocate_data");
++	const MethodBind *m = ClassDB::get_method("RenderingServer", "multimesh_allocate_data");
+ 	REQUIRE(m != nullptr);
+ 	CHECK(m->get_argument_count() == 7);
+ 	CHECK(ClassDB::has_method("RenderingServer", "multimesh_instance_set_custom_data2"));
+diff --git a/tests/mariner/test_mariner_e15.cpp b/tests/mariner/test_mariner_e15.cpp
+index dd848e6c2e..7b7ece53f5 100644
+--- a/tests/mariner/test_mariner_e15.cpp
++++ b/tests/mariner/test_mariner_e15.cpp
+@@ -73,7 +73,7 @@ TEST_CASE("[Mariner][E15a] Motion blur API and settings") {
+ 			}
+ 		}
+ 	}
+-	MethodBind *m = ClassDB::get_method("RenderingServer", "camera_attributes_set_motion_blur");
++	const MethodBind *m = ClassDB::get_method("RenderingServer", "camera_attributes_set_motion_blur");
+ 	REQUIRE(m != nullptr);
+ 	CHECK(m->get_argument_count() == 5);
+ 	CHECK(ProjectSettings::get_singleton()->has_setting("rendering/camera/motion_blur/samples"));
+@@ -134,7 +134,7 @@ TEST_CASE("[Mariner][E15b] Lens flare API and settings") {
+ 		CHECK(ClassDB::get_property_info(cls, "lens_dirt_texture", &pi));
+ 		CHECK(pi.type == Variant::OBJECT);
+ 	}
+-	MethodBind *m = ClassDB::get_method("RenderingServer", "camera_attributes_set_lens_flare");
++	const MethodBind *m = ClassDB::get_method("RenderingServer", "camera_attributes_set_lens_flare");
+ 	REQUIRE(m != nullptr);
+ 	CHECK(m->get_argument_count() == 10);
+ 	m = ClassDB::get_method("RenderingServer", "camera_attributes_set_lens_dirt");
+diff --git a/tests/mariner/test_mariner_f.cpp b/tests/mariner/test_mariner_f.cpp
+index 9ec27cbc11..8334ea6316 100644
+--- a/tests/mariner/test_mariner_f.cpp
++++ b/tests/mariner/test_mariner_f.cpp
+@@ -95,13 +95,12 @@ TEST_CASE("[Mariner][F3] White balance matrix") {
+ 	CHECK(magenta.y < magenta.z);
+ }
+ 
+-TEST_CASE("[Mariner][M1-M3] Shading overrides") {
++TEST_CASE("[Mariner][M1-M2] Shading overrides") {
+ 	CHECK(ProjectSettings::get_singleton()->has_setting("rendering/shading/overrides/multiscatter_diffuse"));
+ 	CHECK(ProjectSettings::get_singleton()->has_setting("rendering/shading/overrides/micro_shadowing"));
+-	CHECK(ProjectSettings::get_singleton()->has_setting("rendering/shading/overrides/multi_bounce_ao"));
++	CHECK_FALSE(ProjectSettings::get_singleton()->has_setting("rendering/shading/overrides/multi_bounce_ao")); // M3: 4.8's multi-bounce occlusion.
+ 	CHECK(bool(GLOBAL_GET("rendering/shading/overrides/multiscatter_diffuse")));
+ 	CHECK(bool(GLOBAL_GET("rendering/shading/overrides/micro_shadowing")));
+-	CHECK(bool(GLOBAL_GET("rendering/shading/overrides/multi_bounce_ao")));
+ }
+ 
+ } // namespace TestMarinerF
+diff --git a/tests/mariner/test_mariner_framegen.cpp b/tests/mariner/test_mariner_framegen.cpp
+index 59b0b5d5b4..d4dd3651b5 100644
+--- a/tests/mariner/test_mariner_framegen.cpp
++++ b/tests/mariner/test_mariner_framegen.cpp
+@@ -264,7 +264,7 @@ TEST_SUITE("[Mariner][FrameGeneration]") {
+ 	}
+ 
+ 	TEST_CASE("[Mariner][E3] RenderingServer binding, render buffers flag, PCL ping window event, renderer fallback") {
+-		MethodBind *method = ClassDB::get_method("RenderingServer", "viewport_set_frame_generation");
++		const MethodBind *method = ClassDB::get_method("RenderingServer", "viewport_set_frame_generation");
+ 		REQUIRE(method != nullptr);
+ 		CHECK(method->get_argument_count() == 2);
+ 
+diff --git a/tests/mariner/test_mariner_g1.cpp b/tests/mariner/test_mariner_g1.cpp
+index 294ed634f4..f6f813ec76 100644
+--- a/tests/mariner/test_mariner_g1.cpp
++++ b/tests/mariner/test_mariner_g1.cpp
+@@ -93,7 +93,7 @@ TEST_CASE("[Mariner][G1a] Environment overhead map properties") {
+ 	}
+ 	CHECK(found == 8);
+ 
+-	MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_overhead_map");
++	const MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_overhead_map");
+ 	REQUIRE(m != nullptr);
+ 	CHECK(m->get_argument_count() == 9);
+ }
+@@ -179,7 +179,7 @@ TEST_CASE("[Mariner][G1c] GPUParticles3D collision with the overhead map") {
+ 	PropertyInfo pi;
+ 	CHECK(ClassDB::get_property_info("GPUParticles3D", "collision_overhead_map", &pi));
+ 	memdelete(particles);
+-	MethodBind *m = ClassDB::get_method("RenderingServer", "particles_set_overhead_map_collision");
++	const MethodBind *m = ClassDB::get_method("RenderingServer", "particles_set_overhead_map_collision");
+ 	REQUIRE(m != nullptr);
+ 	CHECK(m->get_argument_count() == 2);
+ }
+diff --git a/tests/mariner/test_mariner_g2.cpp b/tests/mariner/test_mariner_g2.cpp
+index 72f65cac70..4cd43db224 100644
+--- a/tests/mariner/test_mariner_g2.cpp
++++ b/tests/mariner/test_mariner_g2.cpp
+@@ -68,7 +68,7 @@ TEST_CASE("[Mariner][G2] CameraAttributes histogram auto exposure properties") {
+ 		PropertyInfo pi;
+ 		CHECK_MESSAGE(ClassDB::get_property_info("CameraAttributesPhysical", name, &pi), name);
+ 	}
+-	MethodBind *m = ClassDB::get_method("RenderingServer", "camera_attributes_set_auto_exposure_histogram");
++	const MethodBind *m = ClassDB::get_method("RenderingServer", "camera_attributes_set_auto_exposure_histogram");
+ 	REQUIRE(m != nullptr);
+ 	CHECK(m->get_argument_count() == 6);
+ }
+diff --git a/tests/mariner/test_mariner_g3.cpp b/tests/mariner/test_mariner_g3.cpp
+index 9c21c5e39e..439d39f6f4 100644
+--- a/tests/mariner/test_mariner_g3.cpp
++++ b/tests/mariner/test_mariner_g3.cpp
+@@ -68,7 +68,7 @@ TEST_CASE("[Mariner][G3] Light3D clip volume properties") {
+ 		PropertyInfo pi;
+ 		CHECK_MESSAGE(ClassDB::get_property_info("SpotLight3D", name, &pi), name);
+ 	}
+-	MethodBind *m = ClassDB::get_method("RenderingServer", "light_set_clip_volume");
++	const MethodBind *m = ClassDB::get_method("RenderingServer", "light_set_clip_volume");
+ 	REQUIRE(m != nullptr);
+ 	CHECK(m->get_argument_count() == 4);
+ 	// The light buffer grew by the box: static_assert in light_storage.h (272 bytes, light_data_inc.glsl).
+diff --git a/tests/mariner/test_mariner_g4.cpp b/tests/mariner/test_mariner_g4.cpp
+index 738141250b..10cf3db16e 100644
+--- a/tests/mariner/test_mariner_g4.cpp
++++ b/tests/mariner/test_mariner_g4.cpp
+@@ -72,7 +72,7 @@ TEST_CASE("[Mariner][G4] Environment.wetness and WETNESS") {
+ 	CHECK(env->get_wetness() == doctest::Approx(0.7));
+ 	env->set_wetness(2.0);
+ 	CHECK(env->get_wetness() == doctest::Approx(1.0));
+-	MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_wetness");
++	const MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_wetness");
+ 	REQUIRE(m != nullptr);
+ 	CHECK(m->get_argument_count() == 2);
+ 
+diff --git a/tests/mariner/test_mariner_g4b.cpp b/tests/mariner/test_mariner_g4b.cpp
+index a79753ec60..4027ed4bb5 100644
+--- a/tests/mariner/test_mariner_g4b.cpp
++++ b/tests/mariner/test_mariner_g4b.cpp
+@@ -73,7 +73,7 @@ TEST_CASE("[Mariner][G4b] Environment.snow and SNOW") {
+ 	CHECK(env->get_snow() == doctest::Approx(0.4));
+ 	env->set_snow(-1.0);
+ 	CHECK(env->get_snow() == doctest::Approx(0.0));
+-	MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_snow");
++	const MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_snow");
+ 	REQUIRE(m != nullptr);
+ 	CHECK(m->get_argument_count() == 2);
+ 
+diff --git a/tests/mariner/test_mariner_hiz.cpp b/tests/mariner/test_mariner_hiz.cpp
+index a74b5a7ad4..755e9b792a 100644
+--- a/tests/mariner/test_mariner_hiz.cpp
++++ b/tests/mariner/test_mariner_hiz.cpp
+@@ -88,7 +88,7 @@ TEST_CASE("[Mariner][E13] Viewport and RenderingServer API") {
+ 	CHECK(pi.type == Variant::FLOAT);
+ 	CHECK(ClassDB::get_property_info("Viewport", "hiz_occlusion_reference", &pi));
+ 	CHECK(pi.type == Variant::TRANSFORM3D);
+-	MethodBind *m = ClassDB::get_method("RenderingServer", "viewport_set_use_hiz_occlusion_culling");
++	const MethodBind *m = ClassDB::get_method("RenderingServer", "viewport_set_use_hiz_occlusion_culling");
+ 	REQUIRE(m != nullptr);
+ 	CHECK(m->get_argument_count() == 2);
+ 	m = ClassDB::get_method("RenderingServer", "viewport_set_hiz_occlusion_reference");
+diff --git a/tests/mariner/test_mariner_l1.cpp b/tests/mariner/test_mariner_l1.cpp
+index 2597f3ee1a..b6935f20a6 100644
+--- a/tests/mariner/test_mariner_l1.cpp
++++ b/tests/mariner/test_mariner_l1.cpp
+@@ -72,7 +72,7 @@ TEST_CASE("[Mariner][L1] Environment screen probe properties and defaults") {
+ 	}
+ 	CHECK(found == 3);
+ 	CHECK(ClassDB::has_method("RenderingServer", "environment_set_ddgi_screen_probes"));
+-	MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_ddgi_screen_probes");
++	const MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_ddgi_screen_probes");
+ 	REQUIRE(m != nullptr);
+ 	CHECK(m->get_argument_count() == 4);
+ }
+@@ -162,7 +162,7 @@ TEST_CASE("[Mariner][L2] Environment reflection properties, clamping and the Ren
+ 		}
+ 	}
+ 	CHECK(found == 2);
+-	MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_ddgi_reflections");
++	const MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_ddgi_reflections");
+ 	REQUIRE(m != nullptr);
+ 	CHECK(m->get_argument_count() == 3);
+ }
+diff --git a/tests/mariner/test_mariner_mesh_shaders.cpp b/tests/mariner/test_mariner_mesh_shaders.cpp
+index b1c3387dd8..b9c0579569 100644
+--- a/tests/mariner/test_mariner_mesh_shaders.cpp
++++ b/tests/mariner/test_mariner_mesh_shaders.cpp
+@@ -180,11 +180,12 @@ TEST_CASE("[Mariner][E7] Shader stages, features and limits are appended") {
+ 	CHECK(String(RD::SHADER_STAGE_NAMES[RD::SHADER_STAGE_TASK]) == "Task");
+ 	CHECK(String(RD::SHADER_STAGE_NAMES[RD::SHADER_STAGE_MESH]) == "Mesh");
+ 
+-	// Features: appended after SUPPORTS_HDR_OUTPUT.
++	// Features: appended after 4.8's (SUPPORTS_RASTERIZATION_RATE_MAP, SUPPORTS_GPU_MAPPABLE_BUFFER).
+ 	CHECK(int(RD::SUPPORTS_RAYTRACING_PIPELINE) == 12);
+ 	CHECK(int(RD::SUPPORTS_HDR_OUTPUT) == 13);
+-	CHECK(int(RD::SUPPORTS_MESH_SHADER) == 14);
+-	CHECK(int(RD::SUPPORTS_MESH_SHADER_INDIRECT_COUNT) == 15);
++	CHECK(int(RD::SUPPORTS_GPU_MAPPABLE_BUFFER) == 15);
++	CHECK(int(RD::SUPPORTS_MESH_SHADER) == 16);
++	CHECK(int(RD::SUPPORTS_MESH_SHADER_INDIRECT_COUNT) == 17);
+ 
+ 	// Limits: appended after LIMIT_MAX_SHADER_VARYINGS (48), consecutive.
+ 	CHECK(int(RD::LIMIT_METALFX_TEMPORAL_SCALER_MIN_SCALE) == 46);
+@@ -432,7 +433,7 @@ TEST_CASE("[Mariner][E7] RenderingDevice mesh shading API") {
+ 	};
+ 	for (const Method &m : methods) {
+ 		INFO(m.name);
+-		MethodBind *method = ClassDB::get_method("RenderingDevice", m.name);
++		const MethodBind *method = ClassDB::get_method("RenderingDevice", m.name);
+ 		REQUIRE(method != nullptr);
+ 		CHECK(method->get_argument_count() == m.arguments);
+ 		CHECK(method->get_default_argument_count() == m.default_arguments);
+@@ -440,7 +441,7 @@ TEST_CASE("[Mariner][E7] RenderingDevice mesh shading API") {
+ 	}
+ 	CHECK(RD::MESH_TASKS_INDIRECT_COMMAND_SIZE == 12);
+ 	// The vertex draw API is unchanged.
+-	MethodBind *draw = ClassDB::get_method("RenderingDevice", "draw_list_draw");
++	const MethodBind *draw = ClassDB::get_method("RenderingDevice", "draw_list_draw");
+ 	REQUIRE(draw != nullptr);
+ 	CHECK(draw->get_argument_count() == 4);
+ }
+diff --git a/tests/mariner/test_mariner_pathtracing.cpp b/tests/mariner/test_mariner_pathtracing.cpp
+index ed5390157f..5921eeeab5 100644
+--- a/tests/mariner/test_mariner_pathtracing.cpp
++++ b/tests/mariner/test_mariner_pathtracing.cpp
+@@ -264,7 +264,7 @@ TEST_SUITE("[Mariner][Pathtracing]") {
+ 		};
+ 		for (const Method &m : methods) {
+ 			INFO(m.cls, ".", m.name);
+-			MethodBind *method = ClassDB::get_method(m.cls, m.name);
++			const MethodBind *method = ClassDB::get_method(m.cls, m.name);
+ 			REQUIRE(method != nullptr);
+ 			CHECK(method->get_argument_count() == m.args);
+ 		}
+diff --git a/tests/mariner/test_mariner_raytracing.cpp b/tests/mariner/test_mariner_raytracing.cpp
+index 8adbeb40c8..0604bb66bd 100644
+--- a/tests/mariner/test_mariner_raytracing.cpp
++++ b/tests/mariner/test_mariner_raytracing.cpp
+@@ -152,7 +152,7 @@ TEST_SUITE("[Mariner][Raytracing]") {
+ 	}
+ 
+ 	TEST_CASE("[Mariner][E5a] RenderingServer.viewport_set_raytracing_scene binding and project settings") {
+-		MethodBind *method = ClassDB::get_method("RenderingServer", "viewport_set_raytracing_scene");
++		const MethodBind *method = ClassDB::get_method("RenderingServer", "viewport_set_raytracing_scene");
+ 		REQUIRE(method != nullptr);
+ 		CHECK(method->get_argument_count() == 4);
+ 		CHECK(method->get_default_argument_count() == 2);
+diff --git a/tests/mariner/test_mariner_second_gpu.cpp b/tests/mariner/test_mariner_second_gpu.cpp
+index 2965eaeb03..9b2145a66f 100644
+--- a/tests/mariner/test_mariner_second_gpu.cpp
++++ b/tests/mariner/test_mariner_second_gpu.cpp
+@@ -57,13 +57,13 @@ namespace TestMarinerSecondGPU {
+ using RD = RenderingDevice;
+ 
+ TEST_CASE("[Mariner][E8] RenderingServer methods are bound") {
+-	MethodBind *list = ClassDB::get_method("RenderingServer", "get_physical_devices");
++	const MethodBind *list = ClassDB::get_method("RenderingServer", "get_physical_devices");
+ 	REQUIRE(list != nullptr);
+ 	CHECK(list->get_argument_count() == 0);
+ 	CHECK(list->get_argument_type(-1) == Variant::ARRAY);
+ 	CHECK(list->is_const());
+ 
+-	MethodBind *create = ClassDB::get_method("RenderingServer", "create_local_rendering_device_on");
++	const MethodBind *create = ClassDB::get_method("RenderingServer", "create_local_rendering_device_on");
+ 	REQUIRE(create != nullptr);
+ 	CHECK(create->get_argument_count() == 1);
+ 	CHECK(create->get_argument_type(0) == Variant::INT);
+@@ -85,7 +85,7 @@ TEST_CASE("[Mariner][E8] RenderingServer methods are bound") {
+ 	CHECK(found);
+ 
+ 	// The upstream local device API is unchanged.
+-	MethodBind *local = ClassDB::get_method("RenderingServer", "create_local_rendering_device");
++	const MethodBind *local = ClassDB::get_method("RenderingServer", "create_local_rendering_device");
+ 	REQUIRE(local != nullptr);
+ 	CHECK(local->get_argument_count() == 0);
+ }
+diff --git a/tests/mariner/test_mariner_shadow_cache.cpp b/tests/mariner/test_mariner_shadow_cache.cpp
+index 0021b03159..fea054eb70 100644
+--- a/tests/mariner/test_mariner_shadow_cache.cpp
++++ b/tests/mariner/test_mariner_shadow_cache.cpp
+@@ -48,18 +48,18 @@ TEST_FORCE_LINK(test_mariner_shadow_cache)
+ namespace TestMarinerShadowCache {
+ 
+ TEST_CASE("[Mariner][E10] RenderingServer API and enum") {
+-	MethodBind *set_enabled = ClassDB::get_method("RenderingServer", "directional_shadow_cache_set_enabled");
++	const MethodBind *set_enabled = ClassDB::get_method("RenderingServer", "directional_shadow_cache_set_enabled");
+ 	REQUIRE(set_enabled != nullptr);
+ 	CHECK(set_enabled->get_argument_count() == 1);
+ 	CHECK(set_enabled->get_argument_type(0) == Variant::BOOL);
+ 
+-	MethodBind *stats = ClassDB::get_method("RenderingServer", "directional_shadow_cache_get_stats");
++	const MethodBind *stats = ClassDB::get_method("RenderingServer", "directional_shadow_cache_get_stats");
+ 	REQUIRE(stats != nullptr);
+ 	CHECK(stats->get_argument_count() == 0);
+ 	CHECK(stats->get_argument_type(-1) == Variant::DICTIONARY);
+ 	CHECK(stats->is_const());
+ 
+-	MethodBind *mode = ClassDB::get_method("RenderingServer", "instance_geometry_set_shadow_cache_mode");
++	const MethodBind *mode = ClassDB::get_method("RenderingServer", "instance_geometry_set_shadow_cache_mode");
+ 	REQUIRE(mode != nullptr);
+ 	CHECK(mode->get_argument_count() == 2);
+ 	CHECK(mode->get_argument_type(0) == Variant::RID);
+@@ -194,7 +194,7 @@ TEST_CASE("[Mariner][E10b] DirectionalLight3D object shadow: properties, default
+ 		CHECK(valid);
+ 	}
+ 
+-	MethodBind *m = ClassDB::get_method("RenderingServer", "light_directional_set_object_shadow");
++	const MethodBind *m = ClassDB::get_method("RenderingServer", "light_directional_set_object_shadow");
+ 	REQUIRE(m != nullptr);
+ 	CHECK(m->get_argument_count() == 4);
+ 	CHECK(m->get_argument_type(0) == Variant::RID);
+diff --git a/tests/mariner/test_mariner_v4.cpp b/tests/mariner/test_mariner_v4.cpp
+index a3baf7a111..3531ae901f 100644
+--- a/tests/mariner/test_mariner_v4.cpp
++++ b/tests/mariner/test_mariner_v4.cpp
+@@ -46,7 +46,7 @@ namespace TestMarinerV4 {
+ TEST_CASE("[Mariner][V4] cluster streaming setting and stats") {
+ 	CHECK(ProjectSettings::get_singleton()->has_setting("rendering/mesh_lod/cluster_streaming/pool_size_mb"));
+ 	CHECK(int(ProjectSettings::get_singleton()->get_setting("rendering/mesh_lod/cluster_streaming/pool_size_mb")) == 0); // Off by default.
+-	MethodBind *method = ClassDB::get_method("RenderingServer", "cluster_streaming_get_stats");
++	const MethodBind *method = ClassDB::get_method("RenderingServer", "cluster_streaming_get_stats");
+ 	REQUIRE(method != nullptr);
+ 	CHECK(method->get_argument_count() == 0);
+ 	CHECK(method->is_const());
+diff --git a/tests/mariner/test_mariner_v5.cpp b/tests/mariner/test_mariner_v5.cpp
+index 9a269c2912..baa43fc6b5 100644
+--- a/tests/mariner/test_mariner_v5.cpp
++++ b/tests/mariner/test_mariner_v5.cpp
+@@ -59,8 +59,8 @@ TEST_CASE("[Mariner][V5] MultiMesh.software_raster and the RenderingServer metho
+ 		found = found || (p.name == "software_raster" && p.type == Variant::BOOL);
+ 	}
+ 	CHECK(found);
+-	MethodBind *set = ClassDB::get_method("RenderingServer", "multimesh_set_software_raster");
+-	MethodBind *get = ClassDB::get_method("RenderingServer", "multimesh_get_software_raster");
++	const MethodBind *set = ClassDB::get_method("RenderingServer", "multimesh_set_software_raster");
++	const MethodBind *get = ClassDB::get_method("RenderingServer", "multimesh_get_software_raster");
+ 	REQUIRE(set != nullptr);
+ 	REQUIRE(get != nullptr);
+ 	CHECK(set->get_argument_count() == 2);

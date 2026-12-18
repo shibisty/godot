@@ -1,0 +1,650 @@
+From 92d0f21289a916af9dfcc23bbadea6b542d84faf Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 07:59:54 +0000
+Subject: [PATCH] V2: GPU cluster LOD of single meshes in Forward+
+
+Surfaces with a cluster DAG (ArrayMesh.build_cluster_lod(), V1) drawn by the
+camera of a scene render get a compute pass that picks the DAG cut by screen
+error (Viewport.mesh_lod_threshold pixels, 0: full detail) into their own index
+buffers - the camera list (clusters inside the view) and the shadow list (the
+whole cut) - with indirect draw commands; the passes draw the surface as usual
+with these indices. Stats: render buffer texture mariner_cluster_lod/stats.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/ArrayMesh.xml                     |   3 +-
+ .../forward_clustered/render_cluster_lod.cpp  | 228 ++++++++++++++++++
+ .../forward_clustered/render_cluster_lod.h    |  91 +++++++
+ .../render_forward_clustered.cpp              |  68 +++++-
+ .../render_forward_clustered.h                |   5 +
+ .../forward_clustered/cluster_select.glsl     | 104 ++++++++
+ .../renderer_rd/storage_rd/mesh_storage.h     |   9 +
+ 7 files changed, 505 insertions(+), 3 deletions(-)
+ create mode 100644 servers/rendering/renderer_rd/forward_clustered/render_cluster_lod.cpp
+ create mode 100644 servers/rendering/renderer_rd/forward_clustered/render_cluster_lod.h
+ create mode 100644 servers/rendering/renderer_rd/shaders/forward_clustered/cluster_select.glsl
+
+diff --git a/doc/classes/ArrayMesh.xml b/doc/classes/ArrayMesh.xml
+index 46a2f4646..f9e19443c 100644
+--- a/doc/classes/ArrayMesh.xml
++++ b/doc/classes/ArrayMesh.xml
+@@ -79,7 +79,8 @@
+ 		<method name="build_cluster_lod">
+ 			<return type="int" enum="Error" />
+ 			<description>
+-				Builds the cluster LOD of every indexed triangle surface: the triangles split into clusters of up to 128, then level by level groups of about 8 neighbouring clusters merged, simplified to half with their border locked and split again, until one cluster (or a group that doesn't simplify) is left. Every cluster keeps its own geometric error and LOD sphere and those of the group that replaces it, so any screen space error threshold selects one crack-free set of clusters over the surface (Nanite style; the GPU selection is Mariner patch V2). The clusters share the surface's vertices; the data is saved with the mesh. Needs the meshoptimizer module. Mariner engine patch V1.
++				Builds the cluster LOD of every indexed triangle surface: the triangles split into clusters of up to 128, then level by level groups of about 8 neighbouring clusters merged, simplified to half with their border locked and split again, until one cluster (or a group that doesn't simplify) is left. Every cluster keeps its own geometric error and LOD sphere and those of the group that replaces it, so any screen space error threshold selects one crack-free set of clusters over the surface (Nanite style). The clusters share the surface's vertices; the data is saved with the mesh. Needs the meshoptimizer module.
++				In Forward+, a single mesh (a [MeshInstance3D], not a multimesh, particles or a skinned mesh) with this data is drawn by its cut: each frame the GPU picks, per surface, the clusters whose error on screen is at most [member Viewport.mesh_lod_threshold] pixels (0: full detail) and draws them with the surface's material; clusters outside the camera's view are skipped. Shadow passes draw the same cut (a mesh seen only in shadows is drawn whole). Mariner engine patches V1, V2.
+ 			</description>
+ 		</method>
+ 		<method name="clear_blend_shapes">
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_cluster_lod.cpp b/servers/rendering/renderer_rd/forward_clustered/render_cluster_lod.cpp
+new file mode 100644
+index 000000000..bfd8d5c7f
+--- /dev/null
++++ b/servers/rendering/renderer_rd/forward_clustered/render_cluster_lod.cpp
+@@ -0,0 +1,228 @@
++/**************************************************************************/
++/*  render_cluster_lod.cpp                                                */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++
++#include "render_cluster_lod.h"
++
++#include "servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h"
++#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
++#include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
++#include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
++#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
++#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
++#include "servers/rendering/rendering_server_globals.h"
++
++using namespace RendererSceneRenderImplementation;
++
++struct ClusterSelectPushConstant {
++	float planes[4][4];
++	float camera[4];
++	float misc[4];
++	uint32_t cluster_count;
++	uint32_t pad[3];
++};
++static_assert(sizeof(ClusterSelectPushConstant) == 112);
++
++struct ClusterSelectRequest {
++	ClusterSelectPushConstant push;
++	RID uniform_set;
++	RID commands;
++};
++static thread_local LocalVector<ClusterSelectRequest> cluster_select_requests;
++
++void RenderClusterLOD::_initialize() {
++	if (initialized) {
++		return;
++	}
++	initialized = true;
++	Vector<String> modes;
++	modes.push_back("\n");
++	shader.initialize(modes);
++	version = shader.version_create();
++	shader_rd = shader.version_get_shader(version, 0);
++	pipeline = shader_rd.is_valid() ? RD::get_singleton()->compute_pipeline_create(shader_rd) : RID();
++}
++
++void RenderClusterLOD::_free_cut(Cut &r_cut) {
++	RD *rd = RD::get_singleton();
++	// The index arrays depend on their buffers: freed first.
++	for (RID *rid : { &r_cut.camera_array, &r_cut.shadow_array, &r_cut.camera_buffer, &r_cut.shadow_buffer, &r_cut.commands }) {
++		if (rid->is_valid()) {
++			rd->free_rid(*rid);
++			*rid = RID();
++		}
++	}
++}
++
++void RenderClusterLOD::begin(const RenderDataRD *p_render_data) {
++	_initialize();
++	cluster_select_requests.clear();
++	stats = RID();
++	Ref<RenderSceneBuffersRD> rb = p_render_data ? p_render_data->render_buffers : Ref<RenderSceneBuffersRD>();
++	if (rb.is_valid()) {
++		const StringName scope = SNAME("mariner_cluster_lod");
++		if (!rb->has_texture(scope, SNAME("stats"))) {
++			const uint32_t usage = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
++			rb->create_texture(scope, SNAME("stats"), RD::DATA_FORMAT_R32_UINT, usage, RD::TEXTURE_SAMPLES_1, Size2i(4, 1));
++		}
++		stats = rb->get_texture(scope, SNAME("stats"));
++	}
++	if (stats.is_null()) {
++		if (private_stats.is_null()) {
++			RD::TextureFormat tf;
++			tf.format = RD::DATA_FORMAT_R32_UINT;
++			tf.width = 4;
++			tf.height = 1;
++			tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
++			private_stats = RD::get_singleton()->texture_create(tf, RD::TextureView());
++		}
++		stats = private_stats;
++	}
++}
++
++const RenderClusterLOD::Cut *RenderClusterLOD::select(uint64_t p_key, void *p_mesh_surface, const Transform3D &p_transform, const RenderDataRD *p_render_data) {
++	ERR_FAIL_COND_V(pipeline.is_null() || stats.is_null(), nullptr);
++	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
++	RID clusters;
++	RID indices;
++	uint32_t cluster_count = 0;
++	uint32_t index_count = 0;
++	if (!mesh_storage->mesh_surface_get_cluster_lod(p_mesh_surface, clusters, indices, cluster_count, index_count)) {
++		return nullptr;
++	}
++	RD *rd = RD::get_singleton();
++	Cut &cut = cuts[p_key];
++	if (cut.capacity != index_count || cut.commands.is_null()) {
++		_free_cut(cut);
++		cut.capacity = index_count;
++		cut.camera_buffer = rd->index_buffer_create(index_count, RD::INDEX_BUFFER_FORMAT_UINT32, {}, false, RD::BUFFER_CREATION_AS_STORAGE_BIT);
++		cut.shadow_buffer = rd->index_buffer_create(index_count, RD::INDEX_BUFFER_FORMAT_UINT32, {}, false, RD::BUFFER_CREATION_AS_STORAGE_BIT);
++		cut.camera_array = rd->index_array_create(cut.camera_buffer, 0, index_count);
++		cut.shadow_array = rd->index_array_create(cut.shadow_buffer, 0, index_count);
++		Vector<uint8_t> zero;
++		zero.resize_initialized(10 * sizeof(uint32_t));
++		cut.commands = rd->storage_buffer_create(zero.size(), zero, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
++	}
++	cut.frame = RSG::rasterizer->get_frame_number();
++
++	const RenderSceneDataRD *scene_data = p_render_data->scene_data;
++	ClusterSelectRequest request;
++	ClusterSelectPushConstant &push = request.push;
++	push = {};
++	const Transform3D mesh_from_world = p_transform.affine_inverse();
++	const Vector3 camera = mesh_from_world.xform(scene_data->cam_transform.origin);
++	push.camera[0] = camera.x;
++	push.camera[1] = camera.y;
++	push.camera[2] = camera.z;
++	// Pixels per unit of error / distance (the camera's vertical scale over half the viewport's height), over the
++	// threshold; distances and errors in the mesh's space (their ratio is that of world space for a uniform scale).
++	Size2i size(1920, 1080);
++	if (p_render_data->render_buffers.is_valid()) {
++		size = p_render_data->render_buffers->get_internal_size();
++	}
++	const float pixels = Math::abs(scene_data->cam_projection.columns[1][1]) * float(MAX(size.height, 1)) * 0.5f;
++	// screen_mesh_lod_threshold is the viewport's mesh_lod_threshold (pixels) over its width.
++	const float threshold = scene_data->screen_mesh_lod_threshold * float(MAX(size.width, 1));
++	push.camera[3] = threshold > 0.0f ? pixels / threshold : 1e30f;
++	const Basis basis = p_transform.basis;
++	const float scale = MAX(basis.get_column(0).length(), MAX(basis.get_column(1).length(), basis.get_column(2).length()));
++	push.misc[0] = scale > 0.0f ? 1.0f / scale : 1.0f;
++	push.misc[1] = scene_data->cam_orthogonal ? 0.0f : 1.0f;
++	push.cluster_count = cluster_count;
++	Vector4 planes[4];
++	RendererRD::MultiMeshShadowCull::get_side_planes(scene_data->cam_projection * Projection(scene_data->cam_transform.affine_inverse()) * Projection(p_transform), planes);
++	for (int p = 0; p < 4; p++) {
++		push.planes[p][0] = planes[p].x;
++		push.planes[p][1] = planes[p].y;
++		push.planes[p][2] = planes[p].z;
++		push.planes[p][3] = planes[p].w;
++	}
++	request.commands = cut.commands;
++	request.uniform_set = UniformSetCacheRD::get_singleton()->get_cache(shader_rd, 0,
++			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, clusters),
++			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, indices),
++			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, cut.camera_buffer),
++			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, cut.shadow_buffer),
++			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, cut.commands),
++			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, stats));
++	if (request.uniform_set.is_null()) {
++		return nullptr;
++	}
++	cluster_select_requests.push_back(request);
++	return &cut;
++}
++
++void RenderClusterLOD::end() {
++	if (cluster_select_requests.is_empty()) {
++		return;
++	}
++	RD *rd = RD::get_singleton();
++	rd->draw_command_begin_label("Cluster LOD (Mariner V2)");
++	rd->texture_clear(stats, Color(0, 0, 0, 0), 0, 1, 0, 1);
++	static const uint32_t initial[10] = { 0, 1, 0, 0, 0, 0, 1, 0, 0, 0 };
++	for (const ClusterSelectRequest &request : cluster_select_requests) {
++		rd->buffer_update(request.commands, 0, sizeof(initial), initial);
++	}
++	RD::ComputeListID cl = rd->compute_list_begin();
++	rd->compute_list_bind_compute_pipeline(cl, pipeline);
++	for (const ClusterSelectRequest &request : cluster_select_requests) {
++		rd->compute_list_bind_uniform_set(cl, request.uniform_set, 0);
++		rd->compute_list_set_push_constant(cl, &request.push, sizeof(ClusterSelectPushConstant));
++		rd->compute_list_dispatch_threads(cl, request.push.cluster_count, 1, 1);
++	}
++	rd->compute_list_end();
++	rd->draw_command_end_label();
++	cluster_select_requests.clear();
++}
++
++void RenderClusterLOD::purge(uint64_t p_frame) {
++	LocalVector<uint64_t> gone;
++	for (KeyValue<uint64_t, Cut> &E : cuts) {
++		if (E.value.frame + 30 < p_frame) {
++			_free_cut(E.value);
++			gone.push_back(E.key);
++		}
++	}
++	for (uint64_t key : gone) {
++		cuts.erase(key);
++	}
++}
++
++RenderClusterLOD::~RenderClusterLOD() {
++	for (KeyValue<uint64_t, Cut> &E : cuts) {
++		_free_cut(E.value);
++	}
++	if (private_stats.is_valid()) {
++		RD::get_singleton()->free_rid(private_stats);
++	}
++	if (initialized) {
++		shader.version_free(version);
++	}
++}
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_cluster_lod.h b/servers/rendering/renderer_rd/forward_clustered/render_cluster_lod.h
+new file mode 100644
+index 000000000..86b9c89e3
+--- /dev/null
++++ b/servers/rendering/renderer_rd/forward_clustered/render_cluster_lod.h
+@@ -0,0 +1,91 @@
++/**************************************************************************/
++/*  render_cluster_lod.h                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++
++#pragma once
++
++// Mariner V2: GPU cluster LOD of single meshes (ArrayMesh.build_cluster_lod(), V1) in Forward+. For each surface with a
++// cluster DAG drawn by the camera of a scene render, a compute pass picks the cut of the DAG by screen error
++// (screen_mesh_lod_threshold pixels, 0: full detail) and writes its indices into the surface's own index buffers: the
++// camera list (clusters inside the view) and the shadow list (the whole cut; shadow passes draw it, so that the shadow
++// matches the surface). The passes draw the surface as usual (its material, vertex buffers) with these indices and an
++// indirect command. Stats of the render: the named texture "mariner_cluster_lod" / "stats" (R32UI 4x1: camera
++// triangles, shadow triangles, camera clusters, shadow clusters).
++
++#include "core/math/projection.h"
++#include "core/templates/hash_map.h"
++#include "servers/rendering/renderer_rd/shaders/forward_clustered/cluster_select.glsl.gen.h"
++#include "servers/rendering/rendering_device.h"
++
++class RenderDataRD;
++
++namespace RendererSceneRenderImplementation {
++
++class RenderClusterLOD {
++public:
++	struct Cut {
++		RID camera_buffer; // Index buffers (uint32, storage) and their index arrays.
++		RID shadow_buffer;
++		RID camera_array;
++		RID shadow_array;
++		RID commands; // 2 x 5 uint: camera, shadow indexed indirect draws.
++		uint32_t capacity = 0; // Indices.
++		uint64_t frame = 0; // Last frame used.
++	};
++	static constexpr uint32_t CAMERA_COMMAND_OFFSET = 0;
++	static constexpr uint32_t SHADOW_COMMAND_OFFSET = 5 * sizeof(uint32_t);
++
++private:
++	ClusterSelectShaderRD shader;
++	RID version;
++	RID shader_rd;
++	RID pipeline;
++	bool initialized = false;
++	HashMap<uint64_t, Cut> cuts; // By surface cache.
++	RID stats; // The render's stats texture (when selecting).
++	RID private_stats; // Renders without render buffers.
++
++	void _initialize();
++	void _free_cut(Cut &r_cut);
++
++public:
++	// Starts the selection of a scene render (clears the render's stats); end() closes it.
++	void begin(const RenderDataRD *p_render_data);
++	// The cut of a surface (p_mesh_surface: the mesh storage's) of a geometry instance with p_transform; nullptr if the
++	// surface has no cluster DAG.
++	const Cut *select(uint64_t p_key, void *p_mesh_surface, const Transform3D &p_transform, const RenderDataRD *p_render_data);
++	void end();
++	// Frees the cuts not used for some frames (surfaces gone).
++	void purge(uint64_t p_frame);
++
++	~RenderClusterLOD();
++};
++
++} // namespace RendererSceneRenderImplementation
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 30d105bf2..8bf0a7fcc 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -31,6 +31,7 @@
+ #include "render_forward_clustered.h"
+ 
+ #include "render_ddgi.h"
++#include "render_cluster_lod.h"
+ #include "render_sw_raster.h"
+ #include "render_pathtracer.h"
+ #include "render_raytracing.h"
+@@ -641,8 +642,19 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
+ 			}
+ 		}
+ 
++		// Mariner V2: the surface's cluster LOD cut of this scene render (the camera's list; shadow and other passes
++		// without a camera view: the whole cut).
++		const RenderClusterLOD::Cut *cluster_cut = nullptr;
++		if (!cluster_cuts.is_empty() && mesh_surface == surf->surface && !emulate_point_size) {
++			const void *const *found = cluster_cuts.getptr(uint64_t(surf));
++			cluster_cut = found ? static_cast<const RenderClusterLOD::Cut *>(*found) : nullptr;
++		}
++		constexpr bool cluster_camera_pass = p_pass_mode == PASS_MODE_COLOR || p_pass_mode == PASS_MODE_DEPTH || p_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS || p_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS_VOXEL_GI || p_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS_GBUFFER || p_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS_VOXEL_GI_GBUFFER;
++
+ 		if (pipeline_valid) {
+-			if (!emulate_point_size) {
++			if (cluster_cut) {
++				index_array_rd = cluster_camera_pass ? cluster_cut->camera_array : cluster_cut->shadow_array;
++			} else if (!emulate_point_size) {
+ 				index_array_rd = mesh_storage->mesh_surface_get_index_array(mesh_surface, element_info.lod_index);
+ 			} else {
+ 				index_array_rd = RID();
+@@ -717,6 +729,9 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
+ 
+ 			if (element_info.visibility_resolve) {
+ 				RD::get_singleton()->draw_list_draw(draw_list, false, 1, 6); // Mariner V5-T2: the object's screen rectangle.
++			} else if (cluster_cut) {
++				// Mariner V2: the cut's indices, counted on the GPU.
++				RD::get_singleton()->draw_list_draw_indirect(draw_list, true, cluster_cut->commands, cluster_camera_pass ? RenderClusterLOD::CAMERA_COMMAND_OFFSET : RenderClusterLOD::SHADOW_COMMAND_OFFSET, 1, 0);
+ 			} else if (emulate_point_size) {
+ 				if (indirect) {
+ 					WARN_PRINT("Indirect draws are not supported when emulating point size.");
+@@ -1045,7 +1060,7 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
+ 
+ 		scene_state.curr_gpu_ptr[p_render_list][i + p_offset] = instance_data;
+ 
+-		const bool cant_repeat = instance_data.flags & INSTANCE_DATA_FLAG_MULTIMESH || inst->mesh_instance.is_valid();
++		const bool cant_repeat = instance_data.flags & INSTANCE_DATA_FLAG_MULTIMESH || inst->mesh_instance.is_valid() || cluster_cuts.has(uint64_t(surface)); // Mariner V2: own indices.
+ 
+ 		if (prev_surface != nullptr && !cant_repeat && prev_surface->sort.sort_key1 == surface->sort.sort_key1 && prev_surface->sort.sort_key2 == surface->sort.sort_key2 && inst->mirror == prev_surface->owner->mirror && repeats < RenderElementInfo::MAX_REPEATS) {
+ 			//this element is the same as the previous one, count repeats to draw it using instancing
+@@ -2300,6 +2315,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 	scene_state.surface_decals_drawn = false;
+ 	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, PASS_MODE_COLOR, using_sdfgi, using_sdfgi || using_voxelgi, using_motion_pass);
+ 	_view_cull_indirect_multimeshes(p_render_data); // Mariner E25a.
++	_select_cluster_lods(p_render_data); // Mariner V2.
+ 	render_list[RENDER_LIST_OPAQUE].sort_by_key();
+ 	render_list[RENDER_LIST_MOTION].sort_by_key();
+ 	render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
+@@ -4116,6 +4132,50 @@ void RenderForwardClustered::_view_cull_indirect_multimeshes(const RenderDataRD
+ 	rd->draw_command_end_label();
+ }
+ 
++// Mariner V2: the cluster LOD cuts of the surfaces with a cluster DAG (ArrayMesh.build_cluster_lod()) that this scene
++// render's camera sees: single meshes (not multimeshes, particles or skinned meshes), one view. A shadow pass draws the
++// cut of a surface the camera sees; surfaces only in shadows are drawn whole.
++void RenderForwardClustered::_select_cluster_lods(const RenderDataRD *p_render_data) {
++	cluster_cuts.clear();
++	if (p_render_data->scene_data->view_count != 1) {
++		return;
++	}
++	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
++	bool begun = false;
++	for (uint32_t i = 0; i < p_render_data->instances->size(); i++) {
++		GeometryInstanceForwardClustered *inst = static_cast<GeometryInstanceForwardClustered *>((*p_render_data->instances)[i]);
++		if ((inst->base_flags & (INSTANCE_DATA_FLAG_MULTIMESH | INSTANCE_DATA_FLAG_PARTICLES)) || inst->mesh_instance.is_valid()) {
++			continue;
++		}
++		for (GeometryInstanceSurfaceDataCache *surf = inst->surface_caches; surf; surf = surf->next) {
++			RID clusters;
++			RID indices;
++			uint32_t cluster_count = 0;
++			uint32_t index_count = 0;
++			if (!surf->surface || !mesh_storage->mesh_surface_get_cluster_lod(surf->surface, clusters, indices, cluster_count, index_count)) {
++				continue;
++			}
++			if (!cluster_lod) {
++				cluster_lod = memnew(RenderClusterLOD);
++			}
++			if (!begun) {
++				cluster_lod->begin(p_render_data);
++				begun = true;
++			}
++			const RenderClusterLOD::Cut *cut = cluster_lod->select(uint64_t(surf), surf->surface, inst->transform, p_render_data);
++			if (cut) {
++				cluster_cuts[uint64_t(surf)] = cut;
++			}
++		}
++	}
++	if (begun) {
++		cluster_lod->end();
++	}
++	if (cluster_lod) {
++		cluster_lod->purge(RSG::rasterizer->get_frame_number());
++	}
++}
++
+ void RenderForwardClustered::_apply_view_cull(RenderListParameters &r_params) const {
+ 	if (!scene_state.view_cull_data.is_empty()) {
+ 		r_params.cull_sections = &scene_state.view_cull_sections;
+@@ -7063,6 +7123,10 @@ RenderForwardClustered::~RenderForwardClustered() {
+ 	if (sw_raster_empty_bounds.is_valid()) {
+ 		RD::get_singleton()->free_rid(sw_raster_empty_bounds);
+ 	}
++	if (cluster_lod) {
++		memdelete(cluster_lod); // Mariner V2.
++		cluster_lod = nullptr;
++	}
+ 	if (sw_raster) {
+ 		memdelete(sw_raster); // Mariner V5.
+ 		sw_raster = nullptr;
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index 5a851a901..88017bda1 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -74,6 +74,7 @@ namespace RendererSceneRenderImplementation {
+ class RenderPathtracer;
+ class RenderDDGI;
+ class RenderSoftwareRaster; // Mariner V5.
++class RenderClusterLOD; // Mariner V2.
+ class RenderRestirDI;
+ class RenderRaytracing;
+ 
+@@ -858,6 +859,10 @@ private:
+ 	RID sw_raster_frame_textures[3];
+ 	RID sw_raster_empty_textures[3];
+ 	RID sw_raster_frame_bounds; // The objects' screen rectangles (binding 65).
++	// Mariner V2: GPU cluster LOD (created on first use); the cuts of the scene render being drawn, by surface cache.
++	RenderClusterLOD *cluster_lod = nullptr;
++	HashMap<uint64_t, const void *> cluster_cuts;
++	void _select_cluster_lods(const RenderDataRD *p_render_data);
+ 	RID sw_raster_empty_bounds;
+ 	RenderRestirDI *restir = nullptr; // Mariner E20, created on first use.
+ 	RendererRD::DLSSEffect *dlss_effect = nullptr;
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/cluster_select.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/cluster_select.glsl
+new file mode 100644
+index 000000000..4d9bddd49
+--- /dev/null
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/cluster_select.glsl
+@@ -0,0 +1,104 @@
++#[compute]
++
++#version 450
++
++#VERSION_DEFINES
++
++// Mariner V2: the cut of a surface's cluster DAG (ArrayMesh.build_cluster_lod(), V1) for the camera of a scene render.
++// One invocation per cluster: the cluster is in the cut when its own error, seen from the camera at its LOD sphere, is
++// at most the threshold (screen_mesh_lod_threshold, pixels) and its parent group's error, seen at the parent's sphere,
++// is above it (the DAG's errors and spheres grow monotonically: the cut is watertight). Its indices are appended to
++// the shadow list (the whole cut) and, inside the camera's side planes, to the camera list; the indirect draw
++// commands count them. Everything in the mesh's space (the camera's position brought into it).
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++struct Cluster {
++	vec4 cull_sphere; // Bounding sphere of the cluster's triangles.
++	vec4 self_sphere; // LOD sphere of its level.
++	vec4 parent_sphere; // LOD sphere of the group replacing it.
++	float self_error;
++	float parent_error; // 3.4e38: a root.
++	uint index_offset;
++	uint index_count;
++};
++
++layout(set = 0, binding = 0, std430) restrict readonly buffer Clusters {
++	Cluster data[];
++}
++clusters;
++
++layout(set = 0, binding = 1, std430) restrict readonly buffer SourceIndices {
++	uint data[];
++}
++source_indices;
++
++layout(set = 0, binding = 2, std430) restrict writeonly buffer CameraIndices {
++	uint data[];
++}
++camera_indices;
++
++layout(set = 0, binding = 3, std430) restrict writeonly buffer ShadowIndices {
++	uint data[];
++}
++shadow_indices;
++
++// Indexed indirect draws (index count, instance count, first index, vertex offset, first instance): camera, shadow.
++layout(set = 0, binding = 4, std430) restrict buffer Commands {
++	uint data[];
++}
++commands;
++
++// Totals of the render (all surfaces): camera triangles, shadow triangles, camera clusters, shadow clusters.
++layout(set = 0, binding = 5, r32ui) uniform restrict uimage2D stats_image;
++
++layout(push_constant, std430) uniform Params {
++	vec4 planes[4]; // The camera's side planes in the mesh's space: inside where dot(xyz, p) + w >= -radius.
++	vec4 camera; // xyz: the camera's position in the mesh's space; w: pixels per unit of error / distance over the threshold.
++	vec4 misc; // x: mesh space units per world unit (distance floor), y: 1 - orthogonal (distance 1).
++	uint cluster_count;
++	uint pad0;
++	uint pad1;
++	uint pad2;
++}
++params;
++
++float projected_error(vec4 p_sphere, float p_error) {
++	if (p_error >= 3.0e38) {
++		return 3.0e38; // A root: nothing coarser.
++	}
++	float distance_to_sphere = params.misc.y > 0.5 ? max(distance(p_sphere.xyz, params.camera.xyz) - p_sphere.w, 1e-4 * params.misc.x) : 1.0;
++	return p_error / distance_to_sphere * params.camera.w;
++}
++
++void main() {
++	uint index = gl_GlobalInvocationID.x;
++	if (index >= params.cluster_count) {
++		return;
++	}
++	Cluster c = clusters.data[index];
++	if (!(projected_error(c.self_sphere, c.self_error) <= 1.0 && projected_error(c.parent_sphere, c.parent_error) > 1.0)) {
++		return;
++	}
++	uint count = c.index_count;
++	uint shadow_offset = atomicAdd(commands.data[5], count);
++	for (uint k = 0; k < count; k++) {
++		shadow_indices.data[shadow_offset + k] = source_indices.data[c.index_offset + k];
++	}
++	imageAtomicAdd(stats_image, ivec2(1, 0), count / 3u);
++	imageAtomicAdd(stats_image, ivec2(3, 0), 1u);
++
++	vec3 center = c.cull_sphere.xyz;
++	float radius = c.cull_sphere.w;
++	for (int p = 0; p < 4; p++) {
++		if (dot(params.planes[p].xyz, center) + params.planes[p].w < -radius) {
++			return; // Outside the camera's view: only in the shadow list.
++		}
++	}
++	uint camera_offset = atomicAdd(commands.data[0], count);
++	for (uint k = 0; k < count; k++) {
++		camera_indices.data[camera_offset + k] = source_indices.data[c.index_offset + k];
++	}
++	imageAtomicAdd(stats_image, ivec2(0, 0), count / 3u);
++	imageAtomicAdd(stats_image, ivec2(2, 0), 1u);
++}
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+index 78bee909c..100339a35 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+@@ -522,6 +522,15 @@ public:
+ 		return reinterpret_cast<Mesh::Surface *>(p_surface)->vertex_buffer;
+ 	}
+ 
++	// Mariner V2: the cluster DAG of a surface (V1): ClusterLOD records, their uint32 indices; false if none.
++	_FORCE_INLINE_ bool mesh_surface_get_cluster_lod(void *p_surface, RID &r_clusters, RID &r_indices, uint32_t &r_cluster_count, uint32_t &r_index_count) const {
++		const Mesh::Surface *s = reinterpret_cast<const Mesh::Surface *>(p_surface);
++		r_clusters = s->cluster_buffer;
++		r_indices = s->cluster_index_buffer;
++		r_cluster_count = s->cluster_count;
++		r_index_count = s->cluster_index_count;
++		return s->cluster_count > 0 && s->cluster_buffer.is_valid() && s->cluster_index_buffer.is_valid();
++	}
+ 	_FORCE_INLINE_ RID mesh_surface_get_attribute_buffer(void *p_surface) const {
+ 		return reinterpret_cast<Mesh::Surface *>(p_surface)->attribute_buffer;
+ 	}
+-- 
+2.43.0
+

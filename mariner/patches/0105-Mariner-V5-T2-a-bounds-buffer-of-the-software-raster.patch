@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 18 Nov 2026 03:26:04 +0000
+Subject: [PATCH 105/119] Mariner V5-T2: a bounds buffer of the software raster
+ per viewport
+
+The bounds of the resolve draws were one buffer shared by all viewports of a
+frame: the next viewport's clear raced the draws on NVIDIA (v5/sw_resolve: the
+software UV view empty, intermittently). Each viewport's render buffers now
+keep their own, as the visibility buffer.
+
+Also surface_tool.cpp includes <cfloat> (FLT_MAX of V1; a build without
+scu_build failed with MinGW).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ scene/resources/surface_tool.cpp                       |  2 ++
+ .../forward_clustered/render_forward_clustered.cpp     | 10 +++++++++-
+ .../forward_clustered/render_forward_clustered.h       |  1 +
+ .../renderer_rd/forward_clustered/render_sw_raster.cpp |  8 ++++----
+ .../renderer_rd/forward_clustered/render_sw_raster.h   | 10 +++++++---
+ 5 files changed, 23 insertions(+), 8 deletions(-)
+
+diff --git a/scene/resources/surface_tool.cpp b/scene/resources/surface_tool.cpp
+index 47326c383f..098a3191c8 100644
+--- a/scene/resources/surface_tool.cpp
++++ b/scene/resources/surface_tool.cpp
+@@ -33,6 +33,8 @@
+ #include "core/object/class_db.h"
+ #include "core/templates/a_hash_map.h"
+ 
++#include <cfloat>
++
+ #define EQ_VERTEX_DIST 0.00001
+ 
+ SurfaceTool::OptimizeVertexCacheFunc SurfaceTool::optimize_vertex_cache_func = nullptr;
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 47f74b9b76..e25727b414 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -189,6 +189,11 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
+ 		dlss_context = nullptr;
+ 	}
+ 
++	if (sw_raster_bounds.is_valid()) {
++		RD::get_singleton()->free_rid(sw_raster_bounds);
++		sw_raster_bounds = RID();
++	}
++
+ #ifdef METAL_MFXTEMPORAL_ENABLED
+ 	if (mfx_temporal_context) {
+ 		memdelete(mfx_temporal_context);
+@@ -2442,7 +2447,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 		}
+ 		// Mariner V5: the software rasterized multimeshes into the visibility buffer, before the passes that shade it.
+ 		RENDER_TIMESTAMP("Software Raster");
+-		sw_raster->render(p_render_data);
++		if (rb_data->sw_raster_bounds.is_null()) {
++			rb_data->sw_raster_bounds = RD::get_singleton()->storage_buffer_create(RenderSoftwareRaster::BOUNDS_BUFFER_SIZE);
++		}
++		sw_raster->render(p_render_data, rb_data->sw_raster_bounds);
+ 		const StringName scope = SNAME("mariner_swraster");
+ 		if (rb->has_texture(scope, SNAME("attributes"))) {
+ 			sw_raster_frame_textures[0] = rb->get_texture(scope, SNAME("depth"));
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index 63dcec13ab..d4d9b8d5ec 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -151,6 +151,7 @@ public:
+ 		};
+ 
+ 		RID render_sdfgi_uniform_set;
++		RID sw_raster_bounds; // Mariner V5-T2: this viewport's bounds buffer of the software raster.
+ 
+ 		void ensure_specular();
+ 		bool has_specular() const { return render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_SPECULAR); }
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp
+index 2bf8aa885d..5acca8a4ca 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp
+@@ -59,7 +59,6 @@ void RenderSoftwareRaster::_initialize() {
+ 	zero.resize(32);
+ 	memset(zero.ptrw(), 0, zero.size());
+ 	dummy_buffer = RD::get_singleton()->storage_buffer_create(zero.size(), zero);
+-	bounds_buffer = RD::get_singleton()->storage_buffer_create((MAX_OBJECTS + 1) * 4 * sizeof(uint32_t));
+ }
+ 
+ void RenderSoftwareRaster::set_item_source(uint32_t p_index, RID p_buffer, uint32_t p_offset, uint32_t p_capacity, RID p_commands, uint32_t p_command_word) {
+@@ -210,8 +209,10 @@ bool RenderSoftwareRaster::_dispatch(RD::ComputeListID p_list, int p_mode, const
+ 	return true;
+ }
+ 
+-void RenderSoftwareRaster::render(const RenderDataRD *p_render_data) {
++void RenderSoftwareRaster::render(const RenderDataRD *p_render_data, RID p_bounds) {
+ 	ERR_FAIL_NULL(p_render_data);
++	ERR_FAIL_COND(p_bounds.is_null());
++	bounds_buffer = p_bounds;
+ 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
+ 	ERR_FAIL_COND(rb.is_null());
+ 	_initialize();
+@@ -235,7 +236,7 @@ void RenderSoftwareRaster::render(const RenderDataRD *p_render_data) {
+ 	rd->texture_clear(depth, Color(0, 0, 0, 0), 0, 1, 0, 1);
+ 	rd->texture_clear(payload, Color(0, 0, 0, 0), 0, 1, 0, 1);
+ 	rd->texture_clear(stats, Color(0, 0, 0, 0), 0, 1, 0, 1);
+-	rd->buffer_clear(bounds_buffer, 0, (MAX_OBJECTS + 1) * 4 * sizeof(uint32_t));
++	rd->buffer_clear(bounds_buffer, 0, BOUNDS_BUFFER_SIZE);
+ 
+ 	const Projection camera = p_render_data->scene_data->get_cam_projection() * Projection(p_render_data->scene_data->cam_transform.affine_inverse());
+ 
+@@ -343,7 +344,6 @@ void RenderSoftwareRaster::render_shadow(const LocalVector<Item> &p_items, const
+ RenderSoftwareRaster::~RenderSoftwareRaster() {
+ 	if (initialized) {
+ 		RD::get_singleton()->free_rid(dummy_buffer);
+-		RD::get_singleton()->free_rid(bounds_buffer);
+ 		shader.version_free(version);
+ 	}
+ 	if (shadow_scratch.is_valid()) {
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h
+index 03374ae48c..4ddb3811f0 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h
+@@ -83,7 +83,9 @@ private:
+ 	RID shader_rd[MODE_MAX];
+ 	RID pipeline[MODE_MAX];
+ 	RID dummy_buffer; // Commands of a non indirect multimesh.
+-	RID bounds_buffer; // The screen rectangle of each object (see sw_raster.glsl), for the resolve draws.
++	// The screen rectangle of each object (see sw_raster.glsl), for the resolve draws: the viewport's own buffer (render()),
++	// as the visibility buffer - one shared by the viewports of a frame raced the next viewport's clear on the GPU.
++	RID bounds_buffer;
+ 	bool initialized = false;
+ 	LocalVector<Item> items;
+ 
+@@ -109,6 +111,7 @@ public:
+ 		MAX_OBJECTS = 127, // Object ids 1-127: 7 bits of the instance flags of the resolve draw (8 in the payload).
+ 		MAX_PIXELS_SOFTWARE = 32, // V5-T3: instances at most this many pixels across (bounding sphere) are drawn here.
+ 		MAX_TEXELS_SHADOW = 32, // V5a: the same in the texels of an orthogonal shadow pass.
++		BOUNDS_BUFFER_SIZE = (MAX_OBJECTS + 1) * 4 * 4, // Bytes of a bounds buffer (render()).
+ 	};
+ 
+ 	void clear() { items.clear(); }
+@@ -119,8 +122,9 @@ public:
+ 	bool has_items() const { return !items.is_empty(); }
+ 	RID get_bounds_buffer() const { return bounds_buffer; }
+ 	uint32_t get_item_count() const { return items.size(); }
+-	// Rasterizes the items of the frame into the visibility buffer of the viewport (cleared first).
+-	void render(const RenderDataRD *p_render_data);
++	// Rasterizes the items of the frame into the visibility buffer of the viewport (cleared first); p_bounds: the
++	// viewport's bounds buffer (BOUNDS_BUFFER_SIZE bytes; cleared first).
++	void render(const RenderDataRD *p_render_data, RID p_bounds);
+ 
+ 	// Mariner V5a: rasterizes p_items (their sources: the pass's software bucket) with p_view_projection (clip from
+ 	// world, depth corrected as the pass's) into the scratch (p_size: the pass's rectangle), then merges it into the

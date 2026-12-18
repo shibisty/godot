@@ -1,0 +1,223 @@
+From 101591610e71dd0f3582c67f80fe5686f40b875a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 15 Nov 2026 23:34:49 +0000
+Subject: [PATCH] G4c: the wet film (WET_FILM) - water smooths rough ground in
+ part
+
+A material writes WET_FILM (0..1) in the fragment - the share of the
+micro-relief a film of water covers. Forward+ smooths the roughness
+after the fragment: the film fills the relief only in part (roughness
+x0.45, kept within 0.06..0.25, never rougher than before), toward the
+horizon the smooth water surface takes over (Fresnel: roughness toward
+0.04 by (1 - N.V)^3). Before, a wet surface was set straight to
+roughness 0.02-0.06: rough gravel became a mirror and its highlight
+fell apart over the bumps. The wetness of surface decals (GB2) goes
+through the same model (was mix(roughness, 0.06, wet * 0.7)). Mobile
+and Compatibility declare the built-in and ignore it. doctest
+[Mariner][G4c].
+---
+ drivers/gles3/shaders/scene.glsl              |  1 +
+ drivers/gles3/storage/material_storage.cpp    |  1 +
+ .../scene_shader_forward_clustered.cpp        |  1 +
+ .../scene_shader_forward_mobile.cpp           |  1 +
+ .../scene_forward_clustered.glsl              | 17 ++++-
+ .../forward_mobile/scene_forward_mobile.glsl  |  1 +
+ servers/rendering/shader_types.cpp            |  3 +
+ tests/mariner/test_mariner_g4c.cpp            | 69 +++++++++++++++++++
+ 8 files changed, 93 insertions(+), 1 deletion(-)
+ create mode 100755 tests/mariner/test_mariner_g4c.cpp
+
+diff --git a/drivers/gles3/shaders/scene.glsl b/drivers/gles3/shaders/scene.glsl
+index 5413a33..1679125 100755
+--- a/drivers/gles3/shaders/scene.glsl
++++ b/drivers/gles3/shaders/scene.glsl
+@@ -2317,6 +2317,7 @@ void main() {
+ 	vec2 alpha_fringe_coordinate = vec2(0.0);
+ 	vec2 alpha_fringe_far = vec2(0.0, 2.0); // Mariner AA4: the AA bench optimum (leaves 0.083 -> 0.079).
+ 	int surface_class = 0; // Mariner GB1: SURFACE_CLASS (the thin G-buffer, Forward+).
++	float wet_film = 0.0; // Mariner G4c: WET_FILM (Forward+ applies it; Mobile and Compatibility ignore).
+ 	// Mariner GB2: render_mode surface_decal is Forward+ only; declared here for the shaders that use it.
+ 	vec3 decal_position = vec3(0.0);
+ 	int decal_surface_class = 0;
+diff --git a/drivers/gles3/storage/material_storage.cpp b/drivers/gles3/storage/material_storage.cpp
+index 40565a7..fc2dc0b 100755
+--- a/drivers/gles3/storage/material_storage.cpp
++++ b/drivers/gles3/storage/material_storage.cpp
+@@ -1289,6 +1289,7 @@ MaterialStorage::MaterialStorage() {
+ 		actions.renames["ALPHA_FRINGE_COORDINATE"] = "alpha_fringe_coordinate"; // Mariner AA (Forward+ and Mobile).
+ 		actions.renames["ALPHA_FRINGE_FAR"] = "alpha_fringe_far";
+ 		actions.renames["SURFACE_CLASS"] = "surface_class"; // Mariner GB1.
++		actions.renames["WET_FILM"] = "wet_film"; // Mariner G4c (Forward+; declared and ignored on Mobile and Compatibility).
+ 		actions.renames["DECAL_POSITION"] = "decal_position"; // Mariner GB2 (render_mode surface_decal).
+ 		actions.renames["DECAL_SURFACE_CLASS"] = "decal_surface_class";
+ 		actions.renames["DECAL_SURFACE_ALBEDO"] = "decal_surface_albedo";
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+index 3da6444..590b4a5 100755
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+@@ -811,6 +811,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
+ 		actions.renames["ALPHA_FRINGE_COORDINATE"] = "alpha_fringe_coordinate";
+ 		actions.renames["ALPHA_FRINGE_FAR"] = "alpha_fringe_far";
+ 		actions.renames["SURFACE_CLASS"] = "surface_class"; // Mariner GB1.
++		actions.renames["WET_FILM"] = "wet_film"; // Mariner G4c (Forward+; declared and ignored on Mobile and Compatibility).
+ 		actions.renames["DECAL_POSITION"] = "decal_position"; // Mariner GB2 (render_mode surface_decal).
+ 		actions.renames["DECAL_SURFACE_CLASS"] = "decal_surface_class";
+ 		actions.renames["DECAL_SURFACE_ALBEDO"] = "decal_surface_albedo";
+diff --git a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+index 25b3b35..cf5e7a6 100755
+--- a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
++++ b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+@@ -688,6 +688,7 @@ void SceneShaderForwardMobile::init(const String p_defines) {
+ 		actions.renames["ALPHA_FRINGE_COORDINATE"] = "alpha_fringe_coordinate"; // Mariner AA.
+ 		actions.renames["ALPHA_FRINGE_FAR"] = "alpha_fringe_far";
+ 		actions.renames["SURFACE_CLASS"] = "surface_class"; // Mariner GB1.
++		actions.renames["WET_FILM"] = "wet_film"; // Mariner G4c (Forward+; declared and ignored on Mobile and Compatibility).
+ 		actions.renames["DECAL_POSITION"] = "decal_position"; // Mariner GB2 (render_mode surface_decal).
+ 		actions.renames["DECAL_SURFACE_CLASS"] = "decal_surface_class";
+ 		actions.renames["DECAL_SURFACE_ALBEDO"] = "decal_surface_albedo";
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index 64848c7..45889c8 100755
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -1364,6 +1364,7 @@ void fragment_shader(in SceneData scene_data) {
+ 	vec2 alpha_fringe_coordinate = vec2(0.0);
+ 	vec2 alpha_fringe_far = vec2(0.0, 2.0); // Mariner AA4: the AA bench optimum (leaves 0.083 -> 0.079).
+ 	int surface_class = 0; // Mariner GB1: SURFACE_CLASS (the thin G-buffer, Forward+).
++	float wet_film = 0.0; // Mariner G4c: WET_FILM (Forward+ applies it; Mobile and Compatibility ignore).
+ 
+ 	mat4 inv_view_matrix = transpose(mat4(scene_data.inv_view_matrix[0],
+ 			scene_data.inv_view_matrix[1],
+@@ -1811,7 +1812,7 @@ void fragment_shader(in SceneData scene_data) {
+ 		float sd_wet = clamp(sd0.g, 0.0, 1.0);
+ 		albedo *= mix(1.0, 0.45, sd_wet * 0.6);
+ 		roughness = clamp(roughness + sd0.b, 0.0, 1.0);
+-		roughness = mix(roughness, 0.06, sd_wet * 0.7);
++		wet_film = max(wet_film, sd_wet * 0.7); // The film of water (G4c) smooths the roughness below.
+ #ifdef NORMAL_USED
+ 		// The slope of the added height turns the normal (surface gradient after Mikkelsen 2010, "Bump Mapping
+ 		// Unparametrized Surfaces on the GPU"): of the two one-pixel differences the smaller one (not across an edge).
+@@ -1832,6 +1833,20 @@ void fragment_shader(in SceneData scene_data) {
+ #endif
+ 	}
+ 
++	// Mariner G4c: the wet film. WET_FILM (0..1, the share of the micro-relief a film of water covers; the material sets it,
++	// wet surface decals add) smooths the surface the way water does on rough ground: the film fills the relief only in
++	// part (roughness x0.45, kept within 0.06..0.25, never rougher than before), and toward the horizon the smooth water
++	// surface takes over (Fresnel: roughness toward 0.04 by (1 - N.V)^3).
++	if (wet_film > 0.0) {
++		float wf = clamp(wet_film, 0.0, 1.0);
++		float wf_rough = mix(roughness, min(roughness, clamp(roughness * 0.45, 0.06, 0.25)), wf);
++#ifdef NORMAL_USED
++		float wf_g = 1.0 - clamp(dot(normal, view), 0.0, 1.0);
++		wf_rough = mix(wf_rough, min(wf_rough, 0.04), wf * wf_g * wf_g * wf_g * 0.8);
++#endif
++		roughness = wf_rough;
++	}
++
+ 	//pack albedo until needed again, saves 2 VGPRs in the meantime
+ 
+ #endif //not render depth
+diff --git a/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl b/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
+index 6bfd732..dd1f7b4 100755
+--- a/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
+@@ -1263,6 +1263,7 @@ void main() {
+ 	vec2 alpha_fringe_coordinate = vec2(0.0);
+ 	vec2 alpha_fringe_far = vec2(0.0, 2.0); // Mariner AA4: the AA bench optimum (leaves 0.083 -> 0.079).
+ 	int surface_class = 0; // Mariner GB1: SURFACE_CLASS (the thin G-buffer, Forward+).
++	float wet_film = 0.0; // Mariner G4c: WET_FILM (Forward+ applies it; Mobile and Compatibility ignore).
+ 	// Mariner GB2: render_mode surface_decal is Forward+ only; declared here for the shaders that use it.
+ 	vec3 decal_position = vec3(0.0);
+ 	int decal_surface_class = 0;
+diff --git a/servers/rendering/shader_types.cpp b/servers/rendering/shader_types.cpp
+index 0fe60b1..93af248 100755
+--- a/servers/rendering/shader_types.cpp
++++ b/servers/rendering/shader_types.cpp
+@@ -186,6 +186,9 @@ ShaderTypes::ShaderTypes() {
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["WETNESS"] = constt(ShaderLanguage::TYPE_FLOAT);
+ 	// Mariner G4b: the snow on the world (Environment.snow, 0 none .. 1 deep).
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["SNOW"] = constt(ShaderLanguage::TYPE_FLOAT);
++	// Mariner G4c: the wet film (0..1, written by the material): the share of the micro-relief a film of water covers.
++	// After the fragment the engine smooths the roughness the way water does on rough ground (Forward+).
++	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["WET_FILM"] = ShaderLanguage::TYPE_FLOAT;
+ 	// Mariner GB1: the surface class (0..255) written to the thin G-buffer (how surface decals treat it: mud, snow,
+ 	// metal...). 0 - generic.
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["SURFACE_CLASS"] = ShaderLanguage::TYPE_INT;
+diff --git a/tests/mariner/test_mariner_g4c.cpp b/tests/mariner/test_mariner_g4c.cpp
+new file mode 100755
+index 0000000..3385998
+--- /dev/null
++++ b/tests/mariner/test_mariner_g4c.cpp
+@@ -0,0 +1,69 @@
++/**************************************************************************/
++/*  test_mariner_g4c.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_g4c)
++
++#include "servers/rendering/shader_language.h"
++#include "servers/rendering/shader_types.h"
++
++// Mariner engine patch G4c: WET_FILM - the wet film (0..1) a material writes in the fragment; Forward+ smooths the
++// roughness after the fragment the way a film of water does on rough ground (x0.45 within 0.06..0.25, toward the
++// horizon 0.04 by Fresnel), and wet surface decals (GB2) go through the same model. Mobile and Compatibility declare
++// the built-in and ignore it. Images and numbers on lavapipe: engine/tests/g/wet_film.gd.
++
++namespace TestMarinerG4c {
++
++static Error compile_spatial(const String &p_code, String *r_error) {
++	ShaderLanguage sl;
++	ShaderLanguage::ShaderCompileInfo info;
++	info.functions = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL);
++	info.render_modes = ShaderTypes::get_singleton()->get_modes(RSE::SHADER_SPATIAL);
++	info.stencil_modes = ShaderTypes::get_singleton()->get_stencil_modes(RSE::SHADER_SPATIAL);
++	info.shader_types = ShaderTypes::get_singleton()->get_types();
++	ERR_PRINT_OFF;
++	const Error err = sl.compile(p_code, info);
++	ERR_PRINT_ON;
++	*r_error = sl.get_error_text();
++	return err;
++}
++
++TEST_CASE("[Mariner][G4c] WET_FILM") {
++	const ShaderLanguage::FunctionInfo &fragment = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL)["fragment"];
++	REQUIRE(fragment.built_ins.has("WET_FILM"));
++	CHECK(fragment.built_ins["WET_FILM"].type == ShaderLanguage::TYPE_FLOAT);
++	CHECK_FALSE(fragment.built_ins["WET_FILM"].constant); // Written by the shader.
++	String error;
++	CHECK_MESSAGE(compile_spatial("shader_type spatial;\nvoid fragment() {\n\tROUGHNESS = 0.9;\n\tWET_FILM = 0.5;\n}\n", &error) == OK, error);
++	CHECK(compile_spatial("shader_type spatial;\nvoid vertex() { WET_FILM = 1.0; }\n", &error) != OK); // Fragment only.
++}
++
++} // namespace TestMarinerG4c
+-- 
+2.34.1
+

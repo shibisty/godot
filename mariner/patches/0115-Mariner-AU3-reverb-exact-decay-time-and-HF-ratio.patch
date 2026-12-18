@@ -1,0 +1,438 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mariner <mariner@localhost>
+Date: Thu, 17 Dec 2026 20:42:16 +0200
+Subject: [PATCH 115/119] Mariner AU3: reverb exact decay time and HF ratio
+
+---
+ doc/classes/AudioEffectReverb.xml             |   9 ++
+ scene/3d/audio_stream_player_3d.cpp           |  15 +-
+ servers/audio/effects/audio_effect_reverb.cpp |  36 +++++
+ servers/audio/effects/audio_effect_reverb.h   |   9 ++
+ servers/audio/effects/reverb_filter.cpp       |  59 +++++++-
+ servers/audio/effects/reverb_filter.h         |   9 ++
+ tests/mariner/test_mariner_au3.cpp            | 129 ++++++++++++++++++
+ 7 files changed, 262 insertions(+), 4 deletions(-)
+ create mode 100755 tests/mariner/test_mariner_au3.cpp
+
+diff --git a/doc/classes/AudioEffectReverb.xml b/doc/classes/AudioEffectReverb.xml
+index aa4e6aca9c..2b7bb594a8 100644
+--- a/doc/classes/AudioEffectReverb.xml
++++ b/doc/classes/AudioEffectReverb.xml
+@@ -17,6 +17,15 @@
+ 		<member name="damping" type="float" setter="set_damping" getter="get_damping" default="0.5">
+ 			Defines how reflective the imaginary room's walls are. The more reflective, the more high frequency content the reverb has. Value can range from 0 to 1.
+ 		</member>
++		<member name="decay_hf_ratio" type="float" setter="set_decay_hf_ratio" getter="get_decay_hf_ratio" default="1.0">
++			Mariner: when [member decay_time] is above 0, the reverberation time at [member decay_hf_reference] divided by [member decay_time] (0.05 to 1). The comb loop low-pass is solved for it exactly.
++		</member>
++		<member name="decay_hf_reference" type="float" setter="set_decay_hf_reference" getter="get_decay_hf_reference" default="5000.0">
++			Mariner: frequency in Hz at which [member decay_hf_ratio] holds.
++		</member>
++		<member name="decay_time" type="float" setter="set_decay_time" getter="get_decay_time" default="0.0">
++			Mariner: reverberation time RT60 at low frequencies, in seconds. Above 0 it replaces [member room_size] and [member damping]: each comb's feedback is set so the tail decays by 60 dB in this time (any value, not only the 0.6 to 10 s that [member room_size] reaches). 0 keeps the classic behavior.
++		</member>
+ 		<member name="dry" type="float" setter="set_dry" getter="get_dry" default="1.0">
+ 			The volume ratio of the original audio. At 0, only the modified audio is outputted. Value can range from 0 to 1.
+ 		</member>
+diff --git a/scene/3d/audio_stream_player_3d.cpp b/scene/3d/audio_stream_player_3d.cpp
+index 55659d780c..0d19fdba9e 100644
+--- a/scene/3d/audio_stream_player_3d.cpp
++++ b/scene/3d/audio_stream_player_3d.cpp
+@@ -292,7 +292,16 @@ void AudioStreamPlayer3D::_notification(int p_what) {
+ 			if (setplayback.is_valid() && setplay.get() >= 0) {
+ 				internal->active.set();
+ 				HashMap<StringName, Vector<AudioFrame>> bus_map;
+-				bus_map[_get_actual_bus()] = volume_vector;
++				// Mariner AU3: start with every bus the panning just chose (own bus or area bus, and the area's reverb
++				// bus). Only the actual bus was given: the reverb send came a physics tick later, so a short sound
++				// (a click, a shot's attack) never reached the reverb.
++				if (!volume_vector.is_empty() && !bus_volumes.is_empty()) {
++					for (const KeyValue<StringName, Vector<AudioFrame>> &kv : bus_volumes) {
++						bus_map[kv.key] = kv.value;
++					}
++				} else {
++					bus_map[_get_actual_bus()] = volume_vector;
++				}
+ 				// Mariner AU1: the sound reaches the nearest listener after distance / speed of sound.
+ 				float delay = 0.0f;
+ 				if (propagation_delay && nearest_listener_distance > 0.0f) {
+@@ -575,6 +584,10 @@ Vector<AudioFrame> AudioStreamPlayer3D::_update_panning() {
+ 			if (area->is_overriding_audio_bus()) {
+ 				//override audio bus
+ 				bus_volumes[area->get_audio_bus_name()] = output_volume_vector;
++			} else {
++				// Mariner AU3: an area that only adds reverb keeps the direct sound on the player's own bus (it was
++				// dropped: the sound went only to the reverb bus).
++				bus_volumes[internal->bus] = output_volume_vector;
+ 			}
+ 
+ 			if (area->is_using_reverb_bus()) {
+diff --git a/servers/audio/effects/audio_effect_reverb.cpp b/servers/audio/effects/audio_effect_reverb.cpp
+index ea5161698e..2142cef02b 100644
+--- a/servers/audio/effects/audio_effect_reverb.cpp
++++ b/servers/audio/effects/audio_effect_reverb.cpp
+@@ -43,6 +43,7 @@ void AudioEffectReverbInstance::process(const AudioFrame *p_src_frames, AudioFra
+ 		r.set_room_size(base->room_size);
+ 		r.set_damp(base->damping);
+ 		r.set_extra_spread(base->spread);
++		r.set_decay(base->decay_time, base->decay_hf_ratio, base->decay_hf_reference);
+ 		r.set_wet(base->wet);
+ 		r.set_dry(base->dry);
+ 	}
+@@ -153,6 +154,30 @@ float AudioEffectReverb::get_hpf() const {
+ 	return hpf;
+ }
+ 
++void AudioEffectReverb::set_decay_time(float p_sec) {
++	decay_time = MAX(p_sec, 0.0f);
++}
++
++void AudioEffectReverb::set_decay_hf_ratio(float p_ratio) {
++	decay_hf_ratio = CLAMP(p_ratio, 0.05f, 1.0f);
++}
++
++void AudioEffectReverb::set_decay_hf_reference(float p_hz) {
++	decay_hf_reference = CLAMP(p_hz, 100.0f, 20000.0f);
++}
++
++float AudioEffectReverb::get_decay_time() const {
++	return decay_time;
++}
++
++float AudioEffectReverb::get_decay_hf_ratio() const {
++	return decay_hf_ratio;
++}
++
++float AudioEffectReverb::get_decay_hf_reference() const {
++	return decay_hf_reference;
++}
++
+ void AudioEffectReverb::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("set_predelay_msec", "msec"), &AudioEffectReverb::set_predelay_msec);
+ 	ClassDB::bind_method(D_METHOD("get_predelay_msec"), &AudioEffectReverb::get_predelay_msec);
+@@ -178,6 +203,13 @@ void AudioEffectReverb::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("set_hpf", "amount"), &AudioEffectReverb::set_hpf);
+ 	ClassDB::bind_method(D_METHOD("get_hpf"), &AudioEffectReverb::get_hpf);
+ 
++	ClassDB::bind_method(D_METHOD("set_decay_time", "seconds"), &AudioEffectReverb::set_decay_time);
++	ClassDB::bind_method(D_METHOD("get_decay_time"), &AudioEffectReverb::get_decay_time);
++	ClassDB::bind_method(D_METHOD("set_decay_hf_ratio", "ratio"), &AudioEffectReverb::set_decay_hf_ratio);
++	ClassDB::bind_method(D_METHOD("get_decay_hf_ratio"), &AudioEffectReverb::get_decay_hf_ratio);
++	ClassDB::bind_method(D_METHOD("set_decay_hf_reference", "hz"), &AudioEffectReverb::set_decay_hf_reference);
++	ClassDB::bind_method(D_METHOD("get_decay_hf_reference"), &AudioEffectReverb::get_decay_hf_reference);
++
+ 	ADD_GROUP("Predelay", "predelay_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "predelay_msec", PROPERTY_HINT_RANGE, "20,500,1,suffix:ms"), "set_predelay_msec", "get_predelay_msec");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "predelay_feedback", PROPERTY_HINT_RANGE, "0,0.98,0.01"), "set_predelay_feedback", "get_predelay_feedback");
+@@ -188,6 +220,10 @@ void AudioEffectReverb::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "hipass", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_hpf", "get_hpf");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "dry", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_dry", "get_dry");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wet", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_wet", "get_wet");
++	ADD_GROUP("Decay", "decay_");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "decay_time", PROPERTY_HINT_RANGE, "0,20,0.01,suffix:s"), "set_decay_time", "get_decay_time");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "decay_hf_ratio", PROPERTY_HINT_RANGE, "0.05,1,0.01"), "set_decay_hf_ratio", "get_decay_hf_ratio");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "decay_hf_reference", PROPERTY_HINT_RANGE, "100,20000,1,suffix:Hz"), "set_decay_hf_reference", "get_decay_hf_reference");
+ }
+ 
+ AudioEffectReverb::AudioEffectReverb() {
+diff --git a/servers/audio/effects/audio_effect_reverb.h b/servers/audio/effects/audio_effect_reverb.h
+index cf59b61e95..d4c7cebec1 100644
+--- a/servers/audio/effects/audio_effect_reverb.h
++++ b/servers/audio/effects/audio_effect_reverb.h
+@@ -65,6 +65,9 @@ class AudioEffectReverb : public AudioEffect {
+ 	float spread;
+ 	float dry;
+ 	float wet;
++	float decay_time = 0.0; // Mariner AU3
++	float decay_hf_ratio = 1.0;
++	float decay_hf_reference = 5000.0;
+ 
+ protected:
+ 	static void _bind_methods();
+@@ -78,6 +81,12 @@ public:
+ 	void set_dry(float p_dry);
+ 	void set_wet(float p_wet);
+ 	void set_hpf(float p_hpf);
++	void set_decay_time(float p_sec);
++	void set_decay_hf_ratio(float p_ratio);
++	void set_decay_hf_reference(float p_hz);
++	float get_decay_time() const;
++	float get_decay_hf_ratio() const;
++	float get_decay_hf_reference() const;
+ 
+ 	float get_predelay_msec() const;
+ 	float get_predelay_feedback() const;
+diff --git a/servers/audio/effects/reverb_filter.cpp b/servers/audio/effects/reverb_filter.cpp
+index 98ace50da8..f3cb96dc78 100644
+--- a/servers/audio/effects/reverb_filter.cpp
++++ b/servers/audio/effects/reverb_filter.cpp
+@@ -30,6 +30,7 @@
+ 
+ #include "reverb_filter.h"
+ 
++#include "core/math/math_funcs.h"
+ #include "core/os/memory.h"
+ #include "servers/audio/audio_frame.h"
+ 
+@@ -119,7 +120,6 @@ void Reverb::process(float *p_src, float *p_dst, int p_frames) {
+ 		}
+ 	}
+ 
+-	static const float allpass_feedback = 0.7;
+ 	/* this one works, but the other version is just nicer....
+ 	int ap_size_limit[MAX_ALLPASS];
+ 
+@@ -162,8 +162,8 @@ void Reverb::process(float *p_src, float *p_dst, int p_frames) {
+ 			}
+ 
+ 			float aux = a.buffer[a.pos];
+-			a.buffer[a.pos] = undenormalize(allpass_feedback * aux + p_dst[j]);
+-			p_dst[j] = aux - allpass_feedback * a.buffer[a.pos];
++			a.buffer[a.pos] = undenormalize(a.feedback * aux + p_dst[j]);
++			p_dst[j] = aux - a.feedback * a.buffer[a.pos];
+ 			a.pos++;
+ 		}
+ 	}
+@@ -273,13 +273,63 @@ void Reverb::configure_buffers() {
+ 	echo_buffer_pos = 0;
+ }
+ 
++void Reverb::decay_coefs(int p_length, float p_mix_rate, float p_time, float p_hf_ratio, float p_hf_reference, float &r_feedback, float &r_damp) {
++	// Per pass of the loop the comb loses 60 dB * L / (fs * T): g = 10^(-3 L / (fs T)) at DC (the low-pass has gain 1
++	// there). At f_hf the pass gain must be 10^(-3 L / (fs T ratio)), so the low-pass needs |H(f_hf)| = h with
++	// log10 h = -3 L / (fs T) * (1 / ratio - 1). |H|^2 = (1 - d)^2 / (1 - 2 d cos w + d^2) = h^2 gives
++	// (1 - h^2) d^2 - 2 (1 - h^2 cos w) d + (1 - h^2) = 0; the root in [0, 1) is the smaller one.
++	const double L = MAX(p_length, 1);
++	const double T = MAX((double)p_time, 1e-3);
++	const double fs = MAX((double)p_mix_rate, 1.0);
++	r_feedback = (float)Math::pow(10.0, -3.0 * L / (fs * T));
++	r_damp = 0.0f;
++	const double ratio = CLAMP((double)p_hf_ratio, 0.05, 1.0);
++	if (ratio >= 0.9999) {
++		return;
++	}
++	const double h = Math::pow(10.0, -3.0 * L / (fs * T) * (1.0 / ratio - 1.0));
++	const double w = Math::TAU * MIN((double)p_hf_reference, fs * 0.49) / fs;
++	const double h2 = h * h;
++	const double a = 1.0 - h2;
++	const double b = 1.0 - h2 * Math::cos(w);
++	if (a <= 1e-12) {
++		return;
++	}
++	const double disc = MAX(b * b - a * a, 0.0);
++	r_damp = (float)CLAMP((b - Math::sqrt(disc)) / a, 0.0, 0.9999);
++}
++
++void Reverb::set_decay(float p_time, float p_hf_ratio, float p_hf_reference) {
++	params.decay_time = p_time;
++	params.decay_hf_ratio = p_hf_ratio;
++	params.decay_hf_reference = p_hf_reference;
++	update_parameters();
++}
++
+ void Reverb::update_parameters() {
+ 	//more freeverb derived constants
+ 	static const float room_scale = 0.28f;
+ 	static const float room_offset = 0.7f;
+ 
++	// Mariner AU3: a diffuser rings on its own (gain 0.7 per pass: the longest, 12.6 ms, alone decays 60 dB in about
++	// 0.24 s), so with a short decay_time its feedback is lowered to decay in decay_time too.
++	for (int i = 0; i < MAX_ALLPASS; i++) {
++		AllPass &a = allpass[i];
++		a.feedback = 0.7f;
++		if (params.decay_time > 0.0f && a.size > 0) {
++			int length = a.size - std::rint((float)a.extra_spread_frames * (1.0 - params.extra_spread));
++			a.feedback = MIN(0.7f, (float)Math::pow(10.0, -3.0 * MAX(length, 1) / (MAX((double)params.mix_rate, 1.0) * MAX((double)params.decay_time, 1e-3))));
++		}
++	}
++
+ 	for (int i = 0; i < MAX_COMBS; i++) {
+ 		Comb &c = comb[i];
++		if (params.decay_time > 0.0f) {
++			// Mariner AU3: exact decay time instead of Freeverb's room_size (feedback 0.7..0.98, RT60 0.6..10 s).
++			int length = c.size - std::rint((float)c.extra_spread_frames * (1.0 - params.extra_spread));
++			decay_coefs(length, params.mix_rate, params.decay_time, params.decay_hf_ratio, params.decay_hf_reference, c.feedback, c.damp);
++			continue;
++		}
+ 		c.feedback = room_offset + params.room_size * room_scale;
+ 		if (c.feedback < room_offset) {
+ 			c.feedback = room_offset;
+@@ -327,6 +377,9 @@ Reverb::Reverb() {
+ 	params.predelay = 150;
+ 	params.predelay_fb = 0.4;
+ 	params.hpf = 0;
++	params.decay_time = 0;
++	params.decay_hf_ratio = 1;
++	params.decay_hf_reference = 5000;
+ 
+ 	input_buffer = memnew_arr(float, INPUT_BUFFER_MAX_SIZE);
+ 
+diff --git a/servers/audio/effects/reverb_filter.h b/servers/audio/effects/reverb_filter.h
+index 17300fc2e3..4829db947f 100644
+--- a/servers/audio/effects/reverb_filter.h
++++ b/servers/audio/effects/reverb_filter.h
+@@ -63,6 +63,7 @@ private:
+ 	struct AllPass {
+ 		int size = 0;
+ 		float *buffer = nullptr;
++		float feedback = 0.7f; // Mariner AU3: lower for short decay_time
+ 		int pos = 0;
+ 		int extra_spread_frames = 0;
+ 		AllPass() {}
+@@ -89,6 +90,9 @@ private:
+ 		float predelay;
+ 		float predelay_fb;
+ 		float hpf;
++		float decay_time; // Mariner AU3: RT60 at DC, s (0 - room_size/damp as in Freeverb)
++		float decay_hf_ratio; // Mariner AU3: RT60 at decay_hf_reference / RT60 at DC (<= 1)
++		float decay_hf_reference; // Hz
+ 	} params;
+ 
+ 	void configure_buffers();
+@@ -106,6 +110,11 @@ public:
+ 	void set_mix_rate(float p_mix_rate);
+ 	void set_extra_spread(float p_spread);
+ 	void set_extra_spread_base(float p_sec);
++	void set_decay(float p_time, float p_hf_ratio, float p_hf_reference); // Mariner AU3
++
++	// Mariner AU3: comb feedback and loop low-pass for a comb of p_length frames so that it decays 60 dB in p_time
++	// seconds at DC and in p_time * p_hf_ratio at p_hf_reference (loop: g * (1 - d) / (1 - d z^-1)).
++	static void decay_coefs(int p_length, float p_mix_rate, float p_time, float p_hf_ratio, float p_hf_reference, float &r_feedback, float &r_damp);
+ 
+ 	void process(float *p_src, float *p_dst, int p_frames);
+ 
+diff --git a/tests/mariner/test_mariner_au3.cpp b/tests/mariner/test_mariner_au3.cpp
+new file mode 100755
+index 0000000000..0d45be76ab
+--- /dev/null
++++ b/tests/mariner/test_mariner_au3.cpp
+@@ -0,0 +1,129 @@
++/**************************************************************************/
++/*  test_mariner_au3.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_au3)
++
++#include "core/math/math_funcs.h"
++#include "servers/audio/effects/reverb_filter.h"
++
++#include <cmath>
++#include <vector>
++
++// Mariner engine patch AU3: AudioEffectReverb.decay_time / decay_hf_ratio / decay_hf_reference — exact RT60 of the
++// Freeverb combs (room_size gives only 0.6..10 s and no stated time). Used by Terra (addons/terra_sound,
++// TerraSoundEnv): room reverb time by Eyring from the probe of the listener's surroundings.
++
++namespace TestMarinerAU3 {
++
++TEST_CASE("[Mariner][AU3] comb feedback and damping give the asked decay") {
++	const float rate = 48000.0f;
++	const int len = 1557; // Freeverb comb 0 at 44.1 kHz
++	float g = 0.0f;
++	float d = 0.0f;
++	Reverb::decay_coefs(len, rate, 0.8f, 1.0f, 5000.0f, g, d);
++	CHECK(d == 0.0f);
++	// 60 dB in 0.8 s: per pass 60 * L / (fs * T) dB
++	CHECK(20.0 * std::log10((double)g) == doctest::Approx(-60.0 * len / (rate * 0.8)).epsilon(1e-4));
++
++	Reverb::decay_coefs(len, rate, 0.8f, 0.5f, 5000.0f, g, d);
++	CHECK(d > 0.0f);
++	CHECK(d < 1.0f);
++	const double w = Math::TAU * 5000.0 / rate;
++	const double h = (1.0 - d) / Math::sqrt(1.0 - 2.0 * d * Math::cos(w) + d * d);
++	// at 5 kHz the loop loses as much as for half the time
++	CHECK(20.0 * std::log10(g * h) == doctest::Approx(-60.0 * len / (rate * 0.4)).epsilon(1e-3));
++}
++
++// Schroeder backward integration, decay time from the -5..-25 dB slope (T20 * 3).
++static double rt_of(const std::vector<float> &p_ir, double p_rate) {
++	std::vector<double> edc(p_ir.size() + 1, 0.0);
++	for (int i = (int)p_ir.size() - 1; i >= 0; i--) {
++		edc[i] = edc[i + 1] + (double)p_ir[i] * p_ir[i];
++	}
++	int a = -1;
++	int b = -1;
++	for (int i = 0; i < (int)p_ir.size(); i++) {
++		const double db = 10.0 * std::log10(edc[i] / edc[0] + 1e-30);
++		if (a < 0 && db <= -5.0) {
++			a = i;
++		}
++		if (b < 0 && db <= -25.0) {
++			b = i;
++			break;
++		}
++	}
++	if (a < 0 || b <= a) {
++		return 0.0;
++	}
++	return 3.0 * (b - a) / p_rate;
++}
++
++TEST_CASE("[Mariner][AU3] reverb impulse response decays in decay_time") {
++	const float rate = 48000.0f;
++	for (float t : { 0.15f, 0.3f, 1.0f, 2.5f }) {
++		Reverb r;
++		r.set_mix_rate(rate);
++		r.set_extra_spread_base(0);
++		r.set_extra_spread(1.0);
++		r.set_predelay(10);
++		r.set_predelay_feedback(0);
++		r.set_highpass(0);
++		r.set_wet(1.0);
++		r.set_dry(0.0);
++		r.set_decay(t, 1.0f, 5000.0f);
++		const int total = (int)(rate * (t * 1.5f + 0.2f));
++		std::vector<float> ir;
++		ir.reserve(total);
++		float src[Reverb::INPUT_BUFFER_MAX_SIZE];
++		float dst[Reverb::INPUT_BUFFER_MAX_SIZE];
++		bool first = true;
++		while ((int)ir.size() < total) {
++			const int n = MIN((int)Reverb::INPUT_BUFFER_MAX_SIZE, total - (int)ir.size());
++			for (int i = 0; i < n; i++) {
++				src[i] = 0.0f;
++			}
++			if (first) {
++				src[0] = 1.0f;
++				first = false;
++			}
++			r.process(src, dst, n);
++			for (int i = 0; i < n; i++) {
++				ir.push_back(dst[i]);
++			}
++		}
++		const double rt = rt_of(ir, rate);
++		INFO("asked ", t, " s, got ", rt, " s");
++		CHECK(rt == doctest::Approx(t).epsilon(0.12));
++	}
++}
++
++} // namespace TestMarinerAU3

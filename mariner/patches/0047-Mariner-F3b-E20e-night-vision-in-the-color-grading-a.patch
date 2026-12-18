@@ -1,0 +1,799 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 10 Nov 2026 04:37:29 +0000
+Subject: [PATCH 047/119] Mariner F3b E20e: night vision in the color grading,
+ alpha-tested ray traced shadows
+
+F3b: Environment.color_grading_night_vision (amount, tint, start, end) and
+RS.environment_set_color_grading_night_vision: below a scene luminance
+(before exposure) colors fade, in log space, toward the scotopic luminance
+(Larson et al. 1997) tinted with a hue normalized to luminance 1.
+
+E20e: the ReSTIR DI shadow rays (ray traced shadows of omni/spot lights and
+of the sun, E20b-d) no longer force opaque geometry: candidates run the
+alpha test of the material (alpha scissor / hash from the albedo color,
+texture and vertex color) and GeometryInstance3D.raytracing_opacity, as in
+the path tracer. The pass binds the instance and material buffers and the
+bindless textures of the raytracing scene.
+
+Fixes: the FFX 3 backend copied names with wcsncpy without a terminator;
+VisualShader output ports and the text shader editor completion for SHEEN,
+SHEEN_ROUGHNESS, IRIDESCENCE, IRIDESCENCE_IOR, IRIDESCENCE_THICKNESS (M6, F5).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/Environment.xml                   | 12 +++
+ doc/classes/Light3D.xml                       |  2 +-
+ doc/classes/RenderingServer.xml               | 11 +++
+ modules/visual_shader/visual_shader.cpp       |  9 +-
+ scene/resources/environment.cpp               | 50 +++++++++++
+ scene/resources/environment.h                 | 12 +++
+ .../renderer_rd/effects/ffx3_backend.cpp      | 19 +++-
+ .../renderer_rd/effects/tone_mapper.cpp       |  8 ++
+ .../renderer_rd/effects/tone_mapper.h         |  3 +-
+ .../forward_clustered/render_restir.cpp       | 27 ++++++
+ .../renderer_rd/shaders/effects/tonemap.glsl  | 21 ++++-
+ .../raytracing/pathtracer_scene_inc.glsl      |  2 +
+ .../shaders/raytracing/restir_di.glsl         | 72 +++++++++++++--
+ servers/rendering/renderer_scene_cull.h       |  1 +
+ servers/rendering/renderer_scene_render.cpp   |  4 +
+ servers/rendering/renderer_scene_render.h     |  1 +
+ servers/rendering/rendering_method.h          |  1 +
+ servers/rendering/rendering_server.cpp        |  1 +
+ servers/rendering/rendering_server.h          |  1 +
+ servers/rendering/rendering_server_default.h  |  1 +
+ .../rendering/storage/environment_storage.cpp | 11 +++
+ .../rendering/storage/environment_storage.h   |  7 ++
+ tests/mariner/test_mariner_f3b.cpp            | 87 +++++++++++++++++++
+ 23 files changed, 347 insertions(+), 16 deletions(-)
+ create mode 100644 tests/mariner/test_mariner_f3b.cpp
+
+diff --git a/doc/classes/Environment.xml b/doc/classes/Environment.xml
+index 25a8531a0e..fa9743da34 100644
+--- a/doc/classes/Environment.xml
++++ b/doc/classes/Environment.xml
+@@ -94,6 +94,18 @@
+ 		<member name="color_grading_midtones" type="Color" setter="set_color_grading_midtones" getter="get_color_grading_midtones" default="Color(1, 1, 1, 1)">
+ 			Multiplier of the middle tones, see [member color_grading_shadows].
+ 		</member>
++		<member name="color_grading_night_vision" type="float" setter="set_color_grading_night_vision" getter="get_color_grading_night_vision" default="0.0">
++			Strength of the night vision (Purkinje shift) in the color grading, [code]0.0[/code] off. Below [member color_grading_night_vision_start] of scene luminance (before exposure) colors fade toward the scotopic luminance (rods, Larson et al. 1997) tinted with [member color_grading_night_vision_tint]: at night the eye loses color and sees blue-green better than red. Works with [member color_grading_enabled]. Mariner engine patch F3b.
++		</member>
++		<member name="color_grading_night_vision_end" type="float" setter="set_color_grading_night_vision_end" getter="get_color_grading_night_vision_end" default="0.0005">
++			Scene luminance (before exposure) at which the night vision is complete; between [member color_grading_night_vision_start] and this value the blend runs in log space. Mariner engine patch F3b.
++		</member>
++		<member name="color_grading_night_vision_start" type="float" setter="set_color_grading_night_vision_start" getter="get_color_grading_night_vision_start" default="0.05">
++			Scene luminance (before exposure) below which the night vision starts (mesopic vision, [code]0.05[/code] is about a deep twilight). Mariner engine patch F3b.
++		</member>
++		<member name="color_grading_night_vision_tint" type="Color" setter="set_color_grading_night_vision_tint" getter="get_color_grading_night_vision_tint" default="Color(0.7, 0.85, 1.35, 1)">
++			Tint of the scotopic luminance in the night vision, normalized to a luminance of [code]1.0[/code] (only the hue counts). The default is the blue shift of night scenes. Mariner engine patch F3b.
++		</member>
+ 		<member name="color_grading_offset" type="Vector3" setter="set_color_grading_offset" getter="get_color_grading_offset" default="Vector3(0, 0, 0)">
+ 			ASC CDL offset per channel (ACEScct). In this encoding [code]0.057[/code] is about one stop.
+ 		</member>
+diff --git a/doc/classes/Light3D.xml b/doc/classes/Light3D.xml
+index 6d0c10a7b5..a9a12c543b 100644
+--- a/doc/classes/Light3D.xml
++++ b/doc/classes/Light3D.xml
+@@ -96,7 +96,7 @@
+ 		</member>
+ 		<member name="light_restir" type="bool" setter="set_restir" getter="is_restir" default="false">
+ 			If [code]true[/code] and [member Environment.restir_enabled] is on (Forward+ with raytracing), the opaque pass gets the direct light of this omni or spot light from ReSTIR DI, with a ray traced shadow from every surface; its shadow map is not used, so [member shadow_enabled] can be left off. Many such lights cost about the same as a few. See [member Environment.restir_enabled].
+-			For a [DirectionalLight3D] with [member shadow_enabled] (up to two such lights, e.g. the sun and the moon), the light stays rasterized but its shadow in the opaque pass is ray traced instead of read from the shadow maps: one ray per pixel towards a random point of the light disk ([member light_angular_distance]), at any distance (no [member DirectionalLight3D.directional_shadow_max_distance]), denoised with a filter as wide as the penumbra, so contact shadows stay sharp and shadows of far occluders get soft. The late opaque pass ([code]render_mode opaque_late[/code], e.g. water) gets the ray traced shadow too, computed after its depth pre-pass; transparent materials keep the shadow maps.
++			For a [DirectionalLight3D] with [member shadow_enabled] (up to two such lights, e.g. the sun and the moon), the light stays rasterized but its shadow in the opaque pass is ray traced instead of read from the shadow maps: one ray per pixel towards a random point of the light disk ([member light_angular_distance]), at any distance (no [member DirectionalLight3D.directional_shadow_max_distance]), denoised with a filter as wide as the penumbra, so contact shadows stay sharp and shadows of far occluders get soft. The late opaque pass ([code]render_mode opaque_late[/code], e.g. water) gets the ray traced shadow too, computed after its depth pre-pass; transparent materials keep the shadow maps. The shadow rays run the alpha test of [BaseMaterial3D] (alpha scissor at its threshold, alpha hash at 0.5; alpha from the albedo color, texture and vertex color - leaf cards, nets) and let [member GeometryInstance3D.raytracing_opacity] through (Mariner engine patch E20e).
+ 			[b]Note:[/b] Negative lights stay rasterized. The render layers of [member light_cull_mask], [member light_size] in the specular term and the user [code]light()[/code] shader function do not apply to the ReSTIR light.
+ 		</member>
+ 		<member name="light_size" type="float" setter="set_param" getter="get_param" default="0.0" keywords="pcss">
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index aaceb039e7..6156e1b5cd 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -1453,6 +1453,17 @@
+ 				Sets the color grading of the environment (Mariner F3). See [member Environment.color_grading_enabled] and the other [code]color_grading_*[/code] properties of [Environment].
+ 			</description>
+ 		</method>
++		<method name="environment_set_color_grading_night_vision">
++			<return type="void" />
++			<param index="0" name="env" type="RID" />
++			<param index="1" name="amount" type="float" />
++			<param index="2" name="tint" type="Color" />
++			<param index="3" name="start" type="float" />
++			<param index="4" name="end" type="float" />
++			<description>
++				Sets the night vision of the color grading of the environment, see [member Environment.color_grading_night_vision], [member Environment.color_grading_night_vision_tint], [member Environment.color_grading_night_vision_start] and [member Environment.color_grading_night_vision_end]. Mariner engine patch F3b.
++			</description>
++		</method>
+ 		<method name="environment_set_ddgi">
+ 			<return type="void" />
+ 			<param index="0" name="env" type="RID" />
+diff --git a/modules/visual_shader/visual_shader.cpp b/modules/visual_shader/visual_shader.cpp
+index fd98374504..ce92aecfaa 100644
+--- a/modules/visual_shader/visual_shader.cpp
++++ b/modules/visual_shader/visual_shader.cpp
+@@ -3383,7 +3383,12 @@ const VisualShaderNodeOutput::Port VisualShaderNodeOutput::ports[] = {
+ 
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_SCALAR, "Depth", "DEPTH" },
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_VECTOR_3D, "Bent Normal Map", "BENT_NORMAL_MAP" },
+-	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_VECTOR_3D, "Light Vertex", "LIGHT_VERTEX" },
++	// Mariner M6, F5 (appended: ports are stored by index).
++	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_VECTOR_3D, "Sheen", "SHEEN" },
++	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_SCALAR, "Sheen Roughness", "SHEEN_ROUGHNESS" },
++	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_SCALAR, "Iridescence", "IRIDESCENCE" },
++	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_SCALAR, "Iridescence IOR", "IRIDESCENCE_IOR" },
++	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_SCALAR, "Iridescence Thickness", "IRIDESCENCE_THICKNESS" },
+ 
+ 	////////////////////////////////////////////////////////////////////////
+ 	// Spatial, Light.
+@@ -3517,7 +3522,7 @@ bool VisualShaderNodeOutput::is_port_separator(int p_index) const {
+ 	}
+ 	if (shader_mode == Shader::MODE_SPATIAL && shader_type == VisualShader::TYPE_FRAGMENT) {
+ 		String port_name = get_input_port_name(p_index);
+-		return bool(port_name == "AO" || port_name == "Normal" || port_name == "Rim" || port_name == "Clearcoat" || port_name == "Anisotropy" || port_name == "Subsurf Scatter" || port_name == "Alpha Scissor Threshold" || port_name == "Depth");
++		return bool(port_name == "AO" || port_name == "Normal" || port_name == "Rim" || port_name == "Clearcoat" || port_name == "Anisotropy" || port_name == "Subsurf Scatter" || port_name == "Alpha Scissor Threshold" || port_name == "Depth" || port_name == "Sheen");
+ 	}
+ 	return false;
+ }
+diff --git a/scene/resources/environment.cpp b/scene/resources/environment.cpp
+index af1c21b486..ee828d5e33 100644
+--- a/scene/resources/environment.cpp
++++ b/scene/resources/environment.cpp
+@@ -1173,6 +1173,7 @@ Ref<Texture> Environment::get_adjustment_color_correction() const {
+ 
+ void Environment::_update_color_grading() {
+ 	RS::get_singleton()->environment_set_color_grading(environment, color_grading_enabled, color_grading_temperature, color_grading_tint, color_grading_shadows, color_grading_midtones, color_grading_highlights, color_grading_tonal_ranges, color_grading_slope, color_grading_offset, color_grading_power, color_grading_saturation, color_grading_gamut_mapping);
++	RS::get_singleton()->environment_set_color_grading_night_vision(environment, color_grading_night_vision, color_grading_night_vision_tint, color_grading_night_vision_start, color_grading_night_vision_end); // Mariner F3b.
+ }
+ 
+ void Environment::set_color_grading_enabled(bool p_value) {
+@@ -1283,6 +1284,43 @@ bool Environment::is_color_grading_gamut_mapping() const {
+ 	return color_grading_gamut_mapping;
+ }
+ 
++// Mariner F3b.
++void Environment::set_color_grading_night_vision(float p_value) {
++	color_grading_night_vision = CLAMP(p_value, 0.0f, 1.0f);
++	_update_color_grading();
++}
++
++float Environment::get_color_grading_night_vision() const {
++	return color_grading_night_vision;
++}
++
++void Environment::set_color_grading_night_vision_tint(const Color &p_value) {
++	color_grading_night_vision_tint = p_value;
++	_update_color_grading();
++}
++
++Color Environment::get_color_grading_night_vision_tint() const {
++	return color_grading_night_vision_tint;
++}
++
++void Environment::set_color_grading_night_vision_start(float p_value) {
++	color_grading_night_vision_start = MAX(p_value, 1e-8f);
++	_update_color_grading();
++}
++
++float Environment::get_color_grading_night_vision_start() const {
++	return color_grading_night_vision_start;
++}
++
++void Environment::set_color_grading_night_vision_end(float p_value) {
++	color_grading_night_vision_end = MAX(p_value, 1e-9f);
++	_update_color_grading();
++}
++
++float Environment::get_color_grading_night_vision_end() const {
++	return color_grading_night_vision_end;
++}
++
+ void Environment::_update_adjustment() {
+ 	RID color_correction = adjustment_color_correction.is_valid() ? adjustment_color_correction->get_rid() : RID();
+ 
+@@ -2067,6 +2105,14 @@ void Environment::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_color_grading_saturation"), &Environment::get_color_grading_saturation);
+ 	ClassDB::bind_method(D_METHOD("set_color_grading_gamut_mapping", "value"), &Environment::set_color_grading_gamut_mapping);
+ 	ClassDB::bind_method(D_METHOD("is_color_grading_gamut_mapping"), &Environment::is_color_grading_gamut_mapping);
++	ClassDB::bind_method(D_METHOD("set_color_grading_night_vision", "value"), &Environment::set_color_grading_night_vision);
++	ClassDB::bind_method(D_METHOD("get_color_grading_night_vision"), &Environment::get_color_grading_night_vision);
++	ClassDB::bind_method(D_METHOD("set_color_grading_night_vision_tint", "value"), &Environment::set_color_grading_night_vision_tint);
++	ClassDB::bind_method(D_METHOD("get_color_grading_night_vision_tint"), &Environment::get_color_grading_night_vision_tint);
++	ClassDB::bind_method(D_METHOD("set_color_grading_night_vision_start", "value"), &Environment::set_color_grading_night_vision_start);
++	ClassDB::bind_method(D_METHOD("get_color_grading_night_vision_start"), &Environment::get_color_grading_night_vision_start);
++	ClassDB::bind_method(D_METHOD("set_color_grading_night_vision_end", "value"), &Environment::set_color_grading_night_vision_end);
++	ClassDB::bind_method(D_METHOD("get_color_grading_night_vision_end"), &Environment::get_color_grading_night_vision_end);
+ 
+ 	ADD_GROUP("Color Grading", "color_grading_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "color_grading_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_color_grading_enabled", "is_color_grading_enabled");
+@@ -2081,6 +2127,10 @@ void Environment::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "color_grading_power"), "set_color_grading_power", "get_color_grading_power");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_saturation", PROPERTY_HINT_RANGE, "0,2,0.01,or_greater"), "set_color_grading_saturation", "get_color_grading_saturation");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "color_grading_gamut_mapping"), "set_color_grading_gamut_mapping", "is_color_grading_gamut_mapping");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_night_vision", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_color_grading_night_vision", "get_color_grading_night_vision");
++	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "color_grading_night_vision_tint", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_night_vision_tint", "get_color_grading_night_vision_tint");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_night_vision_start", PROPERTY_HINT_RANGE, "0.00001,10,0.00001,or_greater,exp"), "set_color_grading_night_vision_start", "get_color_grading_night_vision_start");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_night_vision_end", PROPERTY_HINT_RANGE, "0.000001,1,0.000001,or_greater,exp"), "set_color_grading_night_vision_end", "get_color_grading_night_vision_end");
+ 
+ 	// Path tracing (Mariner E5c)
+ 
+diff --git a/scene/resources/environment.h b/scene/resources/environment.h
+index 0377245bab..612bb26b63 100644
+--- a/scene/resources/environment.h
++++ b/scene/resources/environment.h
+@@ -278,6 +278,10 @@ private:
+ 	Vector3 color_grading_power = Vector3(1, 1, 1);
+ 	float color_grading_saturation = 1.0;
+ 	bool color_grading_gamut_mapping = true;
++	float color_grading_night_vision = 0.0;
++	Color color_grading_night_vision_tint = Color(0.70, 0.85, 1.35);
++	float color_grading_night_vision_start = 0.05;
++	float color_grading_night_vision_end = 0.0005;
+ 	void _update_color_grading();
+ 
+ 	// Path tracing (Mariner E5c)
+@@ -577,6 +581,14 @@ public:
+ 	float get_color_grading_saturation() const;
+ 	void set_color_grading_gamut_mapping(bool p_value);
+ 	bool is_color_grading_gamut_mapping() const;
++	void set_color_grading_night_vision(float p_value);
++	float get_color_grading_night_vision() const;
++	void set_color_grading_night_vision_tint(const Color &p_value);
++	Color get_color_grading_night_vision_tint() const;
++	void set_color_grading_night_vision_start(float p_value);
++	float get_color_grading_night_vision_start() const;
++	void set_color_grading_night_vision_end(float p_value);
++	float get_color_grading_night_vision_end() const;
+ 
+ 	// Path tracing (Mariner E5c)
+ 	void set_pathtracing_enabled(bool p_enabled);
+diff --git a/servers/rendering/renderer_rd/effects/ffx3_backend.cpp b/servers/rendering/renderer_rd/effects/ffx3_backend.cpp
+index 005f8f8dd8..0bd9fafa0b 100644
+--- a/servers/rendering/renderer_rd/effects/ffx3_backend.cpp
++++ b/servers/rendering/renderer_rd/effects/ffx3_backend.cpp
+@@ -257,6 +257,19 @@ FfxSurfaceFormat FFX3Context::to_ffx_format(RD::DataFormat p_format) {
+ 	return FFX_SURFACE_FORMAT_UNKNOWN;
+ }
+ 
++// Copies a resource name into a fixed FidelityFX buffer, always terminated (instead of wcsncpy, which MSVC deprecates
++// and which does not terminate a truncated name).
++template <size_t N>
++static void _ffx3_copy_name(wchar_t (&r_dst)[N], const wchar_t *p_src) {
++	size_t i = 0;
++	if (p_src) {
++		for (; i < N - 1 && p_src[i] != 0; i++) {
++			r_dst[i] = p_src[i];
++		}
++	}
++	r_dst[i] = 0;
++}
++
+ FfxResource FFX3Context::wrap_texture(RID *p_rid, const wchar_t *p_name) {
+ 	FfxResource res = {};
+ 	if (p_rid == nullptr || p_rid->is_null()) {
+@@ -283,7 +296,7 @@ FfxResource FFX3Context::wrap_texture(RID *p_rid, const wchar_t *p_name) {
+ 	res.description.flags = FFX_RESOURCE_FLAGS_NONE;
+ 	res.description.usage = (tf.usage_bits & RD::TEXTURE_USAGE_STORAGE_BIT) ? FFX_RESOURCE_USAGE_UAV : FFX_RESOURCE_USAGE_READ_ONLY;
+ 	res.state = FFX_RESOURCE_STATE_COMPUTE_READ;
+-	wcsncpy(res.name, p_name, FFX_RESOURCE_NAME_SIZE - 1);
++	_ffx3_copy_name(res.name, p_name);
+ 	return res;
+ }
+ 
+@@ -524,7 +537,7 @@ static FfxErrorCode ffx3_create_pipeline(FfxInterface *p_interface, FfxEffect p_
+ 		r_count = p_from.size();
+ 		for (uint32_t i = 0; i < p_from.size(); i++) {
+ 			r_to[i].slotIndex = p_from[i].slot;
+-			wcsncpy(r_to[i].name, p_from[i].name, FFX_RESOURCE_NAME_SIZE - 1);
++			_ffx3_copy_name(r_to[i].name, p_from[i].name);
+ 		}
+ 	};
+ 	copy(pass.srvs, r_pipeline->srvTextureBindings, r_pipeline->srvTextureCount);
+@@ -532,7 +545,7 @@ static FfxErrorCode ffx3_create_pipeline(FfxInterface *p_interface, FfxEffect p_
+ 	copy(pass.srv_buffers, r_pipeline->srvBufferBindings, r_pipeline->srvBufferCount);
+ 	copy(pass.uav_buffers, r_pipeline->uavBufferBindings, r_pipeline->uavBufferCount);
+ 	copy(pass.cbs, r_pipeline->constantBufferBindings, r_pipeline->constCount);
+-	wcsncpy(r_pipeline->name, p_desc->name, FFX_RESOURCE_NAME_SIZE - 1);
++	_ffx3_copy_name(r_pipeline->name, p_desc->name);
+ 	return FFX_OK;
+ }
+ 
+diff --git a/servers/rendering/renderer_rd/effects/tone_mapper.cpp b/servers/rendering/renderer_rd/effects/tone_mapper.cpp
+index 338b7d06e0..6124142434 100644
+--- a/servers/rendering/renderer_rd/effects/tone_mapper.cpp
++++ b/servers/rendering/renderer_rd/effects/tone_mapper.cpp
+@@ -263,6 +263,14 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
+ 		}
+ 		ubo.slope[3] = cg.saturation;
+ 		ubo.offset[3] = cg.gamut_mapping ? 1.0 : 0.0;
++		// Mariner F3b.
++		const float tint_luminance = MAX(cg.night_vision_tint.r * 0.2126f + cg.night_vision_tint.g * 0.7152f + cg.night_vision_tint.b * 0.0722f, 1e-4f);
++		ubo.night_vision[0] = cg.night_vision_tint.r / tint_luminance;
++		ubo.night_vision[1] = cg.night_vision_tint.g / tint_luminance;
++		ubo.night_vision[2] = cg.night_vision_tint.b / tint_luminance;
++		ubo.night_vision[3] = cg.night_vision;
++		ubo.midtones[3] = Math::log2(MAX(cg.night_vision_start, 1e-8f));
++		ubo.power[3] = Math::log2(MAX(MIN(cg.night_vision_end, cg.night_vision_start * 0.999f), 1e-9f));
+ 		RD::get_singleton()->buffer_update(color_grading_buffer, 0, sizeof(ColorGradingUBO), &ubo);
+ 	}
+ 
+diff --git a/servers/rendering/renderer_rd/effects/tone_mapper.h b/servers/rendering/renderer_rd/effects/tone_mapper.h
+index 37a85c1dfa..9352b7f831 100644
+--- a/servers/rendering/renderer_rd/effects/tone_mapper.h
++++ b/servers/rendering/renderer_rd/effects/tone_mapper.h
+@@ -162,8 +162,9 @@ private:
+ 		float slope[4]; // w: saturation.
+ 		float offset[4]; // w: 1 = gamut mapping.
+ 		float power[4];
++		float night_vision[4]; // Mariner F3b: rgb tint (luminance 1), a amount; midtones.w = log2 start, power.w = log2 end.
+ 	};
+-	static_assert(sizeof(ColorGradingUBO) == 160);
++	static_assert(sizeof(ColorGradingUBO) == 176);
+ 	RID color_grading_buffer;
+ 
+ 	struct Tonemap {
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_restir.cpp b/servers/rendering/renderer_rd/forward_clustered/render_restir.cpp
+index 158b15514b..2edba8e2c5 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_restir.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_restir.cpp
+@@ -211,6 +211,19 @@ RenderRestirDI::~RenderRestirDI() {
+ 	}
+ }
+ 
++// Mariner E20e: set 2 of restir_di.glsl (instances, materials and samplers of the ray tracing scene).
++static RID _restir_scene_uniform_set(RID p_shader, const Ref<RenderSceneBuffersRD> &p_render_buffers) {
++	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
++	const RenderSceneBuffersRD::RaytracingScene &rts = p_render_buffers->raytracing_scene;
++	const RID linear_repeat = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
++	const RID nearest_repeat = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
++	return UniformSetCacheRD::get_singleton()->get_cache(p_shader, 2,
++			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, rts.instance_buffer),
++			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, rts.material_buffer),
++			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, linear_repeat),
++			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, nearest_repeat));
++}
++
+ bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_render_data, RID p_normal_roughness) {
+ 	ERR_FAIL_NULL_V(p_render_data, false);
+ 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
+@@ -439,6 +452,8 @@ bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *
+ 				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 16, Vector<RID>({ nearest, depth })));
+ 	};
+ 
++	const RID scene_set = _restir_scene_uniform_set(di_shader_rd, rb);
++	const RID texture_set = rb->get_raytracing_texture_uniform_set(di_shader_rd, 1);
+ 	RD::get_singleton()->draw_command_begin_label("ReSTIR DI");
+ 	auto dispatch = [&](RID p_pipeline, RID p_set, uint32_t p_pass, int32_t p_step) {
+ 		PushConstant push = {};
+@@ -447,6 +462,11 @@ bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *
+ 		RD::ComputeListID list = rd->compute_list_begin();
+ 		rd->compute_list_bind_compute_pipeline(list, p_pipeline);
+ 		rd->compute_list_bind_uniform_set(list, p_set, 0);
++		if (p_pipeline == di_pipeline) {
++			// Mariner E20e: materials and textures of the ray tracing scene for the alpha test of the shadow rays.
++			rd->compute_list_bind_uniform_set(list, scene_set, 2);
++			rd->compute_list_bind_uniform_set(list, texture_set, 1);
++		}
+ 		rd->compute_list_set_push_constant(list, &push, sizeof(PushConstant));
+ 		rd->compute_list_dispatch_threads(list, size.width, size.height, 1);
+ 		rd->compute_list_end();
+@@ -582,6 +602,8 @@ bool RenderRestirDI::update_late_shadows(const RenderDataRD *p_render_data, RID
+ 
+ 	// Shadow parameters of the late pass (its own history flag), written by update().
+ 	const RID shadow_params = st.late_shadow_params_buffer;
++	const RID scene_set = _restir_scene_uniform_set(di_shader_rd, rb);
++	const RID texture_set = rb->get_raytracing_texture_uniform_set(di_shader_rd, 1);
+ 
+ 	auto dispatch = [&](RID p_pipeline, RID p_set, uint32_t p_pass, int32_t p_step) {
+ 		PushConstant push = {};
+@@ -590,6 +612,11 @@ bool RenderRestirDI::update_late_shadows(const RenderDataRD *p_render_data, RID
+ 		RD::ComputeListID list = rd->compute_list_begin();
+ 		rd->compute_list_bind_compute_pipeline(list, p_pipeline);
+ 		rd->compute_list_bind_uniform_set(list, p_set, 0);
++		if (p_pipeline == di_pipeline) {
++			// Mariner E20e: materials and textures of the ray tracing scene for the alpha test of the shadow rays.
++			rd->compute_list_bind_uniform_set(list, scene_set, 2);
++			rd->compute_list_bind_uniform_set(list, texture_set, 1);
++		}
+ 		rd->compute_list_set_push_constant(list, &push, sizeof(PushConstant));
+ 		rd->compute_list_dispatch_threads(list, size.width, size.height, 1);
+ 		rd->compute_list_end();
+diff --git a/servers/rendering/renderer_rd/shaders/effects/tonemap.glsl b/servers/rendering/renderer_rd/shaders/effects/tonemap.glsl
+index 363cd5b2be..a55b3cb426 100644
+--- a/servers/rendering/renderer_rd/shaders/effects/tonemap.glsl
++++ b/servers/rendering/renderer_rd/shaders/effects/tonemap.glsl
+@@ -108,6 +108,7 @@ layout(set = 3, binding = 1, std140) uniform ColorGradingBlock {
+ 	vec4 slope; // w: saturation.
+ 	vec4 offset; // w: 1 = gamut mapping.
+ 	vec4 power;
++	vec4 night_vision; // Mariner F3b: rgb tint, a amount; midtones.w / power.w: log2 of start / end luminance.
+ }
+ grading;
+ 
+@@ -125,10 +126,24 @@ vec3 acescct_to_linear(vec3 y) {
+ 	return mix(hi, lo, lessThanEqual(y, vec3(0.155251141552511)));
+ }
+ 
+-// p_color: scene-linear, exposed, before the tone mapper.
+-vec3 apply_color_grading(vec3 p_color) {
++// p_color: scene-linear, exposed, before the tone mapper; p_exposure: the exposure applied to it.
++vec3 apply_color_grading(vec3 p_color, float p_exposure) {
+ 	vec3 c = max(grading.white_balance * p_color, vec3(0.0));
+ 
++	if (grading.night_vision.a > 0.0) {
++		// Mariner F3b: night vision. Below the start luminance of the scene (before the exposure) the rods take over
++		// from the cones (mesopic vision), fully at the end luminance: the colour fades to the scotopic luminance with
++		// a blue shift (Purkinje). Scotopic luminance from XYZ after Larson, Rushmeier and Piatko 1997 ("A Visibility
++		// Matching Tone Reproduction Operator"), mesopic blend over log luminance and the blue tint as Jensen et al. 2000
++		// ("A Physically-Based Night Sky Model"); white maps to the same luminance.
++		const mat3 rec709_to_xyz = mat3(vec3(0.4124564, 0.2126729, 0.0193339), vec3(0.3575761, 0.7151522, 0.1191920), vec3(0.1804375, 0.0721750, 0.9503041));
++		vec3 xyz = rec709_to_xyz * c;
++		float scene_y = xyz.y / max(p_exposure, 1e-8);
++		float s = clamp((log2(max(scene_y, 1e-12)) - grading.midtones.w) / (grading.power.w - grading.midtones.w), 0.0, 1.0);
++		float scotopic = max(xyz.y * (1.33 * (1.0 + (xyz.y + xyz.z) / max(xyz.x, 1e-8)) - 1.68), 0.0) * (1.0 / 2.5725);
++		c = mix(c, scotopic * grading.night_vision.rgb, s * grading.night_vision.a);
++	}
++
+ 	float y = dot(c, GRADING_LUMINANCE);
+ 	float s = 1.0 - smoothstep(grading.tonal_ranges.x, grading.tonal_ranges.y, y);
+ 	float h = smoothstep(grading.tonal_ranges.z, grading.tonal_ranges.w, y);
+@@ -1028,7 +1043,7 @@ void main() {
+ 	}
+ 
+ 	if (bool(params.flags & FLAG_USE_COLOR_GRADING)) {
+-		color.rgb = apply_color_grading(color.rgb); // Mariner F3.
++		color.rgb = apply_color_grading(color.rgb, exposure); // Mariner F3.
+ 	}
+ 
+ 	// Tonemap to lower dynamic range.
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/pathtracer_scene_inc.glsl b/servers/rendering/renderer_rd/shaders/raytracing/pathtracer_scene_inc.glsl
+index ca31b1a921..f64fec2288 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/pathtracer_scene_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/pathtracer_scene_inc.glsl
+@@ -88,7 +88,9 @@ struct MaterialData {
+ 	uint cull_mode;
+ };
+ 
++#ifndef PT_SCENE_NO_TLAS // Mariner E20e: ReSTIR binds its own TLAS.
+ layout(set = PT_SCENE_SET, binding = 0) uniform accelerationStructureEXT tlas;
++#endif
+ 
+ layout(set = PT_SCENE_SET, binding = 1, std430) restrict readonly buffer GeometryBuffer {
+ 	GeometryData geometries[];
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl b/servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl
+index 63ba7c2755..72d785beae 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl
+@@ -5,6 +5,10 @@
+ #VERSION_DEFINES
+ 
+ #extension GL_EXT_ray_query : require
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference2 : require
++#extension GL_ARB_gpu_shader_int64 : require
++#extension GL_EXT_nonuniform_qualifier : require
+ 
+ // Mariner E20: ReSTIR DI - direct light of many omni / spot lights (Light3D.light_restir) with ray traced shadows, for
+ // the opaque pass of Forward+. Algorithm after Bitterli et al. 2020 ("Spatiotemporal reservoir resampling for
+@@ -116,6 +120,18 @@ shadow_params;
+ // traces only the pixels the late surfaces cover.
+ layout(set = 0, binding = 16) uniform sampler2D opaque_depth;
+ 
++// Mariner E20e: materials of the ray tracing scene for the shadow rays (alpha scissor, raytracing_opacity).
++#include "../oct_inc.glsl"
++#define PT_SCENE_SET 2
++#define PT_SCENE_NO_TLAS
++#ifndef PI
++#define PI M_PI
++#endif
++#include "pathtracer_scene_inc.glsl"
++layout(set = 2, binding = 3) uniform sampler material_sampler; // Linear, mipmaps, repeat.
++layout(set = 2, binding = 4) uniform sampler material_sampler_nearest;
++layout(set = 1, binding = 0) uniform texture2D rt_textures[];
++
+ layout(push_constant, std430) uniform PushConstant {
+ 	uint pass;
+ 	uint late; // E20c: PASS_SHADOW for the late opaque surfaces (also writes their surfaces to surface_out).
+@@ -321,6 +337,52 @@ float target(Surface s, uint index, vec2 u) {
+ 	return luminance(diffuse) + luminance(specular) * 0.25;
+ }
+ 
++// Mariner E20e: does a candidate triangle of a shadow ray stop the light? Alpha scissor of its material (albedo alpha
++// from the texture and the vertex colors, as the path tracer and DDGI), and the share of rays a partly transparent
++// instance lets through (GeometryInstance3D.raytracing_opacity), decided per ray and triangle. Dielectric media
++// (water) stay opaque for shadows.
++uint shadow_ray_seed = 0u;
++
++bool shadow_occludes(uint inst, uint prim, vec2 candidate_bary) {
++	GeometryData g = geometries[inst];
++	uint transmission = g.layer_mask >> GEOM_TRANSMISSION_SHIFT;
++	if (transmission != 0u && (pcg(shadow_ray_seed ^ (inst * 0x9E3779B9u) ^ (prim * 0x85EBCA6Bu)) >> 24u) < transmission) {
++		return false;
++	}
++	MaterialData mat = materials[inst];
++	if (mat.alpha_scissor <= 0.0 || (mat.flags & MAT_FLAG_DIELECTRIC) != 0u) {
++		return true;
++	}
++	vec3 bary = vec3(1.0 - candidate_bary.x - candidate_bary.y, candidate_bary.x, candidate_bary.y);
++	uint i0, i1, i2;
++	get_triangle_indices_ex(g, prim, i0, i1, i2);
++	float alpha = mat.albedo_color.a;
++	if (mat.albedo_texture_idx != 0u) {
++		vec2 uv = fetch_uv(g, i0, i1, i2, bary) * mat.uv1_scale + mat.uv1_offset;
++		if ((mat.flags & MAT_FLAG_POINT_FILTER) != 0u) {
++			alpha *= textureLod(sampler2D(rt_textures[nonuniformEXT(mat.albedo_texture_idx)], material_sampler_nearest), uv, 0.0).a;
++		} else {
++			alpha *= textureLod(sampler2D(rt_textures[nonuniformEXT(mat.albedo_texture_idx)], material_sampler), uv, 0.0).a;
++		}
++	}
++	if ((mat.flags & MAT_FLAG_USE_VERTEX_COLOR) != 0u) {
++		alpha *= fetch_color(g, i0, i1, i2, bary).a;
++	}
++	return alpha >= mat.alpha_scissor;
++}
++
++// Runs a shadow ray query to its end, confirming only the candidates that stop the light.
++// (A macro: GLSL does not allow ray query objects as inout parameters.)
++#define SHADOW_RAY_PROCEED(q) \
++	shadow_ray_seed = pcg(rng_state ^ 0x68E31DA4u); \
++	rng_state = shadow_ray_seed; \
++	while (rayQueryProceedEXT(q)) { \
++		if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT && \
++				shadow_occludes(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)), uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)), rayQueryGetIntersectionBarycentricsEXT(q, false))) { \
++			rayQueryConfirmIntersectionEXT(q); \
++		} \
++	}
++
+ // Shadow ray from the surface to the light point (the light itself is not in the scene: lights have no geometry).
+ bool visible(Surface s, vec3 L, float dist) {
+ 	float scale = max(length(s.position - params.view_to_world[3].xyz), 1.0);
+@@ -330,9 +392,8 @@ bool visible(Surface s, vec3 L, float dist) {
+ 		return true;
+ 	}
+ 	rayQueryEXT q;
+-	rayQueryInitializeEXT(q, tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, origin, 0.0, L, t_max);
+-	while (rayQueryProceedEXT(q)) {
+-	}
++	rayQueryInitializeEXT(q, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, origin, 0.0, L, t_max);
++	SHADOW_RAY_PROCEED(q);
+ 	return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+ }
+ 
+@@ -576,9 +637,8 @@ void main() {
+ 					vec3 origin = s.position + s.normal * (0.002 * scale) + L * (0.001 * scale);
+ 					rayQueryEXT q;
+ 					// Not the first hit: the nearest occluder sizes the penumbra.
+-					rayQueryInitializeEXT(q, tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, origin, 0.0, L, shadow_params.range.x);
+-					while (rayQueryProceedEXT(q)) {
+-					}
++					rayQueryInitializeEXT(q, tlas, gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, origin, 0.0, L, shadow_params.range.x);
++					SHADOW_RAY_PROCEED(q);
+ 					if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+ 						vis = 1.0;
+ 						hit = 0.0;
+diff --git a/servers/rendering/renderer_scene_cull.h b/servers/rendering/renderer_scene_cull.h
+index 6799622614..d59b872647 100644
+--- a/servers/rendering/renderer_scene_cull.h
++++ b/servers/rendering/renderer_scene_cull.h
+@@ -1571,6 +1571,7 @@ public:
+ 	PASS4(environment_set_ddgi_sea, RID, bool, float, const Color &)
+ 	PASS4(environment_set_ssao_gtao, RID, bool, bool, float)
+ 	PASS13(environment_set_color_grading, RID, bool, float, float, const Color &, const Color &, const Color &, const Vector4 &, const Vector3 &, const Vector3 &, const Vector3 &, float, bool)
++	PASS5(environment_set_color_grading_night_vision, RID, float, const Color &, float, float)
+ 	PASS6(environment_set_restir, RID, bool, int, int, bool, bool)
+ 	PASS1RC(bool, environment_get_pathtracing_enabled, RID)
+ 	PASS0RC(bool, pathtracing_is_supported)
+diff --git a/servers/rendering/renderer_scene_render.cpp b/servers/rendering/renderer_scene_render.cpp
+index b2630a899f..41b717449c 100644
+--- a/servers/rendering/renderer_scene_render.cpp
++++ b/servers/rendering/renderer_scene_render.cpp
+@@ -656,6 +656,10 @@ void RendererSceneRender::environment_set_color_grading(RID p_env, bool p_enable
+ 	environment_storage.environment_set_color_grading(p_env, p_enable, p_temperature, p_tint, p_shadows, p_midtones, p_highlights, p_tonal_ranges, p_slope, p_offset, p_power, p_saturation, p_gamut_mapping);
+ }
+ 
++void RendererSceneRender::environment_set_color_grading_night_vision(RID p_env, float p_amount, const Color &p_tint, float p_start, float p_end) {
++	environment_storage.environment_set_color_grading_night_vision(p_env, p_amount, p_tint, p_start, p_end);
++}
++
+ RendererEnvironmentStorage::ColorGrading RendererSceneRender::environment_get_color_grading(RID p_env) const {
+ 	return environment_storage.environment_get_color_grading(p_env);
+ }
+diff --git a/servers/rendering/renderer_scene_render.h b/servers/rendering/renderer_scene_render.h
+index 9e143830d1..b6d93c90a6 100644
+--- a/servers/rendering/renderer_scene_render.h
++++ b/servers/rendering/renderer_scene_render.h
+@@ -277,6 +277,7 @@ public:
+ 	float environment_get_ssao_gtao_thickness(RID p_env) const;
+ 	void environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping); // Mariner F3.
+ 	RendererEnvironmentStorage::ColorGrading environment_get_color_grading(RID p_env) const;
++	void environment_set_color_grading_night_vision(RID p_env, float p_amount, const Color &p_tint, float p_start, float p_end); // Mariner F3b.
+ 	void environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation);
+ 	bool environment_get_pathtracing_enabled(RID p_env) const;
+ 	int environment_get_pathtracing_debug_mode(RID p_env) const;
+diff --git a/servers/rendering/rendering_method.h b/servers/rendering/rendering_method.h
+index a881023eaa..285adad9d9 100644
+--- a/servers/rendering/rendering_method.h
++++ b/servers/rendering/rendering_method.h
+@@ -344,6 +344,7 @@ public:
+ 	virtual void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) = 0;
+ 	virtual void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness = 0.5) = 0;
+ 	virtual void environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping) = 0; // Mariner F3.
++	virtual void environment_set_color_grading_night_vision(RID p_env, float p_amount, const Color &p_tint, float p_start, float p_end) = 0; // Mariner F3b.
+ 	virtual void environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise) = 0; // Mariner E20.
+ 	virtual bool environment_get_pathtracing_enabled(RID p_env) const = 0;
+ 	virtual bool pathtracing_is_supported() const = 0;
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index 15c66f0908..cf01c8de45 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -3129,6 +3129,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("environment_set_ddgi_sea", "env", "enable", "level", "color"), &RenderingServer::environment_set_ddgi_sea);
+ 	ClassDB::bind_method(D_METHOD("environment_set_ssao_gtao", "env", "enable", "bent_normals", "thickness"), &RenderingServer::environment_set_ssao_gtao, DEFVAL(0.5));
+ 	ClassDB::bind_method(D_METHOD("environment_set_color_grading", "env", "enable", "temperature", "tint", "shadows", "midtones", "highlights", "tonal_ranges", "slope", "offset", "power", "saturation", "gamut_mapping"), &RenderingServer::environment_set_color_grading);
++	ClassDB::bind_method(D_METHOD("environment_set_color_grading_night_vision", "env", "amount", "tint", "start", "end"), &RenderingServer::environment_set_color_grading_night_vision);
+ 	ClassDB::bind_method(D_METHOD("environment_set_restir", "env", "enable", "candidates", "spatial_samples", "temporal", "denoise"), &RenderingServer::environment_set_restir);
+ 	ClassDB::bind_method(D_METHOD("pathtracing_is_supported"), &RenderingServer::pathtracing_is_supported);
+ 	ClassDB::bind_method(D_METHOD("directional_shadow_cache_set_enabled", "enabled"), &RenderingServer::directional_shadow_cache_set_enabled);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 3ad3c17cb8..d457ae250c 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -708,6 +708,7 @@ public:
+ 	// Mariner E18: ground truth ambient occlusion with bent normals in place of the stock SSAO.
+ 	virtual void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness = 0.5) = 0;
+ 	virtual void environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping) = 0; // Mariner F3.
++	virtual void environment_set_color_grading_night_vision(RID p_env, float p_amount, const Color &p_tint, float p_start, float p_end) = 0; // Mariner F3b.
+ 	virtual void environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise) = 0; // Mariner E20.
+ 
+ 	virtual void environment_set_ssr(RID p_env, bool p_enable, int p_max_steps, float p_fade_in, float p_fade_out, float p_depth_tolerance) = 0;
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 647d2d64e8..0015045571 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -910,6 +910,7 @@ public:
+ 	FUNC4(environment_set_ddgi_sea, RID, bool, float, const Color &)
+ 	FUNC4(environment_set_ssao_gtao, RID, bool, bool, float)
+ 	FUNC13(environment_set_color_grading, RID, bool, float, float, const Color &, const Color &, const Color &, const Vector4 &, const Vector3 &, const Vector3 &, const Vector3 &, float, bool)
++	FUNC5(environment_set_color_grading_night_vision, RID, float, const Color &, float, float)
+ 	FUNC6(environment_set_restir, RID, bool, int, int, bool, bool)
+ 	FUNC0RC(bool, pathtracing_is_supported)
+ 	FUNC1(directional_shadow_cache_set_enabled, bool)
+diff --git a/servers/rendering/storage/environment_storage.cpp b/servers/rendering/storage/environment_storage.cpp
+index e83f7db08b..a79dbda6a4 100644
+--- a/servers/rendering/storage/environment_storage.cpp
++++ b/servers/rendering/storage/environment_storage.cpp
+@@ -1258,6 +1258,17 @@ void RendererEnvironmentStorage::environment_set_color_grading(RID p_env, bool p
+ 	cg.gamut_mapping = p_gamut_mapping;
+ }
+ 
++// Mariner F3b.
++void RendererEnvironmentStorage::environment_set_color_grading_night_vision(RID p_env, float p_amount, const Color &p_tint, float p_start, float p_end) {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL(env);
++	ColorGrading &cg = env->color_grading;
++	cg.night_vision = CLAMP(p_amount, 0.0f, 1.0f);
++	cg.night_vision_tint = p_tint;
++	cg.night_vision_start = MAX(p_start, 1e-8f);
++	cg.night_vision_end = MAX(p_end, 1e-9f);
++}
++
+ RendererEnvironmentStorage::ColorGrading RendererEnvironmentStorage::environment_get_color_grading(RID p_env) const {
+ 	Environment *env = environment_owner.get_or_null(p_env);
+ 	ERR_FAIL_NULL_V(env, ColorGrading());
+diff --git a/servers/rendering/storage/environment_storage.h b/servers/rendering/storage/environment_storage.h
+index 85f277d3b4..a6a4f795c8 100644
+--- a/servers/rendering/storage/environment_storage.h
++++ b/servers/rendering/storage/environment_storage.h
+@@ -51,6 +51,12 @@ public:
+ 		Vector3 power = Vector3(1, 1, 1);
+ 		float saturation = 1.0;
+ 		bool gamut_mapping = true;
++		// Mariner F3b: night vision (Purkinje shift): towards the rod response below `night_vision_start` scene
++		// luminance (before the exposure), fully at `night_vision_end`.
++		float night_vision = 0.0;
++		Color night_vision_tint = Color(0.70, 0.85, 1.35);
++		float night_vision_start = 0.05;
++		float night_vision_end = 0.0005;
+ 	};
+ 
+ 	union TonemapParameters {
+@@ -384,6 +390,7 @@ public:
+ 	// Mariner F3.
+ 	void environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping);
+ 	ColorGrading environment_get_color_grading(RID p_env) const;
++	void environment_set_color_grading_night_vision(RID p_env, float p_amount, const Color &p_tint, float p_start, float p_end); // Mariner F3b.
+ 
+ 	// SSIL
+ 	void environment_set_ssil(RID p_env, bool p_enable, float p_radius, float p_intensity, float p_sharpness, float p_normal_rejection);
+diff --git a/tests/mariner/test_mariner_f3b.cpp b/tests/mariner/test_mariner_f3b.cpp
+new file mode 100644
+index 0000000000..d950e9dbfa
+--- /dev/null
++++ b/tests/mariner/test_mariner_f3b.cpp
+@@ -0,0 +1,87 @@
++/**************************************************************************/
++/*  test_mariner_f3b.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_f3b)
++
++#include "core/object/class_db.h"
++#include "scene/resources/environment.h"
++#include "servers/rendering/rendering_server.h"
++
++#include "modules/modules_enabled.gen.h" // For visual_shader.
++
++#ifdef MODULE_VISUAL_SHADER_ENABLED
++#include "modules/visual_shader/visual_shader.h"
++#endif
++
++// Mariner engine patch F3b E20e: night vision in the color grading (Environment.color_grading_night_vision*), alpha test
++// and raytracing_opacity of the ray traced shadows (images on lavapipe: engine/tests/e20/alpha_shadow.gd,
++// engine/tests/f/color_grading.gd), VisualShader outputs and fixes.
++
++namespace TestMarinerF3b {
++
++TEST_CASE("[Mariner][F3b] Night vision properties") {
++	Ref<Environment> env;
++	env.instantiate();
++	CHECK(env->get_color_grading_night_vision() == doctest::Approx(0.0));
++	CHECK(env->get_color_grading_night_vision_start() == doctest::Approx(0.05));
++	CHECK(env->get_color_grading_night_vision_end() == doctest::Approx(0.0005));
++	CHECK(env->get_color_grading_night_vision_tint().is_equal_approx(Color(0.70, 0.85, 1.35)));
++	env->set_color_grading_night_vision(3.0);
++	CHECK(env->get_color_grading_night_vision() == doctest::Approx(1.0));
++	env->set("color_grading_night_vision_start", 0.2);
++	CHECK(env->get_color_grading_night_vision_start() == doctest::Approx(0.2));
++	CHECK(ClassDB::has_method("RenderingServer", "environment_set_color_grading_night_vision"));
++	RS::get_singleton()->environment_set_color_grading_night_vision(env->get_rid(), 0.5, Color(0.7, 0.85, 1.35), 0.1, 0.001);
++}
++
++#ifdef MODULE_VISUAL_SHADER_ENABLED
++TEST_CASE("[Mariner][F3b] VisualShader outputs SHEEN and IRIDESCENCE") {
++	Ref<VisualShaderNodeOutput> output;
++	output.instantiate();
++	output->shader_mode = Shader::MODE_SPATIAL;
++	output->shader_type = VisualShader::TYPE_FRAGMENT;
++	HashMap<String, int> ports;
++	for (int i = 0; i < output->get_input_port_count(); i++) {
++		ports[output->get_input_port_name(i)] = i;
++	}
++	REQUIRE(ports.has("Sheen"));
++	CHECK(output->get_input_port_type(ports["Sheen"]) == VisualShaderNode::PORT_TYPE_VECTOR_3D);
++	CHECK(ports.has("Sheen Roughness"));
++	CHECK(ports.has("Iridescence"));
++	CHECK(ports.has("Iridescence IOR"));
++	CHECK(ports.has("Iridescence Thickness"));
++	// Appended after the existing ports (resources store the port index).
++	CHECK(ports["Sheen"] > ports["Bent Normal Map"]);
++}
++#endif
++
++} // namespace TestMarinerF3b

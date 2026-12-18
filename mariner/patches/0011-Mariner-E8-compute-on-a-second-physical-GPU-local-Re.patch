@@ -1,0 +1,1699 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mariner <mariner@local>
+Date: Fri, 23 Oct 2026 10:14:38 +0000
+Subject: [PATCH 011/119] Mariner E8: compute on a second physical GPU (local
+ RenderingDevice on any GPU)
+
+Lets a game run background compute on another GPU of the machine, typically
+the integrated GPU next to the discrete one it renders with. Godot 4.7 only
+creates local RenderingDevices on the GPU picked by its own device scoring
+and has no list of physical devices in the API. Upstream and NVIDIA's fork
+have nothing on this; the patch is our own.
+
+API:
+- RenderingServer.get_physical_devices() -> Array[Dictionary]: the devices
+  of the active driver in its order (the --gpu-index indices): index, name,
+  vendor_id, vendor_name, device_id (PCI), type (RenderingDevice.DeviceType),
+  type_name, dedicated_memory, shared_memory (bytes), uma (memory shared
+  with the CPU), is_main (the device of get_rendering_device()), api,
+  api_version. Empty without a RenderingDevice (Compatibility, headless).
+- RenderingServer.create_local_rendering_device_on(device_index): a local
+  RenderingDevice on that physical device (same rules as
+  create_local_rendering_device(): owned by the creating thread). null plus
+  an error for a bad index, no RenderingDevice or a driver failure. The main
+  device's index is allowed. Without a graphics queue family a compute queue
+  is used.
+- RenderingDevice::initialize() takes an optional explicit device index (local
+  devices only); create_local_device_on(), get_physical_devices(),
+  get_device_index() (C++).
+- RenderingContextDriver::device_get_info(): memory, PCI ID, UMA, refined type.
+  Vulkan: memory heaps, deviceID, apiVersion. D3D12: DXGI_ADAPTER_DESC1 plus,
+  on first use, D3D12_FEATURE_ARCHITECTURE.UMA (Intel iGPUs report 128 MB of
+  dedicated memory and are listed as "discrete" by Godot; with UMA they are
+  reported as integrated here, Godot's own device choice is unchanged).
+  Metal: one device, default info.
+
+Local devices and the main device's hooks:
+- RenderingDeviceDriver::set_local_device(): local devices no longer register
+  with Streamline (Vulkan device / D3D12 adapter and device, markers, the
+  D3D12CreateDevice proxy) or Aftermath (NV diagnostic extensions,
+  DX12_Initialize which fails on non-NVIDIA devices); explicitly chosen
+  devices also skip the OpenXR device / adapter / queue hooks.
+- Vulkan with Streamline: volk is loaded through sl.interposer.dll, which
+  supports one VkDevice: its vkCreateDevice re-initializes the plugins for the
+  new device and its wrappers of vkCmdBindPipeline, vkCmdPipelineBarrier,
+  vkCmdBindDescriptorSets, vkBeginCommandBuffer, vkCreateImage,
+  vkDeviceWaitIdle, vkDestroyDevice and the swap chain functions call the
+  dispatch table of the last created device (Streamline 2.10.0,
+  sl.interposer/vulkan/wrapper.cpp). When an interposer is in use, those volk
+  pointers and vkGetDeviceProcAddr are replaced by shims that route by the
+  loader dispatch key of the handle: local devices go straight to the Vulkan
+  loader (loaded by volk next to the interposer), the main device keeps going
+  through the interposer. A test hook (set_interposer_for_testing) runs the
+  same path with a fake interposer.
+
+Tests (tests/mariner/test_mariner_second_gpu.cpp): bindings and argument
+names, DeviceType values, the dictionary layout and the default driver info,
+the "no RenderingDevice" and uninitialized paths; with a Vulkan driver (Mesa
+lavapipe on the build server) a compute job on a local device of every
+physical device, from a worker thread too, and the interposer routing (main
+device through a fake interposer, local devices past it, no call reaches it
+for a foreign device). GODOT_MARINER_TEST_NO_VULKAN=1 skips the Vulkan cases.
+---
+ doc/classes/RenderingServer.xml               |  17 +
+ .../d3d12/rendering_context_driver_d3d12.cpp  |  46 ++
+ .../d3d12/rendering_context_driver_d3d12.h    |   6 +
+ .../d3d12/rendering_device_driver_d3d12.cpp   |  22 +-
+ .../rendering_context_driver_vulkan.cpp       | 291 +++++++++
+ .../vulkan/rendering_context_driver_vulkan.h  |  25 +
+ .../vulkan/rendering_device_driver_vulkan.cpp |  22 +-
+ .../rendering/rendering_context_driver.cpp    |   9 +
+ servers/rendering/rendering_context_driver.h  |  12 +
+ servers/rendering/rendering_device.cpp        |  84 ++-
+ servers/rendering/rendering_device.h          |  10 +-
+ servers/rendering/rendering_device_driver.h   |  13 +
+ servers/rendering/rendering_server.cpp        |  17 +-
+ servers/rendering/rendering_server.h          |   4 +-
+ tests/mariner/test_mariner_second_gpu.cpp     | 606 ++++++++++++++++++
+ 15 files changed, 1159 insertions(+), 25 deletions(-)
+ create mode 100644 tests/mariner/test_mariner_second_gpu.cpp
+
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index f181ffcda6..b1b810259b 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -1145,6 +1145,15 @@
+ 				[b]Note:[/b] When using the OpenGL rendering driver or when running in headless mode, this function always returns [code]null[/code].
+ 			</description>
+ 		</method>
++		<method name="create_local_rendering_device_on" qualifiers="const">
++			<return type="RenderingDevice" />
++			<param index="0" name="device_index" type="int" />
++			<description>
++				Creates a local [RenderingDevice] on the physical device [param device_index] of [method get_physical_devices], for example the integrated GPU next to the discrete one the game renders with. Use it like a device from [method create_local_rendering_device]: create it, submit work, read results back and free it on the same (worker) thread. Data is exchanged through system memory, e.g. [method RenderingDevice.buffer_get_data] on this device, then [method RenderingDevice.buffer_update] on the main one. Features and limits are those of the chosen device. If the device has no graphics queue, a compute queue is used and draw lists are unavailable.
++				Returns [code]null[/code] and prints an error if [param device_index] is out of range, there is no [RenderingDevice] (Compatibility renderer, headless mode) or the driver can't create the device. The index of the main device is allowed (a local device on the same GPU).
++				[b]Note:[/b] Local devices don't take part in NVIDIA Streamline, Nsight Aftermath or XR device hooks. With Vulkan loaded through the Streamline interposer, their calls go to the Vulkan loader directly.
++			</description>
++		</method>
+ 		<method name="debug_canvas_item_get_rect">
+ 			<return type="Rect2" />
+ 			<param index="0" name="item" type="RID" />
+@@ -1691,6 +1700,14 @@
+ 				Returns the time taken to setup rendering on the CPU in milliseconds. This value is shared across all viewports and does [i]not[/i] require [method viewport_set_measure_render_time] to be enabled on a viewport to be queried. See also [method viewport_get_measured_render_time_cpu].
+ 			</description>
+ 		</method>
++		<method name="get_physical_devices" qualifiers="const">
++			<return type="Dictionary[]" />
++			<description>
++				Returns the physical devices (GPUs) the current rendering driver sees, in the driver's order (the indices used by [code]--gpu-index[/code] and [method create_local_rendering_device_on]). Each dictionary has the keys [code]index[/code], [code]name[/code], [code]vendor_id[/code], [code]vendor_name[/code], [code]device_id[/code] (PCI device ID), [code]type[/code] ([enum RenderingDevice.DeviceType]), [code]type_name[/code], [code]dedicated_memory[/code] and [code]shared_memory[/code] (bytes), [code]uma[/code] ([code]true[/code] if the device works from system memory: integrated or software devices, where reading results back is cheap), [code]is_main[/code] ([code]true[/code] for the device of [method get_rendering_device]), [code]api[/code] and [code]api_version[/code].
++				Returns an empty array when there is no [RenderingDevice] (Compatibility renderer, headless mode).
++				[b]Note:[/b] On Direct3D 12, [code]uma[/code] is queried from the device on first use and an integrated GPU with a small dedicated memory carve-out is reported as [constant RenderingDevice.DEVICE_TYPE_INTEGRATED_GPU]. On Metal, only the one device is listed.
++			</description>
++		</method>
+ 		<method name="get_rendering_device" qualifiers="const">
+ 			<return type="RenderingDevice" />
+ 			<description>
+diff --git a/drivers/d3d12/rendering_context_driver_d3d12.cpp b/drivers/d3d12/rendering_context_driver_d3d12.cpp
+index 1c524d1470..10b27e711e 100644
+--- a/drivers/d3d12/rendering_context_driver_d3d12.cpp
++++ b/drivers/d3d12/rendering_context_driver_d3d12.cpp
+@@ -185,6 +185,8 @@ Error RenderingContextDriverD3D12::_initialize_devices() {
+ 
+ 	// Fill the device descriptions with the adapters.
+ 	driver_devices.resize(adapters.size());
++	driver_device_infos.resize(adapters.size());
++	driver_device_uma_queried.resize(adapters.size());
+ 	for (uint32_t i = 0; i < adapters.size(); ++i) {
+ 		DXGI_ADAPTER_DESC1 desc = {};
+ 		adapters[i]->GetDesc1(&desc);
+@@ -199,6 +201,15 @@ Error RenderingContextDriverD3D12::_initialize_devices() {
+ 			const bool has_dedicated_vram = desc.DedicatedVideoMemory > 0;
+ 			device.type = has_dedicated_vram ? DEVICE_TYPE_DISCRETE_GPU : DEVICE_TYPE_INTEGRATED_GPU;
+ 		}
++
++		// Mariner E8.
++		DeviceInfo &info = driver_device_infos[i];
++		info.device_id = desc.DeviceId;
++		info.dedicated_memory = desc.DedicatedVideoMemory;
++		info.shared_memory = desc.SharedSystemMemory;
++		info.type = device.type;
++		info.uma = device.type == DEVICE_TYPE_CPU;
++		driver_device_uma_queried[i] = device.type == DEVICE_TYPE_CPU;
+ 	}
+ 
+ 	// Release all created adapters.
+@@ -241,6 +252,41 @@ Error RenderingContextDriverD3D12::initialize() {
+ 	return OK;
+ }
+ 
++bool RenderingContextDriverD3D12::device_get_info(uint32_t p_device_index, DeviceInfo &r_info) const {
++	ERR_FAIL_UNSIGNED_INDEX_V(p_device_index, driver_device_infos.size(), false);
++	MutexLock lock(device_info_mutex);
++	if (!driver_device_uma_queried[p_device_index]) {
++		// Integrated GPUs report a small "dedicated" carve-out (Intel: 128 MB) and Godot's own device list calls
++		// them discrete; D3D12_FEATURE_ARCHITECTURE knows. D3D12 devices are per-adapter singletons, so this
++		// returns the existing device for an adapter already in use. The Streamline proxy is never used here.
++		driver_device_uma_queried[p_device_index] = true;
++		PFN_D3D12_CREATE_DEVICE d3d_D3D12CreateDevice = (PFN_D3D12_CREATE_DEVICE)(void *)GetProcAddress(lib_d3d12, "D3D12CreateDevice");
++		ComPtr<IDXGIAdapter1> adapter;
++		adapter.Attach(create_adapter(p_device_index));
++		ComPtr<ID3D12Device> device;
++		HRESULT res = E_FAIL;
++		if (adapter != nullptr) {
++			if (device_factory != nullptr) {
++				res = device_factory->CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()));
++			} else if (d3d_D3D12CreateDevice != nullptr) {
++				res = d3d_D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()));
++			}
++		}
++		if (SUCCEEDED(res) && device != nullptr) {
++			D3D12_FEATURE_DATA_ARCHITECTURE architecture = {};
++			if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &architecture, sizeof(architecture)))) {
++				DeviceInfo &info = driver_device_infos[p_device_index];
++				info.uma = architecture.UMA;
++				if (architecture.UMA && info.type == DEVICE_TYPE_DISCRETE_GPU) {
++					info.type = DEVICE_TYPE_INTEGRATED_GPU;
++				}
++			}
++		}
++	}
++	r_info = driver_device_infos[p_device_index];
++	return true;
++}
++
+ const RenderingContextDriver::Device &RenderingContextDriverD3D12::device_get(uint32_t p_device_index) const {
+ 	DEV_ASSERT(p_device_index < driver_devices.size());
+ 	return driver_devices[p_device_index];
+diff --git a/drivers/d3d12/rendering_context_driver_d3d12.h b/drivers/d3d12/rendering_context_driver_d3d12.h
+index 3892a1b2a4..47c47685c9 100644
+--- a/drivers/d3d12/rendering_context_driver_d3d12.h
++++ b/drivers/d3d12/rendering_context_driver_d3d12.h
+@@ -30,6 +30,7 @@
+ 
+ #pragma once
+ 
++#include "core/os/mutex.h"
+ #include "drivers/d3d12/rendering_device_driver_d3d12.h"
+ #include "servers/display/display_server_enums.h"
+ #include "servers/rendering/rendering_context_driver.h"
+@@ -48,6 +49,10 @@ class RenderingContextDriverD3D12 : public RenderingContextDriver {
+ 	Microsoft::WRL::ComPtr<ID3D12DeviceFactory> device_factory;
+ 	Microsoft::WRL::ComPtr<IDXGIFactory2> dxgi_factory;
+ 	TightLocalVector<Device> driver_devices;
++	// Mariner E8: DXGI adapter info; UMA is queried on first use (needs a D3D12 device).
++	mutable TightLocalVector<DeviceInfo> driver_device_infos;
++	mutable TightLocalVector<bool> driver_device_uma_queried;
++	mutable BinaryMutex device_info_mutex;
+ 	bool tearing_supported = false;
+ 
+ 	Error _init_device_factory();
+@@ -59,6 +64,7 @@ public:
+ 	virtual Error initialize() override;
+ 	virtual const Device &device_get(uint32_t p_device_index) const override;
+ 	virtual uint32_t device_get_count() const override;
++	virtual bool device_get_info(uint32_t p_device_index, DeviceInfo &r_info) const override;
+ 	virtual bool device_supports_present(uint32_t p_device_index, SurfaceID p_surface) const override;
+ 	virtual RenderingDeviceDriver *driver_create() override;
+ 	virtual void driver_free(RenderingDeviceDriver *p_driver) override;
+diff --git a/drivers/d3d12/rendering_device_driver_d3d12.cpp b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+index c697ff735c..56b61bf315 100644
+--- a/drivers/d3d12/rendering_device_driver_d3d12.cpp
++++ b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+@@ -2638,7 +2638,7 @@ RDD::CommandQueueID RenderingDeviceDriverD3D12::command_queue_create(CommandQueu
+ 	HRESULT res = device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(d3d_queue.GetAddressOf()));
+ 	ERR_FAIL_COND_V(!SUCCEEDED(res), CommandQueueID());
+ 
+-	if (p_identify_as_main_queue && D3D12Hooks::get_singleton() != nullptr) {
++	if (p_identify_as_main_queue && D3D12Hooks::get_singleton() != nullptr && !explicit_device) {
+ 		D3D12Hooks::get_singleton()->set_command_queue(d3d_queue.Get());
+ 	}
+ 
+@@ -6339,7 +6339,7 @@ RenderingDeviceDriverD3D12::~RenderingDeviceDriverD3D12() {
+ 		Aftermath::get_singleton()->emit_marker(AFTERMATH_MARKER_BEFORE_DEVICE_DESTROY);
+ 	}
+ 
+-	if (D3D12Hooks::get_singleton() != nullptr) {
++	if (D3D12Hooks::get_singleton() != nullptr && !explicit_device) {
+ 		D3D12Hooks::get_singleton()->cleanup_device();
+ 	}
+ 
+@@ -6378,8 +6378,8 @@ Error RenderingDeviceDriverD3D12::_initialize_device() {
+ 	}
+ 
+ 	D3D_FEATURE_LEVEL requested_feature_level = D3D_FEATURE_LEVEL_11_0;
+-	// Override the adapter and feature level if needed by the XR backend.
+-	if (D3D12Hooks::get_singleton() != nullptr) {
++	// Override the adapter and feature level if needed by the XR backend (not for an explicitly chosen GPU, Mariner E8).
++	if (D3D12Hooks::get_singleton() != nullptr && !explicit_device) {
+ 		const LUID adapter_luid = D3D12Hooks::get_singleton()->get_adapter_luid();
+ 		requested_feature_level = D3D12Hooks::get_singleton()->get_feature_level();
+ 		ComPtr<IDXGIAdapter1> desired_adapter;
+@@ -6406,7 +6406,8 @@ Error RenderingDeviceDriverD3D12::_initialize_device() {
+ 		PFN_D3D12_CREATE_DEVICE d3d_D3D12CreateDevice = (PFN_D3D12_CREATE_DEVICE)(void *)GetProcAddress(context_driver->lib_d3d12, "D3D12CreateDevice");
+ 		ERR_FAIL_NULL_V(d3d_D3D12CreateDevice, ERR_CANT_CREATE);
+ 
+-		if (Streamline::get_singleton() && Streamline::get_singleton()->get_internal_parameter(STREAMLINE_INTERNAL_PARAMETER_FUNC_D3D12CreateDevice)) {
++		// Mariner E8: local devices never use the Streamline proxy (it is for the main device only).
++		if (Streamline::get_singleton() && !local_device && Streamline::get_singleton()->get_internal_parameter(STREAMLINE_INTERNAL_PARAMETER_FUNC_D3D12CreateDevice)) {
+ 			d3d_D3D12CreateDevice = (PFN_D3D12_CREATE_DEVICE)Streamline::get_singleton()->get_internal_parameter(STREAMLINE_INTERNAL_PARAMETER_FUNC_D3D12CreateDevice);
+ 		}
+ 
+@@ -6414,7 +6415,7 @@ Error RenderingDeviceDriverD3D12::_initialize_device() {
+ 	}
+ 	ERR_FAIL_COND_V_MSG(!SUCCEEDED(res), ERR_CANT_CREATE, "D3D12CreateDevice failed with error " + vformat("0x%08ux", (uint64_t)res) + ".");
+ 
+-	if (D3D12Hooks::get_singleton() != nullptr) {
++	if (D3D12Hooks::get_singleton() != nullptr && !explicit_device) {
+ 		D3D12Hooks::get_singleton()->set_device(device.Get());
+ 	}
+ 
+@@ -6817,7 +6818,7 @@ Error RenderingDeviceDriverD3D12::initialize(uint32_t p_device_index, uint32_t p
+ 	HRESULT res = adapter->GetDesc(&adapter_desc);
+ 	ERR_FAIL_COND_V(!SUCCEEDED(res), ERR_CANT_CREATE);
+ 
+-	if (Streamline::get_singleton()) {
++	if (Streamline::get_singleton() && !local_device) {
+ 		Streamline::get_singleton()->set_internal_parameter("d3d12_adapter_luid", (void *)&adapter_desc.AdapterLuid);
+ 	}
+ 
+@@ -6828,11 +6829,12 @@ Error RenderingDeviceDriverD3D12::initialize(uint32_t p_device_index, uint32_t p
+ 	Error err = _initialize_device();
+ 	ERR_FAIL_COND_V(err != OK, ERR_CANT_CREATE);
+ 
+-	if (Streamline::get_singleton()) {
++	if (Streamline::get_singleton() && !local_device) {
+ 		Streamline::get_singleton()->set_internal_parameter("d3d12_device", (void *)device.Get());
+ 	}
+ 
+-	if (Aftermath::get_singleton()) {
++	// Mariner E8: Aftermath is set up for the main device only (DX12_Initialize fails on non-NVIDIA local devices).
++	if (Aftermath::get_singleton() && !local_device) {
+ 		// No-op unless Aftermath is active (--debug-shaders) and GFSDK_Aftermath_Lib.x64.dll was loaded.
+ 		Aftermath::get_singleton()->emit_marker(AFTERMATH_MARKER_INITIALIZE_D3D12);
+ 		AftermathContext::get().initialize_d3d12((void *)device.Get());
+@@ -6853,7 +6855,7 @@ Error RenderingDeviceDriverD3D12::initialize(uint32_t p_device_index, uint32_t p
+ 	err = _initialize_command_signatures();
+ 	ERR_FAIL_COND_V(err != OK, ERR_CANT_CREATE);
+ 
+-	if (Streamline::get_singleton()) {
++	if (Streamline::get_singleton() && !local_device) {
+ 		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_AFTER_DEVICE_CREATION);
+ 	}
+ 
+diff --git a/drivers/vulkan/rendering_context_driver_vulkan.cpp b/drivers/vulkan/rendering_context_driver_vulkan.cpp
+index 938fedf2fe..88c921de1b 100644
+--- a/drivers/vulkan/rendering_context_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_context_driver_vulkan.cpp
+@@ -45,6 +45,251 @@
+ 
+ #include <vk_enum_string_helper.h>
+ 
++#include <atomic>
++
++/*************************************************/
++// Mariner E8: local devices bypass a Vulkan interposer
++/*************************************************/
++
++// See RenderingContextDriverVulkan::InterposerBypass. Dispatchable handles (VkDevice, VkQueue, VkCommandBuffer)
++// start with the loader's dispatch table pointer, shared by everything created from one VkDevice: that is the
++// key (the same thing Vulkan layers use).
++
++namespace {
++
++struct InterposerFunctions {
++	PFN_vkGetDeviceProcAddr GetDeviceProcAddr = nullptr;
++	PFN_vkCreateDevice CreateDevice = nullptr;
++	PFN_vkDestroyDevice DestroyDevice = nullptr;
++	PFN_vkDeviceWaitIdle DeviceWaitIdle = nullptr;
++	PFN_vkCreateImage CreateImage = nullptr;
++	PFN_vkBeginCommandBuffer BeginCommandBuffer = nullptr;
++	PFN_vkCmdPipelineBarrier CmdPipelineBarrier = nullptr;
++	PFN_vkCmdBindPipeline CmdBindPipeline = nullptr;
++	PFN_vkCmdBindDescriptorSets CmdBindDescriptorSets = nullptr;
++	PFN_vkQueuePresentKHR QueuePresentKHR = nullptr;
++	PFN_vkCreateSwapchainKHR CreateSwapchainKHR = nullptr;
++	PFN_vkDestroySwapchainKHR DestroySwapchainKHR = nullptr;
++	PFN_vkGetSwapchainImagesKHR GetSwapchainImagesKHR = nullptr;
++	PFN_vkAcquireNextImageKHR AcquireNextImageKHR = nullptr;
++};
++
++struct InterposerBypassState {
++	static constexpr uint32_t MAX_DEVICES = 16;
++	std::atomic<void *> keys[MAX_DEVICES] = {};
++	std::atomic<uint32_t> count = { 0 };
++	bool installed = false;
++	uint32_t shimmed = 0;
++	InterposerFunctions interposer; // What the interposer handed to volk.
++	InterposerFunctions loader; // The Vulkan loader's own trampolines.
++};
++
++InterposerBypassState interposer_bypass;
++thread_local bool interposer_bypass_next_device = false;
++
++PFN_vkGetInstanceProcAddr interposer_for_testing = nullptr;
++
++_FORCE_INLINE_ void *_dispatch_key(const void *p_handle) {
++	return p_handle != nullptr ? *(void *const *)p_handle : nullptr;
++}
++
++bool _is_bypassed_key(void *p_key) {
++	if (p_key == nullptr || interposer_bypass.count.load(std::memory_order_acquire) == 0) {
++		return false;
++	}
++	for (uint32_t i = 0; i < InterposerBypassState::MAX_DEVICES; i++) {
++		if (interposer_bypass.keys[i].load(std::memory_order_acquire) == p_key) {
++			return true;
++		}
++	}
++	return false;
++}
++
++bool _add_bypassed_key(void *p_key) {
++	for (uint32_t i = 0; i < InterposerBypassState::MAX_DEVICES; i++) {
++		void *expected = nullptr;
++		if (interposer_bypass.keys[i].compare_exchange_strong(expected, p_key, std::memory_order_acq_rel)) {
++			interposer_bypass.count.fetch_add(1, std::memory_order_acq_rel);
++			return true;
++		}
++	}
++	return false;
++}
++
++void _remove_bypassed_key(void *p_key) {
++	for (uint32_t i = 0; i < InterposerBypassState::MAX_DEVICES; i++) {
++		void *expected = p_key;
++		if (p_key != nullptr && interposer_bypass.keys[i].compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
++			interposer_bypass.count.fetch_sub(1, std::memory_order_acq_rel);
++			return;
++		}
++	}
++}
++
++#ifdef USE_VOLK
++#define BYPASS_ROUTE(m_handle, m_function) (_is_bypassed_key(_dispatch_key((const void *)(m_handle))) ? interposer_bypass.loader.m_function : interposer_bypass.interposer.m_function)
++
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL _bypass_GetDeviceProcAddr(VkDevice p_device, const char *p_name) {
++	return BYPASS_ROUTE(p_device, GetDeviceProcAddr)(p_device, p_name);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL _bypass_CreateDevice(VkPhysicalDevice p_physical_device, const VkDeviceCreateInfo *p_create_info, const VkAllocationCallbacks *p_allocator, VkDevice *r_device) {
++	if (!interposer_bypass_next_device) {
++		return interposer_bypass.interposer.CreateDevice(p_physical_device, p_create_info, p_allocator, r_device);
++	}
++	const VkResult result = interposer_bypass.loader.CreateDevice(p_physical_device, p_create_info, p_allocator, r_device);
++	if (result == VK_SUCCESS && !_add_bypassed_key(_dispatch_key(*r_device))) {
++		// Too many local devices at once: this one can't be told apart from the main device.
++		interposer_bypass.loader.DestroyDevice(*r_device, p_allocator);
++		*r_device = VK_NULL_HANDLE;
++		ERR_FAIL_V_MSG(VK_ERROR_TOO_MANY_OBJECTS, "Too many local Vulkan devices next to a Vulkan interposer (Streamline).");
++	}
++	return result;
++}
++
++VKAPI_ATTR void VKAPI_CALL _bypass_DestroyDevice(VkDevice p_device, const VkAllocationCallbacks *p_allocator) {
++	void *key = _dispatch_key(p_device);
++	if (_is_bypassed_key(key)) {
++		interposer_bypass.loader.DestroyDevice(p_device, p_allocator);
++		_remove_bypassed_key(key);
++	} else {
++		interposer_bypass.interposer.DestroyDevice(p_device, p_allocator);
++	}
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL _bypass_DeviceWaitIdle(VkDevice p_device) {
++	return BYPASS_ROUTE(p_device, DeviceWaitIdle)(p_device);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL _bypass_CreateImage(VkDevice p_device, const VkImageCreateInfo *p_create_info, const VkAllocationCallbacks *p_allocator, VkImage *r_image) {
++	return BYPASS_ROUTE(p_device, CreateImage)(p_device, p_create_info, p_allocator, r_image);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL _bypass_BeginCommandBuffer(VkCommandBuffer p_command_buffer, const VkCommandBufferBeginInfo *p_begin_info) {
++	return BYPASS_ROUTE(p_command_buffer, BeginCommandBuffer)(p_command_buffer, p_begin_info);
++}
++
++VKAPI_ATTR void VKAPI_CALL _bypass_CmdPipelineBarrier(VkCommandBuffer p_command_buffer, VkPipelineStageFlags p_src_stage_mask, VkPipelineStageFlags p_dst_stage_mask, VkDependencyFlags p_dependency_flags, uint32_t p_memory_barrier_count, const VkMemoryBarrier *p_memory_barriers, uint32_t p_buffer_memory_barrier_count, const VkBufferMemoryBarrier *p_buffer_memory_barriers, uint32_t p_image_memory_barrier_count, const VkImageMemoryBarrier *p_image_memory_barriers) {
++	const PFN_vkCmdPipelineBarrier fn = BYPASS_ROUTE(p_command_buffer, CmdPipelineBarrier);
++	fn(p_command_buffer, p_src_stage_mask, p_dst_stage_mask, p_dependency_flags, p_memory_barrier_count, p_memory_barriers, p_buffer_memory_barrier_count, p_buffer_memory_barriers, p_image_memory_barrier_count, p_image_memory_barriers);
++}
++
++VKAPI_ATTR void VKAPI_CALL _bypass_CmdBindPipeline(VkCommandBuffer p_command_buffer, VkPipelineBindPoint p_bind_point, VkPipeline p_pipeline) {
++	const PFN_vkCmdBindPipeline fn = BYPASS_ROUTE(p_command_buffer, CmdBindPipeline);
++	fn(p_command_buffer, p_bind_point, p_pipeline);
++}
++
++VKAPI_ATTR void VKAPI_CALL _bypass_CmdBindDescriptorSets(VkCommandBuffer p_command_buffer, VkPipelineBindPoint p_bind_point, VkPipelineLayout p_layout, uint32_t p_first_set, uint32_t p_set_count, const VkDescriptorSet *p_sets, uint32_t p_dynamic_offset_count, const uint32_t *p_dynamic_offsets) {
++	const PFN_vkCmdBindDescriptorSets fn = BYPASS_ROUTE(p_command_buffer, CmdBindDescriptorSets);
++	fn(p_command_buffer, p_bind_point, p_layout, p_first_set, p_set_count, p_sets, p_dynamic_offset_count, p_dynamic_offsets);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL _bypass_QueuePresentKHR(VkQueue p_queue, const VkPresentInfoKHR *p_present_info) {
++	return BYPASS_ROUTE(p_queue, QueuePresentKHR)(p_queue, p_present_info);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL _bypass_CreateSwapchainKHR(VkDevice p_device, const VkSwapchainCreateInfoKHR *p_create_info, const VkAllocationCallbacks *p_allocator, VkSwapchainKHR *r_swapchain) {
++	return BYPASS_ROUTE(p_device, CreateSwapchainKHR)(p_device, p_create_info, p_allocator, r_swapchain);
++}
++
++VKAPI_ATTR void VKAPI_CALL _bypass_DestroySwapchainKHR(VkDevice p_device, VkSwapchainKHR p_swapchain, const VkAllocationCallbacks *p_allocator) {
++	const PFN_vkDestroySwapchainKHR fn = BYPASS_ROUTE(p_device, DestroySwapchainKHR);
++	fn(p_device, p_swapchain, p_allocator);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL _bypass_GetSwapchainImagesKHR(VkDevice p_device, VkSwapchainKHR p_swapchain, uint32_t *r_count, VkImage *r_images) {
++	return BYPASS_ROUTE(p_device, GetSwapchainImagesKHR)(p_device, p_swapchain, r_count, r_images);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL _bypass_AcquireNextImageKHR(VkDevice p_device, VkSwapchainKHR p_swapchain, uint64_t p_timeout, VkSemaphore p_semaphore, VkFence p_fence, uint32_t *r_index) {
++	return BYPASS_ROUTE(p_device, AcquireNextImageKHR)(p_device, p_swapchain, p_timeout, p_semaphore, p_fence, r_index);
++}
++
++#undef BYPASS_ROUTE
++#endif // USE_VOLK
++
++void _interposer_bypass_reset() {
++	for (uint32_t i = 0; i < InterposerBypassState::MAX_DEVICES; i++) {
++		interposer_bypass.keys[i].store(nullptr, std::memory_order_release);
++	}
++	interposer_bypass.count.store(0, std::memory_order_release);
++	interposer_bypass.installed = false;
++	interposer_bypass.shimmed = 0;
++	interposer_bypass.interposer = InterposerFunctions();
++	interposer_bypass.loader = InterposerFunctions();
++}
++
++#ifdef USE_VOLK
++// Called right after volkLoadInstance() with the interposer: the volk pointers are the interposer's.
++void _interposer_bypass_install(VkInstance p_instance, PFN_vkGetInstanceProcAddr p_loader_get_instance_proc_addr) {
++	_interposer_bypass_reset();
++	ERR_FAIL_NULL_MSG(p_loader_get_instance_proc_addr, "Vulkan interposer in use but the Vulkan loader could not be loaded: local rendering devices would break it, they are not supported.");
++
++	bool complete = true;
++#define BYPASS_SHIM(m_function) \
++	interposer_bypass.interposer.m_function = vk##m_function; \
++	interposer_bypass.loader.m_function = (PFN_vk##m_function)p_loader_get_instance_proc_addr(p_instance, "vk" #m_function); \
++	if (interposer_bypass.interposer.m_function != nullptr && interposer_bypass.loader.m_function != nullptr) { \
++		if (interposer_bypass.interposer.m_function != interposer_bypass.loader.m_function) { \
++			interposer_bypass.shimmed++; \
++		} \
++		vk##m_function = _bypass_##m_function; \
++	} else if (interposer_bypass.interposer.m_function != nullptr) { \
++		complete = false; \
++	}
++
++	BYPASS_SHIM(GetDeviceProcAddr)
++	BYPASS_SHIM(CreateDevice)
++	BYPASS_SHIM(DestroyDevice)
++	BYPASS_SHIM(DeviceWaitIdle)
++	BYPASS_SHIM(CreateImage)
++	BYPASS_SHIM(BeginCommandBuffer)
++	BYPASS_SHIM(CmdPipelineBarrier)
++	BYPASS_SHIM(CmdBindPipeline)
++	BYPASS_SHIM(CmdBindDescriptorSets)
++	BYPASS_SHIM(QueuePresentKHR)
++	BYPASS_SHIM(CreateSwapchainKHR)
++	BYPASS_SHIM(DestroySwapchainKHR)
++	BYPASS_SHIM(GetSwapchainImagesKHR)
++	BYPASS_SHIM(AcquireNextImageKHR)
++#undef BYPASS_SHIM
++
++	// Device creation and destruction must be routable, or a local device would re-initialize the interposer.
++	interposer_bypass.installed = complete && vkCreateDevice == _bypass_CreateDevice && vkDestroyDevice == _bypass_DestroyDevice;
++	if (interposer_bypass.installed) {
++		print_verbose(vformat("Vulkan: interposer in use (%d device functions wrapped); local rendering devices go to the Vulkan loader directly.", interposer_bypass.shimmed));
++	} else {
++		WARN_PRINT("Vulkan: interposer in use and the loader's functions are incomplete; local rendering devices are not supported.");
++	}
++}
++#endif
++
++} // namespace
++
++bool RenderingContextDriverVulkan::InterposerBypass::is_installed() {
++	return interposer_bypass.installed;
++}
++
++void RenderingContextDriverVulkan::InterposerBypass::set_next_device_bypassed(bool p_bypassed) {
++	interposer_bypass_next_device = p_bypassed;
++}
++
++bool RenderingContextDriverVulkan::InterposerBypass::is_device_bypassed(VkDevice p_device) {
++	return _is_bypassed_key(_dispatch_key((const void *)p_device));
++}
++
++uint32_t RenderingContextDriverVulkan::InterposerBypass::get_bypassed_device_count() {
++	return interposer_bypass.count.load(std::memory_order_acquire);
++}
++
++uint32_t RenderingContextDriverVulkan::InterposerBypass::get_shimmed_function_count() {
++	return interposer_bypass.shimmed;
++}
++
++void RenderingContextDriverVulkan::set_interposer_for_testing(PFN_vkGetInstanceProcAddr p_get_instance_proc_addr) {
++	interposer_for_testing = p_get_instance_proc_addr;
++}
++
+ #if defined(VK_TRACK_DRIVER_MEMORY)
+ /*************************************************/
+ // Driver memory tracking
+@@ -758,6 +1003,9 @@ Error RenderingContextDriverVulkan::_initialize_instance() {
+ 
+ #ifdef USE_VOLK
+ 	volkLoadInstance(instance);
++	if (interposer_in_use) {
++		_interposer_bypass_install(instance, loader_get_instance_proc_addr);
++	}
+ #endif
+ 
+ 	// Physical device.
+@@ -777,6 +1025,12 @@ Error RenderingContextDriverVulkan::_initialize_instance() {
+ 
+ 	// Device.
+ 	functions.GetDeviceProcAddr = PFN_vkGetDeviceProcAddr(vkGetInstanceProcAddr(instance, "vkGetDeviceProcAddr"));
++#ifdef USE_VOLK
++	if (interposer_bypass.installed) {
++		// Mariner E8: device functions of local devices come from the loader, not from the interposer.
++		functions.GetDeviceProcAddr = _bypass_GetDeviceProcAddr;
++	}
++#endif
+ 
+ 	// Surfaces.
+ 	functions.GetPhysicalDeviceSurfaceSupportKHR = PFN_vkGetPhysicalDeviceSurfaceSupportKHR(vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceSurfaceSupportKHR"));
+@@ -841,6 +1095,7 @@ Error RenderingContextDriverVulkan::_initialize_devices() {
+ 
+ 		// When a hook is active, pretend the device returned by the hook is the only device available.
+ 		driver_devices.resize(1);
++		driver_device_infos.resize(1);
+ 		physical_devices.resize(1);
+ 		device_queue_families.resize(1);
+ 		physical_devices[0] = physical_device;
+@@ -852,6 +1107,7 @@ Error RenderingContextDriverVulkan::_initialize_devices() {
+ 		ERR_FAIL_COND_V_MSG(physical_device_count == 0, ERR_CANT_CREATE, "vkEnumeratePhysicalDevices reported zero accessible devices.\n\nDo you have a compatible Vulkan installable client driver (ICD) installed?\nvkEnumeratePhysicalDevices Failure.");
+ 
+ 		driver_devices.resize(physical_device_count);
++		driver_device_infos.resize(physical_device_count);
+ 		physical_devices.resize(physical_device_count);
+ 		device_queue_families.resize(physical_device_count);
+ 		err = vkEnumeratePhysicalDevices(instance, &physical_device_count, physical_devices.ptr());
+@@ -868,6 +1124,25 @@ Error RenderingContextDriverVulkan::_initialize_devices() {
+ 		driver_device.vendor = props.vendorID;
+ 		driver_device.type = DeviceType(props.deviceType);
+ 
++		// Mariner E8: memory and version for RenderingServer.get_physical_devices().
++		DeviceInfo &info = driver_device_infos[i];
++		info.device_id = props.deviceID;
++		info.type = driver_device.type;
++		info.api_version = vformat("%d.%d.%d", VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion), VK_API_VERSION_PATCH(props.apiVersion));
++		VkPhysicalDeviceMemoryProperties memory_props = {};
++		vkGetPhysicalDeviceMemoryProperties(physical_devices[i], &memory_props);
++		bool all_heaps_device_local = memory_props.memoryHeapCount > 0;
++		for (uint32_t h = 0; h < memory_props.memoryHeapCount; h++) {
++			if (memory_props.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
++				info.dedicated_memory += memory_props.memoryHeaps[h].size;
++			} else {
++				info.shared_memory += memory_props.memoryHeaps[h].size;
++				all_heaps_device_local = false;
++			}
++		}
++		// Integrated GPUs and software devices work from system memory; some report one device-local heap only.
++		info.uma = driver_device.type == DEVICE_TYPE_INTEGRATED_GPU || driver_device.type == DEVICE_TYPE_CPU || all_heaps_device_local;
++
+ 		uint32_t queue_family_properties_count = 0;
+ 		vkGetPhysicalDeviceQueueFamilyProperties(physical_devices[i], &queue_family_properties_count, nullptr);
+ 
+@@ -909,13 +1184,23 @@ Error RenderingContextDriverVulkan::_create_vulkan_instance(const VkInstanceCrea
+ Error RenderingContextDriverVulkan::initialize() {
+ 	Error err;
+ 
++	_interposer_bypass_reset(); // Mariner E8.
++
+ #ifdef USE_VOLK
+ 	// With Streamline (NVIDIA DLSS) active, route all Vulkan calls through sl.interposer.dll so it can hook
+ 	// instance/device creation; otherwise load the system Vulkan loader as usual.
+ 	void *sl_get_instance_proc_addr = Streamline::get_singleton() ? Streamline::get_singleton()->get_internal_parameter(STREAMLINE_INTERNAL_PARAMETER_FUNC_vkGetInstanceProcAddr) : nullptr;
++	if (sl_get_instance_proc_addr == nullptr && interposer_for_testing != nullptr) {
++		sl_get_instance_proc_addr = (void *)interposer_for_testing;
++	}
+ 	if (sl_get_instance_proc_addr != nullptr) {
++		// Mariner E8: keep the loader's own vkGetInstanceProcAddr for local devices (see InterposerBypass).
++		if (volkInitialize() == VK_SUCCESS) {
++			loader_get_instance_proc_addr = vkGetInstanceProcAddr;
++		}
+ 		// Note: function pointer is cast through void function pointer to silence cast-function-type warning on gcc8.
+ 		volkInitializeCustom((PFN_vkGetInstanceProcAddr)(void (*)())sl_get_instance_proc_addr);
++		interposer_in_use = true;
+ 	} else if (volkInitialize() != VK_SUCCESS) {
+ 		return FAILED;
+ 	}
+@@ -945,6 +1230,12 @@ uint32_t RenderingContextDriverVulkan::device_get_count() const {
+ 	return driver_devices.size();
+ }
+ 
++bool RenderingContextDriverVulkan::device_get_info(uint32_t p_device_index, DeviceInfo &r_info) const {
++	ERR_FAIL_UNSIGNED_INDEX_V(p_device_index, driver_device_infos.size(), false);
++	r_info = driver_device_infos[p_device_index];
++	return true;
++}
++
+ bool RenderingContextDriverVulkan::device_supports_present(uint32_t p_device_index, SurfaceID p_surface) const {
+ 	DEV_ASSERT(p_device_index < physical_devices.size());
+ 
+diff --git a/drivers/vulkan/rendering_context_driver_vulkan.h b/drivers/vulkan/rendering_context_driver_vulkan.h
+index 5de12a2993..bfa5297bc5 100644
+--- a/drivers/vulkan/rendering_context_driver_vulkan.h
++++ b/drivers/vulkan/rendering_context_driver_vulkan.h
+@@ -102,11 +102,16 @@ private:
+ 	HashMap<CharString, bool> requested_instance_extensions;
+ 	HashSet<CharString> enabled_instance_extension_names;
+ 	TightLocalVector<Device> driver_devices;
++	TightLocalVector<DeviceInfo> driver_device_infos; // Mariner E8.
+ 	TightLocalVector<VkPhysicalDevice> physical_devices;
+ 	TightLocalVector<DeviceQueueFamilies> device_queue_families;
+ 	VkDebugUtilsMessengerEXT debug_messenger = VK_NULL_HANDLE;
+ 	VkDebugReportCallbackEXT debug_report = VK_NULL_HANDLE;
+ 	Functions functions;
++	// Mariner E8: Vulkan is loaded through an interposer (Streamline); the loader's own entry point for local devices.
++	// (Not behind USE_VOLK: the class layout must not depend on a define that only the driver sources see.)
++	bool interposer_in_use = false;
++	PFN_vkGetInstanceProcAddr loader_get_instance_proc_addr = nullptr;
+ 
+ 	Error _initialize_vulkan_version();
+ 	void _register_requested_instance_extension(const CharString &p_extension_name, bool p_required);
+@@ -132,6 +137,7 @@ public:
+ 	virtual Error initialize() override;
+ 	virtual const Device &device_get(uint32_t p_device_index) const override;
+ 	virtual uint32_t device_get_count() const override;
++	virtual bool device_get_info(uint32_t p_device_index, DeviceInfo &r_info) const override;
+ 	virtual bool device_supports_present(uint32_t p_device_index, SurfaceID p_surface) const override;
+ 	virtual RenderingDeviceDriver *driver_create() override;
+ 	virtual void driver_free(RenderingDeviceDriver *p_driver) override;
+@@ -179,9 +185,28 @@ public:
+ 	VkQueueFamilyProperties queue_family_get(uint32_t p_device_index, uint32_t p_queue_family_index) const;
+ 	bool queue_family_supports_present(VkPhysicalDevice p_physical_device, uint32_t p_queue_family_index, SurfaceID p_surface) const;
+ 	const Functions &functions_get() const;
++	// Mariner E8: Vulkan was loaded through an interposer (Streamline).
++	bool is_interposer_in_use() const { return interposer_in_use; }
+ 
+ 	static VkAllocationCallbacks *get_allocation_callbacks(VkObjectType p_type);
+ 
++	// Mariner E8. A Vulkan interposer (NVIDIA Streamline's sl.interposer.dll, through which volk loads Vulkan when
++	// DLSS is available) supports a single VkDevice: its vkCreateDevice re-initializes its plugins for the new
++	// device, and its wrappers of some device functions (vkCmdBindPipeline, vkCreateImage, ...) call the dispatch
++	// table of the last created device. When an interposer is in use, the volk pointers of those functions are
++	// replaced by shims that send local devices (another GPU or the same one) straight to the Vulkan loader, keyed
++	// by the loader dispatch key of the handle; the main device keeps going through the interposer.
++	class InterposerBypass {
++	public:
++		static bool is_installed();
++		static void set_next_device_bypassed(bool p_bypassed); // Thread-local: applies to the next vkCreateDevice.
++		static bool is_device_bypassed(VkDevice p_device);
++		static uint32_t get_bypassed_device_count();
++		static uint32_t get_shimmed_function_count(); // Functions the interposer wraps (differs from the loader).
++	};
++	// Tests: treat this vkGetInstanceProcAddr as an interposer in the next initialize() (as with Streamline; needs volk).
++	static void set_interposer_for_testing(PFN_vkGetInstanceProcAddr p_get_instance_proc_addr);
++
+ #if defined(VK_TRACK_DRIVER_MEMORY) || defined(VK_TRACK_DEVICE_MEMORY)
+ 	enum VkTrackedObjectType {
+ 		VK_TRACKED_OBJECT_DESCRIPTOR_UPDATE_TEMPLATE_KHR = VK_OBJECT_TYPE_COMMAND_POOL + 1,
+diff --git a/drivers/vulkan/rendering_device_driver_vulkan.cpp b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+index 8e937a1670..cf147612a5 100644
+--- a/drivers/vulkan/rendering_device_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+@@ -627,8 +627,8 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
+ 		_register_requested_device_extension(VK_KHR_SHADER_NON_SEMANTIC_INFO_EXTENSION_NAME, true);
+ 	}
+ 
+-	// Aftermath requires these two NV extensions when active.
+-	if (Aftermath::is_active()) {
++	// Aftermath requires these two NV extensions when active (main device only, Mariner E8).
++	if (Aftermath::is_active() && !local_device) {
+ 		_register_requested_device_extension(VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME, false);
+ 		_register_requested_device_extension(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME, false);
+ 	}
+@@ -1647,7 +1647,7 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
+ 		}
+ 	}
+ 
+-	if (Aftermath::is_active() && Aftermath::get_singleton() &&
++	if (Aftermath::is_active() && Aftermath::get_singleton() && !local_device &&
+ 			enabled_device_extension_names.has(VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME)) {
+ 		void *diag_config = Aftermath::get_singleton()->get_internal_parameter(AFTERMATH_INTERNAL_PARAM_VK_DEVICE_DIAGNOSTICS_CONFIG);
+ 		if (diag_config) {
+@@ -1665,12 +1665,20 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
+ 	create_info.ppEnabledExtensionNames = enabled_extension_names.ptr();
+ 	create_info.pEnabledFeatures = &requested_device_features;
+ 
+-	if (VulkanHooks::get_singleton() != nullptr) {
++	if (VulkanHooks::get_singleton() != nullptr && !explicit_device) {
+ 		bool device_created = VulkanHooks::get_singleton()->create_vulkan_device(&create_info, &vk_device);
+ 		ERR_FAIL_COND_V_MSG(!device_created, ERR_CANT_CREATE, "Couldn't create a Vulkan device through the VulkanHooks singleton.");
+ 	} else {
++		// Mariner E8: local devices skip a Vulkan interposer (Streamline), which supports one device only.
++		ERR_FAIL_COND_V_MSG(local_device && context_driver->is_interposer_in_use() && !RenderingContextDriverVulkan::InterposerBypass::is_installed(), ERR_UNAVAILABLE,
++				"Vulkan is loaded through an interposer (NVIDIA Streamline) that local rendering devices can't bypass here; local devices are unavailable.");
++		RenderingContextDriverVulkan::InterposerBypass::set_next_device_bypassed(local_device);
+ 		VkResult err = vkCreateDevice(physical_device, &create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_DEVICE), &vk_device);
++		RenderingContextDriverVulkan::InterposerBypass::set_next_device_bypassed(false);
+ 		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, ERR_CANT_CREATE, vformat("Couldn't create Vulkan device (VkResult error %d).", err));
++		if (local_device && RenderingContextDriverVulkan::InterposerBypass::is_installed()) {
++			print_verbose("Vulkan: local device created past the interposer (Streamline), straight on the Vulkan loader.");
++		}
+ 	}
+ 
+ 	for (uint32_t i = 0; i < queue_families.size(); i++) {
+@@ -2061,7 +2069,7 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t
+ 	err = _check_device_capabilities();
+ 	ERR_FAIL_COND_V_MSG(err != OK, err, "Couldn't initialize Vulkan device capabilities. This may be caused by an incompatible or outdated graphics driver.");
+ 
+-	if (Streamline::get_singleton()) {
++	if (Streamline::get_singleton() && !local_device) {
+ 		Streamline::get_singleton()->set_internal_parameter("vulkan_physical_device", (void *)physical_device);
+ 	}
+ 
+@@ -2106,7 +2114,7 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t
+ 	pipeline_statistics.file_access->flush();
+ #endif
+ 
+-	if (Streamline::get_singleton()) {
++	if (Streamline::get_singleton() && !local_device) {
+ 		Streamline::get_singleton()->set_internal_parameter("vulkan_device", (void *)vk_device);
+ 		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_AFTER_DEVICE_CREATION);
+ 	}
+@@ -3424,7 +3432,7 @@ RDD::CommandQueueID RenderingDeviceDriverVulkan::command_queue_create(CommandQue
+ 	queue_family[picked_queue_index].virtual_count++;
+ 
+ 	// If is was identified as the main queue and a hook is active, indicate it as such to the hook.
+-	if (p_identify_as_main_queue && (VulkanHooks::get_singleton() != nullptr)) {
++	if (p_identify_as_main_queue && (VulkanHooks::get_singleton() != nullptr) && !explicit_device) {
+ 		VulkanHooks::get_singleton()->set_direct_queue_family_and_index(family_index, picked_queue_index);
+ 	}
+ 
+diff --git a/servers/rendering/rendering_context_driver.cpp b/servers/rendering/rendering_context_driver.cpp
+index b88b9f5e67..907c753fd7 100644
+--- a/servers/rendering/rendering_context_driver.cpp
++++ b/servers/rendering/rendering_context_driver.cpp
+@@ -33,6 +33,15 @@
+ RenderingContextDriver::~RenderingContextDriver() {
+ }
+ 
++bool RenderingContextDriver::device_get_info(uint32_t p_device_index, DeviceInfo &r_info) const {
++	r_info = DeviceInfo();
++	if (p_device_index < device_get_count()) {
++		r_info.type = device_get(p_device_index).type;
++		r_info.uma = r_info.type == DEVICE_TYPE_INTEGRATED_GPU || r_info.type == DEVICE_TYPE_CPU;
++	}
++	return false;
++}
++
+ RenderingContextDriver::SurfaceID RenderingContextDriver::surface_get_from_window(DisplayServerEnums::WindowID p_window) const {
+ 	HashMap<DisplayServerEnums::WindowID, SurfaceID>::ConstIterator it = window_surface_map.find(p_window);
+ 	if (it != window_surface_map.end()) {
+diff --git a/servers/rendering/rendering_context_driver.h b/servers/rendering/rendering_context_driver.h
+index bf0154bdcb..c7d1607461 100644
+--- a/servers/rendering/rendering_context_driver.h
++++ b/servers/rendering/rendering_context_driver.h
+@@ -94,10 +94,22 @@ public:
+ 		DeviceType type = DEVICE_TYPE_OTHER;
+ 	};
+ 
++	// Mariner E8: more about a physical device (RenderingServer.get_physical_devices()).
++	struct DeviceInfo {
++		uint32_t device_id = 0; // PCI device ID (Vulkan deviceID, DXGI DeviceId).
++		uint64_t dedicated_memory = 0; // Device-local heaps (Vulkan) / DedicatedVideoMemory (DXGI), in bytes.
++		uint64_t shared_memory = 0; // Host memory the device can use (other Vulkan heaps / DXGI SharedSystemMemory), in bytes.
++		bool uma = false; // Memory is shared with the CPU (integrated GPU, software device): reading results back is cheap.
++		DeviceType type = DEVICE_TYPE_OTHER; // Refined type: on D3D12 a UMA hardware adapter is reported as integrated.
++		String api_version; // Vulkan: the device's API version; empty when unknown.
++	};
++
+ 	virtual ~RenderingContextDriver();
+ 	virtual Error initialize() = 0;
+ 	virtual const Device &device_get(uint32_t p_device_index) const = 0;
+ 	virtual uint32_t device_get_count() const = 0;
++	// Mariner E8: fills r_info (always at least `type` from device_get()); false when the driver knows nothing more.
++	virtual bool device_get_info(uint32_t p_device_index, DeviceInfo &r_info) const;
+ 	virtual bool device_supports_present(uint32_t p_device_index, SurfaceID p_surface) const = 0;
+ 	virtual RenderingDeviceDriver *driver_create() = 0;
+ 	virtual void driver_free(RenderingDeviceDriver *p_driver) = 0;
+diff --git a/servers/rendering/rendering_device.cpp b/servers/rendering/rendering_device.cpp
+index d93ce022da..2e3a42158a 100644
+--- a/servers/rendering/rendering_device.cpp
++++ b/servers/rendering/rendering_device.cpp
+@@ -9632,12 +9632,16 @@ void RenderingDevice::_flush_and_stall_for_all_frames(bool p_begin_frame) {
+ 	}
+ }
+ 
+-Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServerEnums::WindowID p_main_window) {
++Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServerEnums::WindowID p_main_window, int32_t p_device_index) {
+ 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+ 
+ 	Error err;
+ 	RenderingContextDriver::SurfaceID main_surface = 0;
+ 	is_main_instance = (singleton == this) && (p_main_window != DisplayServerEnums::INVALID_WINDOW_ID);
++	// Mariner E8: an explicit physical device is only for local devices (no window to present to).
++	const bool explicit_device = p_device_index >= 0;
++	ERR_FAIL_COND_V_MSG(explicit_device && p_main_window != DisplayServerEnums::INVALID_WINDOW_ID, ERR_INVALID_PARAMETER, "An explicit physical device index is only supported for local rendering devices.");
++	ERR_FAIL_COND_V_MSG(explicit_device && p_device_index >= int32_t(p_context->device_get_count()), ERR_INVALID_PARAMETER, vformat("Physical device index %d is out of range (%d devices).", p_device_index, p_context->device_get_count()));
+ 	if (p_main_window != DisplayServerEnums::INVALID_WINDOW_ID) {
+ 		// Retrieve the surface from the main window if it was specified.
+ 		main_surface = p_context->surface_get_from_window(p_main_window);
+@@ -9646,19 +9650,23 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
+ 
+ 	context = p_context;
+ 	driver = context->driver_create();
++	// Mariner E8: local devices skip the main device's hooks (Streamline, Aftermath, XR), see the drivers.
++	driver->set_local_device(!is_main_instance, explicit_device);
+ 
+-	print_verbose("Devices:");
+-	int32_t device_index = Engine::get_singleton()->get_gpu_index();
++	if (!explicit_device) {
++		print_verbose("Devices:");
++	}
++	int32_t device_index = explicit_device ? p_device_index : Engine::get_singleton()->get_gpu_index();
+ 	const uint32_t device_count = context->device_get_count();
+ 	const bool device_index_out_of_range = (device_index >= int32_t(device_count));
+-	const bool detect_device = (device_index < 0) || device_index_out_of_range;
++	const bool detect_device = !explicit_device && ((device_index < 0) || device_index_out_of_range);
+ 
+ 	if (device_index_out_of_range) {
+ 		WARN_PRINT(vformat("The specified GPU index %d is out of range on this system (0-%d). Falling back to automatic device selection.", device_index, device_count - 1));
+ 	}
+ 
+ 	uint32_t device_type_score = 0;
+-	for (uint32_t i = 0; i < device_count; i++) {
++	for (uint32_t i = 0; i < (explicit_device ? 0u : device_count); i++) {
+ 		RenderingContextDriver::Device device_option = context->device_get(i);
+ 		String name = device_option.name;
+ 		String vendor = _get_device_vendor_name(device_option);
+@@ -9687,9 +9695,14 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
+ 	max_timestamp_query_elements = GLOBAL_GET("debug/settings/profiler/max_timestamp_query_elements");
+ 
+ 	device = context->device_get(device_index);
++	physical_device_index = uint32_t(device_index);
+ 	err = driver->initialize(device_index, frame_count);
+ 	ERR_FAIL_COND_V_MSG(err != OK, FAILED, "Failed to initialize driver for device.");
+ 
++	if (explicit_device) {
++		print_verbose(vformat("RenderingDevice: local device on physical device #%d: %s %s (%s, %s %s).", device_index, _get_device_vendor_name(device), device.name, _get_device_type_name(device), get_device_api_name(), get_device_api_version()));
++	}
++
+ 	if (is_main_instance) {
+ 		// Only the singleton instance with a display should print this information.
+ 		String rendering_method;
+@@ -9722,6 +9735,14 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
+ 		ERR_FAIL_COND_V(!present_queue_family, FAILED);
+ 	}
+ 
++	if (!main_queue_family && explicit_device) {
++		// Mariner E8: a device chosen for compute may have no graphics queue; compute and transfer are enough.
++		main_queue_family = driver->command_queue_family_get(RDD::COMMAND_QUEUE_FAMILY_COMPUTE_BIT);
++		if (main_queue_family) {
++			print_verbose("RenderingDevice: the local device has no graphics queue, using a compute queue (no draw lists).");
++		}
++	}
++
+ 	ERR_FAIL_COND_V(!main_queue_family, FAILED);
+ 
+ 	// Create the main queue.
+@@ -10371,6 +10392,59 @@ RenderingDevice *RenderingDevice::create_local_device() {
+ 	return rd;
+ }
+ 
++/*********************************/
++/**** OTHER GPUS (Mariner E8) ****/
++/*********************************/
++
++RenderingDevice *RenderingDevice::create_local_device_on(int32_t p_device_index) {
++	ERR_FAIL_NULL_V_MSG(context, nullptr, "This RenderingDevice is not initialized.");
++	const int32_t device_count = int32_t(context->device_get_count());
++	ERR_FAIL_COND_V_MSG(p_device_index < 0 || p_device_index >= device_count, nullptr, vformat("Physical device index %d is out of range: the %s driver sees %d device(s), see RenderingServer.get_physical_devices().", p_device_index, get_device_api_name(), device_count));
++
++	RenderingDevice *rd = memnew(RenderingDevice);
++	if (rd->initialize(context, DisplayServerEnums::INVALID_WINDOW_ID, p_device_index) != OK) {
++		memdelete(rd);
++		ERR_FAIL_V_MSG(nullptr, vformat("Could not create a local RenderingDevice on physical device #%d (%s) with the %s driver.", p_device_index, context->device_get(p_device_index).name, get_device_api_name()));
++	}
++	return rd;
++}
++
++Dictionary RenderingDevice::physical_device_to_dictionary(uint32_t p_index, const RenderingContextDriver::Device &p_device, const RenderingContextDriver::DeviceInfo &p_info, bool p_is_main, const String &p_api) {
++	RenderingContextDriver::Device typed = p_device;
++	typed.type = p_info.type;
++	Dictionary d;
++	d["index"] = int64_t(p_index);
++	d["name"] = p_device.name;
++	d["vendor_id"] = int64_t(p_device.vendor);
++	d["vendor_name"] = _get_device_vendor_name(p_device);
++	d["device_id"] = int64_t(p_info.device_id);
++	d["type"] = int64_t(p_info.type);
++	d["type_name"] = _get_device_type_name(typed);
++	d["dedicated_memory"] = int64_t(p_info.dedicated_memory);
++	d["shared_memory"] = int64_t(p_info.shared_memory);
++	d["uma"] = p_info.uma;
++	d["is_main"] = p_is_main;
++	d["api"] = p_api;
++	d["api_version"] = p_info.api_version;
++	return d;
++}
++
++TypedArray<Dictionary> RenderingDevice::get_physical_devices() const {
++	TypedArray<Dictionary> list;
++	if (context == nullptr || driver == nullptr) {
++		return list;
++	}
++	// The main device of the process (this may be a local device: then "is_main" marks the singleton's device).
++	const RenderingDevice *main_rd = singleton != nullptr && singleton->context == context ? singleton : this;
++	const String api = get_device_api_name();
++	for (uint32_t i = 0; i < context->device_get_count(); i++) {
++		RenderingContextDriver::DeviceInfo info;
++		context->device_get_info(i, info);
++		list.push_back(physical_device_to_dictionary(i, context->device_get(i), info, i == main_rd->physical_device_index, api));
++	}
++	return list;
++}
++
+ bool RenderingDevice::has_feature(const Features p_feature) const {
+ 	if (unlikely(driver == nullptr)) {
+ 		return false; // Not initialized (Mariner E7: lets feature checks run without a GPU).
+diff --git a/servers/rendering/rendering_device.h b/servers/rendering/rendering_device.h
+index 59ce1be58d..08af483da4 100644
+--- a/servers/rendering/rendering_device.h
++++ b/servers/rendering/rendering_device.h
+@@ -86,6 +86,7 @@ private:
+ 	RenderingContextDriver *context = nullptr;
+ 	RenderingDeviceDriver *driver = nullptr;
+ 	RenderingContextDriver::Device device;
++	uint32_t physical_device_index = 0; // Mariner E8: index of `device` in the context's device list.
+ 
+ 	bool local_device_processing = false;
+ 	bool is_main_instance = false;
+@@ -2072,7 +2073,8 @@ public:
+ #endif
+ 
+ public:
+-	Error initialize(RenderingContextDriver *p_context, DisplayServerEnums::WindowID p_main_window = DisplayServerEnums::INVALID_WINDOW_ID);
++	// Mariner E8: p_device_index >= 0 creates the device on that physical device (local devices only).
++	Error initialize(RenderingContextDriver *p_context, DisplayServerEnums::WindowID p_main_window = DisplayServerEnums::INVALID_WINDOW_ID, int32_t p_device_index = -1);
+ 	void finalize();
+ 
+ 	void _set_max_fps(int p_max_fps);
+@@ -2119,6 +2121,12 @@ public:
+ 
+ 	RenderingDevice *create_local_device();
+ 
++	// Mariner E8: compute on another physical GPU (e.g. the integrated one next to a discrete GPU).
++	RenderingDevice *create_local_device_on(int32_t p_device_index);
++	TypedArray<Dictionary> get_physical_devices() const;
++	uint32_t get_device_index() const { return physical_device_index; }
++	static Dictionary physical_device_to_dictionary(uint32_t p_index, const RenderingContextDriver::Device &p_device, const RenderingContextDriver::DeviceInfo &p_info, bool p_is_main, const String &p_api);
++
+ 	void set_resource_name(RID p_id, const String &p_name);
+ 
+ 	void _draw_command_begin_label(String p_label_name, const Color &p_color = Color(1, 1, 1, 1));
+diff --git a/servers/rendering/rendering_device_driver.h b/servers/rendering/rendering_device_driver.h
+index a602d3b339..e6dcfd21ff 100644
+--- a/servers/rendering/rendering_device_driver.h
++++ b/servers/rendering/rendering_device_driver.h
+@@ -148,6 +148,19 @@ public:
+ 	/**** GENERIC ****/
+ 	/*****************/
+ 
++protected:
++	// Mariner E8: set by RenderingDevice before initialize().
++	bool local_device = false; // Not the main device: no Streamline / Aftermath / XR device hooks.
++	bool explicit_device = false; // On a physical device chosen by index (RenderingServer.create_local_rendering_device_on()).
++
++public:
++	void set_local_device(bool p_local, bool p_explicit) {
++		local_device = p_local;
++		explicit_device = p_explicit;
++	}
++	bool is_local_device() const { return local_device; }
++	bool is_explicit_device() const { return explicit_device; }
++
+ 	virtual Error initialize(uint32_t p_device_index, uint32_t p_frame_count) = 0;
+ 
+ 	/****************/
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index 98afe609c9..d837580888 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -1897,6 +1897,20 @@ RenderingDevice *RenderingServer::create_local_rendering_device() const {
+ }
+ #endif // RD_ENABLED
+ 
++TypedArray<Dictionary> RenderingServer::get_physical_devices() const {
++	RenderingDevice *device = RenderingDevice::get_singleton();
++	if (!device) {
++		return TypedArray<Dictionary>(); // Compatibility renderer, headless: no RenderingDevice.
++	}
++	return device->get_physical_devices();
++}
++
++RenderingDevice *RenderingServer::create_local_rendering_device_on(int p_device_index) const {
++	RenderingDevice *device = RenderingDevice::get_singleton();
++	ERR_FAIL_NULL_V_MSG(device, nullptr, "No RenderingDevice: local devices need the Forward+ or Mobile renderer (not Compatibility or headless).");
++	return device->create_local_device_on(p_device_index);
++}
++
+ static Vector<Ref<Image>> _get_imgvec(const TypedArray<Image> &p_layers) {
+ 	Vector<Ref<Image>> images;
+ 	images.resize(p_layers.size());
+@@ -3599,7 +3613,8 @@ void RenderingServer::_bind_methods() {
+ #ifdef RD_ENABLED
+ 	ClassDB::bind_method(D_METHOD("get_rendering_device"), &RenderingServer::get_rendering_device);
+ 	ClassDB::bind_method(D_METHOD("create_local_rendering_device"), &RenderingServer::create_local_rendering_device);
+-#endif // RD_ENABLED
++	ClassDB::bind_method(D_METHOD("get_physical_devices"), &RenderingServer::get_physical_devices);
++	ClassDB::bind_method(D_METHOD("create_local_rendering_device_on", "device_index"), &RenderingServer::create_local_rendering_device_on);
+ 
+ 	ClassDB::bind_method(D_METHOD("is_on_render_thread"), &RenderingServer::is_on_render_thread);
+ 	ClassDB::bind_method(D_METHOD("call_on_render_thread", "callable"), &RenderingServer::call_on_render_thread);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 830ad142ab..19d80a8319 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -1055,7 +1055,9 @@ public:
+ #ifdef RD_ENABLED
+ 	RenderingDevice *get_rendering_device() const;
+ 	RenderingDevice *create_local_rendering_device() const;
+-#endif // RD_ENABLED
++	// Mariner E8: physical devices of the active driver and local devices on any of them.
++	TypedArray<Dictionary> get_physical_devices() const;
++	RenderingDevice *create_local_rendering_device_on(int p_device_index) const;
+ 
+ 	bool is_render_loop_enabled() const;
+ 	void set_render_loop_enabled(bool p_enabled);
+diff --git a/tests/mariner/test_mariner_second_gpu.cpp b/tests/mariner/test_mariner_second_gpu.cpp
+new file mode 100644
+index 0000000000..2965eaeb03
+--- /dev/null
++++ b/tests/mariner/test_mariner_second_gpu.cpp
+@@ -0,0 +1,606 @@
++/**************************************************************************/
++/*  test_mariner_second_gpu.cpp                                           */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_second_gpu)
++
++#include "core/object/class_db.h"
++#include "core/object/method_bind.h"
++#include "core/os/os.h"
++#include "core/os/thread.h"
++#include "servers/rendering/rendering_device.h"
++#include "servers/rendering/rendering_server.h"
++
++#ifdef VULKAN_ENABLED
++#include "drivers/vulkan/rendering_context_driver_vulkan.h"
++
++#include <cstring>
++#endif
++
++// Mariner engine patch E8 (compute on a second physical GPU): the API (RenderingServer.get_physical_devices(),
++// RenderingServer.create_local_rendering_device_on()), the "no RenderingDevice" paths, the dictionary layout and,
++// when a Vulkan driver is available (on the build server: Mesa lavapipe, a CPU device), a real compute job on a
++// local device of every physical device, from a worker thread too, plus the routing of local devices past a
++// Vulkan interposer (as NVIDIA Streamline's sl.interposer.dll), with a fake interposer. Set
++// GODOT_MARINER_TEST_NO_VULKAN=1 to skip the Vulkan cases.
++
++namespace TestMarinerSecondGPU {
++
++using RD = RenderingDevice;
++
++TEST_CASE("[Mariner][E8] RenderingServer methods are bound") {
++	MethodBind *list = ClassDB::get_method("RenderingServer", "get_physical_devices");
++	REQUIRE(list != nullptr);
++	CHECK(list->get_argument_count() == 0);
++	CHECK(list->get_argument_type(-1) == Variant::ARRAY);
++	CHECK(list->is_const());
++
++	MethodBind *create = ClassDB::get_method("RenderingServer", "create_local_rendering_device_on");
++	REQUIRE(create != nullptr);
++	CHECK(create->get_argument_count() == 1);
++	CHECK(create->get_argument_type(0) == Variant::INT);
++	CHECK(create->get_argument_type(-1) == Variant::OBJECT);
++	CHECK(create->get_default_argument_count() == 0);
++	CHECK(create->is_const());
++
++	List<MethodInfo> methods;
++	ClassDB::get_method_list("RenderingServer", &methods, true);
++	bool found = false;
++	for (const MethodInfo &mi : methods) {
++		if (mi.name == "create_local_rendering_device_on") {
++			found = true;
++			REQUIRE(mi.arguments.size() == 1);
++			CHECK(mi.arguments[0].name == "device_index");
++			CHECK(mi.return_val.class_name == StringName("RenderingDevice"));
++		}
++	}
++	CHECK(found);
++
++	// The upstream local device API is unchanged.
++	MethodBind *local = ClassDB::get_method("RenderingServer", "create_local_rendering_device");
++	REQUIRE(local != nullptr);
++	CHECK(local->get_argument_count() == 0);
++}
++
++TEST_CASE("[Mariner][E8] Device type enum used in the device list") {
++	const struct {
++		const char *name;
++		int64_t value;
++	} values[] = {
++		{ "DEVICE_TYPE_OTHER", 0 },
++		{ "DEVICE_TYPE_INTEGRATED_GPU", 1 },
++		{ "DEVICE_TYPE_DISCRETE_GPU", 2 },
++		{ "DEVICE_TYPE_VIRTUAL_GPU", 3 },
++		{ "DEVICE_TYPE_CPU", 4 },
++		{ "DEVICE_TYPE_MAX", 5 },
++	};
++	for (const auto &v : values) {
++		INFO(v.name);
++		bool valid = false;
++		CHECK(ClassDB::get_integer_constant("RenderingDevice", v.name, &valid) == v.value);
++		CHECK(valid);
++		CHECK(ClassDB::get_integer_constant_enum("RenderingDevice", v.name) == StringName("DeviceType"));
++	}
++	// Driver values are the same (they are VkPhysicalDeviceType).
++	CHECK(int64_t(RenderingContextDriver::DEVICE_TYPE_INTEGRATED_GPU) == int64_t(RenderingDeviceEnums::DEVICE_TYPE_INTEGRATED_GPU));
++	CHECK(int64_t(RenderingContextDriver::DEVICE_TYPE_DISCRETE_GPU) == int64_t(RenderingDeviceEnums::DEVICE_TYPE_DISCRETE_GPU));
++	CHECK(int64_t(RenderingContextDriver::DEVICE_TYPE_CPU) == int64_t(RenderingDeviceEnums::DEVICE_TYPE_CPU));
++}
++
++TEST_CASE("[Mariner][E8] Device dictionary layout") {
++	RenderingContextDriver::Device device;
++	device.name = "Test iGPU";
++	device.vendor = RenderingContextDriver::Vendor::VENDOR_INTEL;
++	device.type = RenderingContextDriver::DEVICE_TYPE_DISCRETE_GPU; // As Godot's D3D12 list calls Intel iGPUs.
++	RenderingContextDriver::DeviceInfo info;
++	info.device_id = 0xA7A0;
++	info.dedicated_memory = 128ull << 20;
++	info.shared_memory = 16ull << 30;
++	info.uma = true;
++	info.type = RenderingContextDriver::DEVICE_TYPE_INTEGRATED_GPU; // Refined by the driver.
++	info.api_version = "1.3.289";
++
++	const Dictionary d = RD::physical_device_to_dictionary(1, device, info, false, "Vulkan");
++	const char *keys[] = { "index", "name", "vendor_id", "vendor_name", "device_id", "type", "type_name", "dedicated_memory", "shared_memory", "uma", "is_main", "api", "api_version" };
++	CHECK(d.size() == int(std_size(keys)));
++	for (const char *key : keys) {
++		INFO(key);
++		CHECK(d.has(key));
++	}
++	CHECK(int64_t(d["index"]) == 1);
++	CHECK(String(d["name"]) == "Test iGPU");
++	CHECK(int64_t(d["vendor_id"]) == 0x8086);
++	CHECK(String(d["vendor_name"]) == "Intel");
++	CHECK(int64_t(d["device_id"]) == 0xA7A0);
++	CHECK(int64_t(d["type"]) == int64_t(RenderingDeviceEnums::DEVICE_TYPE_INTEGRATED_GPU));
++	CHECK(String(d["type_name"]) == "Integrated");
++	CHECK(int64_t(d["dedicated_memory"]) == int64_t(128) << 20);
++	CHECK(int64_t(d["shared_memory"]) == int64_t(16) << 30);
++	CHECK(bool(d["uma"]));
++	CHECK_FALSE(bool(d["is_main"]));
++	CHECK(String(d["api"]) == "Vulkan");
++	CHECK(String(d["api_version"]) == "1.3.289");
++
++	// A driver that knows nothing more reports the basic type and a guess for UMA.
++	class NoInfoContext : public RenderingContextDriver {
++	public:
++		Device dev;
++		virtual Error initialize() override { return OK; }
++		virtual const Device &device_get(uint32_t p_device_index) const override { return dev; }
++		virtual uint32_t device_get_count() const override { return 1; }
++		virtual bool device_supports_present(uint32_t, SurfaceID) const override { return false; }
++		virtual RenderingDeviceDriver *driver_create() override { return nullptr; }
++		virtual void driver_free(RenderingDeviceDriver *) override {}
++		virtual SurfaceID surface_create(const void *) override { return 0; }
++		virtual void surface_set_size(SurfaceID, uint32_t, uint32_t) override {}
++		virtual void surface_set_vsync_mode(SurfaceID, DisplayServerEnums::VSyncMode) override {}
++		virtual DisplayServerEnums::VSyncMode surface_get_vsync_mode(SurfaceID) const override { return DisplayServerEnums::VSYNC_ENABLED; }
++		virtual void surface_set_hdr_output_enabled(SurfaceID, bool) override {}
++		virtual bool surface_get_hdr_output_enabled(SurfaceID) const override { return false; }
++		virtual void surface_set_hdr_output_reference_luminance(SurfaceID, float) override {}
++		virtual float surface_get_hdr_output_reference_luminance(SurfaceID) const override { return 0; }
++		virtual void surface_set_hdr_output_max_luminance(SurfaceID, float) override {}
++		virtual float surface_get_hdr_output_max_luminance(SurfaceID) const override { return 0; }
++		virtual void surface_set_hdr_output_linear_luminance_scale(SurfaceID, float) override {}
++		virtual float surface_get_hdr_output_linear_luminance_scale(SurfaceID) const override { return 0; }
++		virtual float surface_get_hdr_output_max_value(SurfaceID) const override { return 0; }
++		virtual uint32_t surface_get_width(SurfaceID) const override { return 0; }
++		virtual uint32_t surface_get_height(SurfaceID) const override { return 0; }
++		virtual void surface_set_needs_resize(SurfaceID, bool) override {}
++		virtual bool surface_get_needs_resize(SurfaceID) const override { return false; }
++		virtual void surface_destroy(SurfaceID) override {}
++		virtual bool is_debug_utils_enabled() const override { return false; }
++	};
++	NoInfoContext ctx;
++	ctx.dev.type = RenderingContextDriver::DEVICE_TYPE_INTEGRATED_GPU;
++	RenderingContextDriver::DeviceInfo no_info;
++	no_info.dedicated_memory = 7;
++	CHECK_FALSE(ctx.device_get_info(0, no_info));
++	CHECK(no_info.type == RenderingContextDriver::DEVICE_TYPE_INTEGRATED_GPU);
++	CHECK(no_info.uma);
++	CHECK(no_info.dedicated_memory == 0);
++	ctx.dev.type = RenderingContextDriver::DEVICE_TYPE_DISCRETE_GPU;
++	CHECK_FALSE(ctx.device_get_info(0, no_info));
++	CHECK_FALSE(no_info.uma);
++	CHECK_FALSE(ctx.device_get_info(5, no_info)); // Out of range: defaults, no crash.
++	CHECK(no_info.type == RenderingContextDriver::DEVICE_TYPE_OTHER);
++}
++
++TEST_CASE("[Mariner][E8] Without a RenderingDevice: empty list, no local device, no crash") {
++	REQUIRE(RenderingDevice::get_singleton() == nullptr); // Headless test run (dummy renderer).
++	RenderingServer *rs = RenderingServer::get_singleton();
++	REQUIRE(rs != nullptr);
++
++	CHECK(rs->get_physical_devices().is_empty());
++	ERR_PRINT_OFF;
++	CHECK(rs->create_local_rendering_device_on(0) == nullptr);
++	CHECK(rs->create_local_rendering_device_on(-1) == nullptr);
++	ERR_PRINT_ON;
++	// Through the binding, as from GDScript.
++	Variant ret = rs->call("get_physical_devices");
++	CHECK(ret.get_type() == Variant::ARRAY);
++	CHECK(Array(ret).is_empty());
++
++	// An uninitialized RenderingDevice (no driver): still empty, creating fails cleanly.
++	RenderingDevice *rd = memnew(RenderingDevice);
++	CHECK(rs->get_physical_devices().is_empty());
++	CHECK(rd->get_physical_devices().is_empty());
++	ERR_PRINT_OFF;
++	CHECK(rd->create_local_device_on(0) == nullptr);
++	CHECK(rs->create_local_rendering_device_on(0) == nullptr);
++	ERR_PRINT_ON;
++	memdelete(rd);
++	CHECK(RenderingDevice::get_singleton() == nullptr);
++}
++
++#ifdef VULKAN_ENABLED
++
++static bool vulkan_tests_disabled() {
++	return OS::get_singleton()->get_environment("GODOT_MARINER_TEST_NO_VULKAN") == "1";
++}
++
++// Creates and initializes a Vulkan context; nullptr (and a message) when there's no Vulkan driver.
++static RenderingContextDriverVulkan *create_vulkan_context() {
++	RenderingContextDriverVulkan *ctx = memnew(RenderingContextDriverVulkan);
++	ERR_PRINT_OFF;
++	const Error err = ctx->initialize();
++	ERR_PRINT_ON;
++	if (err != OK || ctx->device_get_count() == 0) {
++		memdelete(ctx);
++		return nullptr;
++	}
++	return ctx;
++}
++
++static const char *ADD_GLSL = R"(#version 450
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++layout(set = 0, binding = 0, std430) restrict buffer Data {
++	uint v[];
++} data;
++void main() {
++	uint i = gl_GlobalInvocationID.x;
++	data.v[i] = data.v[i] * 3u + 7u;
++}
++)";
++
++static constexpr uint32_t JOB_COUNT = 256;
++
++// The smoke job of the game (scripts/render/compute_devices.gd): v[i] = v[i] * 3 + 7 on the device, check on the CPU.
++static bool run_add_job(RenderingDevice *p_rd, String &r_error) {
++	String compile_error;
++	const Vector<uint8_t> spirv = p_rd->shader_compile_spirv_from_source(RD::SHADER_STAGE_COMPUTE, ADD_GLSL, RD::SHADER_LANGUAGE_GLSL, &compile_error, false);
++	if (spirv.is_empty()) {
++		r_error = "compile: " + compile_error;
++		return false;
++	}
++	RD::ShaderStageSPIRVData stage;
++	stage.shader_stage = RD::SHADER_STAGE_COMPUTE;
++	stage.spirv = spirv;
++	Vector<RD::ShaderStageSPIRVData> stages;
++	stages.push_back(stage);
++	const RID shader = p_rd->shader_create_from_spirv(stages, "Mariner E8 test");
++	if (shader.is_null()) {
++		r_error = "shader_create_from_spirv";
++		return false;
++	}
++
++	Vector<uint8_t> input;
++	input.resize(JOB_COUNT * 4);
++	uint32_t *w = (uint32_t *)input.ptrw();
++	for (uint32_t i = 0; i < JOB_COUNT; i++) {
++		w[i] = i;
++	}
++	const RID buffer = p_rd->storage_buffer_create(input.size(), input);
++	RD::Uniform u;
++	u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
++	u.binding = 0;
++	u.append_id(buffer);
++	const RID uniform_set = p_rd->uniform_set_create(VectorView<RD::Uniform>(&u, 1), shader, 0);
++	const RID pipeline = p_rd->compute_pipeline_create(shader);
++
++	const RD::ComputeListID cl = p_rd->compute_list_begin();
++	p_rd->compute_list_bind_compute_pipeline(cl, pipeline);
++	p_rd->compute_list_bind_uniform_set(cl, uniform_set, 0);
++	p_rd->compute_list_dispatch(cl, JOB_COUNT / 64, 1, 1);
++	p_rd->compute_list_end();
++	p_rd->submit();
++	p_rd->sync();
++
++	const Vector<uint8_t> output = p_rd->buffer_get_data(buffer);
++	bool ok = output.size() == int(JOB_COUNT * 4);
++	if (ok) {
++		const uint32_t *r = (const uint32_t *)output.ptr();
++		for (uint32_t i = 0; i < JOB_COUNT && ok; i++) {
++			if (r[i] != i * 3u + 7u) {
++				ok = false;
++				r_error = vformat("result[%d] = %d, expected %d", i, r[i], i * 3u + 7u);
++			}
++		}
++	} else {
++		r_error = vformat("read back %d bytes", output.size());
++	}
++
++	p_rd->free_rid(pipeline);
++	p_rd->free_rid(uniform_set);
++	p_rd->free_rid(buffer);
++	p_rd->free_rid(shader);
++	return ok;
++}
++
++struct ThreadJob {
++	RenderingDevice *main_rd = nullptr;
++	int32_t device_index = 0;
++	bool created = false;
++	bool ok = false;
++	String error;
++};
++
++static void thread_job(void *p_userdata) {
++	ThreadJob *job = (ThreadJob *)p_userdata;
++	// Created, used and freed on this worker thread (a local device belongs to the thread that creates it).
++	RenderingDevice *local = job->main_rd->create_local_device_on(job->device_index);
++	job->created = local != nullptr;
++	if (local) {
++		job->ok = run_add_job(local, job->error);
++		memdelete(local);
++	}
++}
++
++TEST_CASE("[Mariner][E8] Vulkan: physical device list and compute on a local device of each one") {
++	if (vulkan_tests_disabled()) {
++		MESSAGE("GODOT_MARINER_TEST_NO_VULKAN=1: skipped.");
++		return;
++	}
++	RenderingContextDriverVulkan *ctx = create_vulkan_context();
++	if (ctx == nullptr) {
++		MESSAGE("No Vulkan driver (ICD) here: skipped. On the build server Mesa lavapipe provides one.");
++		return;
++	}
++	REQUIRE(RenderingDevice::get_singleton() == nullptr);
++
++	// The process' "main" device (here without a window, so it is local to the test, but it is the singleton).
++	RenderingDevice *rd = memnew(RenderingDevice);
++	REQUIRE(RenderingDevice::get_singleton() == rd);
++	REQUIRE(rd->initialize(ctx) == OK);
++
++	const uint32_t count = ctx->device_get_count();
++	const TypedArray<Dictionary> list = rd->get_physical_devices();
++	REQUIRE(uint32_t(list.size()) == count);
++	int mains = 0;
++	for (uint32_t i = 0; i < count; i++) {
++		const Dictionary d = list[i];
++		INFO(String(d["name"]));
++		CHECK(int64_t(d["index"]) == int64_t(i));
++		CHECK_FALSE(String(d["name"]).is_empty());
++		CHECK(int64_t(d["type"]) >= 0);
++		CHECK(int64_t(d["type"]) < int64_t(RenderingDeviceEnums::DEVICE_TYPE_MAX));
++		CHECK(String(d["api"]) == "Vulkan");
++		CHECK(String(d["api_version"]).begins_with("1."));
++		CHECK(int64_t(d["dedicated_memory"]) + int64_t(d["shared_memory"]) > 0);
++		if (int64_t(d["type"]) == int64_t(RenderingDeviceEnums::DEVICE_TYPE_CPU) || int64_t(d["type"]) == int64_t(RenderingDeviceEnums::DEVICE_TYPE_INTEGRATED_GPU)) {
++			CHECK(bool(d["uma"]));
++		}
++		if (bool(d["is_main"])) {
++			mains++;
++			CHECK(int64_t(d["index"]) == int64_t(rd->get_device_index()));
++			CHECK(String(d["name"]) == rd->get_device_name());
++		}
++		MESSAGE(vformat("Vulkan device #%d: %s (%s, %d MiB local, uma %s)", i, String(d["name"]), String(d["type_name"]), int64_t(d["dedicated_memory"]) >> 20, bool(d["uma"]) ? "yes" : "no"));
++	}
++	CHECK(mains == 1);
++
++	// The RenderingServer API sees the same list through the singleton.
++	RenderingServer *rs = RenderingServer::get_singleton();
++	REQUIRE(rs != nullptr);
++	CHECK(rs->get_physical_devices().size() == list.size());
++
++	// Out of range: null and an error, no crash.
++	ERR_PRINT_OFF;
++	CHECK(rd->create_local_device_on(int32_t(count)) == nullptr);
++	CHECK(rd->create_local_device_on(-1) == nullptr);
++	CHECK(rs->create_local_rendering_device_on(int(count) + 3) == nullptr);
++	ERR_PRINT_ON;
++
++	// A local device on every physical device (the same as the main one included) runs the job.
++	for (uint32_t i = 0; i < count; i++) {
++		const Dictionary d = list[i];
++		INFO(String(d["name"]));
++		RenderingDevice *local = rs->create_local_rendering_device_on(int(i));
++		REQUIRE(local != nullptr);
++		CHECK(local != rd);
++		CHECK(RenderingDevice::get_singleton() == rd);
++		CHECK(local->get_device_index() == i);
++		CHECK(local->get_device_name() == String(d["name"]));
++		CHECK(int64_t(local->get_device_type()) == int64_t(ctx->device_get(i).type));
++		CHECK_FALSE(local->async_compute_is_supported()); // E6: local devices use one queue.
++		// The local device lists the same devices; "is_main" stays the singleton's.
++		const TypedArray<Dictionary> local_list = local->get_physical_devices();
++		REQUIRE(local_list.size() == list.size());
++		for (int j = 0; j < local_list.size(); j++) {
++			CHECK(bool(Dictionary(local_list[j])["is_main"]) == bool(Dictionary(list[j])["is_main"]));
++		}
++		String error;
++		CHECK_MESSAGE(run_add_job(local, error), error);
++		memdelete(local);
++	}
++
++	// From a worker thread, as the game does it.
++	ThreadJob job;
++	job.main_rd = rd;
++	job.device_index = int32_t(count - 1);
++	Thread thread;
++	thread.start(thread_job, &job);
++	thread.wait_to_finish();
++	CHECK(job.created);
++	CHECK_MESSAGE(job.ok, job.error);
++
++	// The main device still works after local devices came and went.
++	String error;
++	CHECK_MESSAGE(run_add_job(rd, error), error);
++
++	memdelete(rd);
++	CHECK(RenderingDevice::get_singleton() == nullptr);
++	memdelete(ctx);
++}
++
++#ifdef USE_VOLK
++
++// A fake Vulkan interposer built like NVIDIA Streamline's sl.interposer.dll: it wraps a few device functions and
++// remembers "the" device (the last one created through it), as SL does with its global device dispatch table.
++// A call for any other device through its wrappers would, in SL, go to the wrong driver: counted as "foreign".
++namespace FakeInterposer {
++
++PFN_vkGetInstanceProcAddr loader_gipa = nullptr;
++VkInstance instance = VK_NULL_HANDLE;
++void *device_key = nullptr;
++int create_device_calls = 0;
++int calls = 0;
++int foreign_calls = 0;
++
++PFN_vkCreateDevice real_CreateDevice = nullptr;
++PFN_vkDestroyDevice real_DestroyDevice = nullptr;
++PFN_vkBeginCommandBuffer real_BeginCommandBuffer = nullptr;
++PFN_vkCmdBindPipeline real_CmdBindPipeline = nullptr;
++PFN_vkCmdPipelineBarrier real_CmdPipelineBarrier = nullptr;
++PFN_vkCreateImage real_CreateImage = nullptr;
++
++void *key(const void *p_handle) {
++	return *(void *const *)p_handle;
++}
++
++void count(const void *p_handle) {
++	calls++;
++	if (key(p_handle) != device_key) {
++		foreign_calls++;
++	}
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice p_physical_device, const VkDeviceCreateInfo *p_info, const VkAllocationCallbacks *p_allocator, VkDevice *r_device) {
++	create_device_calls++;
++	VkResult res = real_CreateDevice(p_physical_device, p_info, p_allocator, r_device);
++	if (res == VK_SUCCESS) {
++		device_key = key(*r_device);
++	}
++	return res;
++}
++
++VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice p_device, const VkAllocationCallbacks *p_allocator) {
++	count(p_device);
++	real_DestroyDevice(p_device, p_allocator);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer p_command_buffer, const VkCommandBufferBeginInfo *p_info) {
++	count(p_command_buffer);
++	return real_BeginCommandBuffer(p_command_buffer, p_info);
++}
++
++VKAPI_ATTR void VKAPI_CALL CmdBindPipeline(VkCommandBuffer p_command_buffer, VkPipelineBindPoint p_bind_point, VkPipeline p_pipeline) {
++	count(p_command_buffer);
++	real_CmdBindPipeline(p_command_buffer, p_bind_point, p_pipeline);
++}
++
++VKAPI_ATTR void VKAPI_CALL CmdPipelineBarrier(VkCommandBuffer p_command_buffer, VkPipelineStageFlags p_src, VkPipelineStageFlags p_dst, VkDependencyFlags p_flags, uint32_t p_memory_count, const VkMemoryBarrier *p_memory, uint32_t p_buffer_count, const VkBufferMemoryBarrier *p_buffer, uint32_t p_image_count, const VkImageMemoryBarrier *p_image) {
++	count(p_command_buffer);
++	real_CmdPipelineBarrier(p_command_buffer, p_src, p_dst, p_flags, p_memory_count, p_memory, p_buffer_count, p_buffer, p_image_count, p_image);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice p_device, const VkImageCreateInfo *p_info, const VkAllocationCallbacks *p_allocator, VkImage *r_image) {
++	count(p_device);
++	return real_CreateImage(p_device, p_info, p_allocator, r_image);
++}
++
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance p_instance, const char *p_name) {
++	if (p_instance != VK_NULL_HANDLE) {
++		instance = p_instance;
++	}
++	const PFN_vkVoidFunction real = loader_gipa(p_instance, p_name);
++	if (real == nullptr || p_instance == VK_NULL_HANDLE) {
++		return real;
++	}
++#define FAKE_WRAP(m_name) \
++	if (strcmp(p_name, "vk" #m_name) == 0) { \
++		real_##m_name = (PFN_vk##m_name)real; \
++		return (PFN_vkVoidFunction) & m_name; \
++	}
++	FAKE_WRAP(CreateDevice)
++	FAKE_WRAP(DestroyDevice)
++	FAKE_WRAP(BeginCommandBuffer)
++	FAKE_WRAP(CmdBindPipeline)
++	FAKE_WRAP(CmdPipelineBarrier)
++	FAKE_WRAP(CreateImage)
++#undef FAKE_WRAP
++	return real;
++}
++
++} // namespace FakeInterposer
++
++TEST_CASE("[Mariner][E8] Vulkan: local devices bypass an interposer (Streamline), the main device does not") {
++	if (vulkan_tests_disabled()) {
++		MESSAGE("GODOT_MARINER_TEST_NO_VULKAN=1: skipped.");
++		return;
++	}
++	// The loader's own entry point (what the fake interposer forwards to).
++	if (volkInitialize() != VK_SUCCESS) {
++		MESSAGE("No Vulkan loader here: skipped.");
++		return;
++	}
++	FakeInterposer::loader_gipa = vkGetInstanceProcAddr;
++	FakeInterposer::device_key = nullptr;
++	FakeInterposer::create_device_calls = 0;
++	FakeInterposer::calls = 0;
++	FakeInterposer::foreign_calls = 0;
++
++	RenderingContextDriverVulkan::set_interposer_for_testing(&FakeInterposer::GetInstanceProcAddr);
++	RenderingContextDriverVulkan *ctx = create_vulkan_context();
++	RenderingContextDriverVulkan::set_interposer_for_testing(nullptr);
++	if (ctx == nullptr) {
++		MESSAGE("No Vulkan driver (ICD) here: skipped.");
++		return;
++	}
++	CHECK(ctx->is_interposer_in_use());
++	REQUIRE(RenderingContextDriverVulkan::InterposerBypass::is_installed());
++	CHECK(RenderingContextDriverVulkan::InterposerBypass::get_shimmed_function_count() == 6); // The six wraps above.
++	CHECK(RenderingContextDriverVulkan::InterposerBypass::get_bypassed_device_count() == 0);
++
++	// The main device goes through the interposer, as with Streamline.
++	RenderingDeviceDriver *main_driver = ctx->driver_create();
++	main_driver->set_local_device(false, false);
++	REQUIRE(main_driver->initialize(0, 1) == OK);
++	CHECK(FakeInterposer::create_device_calls == 1);
++	const VkDevice main_device = (VkDevice)main_driver->get_resource_native_handle(RDD::DRIVER_RESOURCE_LOGICAL_DEVICE, 0);
++	CHECK(FakeInterposer::device_key == *(void *const *)main_device);
++	CHECK_FALSE(RenderingContextDriverVulkan::InterposerBypass::is_device_bypassed(main_device));
++	{
++		// A command buffer of the main device: the interposer sees its calls.
++		RDD::CommandQueueFamilyID family = main_driver->command_queue_family_get(RDD::COMMAND_QUEUE_FAMILY_COMPUTE_BIT);
++		REQUIRE(bool(family));
++		RDD::CommandPoolID pool = main_driver->command_pool_create(family, RDD::COMMAND_BUFFER_TYPE_PRIMARY);
++		RDD::CommandBufferID cb = main_driver->command_buffer_create(pool);
++		const int before = FakeInterposer::calls;
++		CHECK(main_driver->command_buffer_begin(cb));
++		main_driver->command_buffer_end(cb);
++		CHECK(FakeInterposer::calls == before + 1);
++		main_driver->command_pool_free(pool);
++	}
++
++	// Local devices (a full RenderingDevice on each physical device) never reach the interposer.
++	RenderingDevice *rd = memnew(RenderingDevice);
++	REQUIRE(rd->initialize(ctx) == OK);
++	CHECK(RenderingContextDriverVulkan::InterposerBypass::get_bypassed_device_count() == 1);
++	for (uint32_t i = 0; i < ctx->device_get_count(); i++) {
++		RenderingDevice *local = rd->create_local_device_on(int32_t(i));
++		REQUIRE(local != nullptr);
++		CHECK(RenderingContextDriverVulkan::InterposerBypass::get_bypassed_device_count() == 2);
++		String error;
++		CHECK_MESSAGE(run_add_job(local, error), error);
++		memdelete(local);
++		CHECK(RenderingContextDriverVulkan::InterposerBypass::get_bypassed_device_count() == 1);
++	}
++	String error;
++	CHECK_MESSAGE(run_add_job(rd, error), error);
++	memdelete(rd);
++	CHECK(RenderingContextDriverVulkan::InterposerBypass::get_bypassed_device_count() == 0);
++	CHECK(FakeInterposer::create_device_calls == 1);
++	CHECK(FakeInterposer::foreign_calls == 0);
++
++	// The main device is destroyed through the interposer.
++	const int before_destroy = FakeInterposer::calls;
++	ctx->driver_free(main_driver);
++	CHECK(FakeInterposer::calls > before_destroy); // vkDestroyDevice at least.
++	CHECK(FakeInterposer::foreign_calls == 0);
++	memdelete(ctx);
++}
++
++#endif // USE_VOLK
++
++#endif // VULKAN_ENABLED
++
++} // namespace TestMarinerSecondGPU

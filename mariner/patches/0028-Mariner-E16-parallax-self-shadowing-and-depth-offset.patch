@@ -1,0 +1,827 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 4 Nov 2026 04:14:17 +0000
+Subject: [PATCH 028/119] Mariner E16: parallax self-shadowing and depth
+ offset; MAIN_LIGHT_* fragment built-ins
+
+BaseMaterial3D.heightmap_self_shadow / _self_shadow_strength: from the point
+the parallax finds, the heightmap is searched along the main light up to the
+top of the relief; relief above that ray shadows the main light only (soft).
+BaseMaterial3D.heightmap_depth_offset: the depth (DEPTH) and LIGHT_VERTEX of
+the relief point, below the mesh surface along the view ray.
+
+Spatial fragment built-ins MAIN_LIGHT_DIRECTION (view space, towards the
+first directional light) and MAIN_LIGHT_SHADOW (multiplies that light's
+shadow), Forward+ and Mobile (no-ops in Compatibility).
+
+Fix: shaders writing DEPTH used the shared default material in the depth
+pre-pass / shadow passes, so the pre-pass had the flat depth and the color
+pass failed the depth test against it (pixels missing). They now get their
+own depth pass. The dummy renderer keeps shader code (shader_get_code).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/BaseMaterial3D.xml                |   9 ++
+ drivers/gles3/shaders/scene.glsl              |  61 ++++-----
+ drivers/gles3/storage/material_storage.cpp    |   3 +
+ scene/resources/material.cpp                  |  93 ++++++++++++++
+ scene/resources/material.h                    |  16 +++
+ .../dummy/storage/material_storage.cpp        |   1 +
+ .../dummy/storage/material_storage.h          |   6 +-
+ .../scene_shader_forward_clustered.cpp        |   7 ++
+ .../scene_shader_forward_clustered.h          |   3 +-
+ .../scene_shader_forward_mobile.cpp           |   7 ++
+ .../scene_shader_forward_mobile.h             |   3 +-
+ .../scene_forward_clustered.glsl              |   8 ++
+ .../forward_mobile/scene_forward_mobile.glsl  |   8 ++
+ servers/rendering/shader_types.cpp            |   3 +
+ tests/mariner/test_mariner_e16.cpp            | 117 ++++++++++++++++++
+ 15 files changed, 302 insertions(+), 43 deletions(-)
+ create mode 100644 tests/mariner/test_mariner_e16.cpp
+
+diff --git a/doc/classes/BaseMaterial3D.xml b/doc/classes/BaseMaterial3D.xml
+index 2b0bcc4e13..bc1fee046e 100644
+--- a/doc/classes/BaseMaterial3D.xml
++++ b/doc/classes/BaseMaterial3D.xml
+@@ -247,6 +247,9 @@
+ 		<member name="heightmap_deep_parallax" type="bool" setter="set_heightmap_deep_parallax" getter="is_heightmap_deep_parallax_enabled" default="false">
+ 			If [code]true[/code], uses parallax occlusion mapping to represent depth in the material instead of simple offset mapping (see [member heightmap_enabled]). This results in a more convincing depth effect, but is much more expensive on the GPU. Only enable this on materials where it makes a significant visual difference.
+ 		</member>
++		<member name="heightmap_depth_offset" type="bool" setter="set_heightmap_depth_offset" getter="is_heightmap_depth_offset_enabled" default="false">
++			If [code]true[/code], the depth of each pixel is that of the point of the relief seen there (below the mesh surface, as far along the view ray as the parallax shifted the texture), not of the flat mesh: objects standing on the surface sink into the grooves, and contact shadows, SSAO and the shadow maps see the relief (the light is computed at that point, [code]LIGHT_VERTEX[/code]). Writing the depth disables early depth testing for this material. Mariner engine patch E16.
++		</member>
+ 		<member name="heightmap_enabled" type="bool" setter="set_feature" getter="get_feature" default="false">
+ 			If [code]true[/code], height mapping is enabled (also called "parallax mapping" or "depth mapping"). See also [member normal_enabled]. Height mapping is a demanding feature on the GPU, so it should only be used on materials where it makes a significant visual difference.
+ 			[b]Note:[/b] Height mapping is not supported if triplanar mapping is used on the same material. The value of [member heightmap_enabled] will be ignored if [member uv1_triplanar] is enabled.
+@@ -273,6 +276,12 @@
+ 			The heightmap scale to use for the parallax effect (see [member heightmap_enabled]). The default value is tuned so that the highest point (value = 255) appears to be 5 cm higher than the lowest point (value = 0). Higher values result in a deeper appearance, but may result in artifacts appearing when looking at the material from oblique angles, especially when the camera moves. Negative values can be used to invert the parallax effect, but this is different from inverting the texture using [member heightmap_flip_texture] as the material will also appear to be "closer" to the camera. In most cases, [member heightmap_scale] should be kept to a positive value.
+ 			[b]Note:[/b] If the height map effect looks strange regardless of this value, try adjusting [member heightmap_flip_binormal] and [member heightmap_flip_tangent]. See also [member heightmap_texture] for recommendations on authoring heightmap textures, as the way the heightmap texture is authored affects how [member heightmap_scale] behaves.
+ 		</member>
++		<member name="heightmap_self_shadow" type="bool" setter="set_heightmap_self_shadow" getter="is_heightmap_self_shadow_enabled" default="false">
++			If [code]true[/code], the relief of the heightmap shadows itself from the main light (the first directional light, usually the sun): from the point seen, the heightmap is searched along the light up to the top of the relief; relief above that ray blocks the light, nearer more (a soft penumbra). Applies to that light only (through the [code]MAIN_LIGHT_SHADOW[/code] built-in of [code]fragment()[/code], which custom shaders can write too, with [code]MAIN_LIGHT_DIRECTION[/code] in view space). Forward+ and Mobile. Mariner engine patch E16.
++		</member>
++		<member name="heightmap_self_shadow_strength" type="float" setter="set_heightmap_self_shadow_strength" getter="get_heightmap_self_shadow_strength" default="1.0">
++			How dark the relief's self-shadow is ([code]0.0[/code]: no self-shadow).
++		</member>
+ 		<member name="heightmap_texture" type="Texture2D" setter="set_texture" getter="get_texture">
+ 			The texture to use as a height map. See also [member heightmap_enabled].
+ 			For best results, the texture should be normalized (with [member heightmap_scale] reduced to compensate). In [url=https://gimp.org]GIMP[/url], this can be done using [b]Colors &gt; Auto &gt; Equalize[/b]. If the texture only uses a small part of its available range, the parallax effect may look strange, especially when the camera moves.
+diff --git a/drivers/gles3/shaders/scene.glsl b/drivers/gles3/shaders/scene.glsl
+index d47da57a42..a060e04a92 100644
+--- a/drivers/gles3/shaders/scene.glsl
++++ b/drivers/gles3/shaders/scene.glsl
+@@ -180,10 +180,9 @@ layout(location = 21) in highp uvec4 prev_instance_color_custom_data;
+ 
+ #define FLAGS_NON_UNIFORM_SCALE (1 << 4)
+ 
+-uniform highp sampler2D global_shader_parameters_texture; //texunit:-1
+-
+-#define GLOBAL_SHADER_UNIFORM_TEXTURE_WIDTH_MASK ((1 << GLOBAL_SHADER_UNIFORM_TEXTURE_WIDTH_SHIFT) - 1)
+-#define global_shader_uniforms(m_index) texelFetch(global_shader_parameters_texture, ivec2(int(m_index) & GLOBAL_SHADER_UNIFORM_TEXTURE_WIDTH_MASK, int(m_index) >> GLOBAL_SHADER_UNIFORM_TEXTURE_WIDTH_SHIFT), 0)
++layout(std140) uniform GlobalShaderUniformData { //ubo:1
++	vec4 global_shader_uniforms[MAX_GLOBAL_SHADER_UNIFORMS];
++}
+ 
+ struct SceneData {
+ 	highp mat4 projection_matrix;
+@@ -265,7 +264,7 @@ struct PositionalShadowData {
+ 
+ layout(std140) uniform PositionalShadows { // ubo:10
+ 	PositionalShadowData positional_shadows[MAX_LIGHT_DATA_STRUCTS];
+-};
++}
+ 
+ uniform lowp uint positional_shadow_index;
+ 
+@@ -287,7 +286,7 @@ struct DirectionalShadowData {
+ 
+ layout(std140) uniform DirectionalShadows { // ubo:11
+ 	DirectionalShadowData directional_shadows[MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS];
+-};
++}
+ 
+ uniform lowp uint directional_shadow_index;
+ 
+@@ -320,7 +319,7 @@ struct DirectionalLightData {
+ 
+ layout(std140) uniform DirectionalLights { // ubo:8
+ 	DirectionalLightData directional_lights[MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS];
+-};
++}
+ 
+ #define DIRECTIONAL_LIGHT_ENABLED uint(1 << 0)
+ #define DIRECTIONAL_LIGHT_BAKE_STATIC uint(1 << 1)
+@@ -355,7 +354,7 @@ struct LightData { // This structure needs to be as packed as possible.
+ #if !defined(DISABLE_LIGHT_OMNI) || defined(ADDITIVE_OMNI)
+ layout(std140) uniform OmniLightData { // ubo:5
+ 	LightData omni_lights[MAX_LIGHT_DATA_STRUCTS];
+-};
++}
+ #ifdef BASE_PASS
+ uniform uint omni_light_indices[MAX_FORWARD_LIGHTS];
+ uniform uint omni_light_count;
+@@ -365,7 +364,7 @@ uniform uint omni_light_count;
+ #if !defined(DISABLE_LIGHT_SPOT) || defined(ADDITIVE_SPOT)
+ layout(std140) uniform SpotLightData { // ubo:6
+ 	LightData spot_lights[MAX_LIGHT_DATA_STRUCTS];
+-};
++}
+ #ifdef BASE_PASS
+ uniform uint spot_light_indices[MAX_FORWARD_LIGHTS];
+ uniform uint spot_light_count;
+@@ -375,7 +374,7 @@ uniform uint spot_light_count;
+ #if !defined(DISABLE_LIGHT_AREA)
+ layout(std140) uniform AreaLightData { // ubo:7
+ 	LightData area_lights[MAX_LIGHT_DATA_STRUCTS];
+-};
++}
+ #if defined(BASE_PASS) && !defined(USE_VERTEX_LIGHTING)
+ uniform uint area_light_indices[MAX_FORWARD_LIGHTS];
+ uniform uint area_light_count;
+@@ -1166,30 +1165,9 @@ uniform samplerCube refprobe2_texture; // texunit:-9
+ 
+ #endif // DISABLE_REFLECTION_PROBE
+ 
+-#ifdef USE_DECALS
+-uniform sampler2D decal_atlas; // texunit:-12
+-
+-uniform uint decal_count;
+-uniform uint decals0;
+-uniform uint decals1;
+-
+-struct DecalData {
+-	mat4 xform; //to decal transform
+-	vec3 inv_extents;
+-	float albedo_mix;
+-	vec4 albedo_rect;
+-	vec4 normal_rect;
+-	vec4 orm_rect;
+-	vec4 emission_rect;
+-	vec4 modulate;
+-	float emission_energy;
+-	uint mask;
+-	float upper_fade;
+-	float lower_fade;
+-	mat3x4 normal_xform;
+-	vec3 normal;
+-	float normal_fade;
+-};
++layout(std140) uniform GlobalShaderUniformData { //ubo:1
++	vec4 global_shader_uniforms[MAX_GLOBAL_SHADER_UNIFORMS];
++}
+ 
+ layout(std140) uniform DecalDataBlock { // ubo:15
+ 	DecalData data[MAX_DECALS];
+@@ -1331,7 +1309,7 @@ struct DirectionalLightData {
+ 
+ layout(std140) uniform DirectionalLights { // ubo:8
+ 	DirectionalLightData directional_lights[MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS];
+-};
++}
+ 
+ #if defined(USE_ADDITIVE_LIGHTING) && (!defined(ADDITIVE_OMNI) && !defined(ADDITIVE_SPOT))
+ // Directional shadows can be in the base pass or in the additive passes
+@@ -1368,7 +1346,7 @@ struct LightData { // This structure needs to be as packed as possible.
+ #if !defined(DISABLE_LIGHT_OMNI) || defined(ADDITIVE_OMNI)
+ layout(std140) uniform OmniLightData { // ubo:5
+ 	LightData omni_lights[MAX_LIGHT_DATA_STRUCTS];
+-};
++}
+ #if defined(BASE_PASS) && !defined(USE_VERTEX_LIGHTING)
+ uniform uint omni_light_indices[MAX_FORWARD_LIGHTS];
+ uniform uint omni_light_count;
+@@ -1378,7 +1356,7 @@ uniform uint omni_light_count;
+ #if !defined(DISABLE_LIGHT_SPOT) || defined(ADDITIVE_SPOT)
+ layout(std140) uniform SpotLightData { // ubo:6
+ 	LightData spot_lights[MAX_LIGHT_DATA_STRUCTS];
+-};
++}
+ #if defined(BASE_PASS) && !defined(USE_VERTEX_LIGHTING)
+ uniform uint spot_light_indices[MAX_FORWARD_LIGHTS];
+ uniform uint spot_light_count;
+@@ -1388,7 +1366,7 @@ uniform uint spot_light_count;
+ #if !defined(DISABLE_LIGHT_AREA)
+ layout(std140) uniform AreaLightData { // ubo:7
+ 	LightData area_lights[MAX_LIGHT_DATA_STRUCTS];
+-};
++}
+ uniform highp sampler2D ltc_lut1; // texunit:-10
+ uniform highp sampler2D ltc_lut2; // texunit:-11
+ 
+@@ -1421,7 +1399,7 @@ struct PositionalShadowData {
+ 
+ layout(std140) uniform PositionalShadows { // ubo:10
+ 	PositionalShadowData positional_shadows[MAX_LIGHT_DATA_STRUCTS];
+-};
++}
+ 
+ uniform lowp uint positional_shadow_index;
+ #else // ADDITIVE_DIRECTIONAL
+@@ -1441,7 +1419,7 @@ struct DirectionalShadowData {
+ 
+ layout(std140) uniform DirectionalShadows { // ubo:11
+ 	DirectionalShadowData directional_shadows[MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS];
+-};
++}
+ 
+ uniform lowp uint directional_shadow_index;
+ #endif // !(defined(ADDITIVE_OMNI) || defined(ADDITIVE_SPOT))
+@@ -2264,6 +2242,9 @@ void main() {
+ 	highp mat4 model_matrix = world_transform;
+ 	vec3 albedo = vec3(1.0);
+ 	vec3 backlight = vec3(0.0);
++	// Mariner E16: MAIN_LIGHT_DIRECTION / MAIN_LIGHT_SHADOW exist for compatibility (not applied by this renderer).
++	vec3 main_light_direction = vec3(0.0, 0.0, 1.0);
++	float main_light_shadow = 1.0;
+ 	vec4 transmittance_color = vec4(0.0, 0.0, 0.0, 1.0);
+ 	float transmittance_depth = 0.0;
+ 	float transmittance_boost = 0.0;
+diff --git a/drivers/gles3/storage/material_storage.cpp b/drivers/gles3/storage/material_storage.cpp
+index 9bd5c8c280..f6a64cdd66 100644
+--- a/drivers/gles3/storage/material_storage.cpp
++++ b/drivers/gles3/storage/material_storage.cpp
+@@ -1331,6 +1331,8 @@ MaterialStorage::MaterialStorage() {
+ 		actions.renames["SSS_TRANSMITTANCE_DEPTH"] = "transmittance_depth";
+ 		actions.renames["SSS_TRANSMITTANCE_BOOST"] = "transmittance_boost";
+ 		actions.renames["BACKLIGHT"] = "backlight";
++		actions.renames["MAIN_LIGHT_DIRECTION"] = "main_light_direction"; // Mariner E16.
++		actions.renames["MAIN_LIGHT_SHADOW"] = "main_light_shadow";
+ 		actions.renames["AO"] = "ao";
+ 		actions.renames["AO_LIGHT_AFFECT"] = "ao_light_affect";
+ 		actions.renames["EMISSION"] = "emission";
+@@ -1415,6 +1417,7 @@ MaterialStorage::MaterialStorage() {
+ 		actions.usage_defines["SSS_STRENGTH"] = "#define ENABLE_SSS\n";
+ 		actions.usage_defines["SSS_TRANSMITTANCE_DEPTH"] = "#define ENABLE_TRANSMITTANCE\n";
+ 		actions.usage_defines["BACKLIGHT"] = "#define LIGHT_BACKLIGHT_USED\n";
++		actions.usage_defines["MAIN_LIGHT_SHADOW"] = "#define MAIN_LIGHT_SHADOW_USED\n"; // Mariner E16.
+ 		actions.usage_defines["SCREEN_UV"] = "#define SCREEN_UV_USED\n";
+ 
+ 		actions.usage_defines["FOG"] = "#define CUSTOM_FOG_USED\n";
+diff --git a/scene/resources/material.cpp b/scene/resources/material.cpp
+index 6e95cbf5bc..3f52e285bd 100644
+--- a/scene/resources/material.cpp
++++ b/scene/resources/material.cpp
+@@ -593,6 +593,7 @@ void BaseMaterial3D::init_shaders() {
+ 	shader_names->heightmap_min_layers = "heightmap_min_layers";
+ 	shader_names->heightmap_max_layers = "heightmap_max_layers";
+ 	shader_names->heightmap_flip = "heightmap_flip";
++	shader_names->heightmap_self_shadow_strength = "heightmap_self_shadow_strength";
+ 
+ 	shader_names->grow = "grow";
+ 
+@@ -1155,6 +1156,9 @@ uniform int heightmap_max_layers : hint_range(1, 64);
+ uniform vec2 heightmap_flip;
+ )",
+ 				texfilter_height_str);
++		if (heightmap_self_shadow) {
++			code += "uniform float heightmap_self_shadow_strength : hint_range(0.0, 1.0, 0.01);\n";
++		}
+ 	}
+ 	if (flags[FLAG_UV1_USE_TRIPLANAR]) {
+ 		code += "varying vec3 uv1_triplanar_pos;\n";
+@@ -1528,6 +1532,7 @@ void fragment() {)";
+ 	{
+ 		// Height: Enabled
+ 		vec3 view_dir = normalize(normalize(-VERTEX + EYE_OFFSET) * mat3(TANGENT * heightmap_flip.x, -BINORMAL * heightmap_flip.y, NORMAL));
++		vec2 height_base_uv = base_uv; // Mariner E16: before the parallax offset.
+ )";
+ 
+ 		if (deep_parallax) {
+@@ -1571,6 +1576,7 @@ void fragment() {)";
+ 			code += R"(
+ 		float weight = after_depth / (after_depth - before_depth);
+ 		ofs = mix(ofs, prev_ofs, weight);
++		float hit_depth = mix(current_depth, current_depth - layer_depth, weight); // Mariner E16.
+ )";
+ 
+ 		} else {
+@@ -1583,6 +1589,51 @@ void fragment() {)";
+ 			// This reduces the impression of depth, but avoids visible warping in the distance.
+ 			// Multiply the heightmap scale by 0.01 to improve heightmap scale usability.
+ 			code += "		vec2 ofs = base_uv - view_dir.xy * depth * heightmap_scale * 0.01;\n";
++			code += "		float hit_depth = depth; // Mariner E16.\n";
++		}
++
++		// Mariner E16: depth (0 at the top of the relief, 1 at its bottom) of the heightmap at a UV.
++		const String depth_at = flags[FLAG_INVERT_HEIGHTMAP] ? "texture(texture_heightmap, %s).r" : "(1.0 - texture(texture_heightmap, %s).r)";
++		if (heightmap_self_shadow) {
++			// Self-shadowing (after the idea of "steep parallax occlusion mapping" with soft shadows): from the point seen,
++			// along the main light up to the top of the relief; relief above the ray blocks the light, nearer more.
++			code += R"(
++		// Height Self Shadow: Enabled
++		{
++			vec3 light_t = normalize(MAIN_LIGHT_DIRECTION * mat3(TANGENT * heightmap_flip.x, -BINORMAL * heightmap_flip.y, NORMAL));
++			if (light_t.z > 0.0) {
++				const int shadow_steps = 12;
++				float d_step = hit_depth / float(shadow_steps);
++				vec2 uv_step = light_t.xy / max(light_t.z, 0.1) * heightmap_scale * 0.01 * d_step;
++				vec2 shadow_uv = ofs;
++				float ray_depth = hit_depth;
++				float occlusion = 0.0;
++				for (int i = 1; i <= shadow_steps; i++) {
++					shadow_uv += uv_step;
++					ray_depth -= d_step;
++)";
++			code += "					float surface_depth = " + vformat(depth_at, "shadow_uv") + ";\n";
++			code += R"(
++					occlusion = max(occlusion, (ray_depth - surface_depth) * (1.0 - float(i) / float(shadow_steps + 1)));
++				}
++				MAIN_LIGHT_SHADOW = 1.0 - clamp(occlusion * 20.0, 0.0, 1.0) * heightmap_self_shadow_strength;
++			}
++		}
++)";
++		}
++		if (heightmap_depth_offset) {
++			// The seen point of the relief, below the mesh surface, as far along the view ray as the parallax shifted it:
++			// its depth (intersections, contact shadows, SSAO) and the position its light is computed at (shadow maps).
++			code += R"(
++		// Height Depth Offset: Enabled
++		{
++			float world_per_uv = sqrt(length(dFdx(VERTEX)) * length(dFdy(VERTEX)) / max(length(dFdx(height_base_uv)) * length(dFdy(height_base_uv)), 1e-12));
++			vec3 relief_vertex = VERTEX - normalize(-VERTEX + EYE_OFFSET) * (hit_depth * abs(heightmap_scale) * 0.01 * world_per_uv);
++			LIGHT_VERTEX = relief_vertex;
++			vec4 relief_clip = PROJECTION_MATRIX * vec4(relief_vertex, 1.0);
++			DEPTH = relief_clip.z / relief_clip.w;
++		}
++)";
+ 		}
+ 
+ 		code += "		base_uv = ofs;\n";
+@@ -2686,6 +2737,10 @@ void BaseMaterial3D::_validate_property(PropertyInfo &p_property) const {
+ 		p_property.usage = PROPERTY_USAGE_NONE;
+ 	}
+ 
++	if (p_property.name == "heightmap_self_shadow_strength" && !heightmap_self_shadow) {
++		p_property.usage = PROPERTY_USAGE_NO_EDITOR;
++	}
++
+ 	if (Engine::get_singleton()->is_editor_hint()) {
+ 		if (p_property.name == "depth_test" && flags[FLAG_DISABLE_DEPTH_TEST]) {
+ 			p_property.usage = PROPERTY_USAGE_NO_EDITOR;
+@@ -2882,6 +2937,34 @@ bool BaseMaterial3D::get_particles_anim_loop() const {
+ 	return particles_anim_loop;
+ }
+ 
++void BaseMaterial3D::set_heightmap_self_shadow(bool p_enable) {
++	heightmap_self_shadow = p_enable;
++	_queue_shader_change();
++	notify_property_list_changed();
++}
++
++bool BaseMaterial3D::is_heightmap_self_shadow_enabled() const {
++	return heightmap_self_shadow;
++}
++
++void BaseMaterial3D::set_heightmap_self_shadow_strength(float p_strength) {
++	heightmap_self_shadow_strength = CLAMP(p_strength, 0.0f, 1.0f);
++	_material_set_param(shader_names->heightmap_self_shadow_strength, heightmap_self_shadow_strength);
++}
++
++float BaseMaterial3D::get_heightmap_self_shadow_strength() const {
++	return heightmap_self_shadow_strength;
++}
++
++void BaseMaterial3D::set_heightmap_depth_offset(bool p_enable) {
++	heightmap_depth_offset = p_enable;
++	_queue_shader_change();
++}
++
++bool BaseMaterial3D::is_heightmap_depth_offset_enabled() const {
++	return heightmap_depth_offset;
++}
++
+ void BaseMaterial3D::set_heightmap_deep_parallax(bool p_enable) {
+ 	deep_parallax = p_enable;
+ 	_queue_shader_change();
+@@ -3520,6 +3603,12 @@ void BaseMaterial3D::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("set_particles_anim_loop", "loop"), &BaseMaterial3D::set_particles_anim_loop);
+ 	ClassDB::bind_method(D_METHOD("get_particles_anim_loop"), &BaseMaterial3D::get_particles_anim_loop);
+ 
++	ClassDB::bind_method(D_METHOD("set_heightmap_self_shadow", "enable"), &BaseMaterial3D::set_heightmap_self_shadow);
++	ClassDB::bind_method(D_METHOD("is_heightmap_self_shadow_enabled"), &BaseMaterial3D::is_heightmap_self_shadow_enabled);
++	ClassDB::bind_method(D_METHOD("set_heightmap_self_shadow_strength", "strength"), &BaseMaterial3D::set_heightmap_self_shadow_strength);
++	ClassDB::bind_method(D_METHOD("get_heightmap_self_shadow_strength"), &BaseMaterial3D::get_heightmap_self_shadow_strength);
++	ClassDB::bind_method(D_METHOD("set_heightmap_depth_offset", "enable"), &BaseMaterial3D::set_heightmap_depth_offset);
++	ClassDB::bind_method(D_METHOD("is_heightmap_depth_offset_enabled"), &BaseMaterial3D::is_heightmap_depth_offset_enabled);
+ 	ClassDB::bind_method(D_METHOD("set_heightmap_deep_parallax", "enable"), &BaseMaterial3D::set_heightmap_deep_parallax);
+ 	ClassDB::bind_method(D_METHOD("is_heightmap_deep_parallax_enabled"), &BaseMaterial3D::is_heightmap_deep_parallax_enabled);
+ 
+@@ -3705,6 +3794,9 @@ void BaseMaterial3D::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "heightmap_max_layers", PROPERTY_HINT_RANGE, "1,64,1"), "set_heightmap_deep_parallax_max_layers", "get_heightmap_deep_parallax_max_layers");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "heightmap_flip_tangent"), "set_heightmap_deep_parallax_flip_tangent", "get_heightmap_deep_parallax_flip_tangent");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "heightmap_flip_binormal"), "set_heightmap_deep_parallax_flip_binormal", "get_heightmap_deep_parallax_flip_binormal");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "heightmap_self_shadow"), "set_heightmap_self_shadow", "is_heightmap_self_shadow_enabled");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "heightmap_self_shadow_strength", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_heightmap_self_shadow_strength", "get_heightmap_self_shadow_strength");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "heightmap_depth_offset"), "set_heightmap_depth_offset", "is_heightmap_depth_offset_enabled");
+ 	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "heightmap_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_HEIGHTMAP);
+ 	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "heightmap_flip_texture"), "set_flag", "get_flag", FLAG_INVERT_HEIGHTMAP);
+ 
+@@ -4023,6 +4115,7 @@ BaseMaterial3D::BaseMaterial3D(bool p_orm) :
+ 
+ 	set_heightmap_deep_parallax_min_layers(8);
+ 	set_heightmap_deep_parallax_max_layers(32);
++	set_heightmap_self_shadow_strength(1.0); // Mariner E16.
+ 	set_heightmap_deep_parallax_flip_tangent(false); //also sets binormal
+ 
+ 	set_z_clip_scale(1.0);
+diff --git a/scene/resources/material.h b/scene/resources/material.h
+index 130332c1cb..0418e5ea65 100644
+--- a/scene/resources/material.h
++++ b/scene/resources/material.h
+@@ -387,6 +387,8 @@ private:
+ 		uint64_t grow : 1;
+ 		uint64_t proximity_fade : 1;
+ 		uint64_t orm : 1;
++		uint64_t heightmap_self_shadow : 1; // Mariner E16.
++		uint64_t heightmap_depth_offset : 1;
+ 
+ 		// flag bitfield
+ 		uint32_t feature_mask;
+@@ -441,6 +443,8 @@ private:
+ 		mk.emission_op = emission_op;
+ 		mk.alpha_antialiasing_mode = alpha_antialiasing_mode;
+ 		mk.orm = orm;
++		mk.heightmap_self_shadow = heightmap_self_shadow;
++		mk.heightmap_depth_offset = heightmap_depth_offset;
+ 
+ 		mk.stencil_mode = stencil_mode;
+ 		mk.stencil_flags = stencil_flags;
+@@ -493,6 +497,7 @@ private:
+ 		StringName heightmap_min_layers;
+ 		StringName heightmap_max_layers;
+ 		StringName heightmap_flip;
++		StringName heightmap_self_shadow_strength; // Mariner E16.
+ 		StringName uv1_blend_sharpness;
+ 		StringName uv2_blend_sharpness;
+ 		StringName grow;
+@@ -587,6 +592,10 @@ private:
+ 	int deep_parallax_max_layers = 0;
+ 	bool heightmap_parallax_flip_tangent = false;
+ 	bool heightmap_parallax_flip_binormal = false;
++	// Mariner E16: self-shadowing towards the main light and depth of the relief point.
++	bool heightmap_self_shadow = false;
++	float heightmap_self_shadow_strength = 1.0;
++	bool heightmap_depth_offset = false;
+ 
+ 	bool proximity_fade_enabled = false;
+ 	float proximity_fade_distance = 0.0f;
+@@ -703,6 +712,13 @@ public:
+ 	void set_heightmap_deep_parallax_flip_binormal(bool p_flip);
+ 	bool get_heightmap_deep_parallax_flip_binormal() const;
+ 
++	void set_heightmap_self_shadow(bool p_enable);
++	bool is_heightmap_self_shadow_enabled() const;
++	void set_heightmap_self_shadow_strength(float p_strength);
++	float get_heightmap_self_shadow_strength() const;
++	void set_heightmap_depth_offset(bool p_enable);
++	bool is_heightmap_depth_offset_enabled() const;
++
+ 	void set_subsurface_scattering_strength(float p_subsurface_scattering_strength);
+ 	float get_subsurface_scattering_strength() const;
+ 
+diff --git a/servers/rendering/dummy/storage/material_storage.cpp b/servers/rendering/dummy/storage/material_storage.cpp
+index b5d374d225..f0d5054659 100644
+--- a/servers/rendering/dummy/storage/material_storage.cpp
++++ b/servers/rendering/dummy/storage/material_storage.cpp
+@@ -165,6 +165,7 @@ void MaterialStorage::shader_free(RID p_rid) {
+ void MaterialStorage::shader_set_code(RID p_shader, const String &p_code) {
+ 	DummyShader *shader = shader_owner.get_or_null(p_shader);
+ 	ERR_FAIL_NULL(shader);
++	shader->code = p_code;
+ 	if (p_code.is_empty()) {
+ 		return;
+ 	}
+diff --git a/servers/rendering/dummy/storage/material_storage.h b/servers/rendering/dummy/storage/material_storage.h
+index 3a256bd6f2..43f7ca2089 100644
+--- a/servers/rendering/dummy/storage/material_storage.h
++++ b/servers/rendering/dummy/storage/material_storage.h
+@@ -48,6 +48,7 @@ private:
+ 
+ 	struct DummyShader {
+ 		HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> uniforms;
++		String code; // Mariner E16: kept, for shader_get_code() (tests, converting materials headless).
+ 	};
+ 
+ 	mutable RID_Owner<DummyShader, true> shader_owner;
+@@ -97,7 +98,10 @@ public:
+ 	virtual void shader_set_code(RID p_shader, const String &p_code) override;
+ 	virtual void shader_set_path_hint(RID p_shader, const String &p_code) override {}
+ 
+-	virtual String shader_get_code(RID p_shader) const override { return ""; }
++	virtual String shader_get_code(RID p_shader) const override {
++		DummyShader *shader = shader_owner.get_or_null(p_shader);
++		return shader ? shader->code : String();
++	}
+ 	virtual void get_shader_parameter_list(RID p_shader, List<PropertyInfo> *p_param_list) const override;
+ 
+ 	virtual void shader_set_default_texture_parameter(RID p_shader, const StringName &p_name, RID p_texture, int p_index) override {}
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+index 3f6cd9e6d5..52deeeec9f 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+@@ -82,6 +82,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
+ 	uses_transmittance = false;
+ 	uses_time = false;
+ 	writes_modelview_or_projection = false;
++	writes_depth = false;
+ 	uses_world_coordinates = false;
+ 	uses_particle_trails = false;
+ 	uses_z_clip_scale = false;
+@@ -154,6 +155,9 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
+ 
+ 	actions.write_flag_pointers["MODELVIEW_MATRIX"] = &writes_modelview_or_projection;
+ 	actions.write_flag_pointers["PROJECTION_MATRIX"] = &writes_modelview_or_projection;
++	// Mariner E16: a shader writing DEPTH needs its own depth pre-pass / shadow pass (the shared default material wrote
++	// the flat depth, and the color pass then failed the depth test against it).
++	actions.write_flag_pointers["DEPTH"] = &writes_depth;
+ 	actions.write_flag_pointers["VERTEX"] = &uses_vertex;
+ 	actions.write_flag_pointers["POSITION"] = &uses_position;
+ 	actions.write_flag_pointers["TANGENT"] = &writes_tangent;
+@@ -783,6 +787,8 @@ void SceneShaderForwardClustered::init(const String p_defines) {
+ 		actions.renames["SSS_TRANSMITTANCE_DEPTH"] = "transmittance_depth";
+ 		actions.renames["SSS_TRANSMITTANCE_BOOST"] = "transmittance_boost";
+ 		actions.renames["BACKLIGHT"] = "backlight";
++		actions.renames["MAIN_LIGHT_DIRECTION"] = "main_light_direction"; // Mariner E16.
++		actions.renames["MAIN_LIGHT_SHADOW"] = "main_light_shadow";
+ 		actions.renames["AO"] = "ao";
+ 		actions.renames["AO_LIGHT_AFFECT"] = "ao_light_affect";
+ 		actions.renames["EMISSION"] = "emission";
+@@ -866,6 +872,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
+ 		actions.usage_defines["SSS_STRENGTH"] = "#define ENABLE_SSS\n";
+ 		actions.usage_defines["SSS_TRANSMITTANCE_DEPTH"] = "#define ENABLE_TRANSMITTANCE\n";
+ 		actions.usage_defines["BACKLIGHT"] = "#define LIGHT_BACKLIGHT_USED\n";
++		actions.usage_defines["MAIN_LIGHT_SHADOW"] = "#define MAIN_LIGHT_SHADOW_USED\n"; // Mariner E16.
+ 		actions.usage_defines["SCREEN_UV"] = "#define SCREEN_UV_USED\n";
+ 
+ 		actions.usage_defines["FOG"] = "#define CUSTOM_FOG_USED\n";
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
+index bfaedaba8a..600ab8179c 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
+@@ -270,6 +270,7 @@ public:
+ 		bool uses_vertex_time = false;
+ 		bool uses_fragment_time = false;
+ 		bool writes_modelview_or_projection = false;
++		bool writes_depth = false; // Mariner E16: DEPTH written in fragment().
+ 		bool uses_world_coordinates = false;
+ 		bool uses_screen_texture_mipmaps = false;
+ 		bool uses_z_clip_scale = false;
+@@ -303,7 +304,7 @@ public:
+ 
+ 		_FORCE_INLINE_ bool uses_shared_shadow_material() const {
+ 			bool backface_culling = cull_mode == RSE::CULL_MODE_BACK;
+-			return !uses_particle_trails && !writes_modelview_or_projection && !uses_vertex && !uses_position && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && backface_culling && !uses_point_size && !uses_world_coordinates && !wireframe && !uses_z_clip_scale && !stencil_enabled;
++			return !uses_particle_trails && !writes_modelview_or_projection && !writes_depth && !uses_vertex && !uses_position && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && backface_culling && !uses_point_size && !uses_world_coordinates && !wireframe && !uses_z_clip_scale && !stencil_enabled;
+ 		}
+ 
+ 		virtual void set_code(const String &p_Code);
+diff --git a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+index c950a29626..d3c1831f11 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
++++ b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+@@ -81,6 +81,7 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
+ 	uses_transmittance = false;
+ 	uses_time = false;
+ 	writes_modelview_or_projection = false;
++	writes_depth = false;
+ 	uses_world_coordinates = false;
+ 	uses_particle_trails = false;
+ 
+@@ -149,6 +150,9 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
+ 
+ 	actions.write_flag_pointers["MODELVIEW_MATRIX"] = &writes_modelview_or_projection;
+ 	actions.write_flag_pointers["PROJECTION_MATRIX"] = &writes_modelview_or_projection;
++	// Mariner E16: a shader writing DEPTH needs its own depth pre-pass / shadow pass (the shared default material wrote
++	// the flat depth, and the color pass then failed the depth test against it).
++	actions.write_flag_pointers["DEPTH"] = &writes_depth;
+ 	actions.write_flag_pointers["VERTEX"] = &uses_vertex;
+ 	actions.write_flag_pointers["TANGENT"] = &writes_tangent;
+ 	actions.write_flag_pointers["BINORMAL"] = &writes_tangent;
+@@ -705,6 +709,8 @@ void SceneShaderForwardMobile::init(const String p_defines) {
+ 		actions.renames["SSS_TRANSMITTANCE_DEPTH"] = "transmittance_depth_highp";
+ 		actions.renames["SSS_TRANSMITTANCE_BOOST"] = "transmittance_boost_highp";
+ 		actions.renames["BACKLIGHT"] = "backlight_highp";
++		actions.renames["MAIN_LIGHT_DIRECTION"] = "main_light_direction"; // Mariner E16.
++		actions.renames["MAIN_LIGHT_SHADOW"] = "main_light_shadow";
+ 		actions.renames["AO"] = "ao_highp";
+ 		actions.renames["AO_LIGHT_AFFECT"] = "ao_light_affect_highp";
+ 		actions.renames["EMISSION"] = "emission_highp";
+@@ -788,6 +794,7 @@ void SceneShaderForwardMobile::init(const String p_defines) {
+ 		actions.usage_defines["SSS_STRENGTH"] = "#define ENABLE_SSS\n";
+ 		actions.usage_defines["SSS_TRANSMITTANCE_DEPTH"] = "#define ENABLE_TRANSMITTANCE\n";
+ 		actions.usage_defines["BACKLIGHT"] = "#define LIGHT_BACKLIGHT_USED\n";
++		actions.usage_defines["MAIN_LIGHT_SHADOW"] = "#define MAIN_LIGHT_SHADOW_USED\n"; // Mariner E16.
+ 		actions.usage_defines["SCREEN_UV"] = "#define SCREEN_UV_USED\n";
+ 
+ 		actions.usage_defines["FOG"] = "#define CUSTOM_FOG_USED\n";
+diff --git a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h
+index 7b120b96f9..bb758a05dc 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h
++++ b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h
+@@ -277,6 +277,7 @@ public:
+ 		bool uses_vertex_time = false;
+ 		bool uses_fragment_time = false;
+ 		bool writes_modelview_or_projection = false;
++		bool writes_depth = false; // Mariner E16: DEPTH written in fragment().
+ 		bool uses_world_coordinates = false;
+ 
+ 		bool stencil_enabled = false;
+@@ -305,7 +306,7 @@ public:
+ 
+ 		_FORCE_INLINE_ bool uses_shared_shadow_material() const {
+ 			bool backface_culling = cull_mode == RSE::CULL_MODE_BACK;
+-			return !uses_particle_trails && !writes_modelview_or_projection && !uses_vertex && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && !uses_point_size && !uses_world_coordinates && !wireframe && !stencil_enabled && backface_culling;
++			return !uses_particle_trails && !writes_modelview_or_projection && !writes_depth && !uses_vertex && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && !uses_point_size && !uses_world_coordinates && !wireframe && !stencil_enabled && backface_culling;
+ 		}
+ 
+ 		virtual void set_code(const String &p_Code);
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index 2586d28b33..69373730ea 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -1190,6 +1190,9 @@ void fragment_shader(in SceneData scene_data) {
+ #endif
+ 	vec3 albedo_highp = vec3(1.0);
+ 	vec3 backlight = vec3(0.0);
++	// Mariner E16: MAIN_LIGHT_DIRECTION / MAIN_LIGHT_SHADOW of the fragment function: the first directional light.
++	vec3 main_light_direction = scene_data.directional_light_count > 0 ? directional_lights.data[0].direction : vec3(0.0, 0.0, 1.0);
++	float main_light_shadow = 1.0;
+ 	vec4 transmittance_color = vec4(0.0, 0.0, 0.0, 1.0);
+ 	float transmittance_depth = 0.0;
+ 	float transmittance_boost = 0.0;
+@@ -2783,6 +2786,11 @@ void fragment_shader(in SceneData scene_data) {
+ #endif
+ 
+ 			blur_shadow(shadow);
++#ifdef MAIN_LIGHT_SHADOW_USED
++			if (i == 0) {
++				shadow *= clamp(main_light_shadow, 0.0, 1.0); // Mariner E16: e.g. self-shadowing of parallax mapping.
++			}
++#endif
+ 
+ #ifdef DEBUG_DRAW_PSSM_SPLITS
+ 			vec3 tint = vec3(1.0);
+diff --git a/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl b/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
+index d52e63d259..07ac9988fb 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
+@@ -1115,6 +1115,9 @@ void main() {
+ #endif
+ 	vec3 albedo_highp = vec3(1.0);
+ 	vec3 backlight_highp = vec3(0.0);
++	// Mariner E16: MAIN_LIGHT_DIRECTION / MAIN_LIGHT_SHADOW of the fragment function: the first directional light.
++	vec3 main_light_direction = scene_data.directional_light_count > 0 ? directional_lights.data[0].direction : vec3(0.0, 0.0, 1.0);
++	float main_light_shadow = 1.0;
+ 	vec4 transmittance_color_highp = vec4(0.0);
+ 	float transmittance_depth_highp = 0.0;
+ 	float transmittance_boost_highp = 0.0;
+@@ -2186,6 +2189,11 @@ void main() {
+ 			shadow = mix(half(1.0), shadows[i], half(directional_lights.data[i].shadow_opacity));
+ #endif
+ 			blur_shadow(shadow);
++#ifdef MAIN_LIGHT_SHADOW_USED
++			if (i == 0) {
++				shadow *= half(clamp(main_light_shadow, 0.0, 1.0)); // Mariner E16.
++			}
++#endif
+ 
+ 			vec3 tint = vec3(1.0);
+ #ifdef DEBUG_DRAW_PSSM_SPLITS
+diff --git a/servers/rendering/shader_types.cpp b/servers/rendering/shader_types.cpp
+index 4249a893db..b15fa6ad1e 100644
+--- a/servers/rendering/shader_types.cpp
++++ b/servers/rendering/shader_types.cpp
+@@ -168,6 +168,9 @@ ShaderTypes::ShaderTypes() {
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["SSS_TRANSMITTANCE_DEPTH"] = ShaderLanguage::TYPE_FLOAT;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["SSS_TRANSMITTANCE_BOOST"] = ShaderLanguage::TYPE_FLOAT;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["BACKLIGHT"] = ShaderLanguage::TYPE_VEC3;
++	// Mariner E16: the first directional light (view space, towards the light) and a shadow factor for it alone.
++	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["MAIN_LIGHT_DIRECTION"] = constt(ShaderLanguage::TYPE_VEC3);
++	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["MAIN_LIGHT_SHADOW"] = ShaderLanguage::TYPE_FLOAT;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["AO"] = ShaderLanguage::TYPE_FLOAT;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["AO_LIGHT_AFFECT"] = ShaderLanguage::TYPE_FLOAT;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["EMISSION"] = ShaderLanguage::TYPE_VEC3;
+diff --git a/tests/mariner/test_mariner_e16.cpp b/tests/mariner/test_mariner_e16.cpp
+new file mode 100644
+index 0000000000..3f946ee9ee
+--- /dev/null
++++ b/tests/mariner/test_mariner_e16.cpp
+@@ -0,0 +1,117 @@
++/**************************************************************************/
++/*  test_mariner_e16.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_e16)
++
++#include "core/object/class_db.h"
++#include "scene/resources/material.h"
++#include "servers/rendering/rendering_server.h"
++#include "servers/rendering/shader_language.h"
++#include "servers/rendering/shader_types.h"
++
++// Mariner engine patch E16: parallax mapping with self-shadowing and depth offset in BaseMaterial3D, on the fragment
++// built-ins MAIN_LIGHT_DIRECTION / MAIN_LIGHT_SHADOW. Here: the built-ins, the properties and the generated shader
++// (it parses as a spatial shader, uses the built-ins only when asked); the image (shadow in the relief, contact with
++// an object on it) on lavapipe by engine/tests/e16/parallax.gd.
++
++namespace TestMarinerE16 {
++
++static Error compile_spatial(const String &p_code, String *r_error) {
++	ShaderLanguage sl;
++	ShaderLanguage::ShaderCompileInfo info;
++	info.functions = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL);
++	info.render_modes = ShaderTypes::get_singleton()->get_modes(RSE::SHADER_SPATIAL);
++	info.stencil_modes = ShaderTypes::get_singleton()->get_stencil_modes(RSE::SHADER_SPATIAL);
++	info.shader_types = ShaderTypes::get_singleton()->get_types();
++	ERR_PRINT_OFF;
++	const Error err = sl.compile(p_code, info);
++	ERR_PRINT_ON;
++	*r_error = sl.get_error_text();
++	return err;
++}
++
++TEST_CASE("[Mariner][E16] Fragment built-ins MAIN_LIGHT_DIRECTION and MAIN_LIGHT_SHADOW") {
++	const ShaderLanguage::FunctionInfo &fragment = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL)["fragment"];
++	REQUIRE(fragment.built_ins.has("MAIN_LIGHT_DIRECTION"));
++	CHECK(fragment.built_ins["MAIN_LIGHT_DIRECTION"].type == ShaderLanguage::TYPE_VEC3);
++	CHECK(fragment.built_ins["MAIN_LIGHT_DIRECTION"].constant);
++	REQUIRE(fragment.built_ins.has("MAIN_LIGHT_SHADOW"));
++	CHECK(fragment.built_ins["MAIN_LIGHT_SHADOW"].type == ShaderLanguage::TYPE_FLOAT);
++	CHECK_FALSE(fragment.built_ins["MAIN_LIGHT_SHADOW"].constant);
++
++	String error;
++	CHECK_MESSAGE(compile_spatial("shader_type spatial;\nvoid fragment() { MAIN_LIGHT_SHADOW = clamp(MAIN_LIGHT_DIRECTION.y, 0.0, 1.0); }\n", &error) == OK, error);
++	CHECK(compile_spatial("shader_type spatial;\nvoid fragment() { MAIN_LIGHT_DIRECTION = vec3(1.0); }\n", &error) != OK); // Read only.
++	CHECK(compile_spatial("shader_type spatial;\nvoid vertex() { float s = MAIN_LIGHT_SHADOW; }\n", &error) != OK); // Fragment only.
++}
++
++TEST_CASE("[Mariner][E16] BaseMaterial3D height self-shadow and depth offset") {
++	for (const char *name : { "heightmap_self_shadow", "heightmap_self_shadow_strength", "heightmap_depth_offset" }) {
++		PropertyInfo pi;
++		CHECK_MESSAGE(ClassDB::get_property_info("StandardMaterial3D", name, &pi), name);
++	}
++
++	Ref<StandardMaterial3D> material;
++	material.instantiate();
++	CHECK_FALSE(material->is_heightmap_self_shadow_enabled());
++	CHECK_FALSE(material->is_heightmap_depth_offset_enabled());
++	CHECK(material->get_heightmap_self_shadow_strength() == doctest::Approx(1.0));
++	material->set_heightmap_self_shadow_strength(3.0);
++	CHECK(material->get_heightmap_self_shadow_strength() == doctest::Approx(1.0));
++
++	material->set_feature(BaseMaterial3D::FEATURE_HEIGHT_MAPPING, true);
++	material->set_heightmap_deep_parallax(true);
++	BaseMaterial3D::flush_changes();
++	String code = RS::get_singleton()->shader_get_code(material->get_shader_rid());
++	CHECK(code.contains("texture_heightmap"));
++	CHECK_FALSE(code.contains("MAIN_LIGHT_SHADOW"));
++	CHECK_FALSE(code.contains("DEPTH ="));
++
++	for (bool deep : { true, false }) {
++		for (bool invert : { false, true }) {
++			material->set_heightmap_deep_parallax(deep);
++			material->set_flag(BaseMaterial3D::FLAG_INVERT_HEIGHTMAP, invert);
++			material->set_heightmap_self_shadow(true);
++			material->set_heightmap_depth_offset(true);
++			BaseMaterial3D::flush_changes();
++			code = RS::get_singleton()->shader_get_code(material->get_shader_rid());
++			CHECK(code.contains("MAIN_LIGHT_SHADOW ="));
++			CHECK(code.contains("MAIN_LIGHT_DIRECTION"));
++			CHECK(code.contains("DEPTH ="));
++			CHECK(code.contains("LIGHT_VERTEX ="));
++			String error;
++			CHECK_MESSAGE(compile_spatial(code, &error) == OK, vformat("deep %d invert %d: %s", int(deep), int(invert), error));
++		}
++	}
++}
++
++} // namespace TestMarinerE16

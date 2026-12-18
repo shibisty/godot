@@ -1,0 +1,1657 @@
+From 75224a6c59b3e68bb5d8c710e7e23074462ea234 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 3 Nov 2026 17:29:10 +0000
+Subject: [PATCH] Mariner E12 DG2: DDGI grid in the frame of a ship
+ (DDGIVolume3D); indirect MultiMesh out of the raytracing scene
+
+- DDGIVolume3D (Node3D): a probe box in the coordinates of the node (size, probe_spacing, rays_per_probe,
+  probes_per_frame); RenderingServer.scenario_set_ddgi_volume() (one per scenario), passed to the renderer like the
+  raytracing instances (RendererSceneRender::ddgi_volume, RenderDataRD::ddgi_volume). The node sends its (physics
+  interpolated) global transform every frame while visible in the tree.
+- Probe grids generalized: DDGIData has a spacing per axis and rigid grid <-> world transforms; probe positions, ray
+  directions, octahedral maps and relocation offsets are in grid space. Volume 0: the world grid around the camera
+  (identity transform, toroidal scrolling), volume 1: the ship's grid (fixed slots, box corner to corner, spacing
+  grows to the atlas limits). Both in one parameter block (scene shader binding 39) and their atlases at bindings
+  40-42 / 43-45; the passes run per volume (push constant); ddgi_apply(): world grid over the ambient light, the
+  ship's grid over that (fading over its outer cell); the ray pass takes the bounce light from both.
+- RenderSceneBuffersRD::DDGI holds per volume resources (DDGIVolume) and the shared parameter / light buffers.
+- Indirect MultiMesh is left out of the raytracing scene unless rendering/raytracing/include_indirect_multimesh: its
+  instance buffer is usually written per camera by GPU culling (only what that view sees, count unknown on the CPU),
+  so GI / reflections changed with the camera and saw stale instances (Terra flora).
+- Lavapipe (engine/tests/e12/ship_volume.gd): a lamp-lit closed room on a ship that rolls 20 degrees and moves 1.7 m
+  (camera on board): with the ship's grid the picture changes by 0.0015 right after the move, with the world grid
+  only by 0.19 (0.04 after converging). Tests: [Mariner][E12].
+---
+ doc/classes/DDGIVolume3D.xml                  |  36 ++
+ doc/classes/ProjectSettings.xml               |   3 +
+ doc/classes/RenderingServer.xml               |  13 +
+ scene/3d/ddgi_volume_3d.cpp                   | 164 ++++++++
+ scene/3d/ddgi_volume_3d.h                     |  74 ++++
+ scene/register_scene_types.cpp                |   2 +
+ .../forward_clustered/render_ddgi.cpp         | 359 +++++++++++-------
+ .../forward_clustered/render_ddgi.h           |  31 +-
+ .../render_forward_clustered.cpp              |  31 +-
+ .../forward_clustered/render_raytracing.cpp   |   7 +
+ .../renderer_rd/renderer_scene_render_rd.cpp  |   1 +
+ .../renderer_rd/shaders/ddgi_data_inc.glsl    |  15 +-
+ .../renderer_rd/shaders/ddgi_sample_inc.glsl  |  52 ++-
+ .../scene_forward_clustered.glsl              |  14 +-
+ .../scene_forward_clustered_inc.glsl          |  22 +-
+ .../shaders/raytracing/ddgi_trace.glsl        |  39 +-
+ .../shaders/raytracing/ddgi_update.glsl       |  16 +-
+ .../renderer_rd/storage_rd/render_data_rd.h   |   2 +
+ .../storage_rd/render_scene_buffers_rd.cpp    |  20 +-
+ .../storage_rd/render_scene_buffers_rd.h      |  28 +-
+ servers/rendering/renderer_scene_cull.cpp     |  14 +
+ servers/rendering/renderer_scene_cull.h       |   2 +
+ servers/rendering/renderer_scene_render.h     |  12 +
+ servers/rendering/rendering_method.h          |   1 +
+ servers/rendering/rendering_server.cpp        |   2 +
+ servers/rendering/rendering_server.h          |   1 +
+ servers/rendering/rendering_server_default.h  |   1 +
+ .../rendering/storage/environment_storage.cpp |   6 +
+ .../rendering/storage/environment_storage.h   |   2 +
+ tests/mariner/test_mariner_ddgi.cpp           |  65 +++-
+ 30 files changed, 821 insertions(+), 214 deletions(-)
+ create mode 100644 doc/classes/DDGIVolume3D.xml
+ create mode 100644 scene/3d/ddgi_volume_3d.cpp
+ create mode 100644 scene/3d/ddgi_volume_3d.h
+
+diff --git a/doc/classes/DDGIVolume3D.xml b/doc/classes/DDGIVolume3D.xml
+new file mode 100644
+index 000000000..9e0ce3d0e
+--- /dev/null
++++ b/doc/classes/DDGIVolume3D.xml
+@@ -0,0 +1,36 @@
++<?xml version="1.0" encoding="UTF-8" ?>
++<class name="DDGIVolume3D" inherits="Node3D" api_type="core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../class.xsd">
++	<brief_description>
++		DDGI probe grid in the coordinates of a moving object (a ship).
++	</brief_description>
++	<description>
++		A grid of dynamic diffuse GI probes ([member Environment.ddgi_enabled]) in the frame of this node: the probes move and turn with it, so the indirect light in its rooms stays valid while it sails, rolls and pitches, instead of being recomputed by the world grid around the camera. Inside its box (with a fade over the outermost probe cell) it is sampled over the world grid. Make the box a probe spacing larger than the rooms on each side.
++		Needs the same as [member Environment.ddgi_enabled] (Forward+ on Vulkan with ray query, raytracing scene of the viewport). One per [World3D]; the probes are traced against the whole raytracing scene (the ship's own geometry, the sun, the sea and the world outside). Mariner engine patch E12.
++	</description>
++	<tutorials>
++	</tutorials>
++	<methods>
++		<method name="probe_count_for" qualifiers="static">
++			<return type="Vector3i" />
++			<param index="0" name="size" type="Vector3" />
++			<param index="1" name="spacing" type="float" />
++			<description>
++				Probes per axis for a box of [param size] with probes about [param spacing] apart, corners included, within the DDGI atlas limits.
++			</description>
++		</method>
++	</methods>
++	<members>
++		<member name="probe_spacing" type="float" setter="set_probe_spacing" getter="get_probe_spacing" default="1.0">
++			Distance between probes in meters (per axis it may grow to stay within 64 x 32 x 64 probes, at most 896 in [code]x * y[/code] and 16384 in total; the node warns then).
++		</member>
++		<member name="probes_per_frame" type="int" setter="set_probes_per_frame" getter="get_probes_per_frame" default="0">
++			Probes updated per frame (0: all), round robin; see [member Environment.ddgi_probes_per_frame].
++		</member>
++		<member name="rays_per_probe" type="int" setter="set_rays_per_probe" getter="get_rays_per_probe" default="128">
++			Rays traced per probe and frame (a multiple of 32, 32 to 256).
++		</member>
++		<member name="size" type="Vector3" setter="set_size" getter="get_size" default="Vector3(20, 8, 60)">
++			Size of the box in meters, centered on the node.
++		</member>
++	</members>
++</class>
+diff --git a/doc/classes/ProjectSettings.xml b/doc/classes/ProjectSettings.xml
+index b1813e557..2a6fcec9c 100644
+--- a/doc/classes/ProjectSettings.xml
++++ b/doc/classes/ProjectSettings.xml
+@@ -3268,6 +3268,9 @@
+ 		<member name="rendering/raytracing/deformed_mesh_cache_ttl_frames" type="int" setter="" getter="" default="60">
+ 			Frames after which the raytracing data of a skinned / blend shape mesh that is no longer in any raytracing scene is freed.
+ 		</member>
++		<member name="rendering/raytracing/include_indirect_multimesh" type="bool" setter="" getter="" default="false">
++			If [code]true[/code], [MultiMesh]es with indirect drawing are put in raytracing scenes like the others. Off by default: their instance buffers are usually written by compute shaders culling for one camera (frustum, Hi-Z), so they hold only what that view sees and their instance count is not known on the CPU; raytraced GI (DDGI) and reflections would change with the camera and see stale instances. Give such content a stable raytracing stand-in instead (simple meshes on a layer in [member Viewport.raytracing_scene_cull_mask] but not in the camera's cull mask). Mariner engine patch E12.
++		</member>
+ 		<member name="rendering/raytracing/multimesh_blas_cache_ttl_frames" type="int" setter="" getter="" default="3600">
+ 			Frames after which the merged raytracing BLAS of a [MultiMesh] that is no longer in any raytracing scene is freed.
+ 		</member>
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index 7eb480c05..82705b0b8 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -3665,6 +3665,19 @@
+ 				Sets the compositor ([param compositor]) that will be used with this scenario. See also [Compositor].
+ 			</description>
+ 		</method>
++		<method name="scenario_set_ddgi_volume">
++			<return type="void" />
++			<param index="0" name="scenario" type="RID" />
++			<param index="1" name="enable" type="bool" />
++			<param index="2" name="transform" type="Transform3D" />
++			<param index="3" name="size" type="Vector3" />
++			<param index="4" name="probe_spacing" type="float" />
++			<param index="5" name="rays_per_probe" type="int" />
++			<param index="6" name="probes_per_frame" type="int" />
++			<description>
++				Sets the DDGI probe volume of the scenario in a moving frame, see [DDGIVolume3D]: [param transform] is the center and orientation of the box (scale is ignored), [param size] its extent. Used by viewports of the scenario whose [Environment] has [member Environment.ddgi_enabled]. One volume per scenario.
++			</description>
++		</method>
+ 		<method name="scenario_set_environment">
+ 			<return type="void" />
+ 			<param index="0" name="scenario" type="RID" />
+diff --git a/scene/3d/ddgi_volume_3d.cpp b/scene/3d/ddgi_volume_3d.cpp
+new file mode 100644
+index 000000000..4250f9073
+--- /dev/null
++++ b/scene/3d/ddgi_volume_3d.cpp
+@@ -0,0 +1,164 @@
++/**************************************************************************/
++/*  ddgi_volume_3d.cpp                                                    */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "ddgi_volume_3d.h"
++
++#include "core/object/class_db.h"
++#include "scene/resources/3d/world_3d.h"
++#include "servers/rendering/rendering_server.h"
++#include "servers/rendering/storage/environment_storage.h"
++
++void DDGIVolume3D::_unregister() {
++	if (registered && scenario.is_valid()) {
++		RS::get_singleton()->scenario_set_ddgi_volume(scenario, false, Transform3D(), size, probe_spacing, rays_per_probe, probes_per_frame);
++	}
++	registered = false;
++	scenario = RID();
++}
++
++void DDGIVolume3D::_update(bool p_force) {
++	if (!is_inside_tree() || !is_visible_in_tree()) {
++		_unregister();
++		return;
++	}
++	const Transform3D xform = is_physics_interpolated_and_enabled() ? get_global_transform_interpolated() : get_global_transform();
++	const RID new_scenario = get_world_3d().is_valid() ? get_world_3d()->get_scenario() : RID();
++	if (new_scenario != scenario) {
++		_unregister();
++		scenario = new_scenario;
++		p_force = true;
++	}
++	if (scenario.is_null() || (!p_force && registered && xform == last_transform)) {
++		return;
++	}
++	last_transform = xform;
++	registered = true;
++	RS::get_singleton()->scenario_set_ddgi_volume(scenario, true, xform, size, probe_spacing, rays_per_probe, probes_per_frame);
++}
++
++void DDGIVolume3D::_notification(int p_what) {
++	switch (p_what) {
++		case NOTIFICATION_ENTER_WORLD:
++		case NOTIFICATION_VISIBILITY_CHANGED: {
++			_update(true);
++		} break;
++		case NOTIFICATION_INTERNAL_PROCESS: {
++			// Every frame: the ship moves (and physics interpolation moves it between physics ticks).
++			_update(false);
++		} break;
++		case NOTIFICATION_EXIT_WORLD: {
++			_unregister();
++		} break;
++	}
++}
++
++void DDGIVolume3D::set_size(const Vector3 &p_size) {
++	size = p_size.maxf(0.1);
++	update_gizmos();
++	_update(true);
++}
++
++Vector3 DDGIVolume3D::get_size() const {
++	return size;
++}
++
++void DDGIVolume3D::set_probe_spacing(float p_spacing) {
++	probe_spacing = CLAMP(p_spacing, 0.1f, 64.0f);
++	_update(true);
++	update_configuration_warnings();
++}
++
++float DDGIVolume3D::get_probe_spacing() const {
++	return probe_spacing;
++}
++
++void DDGIVolume3D::set_rays_per_probe(int p_rays) {
++	rays_per_probe = CLAMP((p_rays + 31) / 32 * 32, 32, 256);
++	_update(true);
++}
++
++int DDGIVolume3D::get_rays_per_probe() const {
++	return rays_per_probe;
++}
++
++void DDGIVolume3D::set_probes_per_frame(int p_probes) {
++	probes_per_frame = MAX(p_probes, 0);
++	_update(true);
++}
++
++int DDGIVolume3D::get_probes_per_frame() const {
++	return probes_per_frame;
++}
++
++Vector3i DDGIVolume3D::probe_count_for(const Vector3 &p_size, float p_spacing) {
++	return RendererEnvironmentStorage::ddgi_volume_probe_count(p_size, p_spacing);
++}
++
++AABB DDGIVolume3D::get_aabb() const {
++	return AABB(-size * 0.5, size);
++}
++
++PackedStringArray DDGIVolume3D::get_configuration_warnings() const {
++	PackedStringArray warnings = Node3D::get_configuration_warnings();
++	const Vector3i count = probe_count_for(size, probe_spacing);
++	const Vector3 effective = size / Vector3(count - Vector3i(1, 1, 1)).maxf(1.0);
++	if (effective.x > probe_spacing * 1.01f || effective.y > probe_spacing * 1.01f || effective.z > probe_spacing * 1.01f) {
++		warnings.push_back(vformat(RTR("Too many probes for the DDGI atlas: %d x %d x %d probes, spacing %.2f x %.2f x %.2f m instead of %.2f m."), count.x, count.y, count.z, effective.x, effective.y, effective.z, probe_spacing));
++	}
++	return warnings;
++}
++
++void DDGIVolume3D::_bind_methods() {
++	ClassDB::bind_method(D_METHOD("set_size", "size"), &DDGIVolume3D::set_size);
++	ClassDB::bind_method(D_METHOD("get_size"), &DDGIVolume3D::get_size);
++	ClassDB::bind_method(D_METHOD("set_probe_spacing", "spacing"), &DDGIVolume3D::set_probe_spacing);
++	ClassDB::bind_method(D_METHOD("get_probe_spacing"), &DDGIVolume3D::get_probe_spacing);
++	ClassDB::bind_method(D_METHOD("set_rays_per_probe", "rays"), &DDGIVolume3D::set_rays_per_probe);
++	ClassDB::bind_method(D_METHOD("get_rays_per_probe"), &DDGIVolume3D::get_rays_per_probe);
++	ClassDB::bind_method(D_METHOD("set_probes_per_frame", "probes"), &DDGIVolume3D::set_probes_per_frame);
++	ClassDB::bind_method(D_METHOD("get_probes_per_frame"), &DDGIVolume3D::get_probes_per_frame);
++	ClassDB::bind_static_method("DDGIVolume3D", D_METHOD("probe_count_for", "size", "spacing"), &DDGIVolume3D::probe_count_for);
++
++	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "size", PROPERTY_HINT_NONE, "suffix:m"), "set_size", "get_size");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "probe_spacing", PROPERTY_HINT_RANGE, "0.1,64,0.01,suffix:m"), "set_probe_spacing", "get_probe_spacing");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "rays_per_probe", PROPERTY_HINT_RANGE, "32,256,32"), "set_rays_per_probe", "get_rays_per_probe");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "probes_per_frame", PROPERTY_HINT_RANGE, "0,16384,1,or_greater"), "set_probes_per_frame", "get_probes_per_frame");
++}
++
++DDGIVolume3D::DDGIVolume3D() {
++	set_notify_transform(false);
++	set_process_internal(true);
++}
++
++DDGIVolume3D::~DDGIVolume3D() {
++	if (registered && scenario.is_valid() && RS::get_singleton()) {
++		RS::get_singleton()->scenario_set_ddgi_volume(scenario, false, Transform3D(), size, probe_spacing, rays_per_probe, probes_per_frame);
++	}
++}
+diff --git a/scene/3d/ddgi_volume_3d.h b/scene/3d/ddgi_volume_3d.h
+new file mode 100644
+index 000000000..8ea917985
+--- /dev/null
++++ b/scene/3d/ddgi_volume_3d.h
+@@ -0,0 +1,74 @@
++/**************************************************************************/
++/*  ddgi_volume_3d.h                                                      */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "scene/3d/node_3d.h"
++
++// Mariner E12 DG2: a DDGI probe grid in the coordinates of this node (a ship): the probes move and turn with it, so
++// the light in its rooms stays valid when it sails, rolls and pitches. Sampled inside its box instead of the world grid
++// of the Environment (DDGI must be enabled there). One per World3D.
++class DDGIVolume3D : public Node3D {
++	GDCLASS(DDGIVolume3D, Node3D);
++
++	Vector3 size = Vector3(20, 8, 60);
++	float probe_spacing = 1.0;
++	int rays_per_probe = 128;
++	int probes_per_frame = 0;
++	RID scenario;
++	Transform3D last_transform;
++	bool registered = false;
++
++	void _update(bool p_force);
++	void _unregister();
++
++protected:
++	void _notification(int p_what);
++	static void _bind_methods();
++
++public:
++	void set_size(const Vector3 &p_size);
++	Vector3 get_size() const;
++	void set_probe_spacing(float p_spacing);
++	float get_probe_spacing() const;
++	void set_rays_per_probe(int p_rays);
++	int get_rays_per_probe() const;
++	void set_probes_per_frame(int p_probes);
++	int get_probes_per_frame() const;
++
++	// Probes per axis and their spacing for a box (at most the DDGI atlas limits; the spacing grows to fit).
++	static Vector3i probe_count_for(const Vector3 &p_size, float p_spacing);
++
++	AABB get_aabb() const;
++	PackedStringArray get_configuration_warnings() const override;
++
++	DDGIVolume3D();
++	~DDGIVolume3D();
++};
+diff --git a/scene/register_scene_types.cpp b/scene/register_scene_types.cpp
+index ffd748c04..2e020b756 100644
+--- a/scene/register_scene_types.cpp
++++ b/scene/register_scene_types.cpp
+@@ -235,6 +235,7 @@
+ #include "scene/3d/convert_transform_modifier_3d.h"
+ #include "scene/3d/copy_transform_modifier_3d.h"
+ #include "scene/3d/cpu_particles_3d.h"
++#include "scene/3d/ddgi_volume_3d.h"
+ #include "scene/3d/decal.h"
+ #include "scene/3d/fabr_ik_3d.h"
+ #include "scene/3d/fog_volume.h"
+@@ -751,6 +752,7 @@ void register_scene_types() {
+ 	GDREGISTER_CLASS(VisibleOnScreenEnabler3D);
+ 	GDREGISTER_CLASS(WorldEnvironment);
+ 	GDREGISTER_CLASS(FogVolume);
++	GDREGISTER_CLASS(DDGIVolume3D); // Mariner E12 DG2.
+ 	GDREGISTER_CLASS(FogMaterial);
+ 	GDREGISTER_CLASS(RemoteTransform3D);
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
+index 251fd5569..7335854e7 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
+@@ -127,6 +127,26 @@ uint32_t RenderDDGI::build_slot_list(const Vector3i &p_count, const Vector3i &p_
+ 	return entered;
+ }
+ 
++void RenderDDGI::local_volume_layout(const Transform3D &p_transform, const Vector3 &p_size, float p_spacing, Vector3i &r_count, Vector3 &r_spacing, Transform3D &r_grid_to_world) {
++	const Vector3 size = p_size.maxf(0.1);
++	r_count = RendererEnvironmentStorage::ddgi_volume_probe_count(size, p_spacing);
++	r_spacing = size / Vector3(r_count - Vector3i(1, 1, 1)).maxf(1.0);
++	r_grid_to_world = p_transform.orthonormalized() * Transform3D(Basis(), -size * 0.5);
++}
++
++void RenderDDGI::store_transform(const Transform3D &p_xform, float *r_mat4) {
++	for (int c = 0; c < 3; c++) {
++		for (int r = 0; r < 3; r++) {
++			r_mat4[c * 4 + r] = p_xform.basis.rows[r][c];
++		}
++		r_mat4[c * 4 + 3] = 0.0f;
++	}
++	r_mat4[12] = p_xform.origin.x;
++	r_mat4[13] = p_xform.origin.y;
++	r_mat4[14] = p_xform.origin.z;
++	r_mat4[15] = 1.0f;
++}
++
+ bool RenderDDGI::is_supported() {
+ 	return RenderPathtracer::is_supported();
+ }
+@@ -169,18 +189,69 @@ void RenderDDGI::_initialize(RendererSceneRenderRD *p_owner) {
+ 
+ RID RenderDDGI::get_inactive_params_buffer() {
+ 	if (inactive_params_buffer.is_null()) {
+-		DDGI_Params params = {};
+-		params.probe_count[0] = params.probe_count[1] = params.probe_count[2] = 2;
+-		params.spacing[0] = params.spacing[1] = 1.0f;
++		DDGI_ParamsBlock params = {};
++		for (DDGI_Params &v : params.volumes) {
++			v.probe_count[0] = v.probe_count[1] = v.probe_count[2] = 2;
++			v.spacing[0] = v.spacing[1] = v.spacing[2] = 1.0f;
++		}
+ 		Vector<uint8_t> data;
+-		data.resize(sizeof(DDGI_Params));
+-		memcpy(data.ptrw(), &params, sizeof(DDGI_Params));
+-		inactive_params_buffer = RD::get_singleton()->uniform_buffer_create(sizeof(DDGI_Params), data);
++		data.resize(sizeof(DDGI_ParamsBlock));
++		memcpy(data.ptrw(), &params, sizeof(DDGI_ParamsBlock));
++		inactive_params_buffer = RD::get_singleton()->uniform_buffer_create(sizeof(DDGI_ParamsBlock), data);
+ 		RD::get_singleton()->set_resource_name(inactive_params_buffer, "DDGI parameters (inactive)");
+ 	}
+ 	return inactive_params_buffer;
+ }
+ 
++void RenderDDGI::_ensure_volume_resources(RenderSceneBuffersRD *p_rb, uint32_t p_volume, const VolumeSetup &p_setup) {
++	RenderSceneBuffersRD::DDGIVolume &v = p_rb->ddgi.volumes[p_volume];
++	if (v.irradiance.is_valid() && v.probe_count == p_setup.count && v.spacing.is_equal_approx(p_setup.spacing) && v.rays_per_probe == p_setup.rays) {
++		return;
++	}
++	p_rb->free_ddgi_volume(p_volume);
++	RD *rd = RD::get_singleton();
++	const Vector3i count = p_setup.count;
++	const uint32_t probes = uint32_t(count.x * count.y * count.z);
++	const String prefix = p_volume == RenderSceneBuffersRD::DDGI_VOLUME_WORLD ? "DDGI world " : "DDGI local ";
++
++	RD::TextureFormat tf;
++	tf.texture_type = RD::TEXTURE_TYPE_2D;
++	tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
++	const Size2i irradiance_size = irradiance_atlas_size(count);
++	tf.width = irradiance_size.width;
++	tf.height = irradiance_size.height;
++	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
++	v.irradiance = rd->texture_create(tf, RD::TextureView());
++	rd->set_resource_name(v.irradiance, prefix + "irradiance");
++	rd->texture_clear(v.irradiance, Color(0, 0, 0, 0), 0, 1, 0, 1);
++	const Size2i distance_size = distance_atlas_size(count);
++	tf.width = distance_size.width;
++	tf.height = distance_size.height;
++	tf.format = RD::DATA_FORMAT_R16G16_SFLOAT;
++	v.distance = rd->texture_create(tf, RD::TextureView());
++	rd->set_resource_name(v.distance, prefix + "distance");
++	rd->texture_clear(v.distance, Color(0, 0, 0, 0), 0, 1, 0, 1);
++	tf.width = count.x * count.y;
++	tf.height = count.z;
++	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
++	v.probe_data = rd->texture_create(tf, RD::TextureView());
++	rd->set_resource_name(v.probe_data, prefix + "probe offsets");
++	rd->texture_clear(v.probe_data, Color(0, 0, 0, 0), 0, 1, 0, 1);
++
++	v.rays = rd->storage_buffer_create(probes * uint32_t(p_setup.rays) * 8u);
++	rd->set_resource_name(v.rays, prefix + "rays");
++	Vector<uint8_t> zeros;
++	zeros.resize(probes * 32u);
++	zeros.fill(0);
++	v.probe_state = rd->storage_buffer_create(probes * 32u, zeros);
++	rd->set_resource_name(v.probe_state, prefix + "probe state");
++	v.slot_list = rd->storage_buffer_create(probes * 4u);
++	rd->set_resource_name(v.slot_list, prefix + "slots to update");
++	v.probe_count = count;
++	v.spacing = p_setup.spacing;
++	v.rays_per_probe = p_setup.rays;
++}
++
+ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_render_data, RID p_scene_uniform_buffer, RID p_radiance_texture) {
+ 	ERR_FAIL_NULL_V(p_owner, false);
+ 	ERR_FAIL_NULL_V(p_render_data, false);
+@@ -188,6 +259,9 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
+ 	ERR_FAIL_COND_V(rb.is_null(), false);
+ 	RenderSceneBuffersRD::DDGI &dd = rb->ddgi;
+ 	dd.active = false;
++	for (RenderSceneBuffersRD::DDGIVolume &v : dd.volumes) {
++		v.active = false;
++	}
+ 	if (!can_update(p_render_data)) {
+ 		return false;
+ 	}
+@@ -202,99 +276,95 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
+ 	const RenderSceneBuffersRD::RaytracingScene &rts = rb->raytracing_scene;
+ 	const RID env = p_render_data->environment;
+ 
+-	const Vector3i count = RendererEnvironmentStorage::ddgi_clamp_probe_count(env_storage->environment_get_ddgi_probe_count(env));
+-	const float spacing = env_storage->environment_get_ddgi_probe_spacing(env);
+-	const int rays = env_storage->environment_get_ddgi_rays_per_probe(env);
+-	const uint32_t probes = uint32_t(count.x * count.y * count.z);
++	// What to update: the world grid around the camera (Environment) and the grid of a DDGIVolume3D (the ship).
++	VolumeSetup setups[RenderSceneBuffersRD::DDGI_VOLUME_MAX];
++	{
++		VolumeSetup &w = setups[RenderSceneBuffersRD::DDGI_VOLUME_WORLD];
++		w.enabled = true;
++		w.count = RendererEnvironmentStorage::ddgi_clamp_probe_count(env_storage->environment_get_ddgi_probe_count(env));
++		const float spacing = env_storage->environment_get_ddgi_probe_spacing(env);
++		w.spacing = Vector3(spacing, spacing, spacing);
++		w.rays = env_storage->environment_get_ddgi_rays_per_probe(env);
++		w.probes_per_frame = env_storage->environment_get_ddgi_probes_per_frame(env);
++		w.follows_camera = true;
++	}
++	if (p_render_data->ddgi_volume && p_render_data->ddgi_volume->enabled) {
++		const RendererSceneRender::DDGIVolumeData &src = *p_render_data->ddgi_volume;
++		VolumeSetup &l = setups[RenderSceneBuffersRD::DDGI_VOLUME_LOCAL];
++		l.enabled = true;
++		local_volume_layout(src.transform, src.size, src.probe_spacing, l.count, l.spacing, l.grid_to_world);
++		l.rays = src.rays_per_probe;
++		l.probes_per_frame = src.probes_per_frame;
++	}
+ 
+ 	RD::get_singleton()->draw_command_begin_label("DDGI (Mariner E12)");
+ 
+-	// (Re)create the probe data when the layout changed.
+-	if (dd.irradiance.is_null() || dd.probe_count != count || dd.probe_spacing != spacing || dd.rays_per_probe != rays) {
+-		rb->free_ddgi();
+-		RD::TextureFormat tf;
+-		tf.texture_type = RD::TEXTURE_TYPE_2D;
+-		tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+-		const Size2i irradiance_size = irradiance_atlas_size(count);
+-		tf.width = irradiance_size.width;
+-		tf.height = irradiance_size.height;
+-		tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+-		dd.irradiance = rd->texture_create(tf, RD::TextureView());
+-		rd->set_resource_name(dd.irradiance, "DDGI irradiance");
+-		rd->texture_clear(dd.irradiance, Color(0, 0, 0, 0), 0, 1, 0, 1);
+-		const Size2i distance_size = distance_atlas_size(count);
+-		tf.width = distance_size.width;
+-		tf.height = distance_size.height;
+-		tf.format = RD::DATA_FORMAT_R16G16_SFLOAT;
+-		dd.distance = rd->texture_create(tf, RD::TextureView());
+-		rd->set_resource_name(dd.distance, "DDGI distance");
+-		rd->texture_clear(dd.distance, Color(0, 0, 0, 0), 0, 1, 0, 1);
+-
+-		dd.rays = rd->storage_buffer_create(probes * uint32_t(rays) * 8u);
+-		rd->set_resource_name(dd.rays, "DDGI rays");
+-		Vector<uint8_t> zeros;
+-		zeros.resize(probes * 32u);
+-		zeros.fill(0);
+-		dd.probe_state = rd->storage_buffer_create(probes * 32u, zeros);
+-		rd->set_resource_name(dd.probe_state, "DDGI probe state");
+-		tf.width = count.x * count.y;
+-		tf.height = count.z;
+-		tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+-		dd.probe_data = rd->texture_create(tf, RD::TextureView());
+-		rd->set_resource_name(dd.probe_data, "DDGI probe offsets");
+-		rd->texture_clear(dd.probe_data, Color(0, 0, 0, 0), 0, 1, 0, 1);
+-		dd.slot_list = rd->storage_buffer_create(probes * 4u);
+-		rd->set_resource_name(dd.slot_list, "DDGI slots to update");
+-		dd.params_buffer = rd->uniform_buffer_create(sizeof(DDGI_Params));
++	if (dd.params_buffer.is_null()) {
++		dd.params_buffer = rd->uniform_buffer_create(sizeof(DDGI_ParamsBlock));
+ 		rd->set_resource_name(dd.params_buffer, "DDGI parameters");
+ 		dd.light_buffer = rd->storage_buffer_create(RenderPathtracer::RT_LIGHTS_MAX * sizeof(RT_LightData));
+ 		rd->set_resource_name(dd.light_buffer, "DDGI lights");
+-		dd.probe_count = count;
+-		dd.probe_spacing = spacing;
+-		dd.rays_per_probe = rays;
+ 	}
+-	const Vector3i old_grid_min = dd.grid_min;
+-	const bool had_grid = dd.has_grid;
+-	dd.grid_min = grid_min_for(p_render_data->scene_data->cam_transform.origin, count, spacing, dd.grid_min, dd.has_grid);
+-	dd.has_grid = true;
+-
+-	// Slots to update: new cells first, then round robin within the budget.
+-	build_slot_list(count, old_grid_min, had_grid, dd.grid_min, uint32_t(env_storage->environment_get_ddgi_probes_per_frame(env)), dd.round_robin, slots);
+-	const uint32_t slot_count = slots.size();
+-	rd->buffer_update(dd.slot_list, 0, slot_count * sizeof(uint32_t), slots.ptr());
+-
+-	// Parameters.
+-	DDGI_Params params = {};
+-	params.grid_min[0] = dd.grid_min.x;
+-	params.grid_min[1] = dd.grid_min.y;
+-	params.grid_min[2] = dd.grid_min.z;
+-	params.grid_min[3] = FLAG_ACTIVE | (env_storage->environment_get_ddgi_relocation(env) ? FLAG_RELOCATION : 0);
+-	params.probe_count[0] = count.x;
+-	params.probe_count[1] = count.y;
+-	params.probe_count[2] = count.z;
+-	params.probe_count[3] = rays;
+-	params.spacing[0] = spacing;
+-	params.spacing[1] = 1.0f / spacing;
+-	params.spacing[2] = env_storage->environment_get_ddgi_bias(env);
+-	params.spacing[3] = env_storage->environment_get_ddgi_energy(env);
+-	const Size2i irradiance_size = irradiance_atlas_size(count);
+-	const Size2i distance_size = distance_atlas_size(count);
+-	params.atlas_inv_size[0] = 1.0f / irradiance_size.width;
+-	params.atlas_inv_size[1] = 1.0f / irradiance_size.height;
+-	params.atlas_inv_size[2] = 1.0f / distance_size.width;
+-	params.atlas_inv_size[3] = 1.0f / distance_size.height;
+-	params.misc[0] = env_storage->environment_get_ddgi_specular_occlusion(env);
+-	params.misc[1] = spacing * 2.0f;
+-	params.misc[2] = env_storage->environment_get_ddgi_hysteresis(env);
+-	params.misc[3] = float(dd.frame_index);
++
++	// Per volume: resources, grid placement, slots to update, parameters.
++	DDGI_ParamsBlock block = {};
++	uint32_t slot_counts[RenderSceneBuffersRD::DDGI_VOLUME_MAX] = {};
+ 	const Basis rotation = ray_rotation(dd.frame_index);
+-	for (int c = 0; c < 3; c++) {
+-		for (int r = 0; r < 3; r++) {
+-			params.ray_rotation[c * 4 + r] = rotation.rows[r][c];
++	const int32_t common_flags = FLAG_ACTIVE | (env_storage->environment_get_ddgi_relocation(env) ? FLAG_RELOCATION : 0);
++	for (uint32_t vi = 0; vi < RenderSceneBuffersRD::DDGI_VOLUME_MAX; vi++) {
++		const VolumeSetup &setup = setups[vi];
++		DDGI_Params &params = block.volumes[vi];
++		params.probe_count[0] = params.probe_count[1] = params.probe_count[2] = 2;
++		params.spacing[0] = params.spacing[1] = params.spacing[2] = 1.0f;
++		if (!setup.enabled) {
++			if (rb->ddgi.volumes[vi].irradiance.is_valid()) {
++				rb->free_ddgi_volume(vi);
++			}
++			continue;
++		}
++		_ensure_volume_resources(rb.ptr(), vi, setup);
++		RenderSceneBuffersRD::DDGIVolume &v = dd.volumes[vi];
++		const Vector3i count = setup.count;
++
++		const Vector3i old_grid_min = v.grid_min;
++		const bool had_grid = v.has_grid;
++		if (setup.follows_camera) {
++			v.grid_min = grid_min_for(p_render_data->scene_data->cam_transform.origin, count, setup.spacing.x, v.grid_min, v.has_grid);
++		} else {
++			v.grid_min = Vector3i();
+ 		}
++		v.has_grid = true;
++		build_slot_list(count, old_grid_min, had_grid, v.grid_min, uint32_t(setup.probes_per_frame), v.round_robin, slots);
++		slot_counts[vi] = slots.size();
++		rd->buffer_update(v.slot_list, 0, slots.size() * sizeof(uint32_t), slots.ptr());
++
++		params.grid_min[0] = v.grid_min.x;
++		params.grid_min[1] = v.grid_min.y;
++		params.grid_min[2] = v.grid_min.z;
++		params.grid_min[3] = common_flags;
++		params.probe_count[0] = count.x;
++		params.probe_count[1] = count.y;
++		params.probe_count[2] = count.z;
++		params.probe_count[3] = setup.rays;
++		params.spacing[0] = setup.spacing.x;
++		params.spacing[1] = setup.spacing.y;
++		params.spacing[2] = setup.spacing.z;
++		params.spacing[3] = env_storage->environment_get_ddgi_energy(env);
++		const Size2i irradiance_size = irradiance_atlas_size(count);
++		const Size2i distance_size = distance_atlas_size(count);
++		params.atlas_inv_size[0] = 1.0f / irradiance_size.width;
++		params.atlas_inv_size[1] = 1.0f / irradiance_size.height;
++		params.atlas_inv_size[2] = 1.0f / distance_size.width;
++		params.atlas_inv_size[3] = 1.0f / distance_size.height;
++		params.misc[0] = env_storage->environment_get_ddgi_specular_occlusion(env);
++		params.misc[1] = MAX(setup.spacing.x, MAX(setup.spacing.y, setup.spacing.z)) * 2.0f;
++		params.misc[2] = env_storage->environment_get_ddgi_hysteresis(env);
++		params.misc[3] = env_storage->environment_get_ddgi_bias(env);
++		store_transform(Transform3D(rotation, Vector3()), params.ray_rotation);
++		store_transform(setup.grid_to_world, params.grid_to_world);
++		store_transform(setup.grid_to_world.affine_inverse(), params.world_to_grid);
+ 	}
+-	params.ray_rotation[15] = 1.0f;
+-	rd->buffer_update(dd.params_buffer, 0, sizeof(DDGI_Params), &params);
++	rd->buffer_update(dd.params_buffer, 0, sizeof(DDGI_ParamsBlock), &block);
+ 
+ 	// Lights (directional lights and the positional lights within the raytracing range).
+ 	uint32_t sun_index = 0xFFFFFFFF;
+@@ -303,14 +373,14 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
+ 		rd->buffer_update(dd.light_buffer, 0, light_count * sizeof(RT_LightData), light_data.ptr());
+ 	}
+ 
+-	// Rays.
+ 	struct TracePushConstant {
+ 		uint32_t light_count;
+ 		uint32_t flags;
+ 		float ray_length;
+ 		uint32_t slot_count;
++		uint32_t volume;
++		uint32_t pad[3];
+ 	} push = {};
+-	push.slot_count = slot_count;
+ 	push.light_count = light_count;
+ 	RID radiance = p_radiance_texture;
+ 	if (radiance.is_valid()) {
+@@ -325,52 +395,73 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
+ 	RID linear_clamp = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+ 	RID linear_repeat = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
+ 	RID nearest_repeat = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
+-
++	const RID black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
++	auto tex = [&](uint32_t p_volume, RID p_texture) -> RID {
++		return setups[p_volume].enabled && p_texture.is_valid() ? p_texture : black;
++	};
++	const RenderSceneBuffersRD::DDGIVolume &w = dd.volumes[RenderSceneBuffersRD::DDGI_VOLUME_WORLD];
++	const RenderSceneBuffersRD::DDGIVolume &l = dd.volumes[RenderSceneBuffersRD::DDGI_VOLUME_LOCAL];
+ 	RID trace_rd = trace_shader_rd[variant];
+-	RID trace_set0 = cache->get_cache(trace_rd, 0,
+-			RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, rts.tlas),
+-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, rts.instance_buffer),
+-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, rts.material_buffer),
+-			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 3, p_scene_uniform_buffer),
+-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, dd.light_buffer),
+-			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 5, dd.params_buffer),
+-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, radiance),
+-			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 7, linear_clamp),
+-			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 8, linear_repeat),
+-			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 9, nearest_repeat),
+-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, dd.rays),
+-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 11, dd.irradiance),
+-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, dd.distance),
+-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, dd.probe_data),
+-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, dd.probe_state),
+-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, dd.slot_list));
+ 	RID trace_set1 = rb->get_raytracing_texture_uniform_set(trace_rd, 1);
+-	RID update_set = cache->get_cache(update_shader_rd, 0,
+-			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, dd.params_buffer),
+-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, dd.rays),
+-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, dd.probe_state),
+-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, dd.irradiance),
+-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, dd.distance),
+-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, dd.probe_data),
+-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, dd.slot_list));
+-	if (trace_set0.is_null() || trace_set1.is_null() || update_set.is_null()) {
+-		RD::get_singleton()->draw_command_end_label();
+-		ERR_FAIL_V_MSG(false, "DDGI: could not create the uniform sets.");
+-	}
+ 
+-	RD::ComputeListID compute_list = rd->compute_list_begin();
+-	rd->compute_list_bind_compute_pipeline(compute_list, trace_pipeline[variant]);
+-	rd->compute_list_bind_uniform_set(compute_list, trace_set0, 0);
+-	rd->compute_list_bind_uniform_set(compute_list, trace_set1, 1);
+-	rd->compute_list_set_push_constant(compute_list, &push, sizeof(TracePushConstant));
+-	rd->compute_list_dispatch_threads(compute_list, uint32_t(rays), slot_count, 1);
+-	rd->compute_list_end();
+-
+-	compute_list = rd->compute_list_begin();
+-	rd->compute_list_bind_compute_pipeline(compute_list, update_pipeline);
+-	rd->compute_list_bind_uniform_set(compute_list, update_set, 0);
+-	rd->compute_list_dispatch(compute_list, slot_count, 1, 1);
+-	rd->compute_list_end();
++	for (uint32_t vi = 0; vi < RenderSceneBuffersRD::DDGI_VOLUME_MAX; vi++) {
++		if (!setups[vi].enabled) {
++			continue;
++		}
++		const RenderSceneBuffersRD::DDGIVolume &v = dd.volumes[vi];
++		RID trace_set0 = cache->get_cache(trace_rd, 0,
++				RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, rts.tlas),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, rts.instance_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, rts.material_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 3, p_scene_uniform_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, dd.light_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 5, dd.params_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, radiance),
++				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 7, linear_clamp),
++				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 8, linear_repeat),
++				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 9, nearest_repeat),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, v.rays),
++				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 11, tex(0, w.irradiance)),
++				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, tex(0, w.distance)),
++				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, tex(0, w.probe_data)),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, v.probe_state),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, v.slot_list),
++				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 16, tex(1, l.irradiance)),
++				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 17, tex(1, l.distance)),
++				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 18, tex(1, l.probe_data)));
++		RID update_set = cache->get_cache(update_shader_rd, 0,
++				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, dd.params_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, v.rays),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, v.probe_state),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.irradiance),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.distance),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.probe_data),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, v.slot_list));
++		if (trace_set0.is_null() || trace_set1.is_null() || update_set.is_null()) {
++			RD::get_singleton()->draw_command_end_label();
++			ERR_FAIL_V_MSG(false, "DDGI: could not create the uniform sets.");
++		}
++		push.slot_count = slot_counts[vi];
++		push.volume = vi;
++
++		RD::ComputeListID compute_list = rd->compute_list_begin();
++		rd->compute_list_bind_compute_pipeline(compute_list, trace_pipeline[variant]);
++		rd->compute_list_bind_uniform_set(compute_list, trace_set0, 0);
++		rd->compute_list_bind_uniform_set(compute_list, trace_set1, 1);
++		rd->compute_list_set_push_constant(compute_list, &push, sizeof(TracePushConstant));
++		rd->compute_list_dispatch_threads(compute_list, uint32_t(setups[vi].rays), slot_counts[vi], 1);
++		rd->compute_list_end();
++
++		uint32_t update_push[4] = { vi, 0, 0, 0 };
++		compute_list = rd->compute_list_begin();
++		rd->compute_list_bind_compute_pipeline(compute_list, update_pipeline);
++		rd->compute_list_bind_uniform_set(compute_list, update_set, 0);
++		rd->compute_list_set_push_constant(compute_list, update_push, sizeof(update_push));
++		rd->compute_list_dispatch(compute_list, slot_counts[vi], 1, 1);
++		rd->compute_list_end();
++
++		dd.volumes[vi].active = true;
++	}
+ 
+ 	RD::get_singleton()->draw_command_end_label();
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h
+index 05ca3b780..1eaff0100 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h
+@@ -46,20 +46,28 @@
+ #include "servers/rendering/rendering_device.h"
+ 
+ class RenderDataRD;
++class RenderSceneBuffersRD;
+ class RendererSceneRenderRD;
+ 
+ namespace RendererSceneRenderImplementation {
+ 
+ // Must match DDGIData of ddgi_data_inc.glsl (std140).
+ struct DDGI_Params {
+-	int32_t grid_min[4]; // xyz: world cell of the first probe, w: flags (1 = active).
++	int32_t grid_min[4]; // xyz: cell of the first probe, w: flags (FLAG_*).
+ 	int32_t probe_count[4]; // xyz: probes per axis, w: rays per probe.
+-	float spacing[4]; // spacing, 1 / spacing, bias, energy.
++	float spacing[4]; // xyz: spacing per axis (m), w: energy.
+ 	float atlas_inv_size[4]; // 1 / irradiance atlas size, 1 / distance atlas size.
+-	float misc[4]; // specular occlusion, max distance of the visibility moments, hysteresis, frame.
++	float misc[4]; // specular occlusion, max distance of the visibility moments, hysteresis, surface bias (m).
+ 	float ray_rotation[16]; // Column major.
++	float grid_to_world[16]; // Column major, rigid: grid space (cell * spacing) -> world.
++	float world_to_grid[16];
++};
++static_assert(sizeof(DDGI_Params) == 272, "DDGI_Params must be 272 bytes for std140");
++
++// The parameter block of the scene shader and the passes: the world grid, then the local (ship) grid.
++struct DDGI_ParamsBlock {
++	DDGI_Params volumes[2];
+ };
+-static_assert(sizeof(DDGI_Params) == 144, "DDGI_Params must be 144 bytes for std140");
+ 
+ class RenderDDGI {
+ public:
+@@ -78,6 +86,10 @@ public:
+ 	static Size2i distance_atlas_size(const Vector3i &p_count);
+ 	// Random rotation of the ray directions of a frame (deterministic per frame index).
+ 	static Basis ray_rotation(uint32_t p_frame);
++	// Grid of a DDGIVolume3D (DG2): probes per axis, their spacing per axis (the box is covered corner to corner) and
++	// the grid space -> world transform (grid space: probe (i, j, k) at (i, j, k) * spacing; centered on the box).
++	static void local_volume_layout(const Transform3D &p_transform, const Vector3 &p_size, float p_spacing, Vector3i &r_count, Vector3 &r_spacing, Transform3D &r_grid_to_world);
++	static void store_transform(const Transform3D &p_xform, float *r_mat4);
+ 	// World cell of the probe stored in a slot of a grid (as ddgi_slot_to_cell() in ddgi_data_inc.glsl).
+ 	static Vector3i slot_to_cell(uint32_t p_slot, const Vector3i &p_grid_min, const Vector3i &p_count);
+ 	// Probe slots to update this frame: every slot whose cell entered the grid (they must start over now), then the
+@@ -112,6 +124,17 @@ private:
+ 	LocalVector<RT_LightData> light_data;
+ 	LocalVector<uint32_t> slots;
+ 
++	struct VolumeSetup {
++		bool enabled = false;
++		Vector3i count;
++		Vector3 spacing;
++		int rays = 128;
++		int probes_per_frame = 0;
++		Transform3D grid_to_world;
++		bool follows_camera = false;
++	};
++	void _ensure_volume_resources(RenderSceneBuffersRD *p_rb, uint32_t p_volume, const VolumeSetup &p_setup);
++
+ 	void _initialize(RendererSceneRenderRD *p_owner);
+ 
+ public:
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 93f8b5464..2006f6588 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -2311,7 +2311,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 			}
+ 		}
+ 		if (!ddgi_updated) {
+-			if (!want_ddgi && rb->ddgi.irradiance.is_valid()) {
++			if (!want_ddgi && rb->ddgi.params_buffer.is_valid()) {
+ 				rb->free_ddgi();
+ 			}
+ 			rb->ddgi.active = false;
+@@ -4277,21 +4277,20 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
+ 		u.uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
+ 		u.append_id(use_ddgi ? rb->ddgi.params_buffer : ddgi->get_inactive_params_buffer());
+ 		uniforms.push_back(u);
+-		RD::Uniform irradiance;
+-		irradiance.binding = 40;
+-		irradiance.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+-		irradiance.append_id(use_ddgi ? rb->ddgi.irradiance : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
+-		uniforms.push_back(irradiance);
+-		RD::Uniform distance;
+-		distance.binding = 41;
+-		distance.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+-		distance.append_id(use_ddgi ? rb->ddgi.distance : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
+-		uniforms.push_back(distance);
+-		RD::Uniform probe_data;
+-		probe_data.binding = 42;
+-		probe_data.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+-		probe_data.append_id(use_ddgi ? rb->ddgi.probe_data : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
+-		uniforms.push_back(probe_data);
++		// Bindings 40-42: world grid, 43-45: local grid (DDGIVolume3D); black when not updated this frame.
++		const RID black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
++		for (uint32_t vi = 0; vi < RenderSceneBuffersRD::DDGI_VOLUME_MAX; vi++) {
++			const bool on = use_ddgi && rb->ddgi.volumes[vi].active;
++			const RenderSceneBuffersRD::DDGIVolume *v = on ? &rb->ddgi.volumes[vi] : nullptr;
++			const RID textures[3] = { v ? v->irradiance : black, v ? v->distance : black, v ? v->probe_data : black };
++			for (uint32_t t = 0; t < 3; t++) {
++				RD::Uniform tu;
++				tu.binding = 40 + vi * 3 + t;
++				tu.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
++				tu.append_id(textures[t]);
++				uniforms.push_back(tu);
++			}
++		}
+ 	}
+ 
+ 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_raytracing.cpp b/servers/rendering/renderer_rd/forward_clustered/render_raytracing.cpp
+index 2f53189d6..97819b4e9 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_raytracing.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_raytracing.cpp
+@@ -1175,6 +1175,13 @@ void RenderRaytracing::build_scene(const RenderDataRD *p_render_data) {
+ 			if (mesh_storage->multimesh_get_transform_format(mm_rid) != RSE::MULTIMESH_TRANSFORM_3D) {
+ 				continue;
+ 			}
++			// Mariner E12 DG2: an indirect MultiMesh is usually filled by a compute shader every frame (GPU culling for
++			// this camera: frustum, Hi-Z); its instance buffer then holds only what this view sees, and the count
++			// written by the compute shader is unknown here. Left out of the raytracing scene unless the project says
++			// its contents are complete (GI / reflections would change with the camera and see stale instances).
++			if (mesh_storage->multimesh_uses_indirect(mm_rid) && !GLOBAL_GET_CACHED(bool, "rendering/raytracing/include_indirect_multimesh")) {
++				continue;
++			}
+ 			uint32_t mm_count = mesh_storage->multimesh_get_instances_to_draw(mm_rid);
+ 			RID mm_gpu_buffer = mesh_storage->multimesh_get_gpu_buffer(mm_rid);
+ 			if (mm_count == 0 || mm_gpu_buffer.is_null()) {
+diff --git a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+index d88bbe5f5..6038cafb5 100644
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+@@ -1476,6 +1476,7 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
+ 		render_data.render_info = r_render_info;
+ 		render_data.rt_instances = raytracing_instances;
+ 		render_data.rt_lights = raytracing_lights;
++		render_data.ddgi_volume = ddgi_volume;
+ 
+ 		if (p_render_buffers.is_valid() && p_reflection_probe.is_null()) {
+ 			render_data.transparent_bg = texture_storage->render_target_get_transparent(rb->get_render_target());
+diff --git a/servers/rendering/renderer_rd/shaders/ddgi_data_inc.glsl b/servers/rendering/renderer_rd/shaders/ddgi_data_inc.glsl
+index fec18a00a..5c32929f5 100644
+--- a/servers/rendering/renderer_rd/shaders/ddgi_data_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/ddgi_data_inc.glsl
+@@ -11,15 +11,24 @@
+ // This file: the parameter block layout and the grid / atlas helpers. ddgi_sample_inc.glsl: sampling the probes.
+ // Needs oct_inc.glsl.
+ 
++// One probe grid ("volume"): the world grid around the camera, or the grid of a DDGIVolume3D in the frame of a ship
++// (DG2). Probes, ray directions and the octahedral maps live in grid space (probe (i, j, k) at (i, j, k) * spacing);
++// grid_to_world is rigid (the world grid: identity), so the data of a ship's grid stays valid when the ship moves.
+ struct DDGIData {
+-	ivec4 grid_min; // xyz: world cell of the first probe of the grid; w: DDGI_FLAG_*.
++	ivec4 grid_min; // xyz: cell of the first probe of the grid; w: DDGI_FLAG_* (0: volume off).
+ 	ivec4 probe_count; // xyz: probes per axis; w: rays per probe.
+-	vec4 spacing; // x: probe spacing (m), y: 1 / spacing, z: surface bias (m), w: energy.
++	vec4 spacing; // xyz: probe spacing per axis (m), w: energy.
+ 	vec4 atlas_inv_size; // xy: 1 / irradiance atlas size, zw: 1 / distance atlas size.
+-	vec4 misc; // x: specular occlusion, y: max distance of the visibility moments, z: hysteresis, w: frame.
++	vec4 misc; // x: specular occlusion, y: max distance of the visibility moments, z: hysteresis, w: surface bias (m).
+ 	mat4 ray_rotation; // Random rotation of the ray directions of this frame.
++	mat4 grid_to_world;
++	mat4 world_to_grid;
+ };
+ 
++#define DDGI_VOLUME_WORLD 0
++#define DDGI_VOLUME_LOCAL 1
++#define DDGI_VOLUME_COUNT 2
++
+ #define DDGI_FLAG_ACTIVE 1
+ #define DDGI_FLAG_RELOCATION 2 // Probes move out of geometry (offset per probe, DG1b).
+ 
+diff --git a/servers/rendering/renderer_rd/shaders/ddgi_sample_inc.glsl b/servers/rendering/renderer_rd/shaders/ddgi_sample_inc.glsl
+index 97ec5cc07..4351e8e4d 100644
+--- a/servers/rendering/renderer_rd/shaders/ddgi_sample_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/ddgi_sample_inc.glsl
+@@ -1,15 +1,23 @@
+-// Mariner E12: sampling the DDGI probes (see ddgi_data_inc.glsl). The including shader declares the parameter block
+-// and the atlases and defines DDGI_PARAMS (a DDGIData), DDGI_IRRADIANCE, DDGI_DISTANCE, DDGI_PROBE_DATA (texture2D)
+-// and DDGI_SAMPLER (linear, clamp) before including this file.
++// Mariner E12: sampling the DDGI probes (see ddgi_data_inc.glsl). ddgi_sample_volume() samples one grid; the including
++// shader declares the parameter block (DDGIData volumes[DDGI_VOLUME_COUNT]) and the atlases of both grids and defines
++// DDGI_VOLUMES, DDGI_IRRADIANCE_0 / _1, DDGI_DISTANCE_0 / _1, DDGI_PROBE_DATA_0 / _1 (texture2D) and DDGI_SAMPLER
++// (linear, clamp) before including this file, for ddgi_apply().
+ 
+-// Irradiance (rgb, as ambient light, with the energy applied) and coverage (a: 0 outside the grid, or no probe data).
+-// r_inside: how far the point is inside the grid (0 outside, 1 more than a cell inside), with or without probe data.
+-vec4 ddgi_sample(vec3 p, vec3 n, vec3 to_eye, out float r_inside) {
+-	DDGIData d = DDGI_PARAMS;
++// Irradiance (rgb, as ambient light, with the energy applied) and coverage (a: 0 outside the grid, or no probe data)
++// at a world point. r_inside: how far the point is inside the grid (0 outside, 1 more than a cell inside), with or
++// without probe data.
++vec4 ddgi_sample_volume(DDGIData d, texture2D irradiance_tex, texture2D distance_tex, texture2D probe_tex, sampler smp, vec3 p_world, vec3 n_world, vec3 to_eye_world, out float r_inside) {
++	r_inside = 0.0;
++	if ((d.grid_min.w & DDGI_FLAG_ACTIVE) == 0) {
++		return vec4(0.0);
++	}
++	vec3 p = (d.world_to_grid * vec4(p_world, 1.0)).xyz;
++	vec3 n = normalize(mat3(d.world_to_grid) * n_world);
++	vec3 to_eye = normalize(mat3(d.world_to_grid) * to_eye_world);
+ 	ivec3 count = d.probe_count.xyz;
+-	float spacing = d.spacing.x;
+-	vec3 biased = p + (n * 0.2 + to_eye * 0.8) * d.spacing.z;
+-	vec3 local = (biased - vec3(d.grid_min.xyz) * spacing) * d.spacing.y;
++	vec3 spacing = d.spacing.xyz;
++	vec3 biased = p + (n * 0.2 + to_eye * 0.8) * d.misc.w;
++	vec3 local = biased / spacing - vec3(d.grid_min.xyz);
+ 
+ 	// Fade out over the outermost cell of the grid.
+ 	vec3 edge = min(local, vec3(count - 1) - local);
+@@ -29,7 +37,7 @@ vec4 ddgi_sample(vec3 p, vec3 n, vec3 to_eye, out float r_inside) {
+ 		ivec3 offset = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+ 		ivec3 cell = d.grid_min.xyz + base + offset;
+ 		ivec3 slot = ddgi_cell_to_slot(cell, count);
+-		vec3 probe_pos = (vec3(cell) + texelFetch(sampler2D(DDGI_PROBE_DATA, DDGI_SAMPLER), ddgi_probe_texel(slot, count), 0).xyz) * spacing;
++		vec3 probe_pos = (vec3(cell) + texelFetch(sampler2D(probe_tex, smp), ddgi_probe_texel(slot, count), 0).xyz) * spacing;
+ 
+ 		// Smooth backface weight: probes behind the surface count less (but not zero, for thin geometry).
+ 		vec3 to_probe = normalize(probe_pos - p);
+@@ -39,7 +47,7 @@ vec4 ddgi_sample(vec3 p, vec3 n, vec3 to_eye, out float r_inside) {
+ 		// Chebyshev visibility from the distance moments of the probe in the direction of the (biased) point.
+ 		vec3 probe_to_point = biased - probe_pos;
+ 		float dist = length(probe_to_point);
+-		vec2 moments = textureLod(sampler2D(DDGI_DISTANCE, DDGI_SAMPLER), ddgi_atlas_uv(slot, count, probe_to_point / max(dist, 1e-4), DDGI_DISTANCE_TEXELS, d.atlas_inv_size.zw), 0.0).rg;
++		vec2 moments = textureLod(sampler2D(distance_tex, smp), ddgi_atlas_uv(slot, count, probe_to_point / max(dist, 1e-4), DDGI_DISTANCE_TEXELS, d.atlas_inv_size.zw), 0.0).rg;
+ 		float visibility = 1.0;
+ 		if (dist > moments.x) {
+ 			float variance = abs(moments.x * moments.x - moments.y);
+@@ -58,7 +66,7 @@ vec4 ddgi_sample(vec3 p, vec3 n, vec3 to_eye, out float r_inside) {
+ 		weight *= tri.x * tri.y * tri.z;
+ 
+ 		vec2 px = vec2(ddgi_tile_origin(slot, count, DDGI_IRRADIANCE_TEXELS) + 1) + irradiance_uv_n * float(DDGI_IRRADIANCE_TEXELS);
+-		vec4 irradiance = textureLod(sampler2D(DDGI_IRRADIANCE, DDGI_SAMPLER), px * d.atlas_inv_size.xy, 0.0);
++		vec4 irradiance = textureLod(sampler2D(irradiance_tex, smp), px * d.atlas_inv_size.xy, 0.0);
+ 		weight *= irradiance.a; // Inactive probes (inside geometry) and probes without data yet.
+ 
+ 		sum += irradiance.rgb * weight;
+@@ -69,3 +77,21 @@ vec4 ddgi_sample(vec3 p, vec3 n, vec3 to_eye, out float r_inside) {
+ 	}
+ 	return vec4(sum / weight_sum * d.spacing.w, coverage);
+ }
++
++// The ambient light with the DDGI grids applied: the world grid over the ambient light, the local (ship) grid over
++// that. p_dark_start: inside a grid its probes count also before they have data (the ray pass: the light builds up
++// bounce by bounce instead of starting at the sky light), else only where they have data (the scene shader).
++// r_amount: how much of the result comes from the probes (0..1).
++vec3 ddgi_apply(vec3 ambient, vec3 p, vec3 n, vec3 to_eye, bool p_dark_start, out float r_amount) {
++	r_amount = 0.0;
++	float inside;
++	vec4 gi = ddgi_sample_volume(DDGI_VOLUMES[DDGI_VOLUME_WORLD], DDGI_IRRADIANCE_0, DDGI_DISTANCE_0, DDGI_PROBE_DATA_0, DDGI_SAMPLER, p, n, to_eye, inside);
++	float a = p_dark_start ? inside : gi.a;
++	vec3 result = mix(ambient, gi.rgb, a);
++	r_amount = a;
++	gi = ddgi_sample_volume(DDGI_VOLUMES[DDGI_VOLUME_LOCAL], DDGI_IRRADIANCE_1, DDGI_DISTANCE_1, DDGI_PROBE_DATA_1, DDGI_SAMPLER, p, n, to_eye, inside);
++	a = p_dark_start ? inside : gi.a;
++	result = mix(result, gi.rgb, a);
++	r_amount = max(r_amount, a);
++	return result;
++}
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index e7b7c4cbf..ac84b1e45 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -2031,19 +2031,19 @@ void fragment_shader(in SceneData scene_data) {
+ 	// Mariner E12: DDGI probes replace the sky / color ambient light (not SDFGI or VoxelGI where those apply). The
+ 	// probes have no specular part: the sky reflection is darkened where the probes see less light than the sky gives
+ 	// (interiors, under the deck).
+-	if (bool(ddgi_block.data.grid_min.w & DDGI_FLAG_ACTIVE) && !bool(instances.data[instance_index].flags & (INSTANCE_FLAGS_USE_SDFGI | INSTANCE_FLAGS_USE_VOXEL_GI | INSTANCE_FLAGS_USE_GI_BUFFERS))) {
++	if (bool((ddgi_block.volumes[DDGI_VOLUME_WORLD].grid_min.w | ddgi_block.volumes[DDGI_VOLUME_LOCAL].grid_min.w) & DDGI_FLAG_ACTIVE) && !bool(instances.data[instance_index].flags & (INSTANCE_FLAGS_USE_SDFGI | INSTANCE_FLAGS_USE_VOXEL_GI | INSTANCE_FLAGS_USE_GI_BUFFERS))) {
+ 		vec3 ddgi_world_pos = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
+ 		vec3 ddgi_world_normal = normalize(mat3(inv_view_matrix) * indirect_normal);
+ 		vec3 ddgi_world_view = normalize(mat3(inv_view_matrix) * view);
+-		float ddgi_inside;
+-		vec4 ddgi_gi = ddgi_sample(ddgi_world_pos, ddgi_world_normal, ddgi_world_view, ddgi_inside);
+-		if (ddgi_gi.a > 0.0) {
++		float ddgi_amount;
++		vec3 ddgi_ambient = ddgi_apply(ambient_light, ddgi_world_pos, ddgi_world_normal, ddgi_world_view, false, ddgi_amount);
++		if (ddgi_amount > 0.0) {
+ 			const vec3 lum_weights = vec3(0.2126, 0.7152, 0.0722);
+ 			float ambient_lum = dot(ambient_light, lum_weights);
+-			float ddgi_lum = dot(ddgi_gi.rgb, lum_weights);
++			float ddgi_lum = dot(ddgi_ambient, lum_weights);
+ 			float specular_occlusion = clamp(ddgi_lum / max(ambient_lum, 1e-4), 0.0, 1.0);
+-			indirect_specular_light *= mix(1.0, specular_occlusion, ddgi_block.data.misc.x * ddgi_gi.a);
+-			ambient_light = mix(ambient_light, ddgi_gi.rgb, ddgi_gi.a);
++			indirect_specular_light *= mix(1.0, specular_occlusion, ddgi_block.volumes[DDGI_VOLUME_WORLD].misc.x * ddgi_amount);
++			ambient_light = ddgi_ambient;
+ 		}
+ 	}
+ #endif // !USE_LIGHTMAP
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+index 28ecfa255..d448ebf9f 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+@@ -486,16 +486,22 @@ layout(set = 1, binding = 38) uniform texture2D contact_shadow_mask; // Mariner
+ // Mariner E12: DDGI probes (parameters with DDGI_FLAG_ACTIVE clear when the environment has none this frame).
+ #include "../ddgi_data_inc.glsl"
+ layout(set = 1, binding = 39, std140) uniform DDGIBlock {
+-	DDGIData data;
++	DDGIData volumes[DDGI_VOLUME_COUNT];
+ }
+ ddgi_block;
+-layout(set = 1, binding = 40) uniform texture2D ddgi_irradiance;
+-layout(set = 1, binding = 41) uniform texture2D ddgi_distance;
+-layout(set = 1, binding = 42) uniform texture2D ddgi_probe_data;
+-#define DDGI_PARAMS ddgi_block.data
+-#define DDGI_IRRADIANCE ddgi_irradiance
+-#define DDGI_DISTANCE ddgi_distance
+-#define DDGI_PROBE_DATA ddgi_probe_data
++layout(set = 1, binding = 40) uniform texture2D ddgi_irradiance_world;
++layout(set = 1, binding = 41) uniform texture2D ddgi_distance_world;
++layout(set = 1, binding = 42) uniform texture2D ddgi_probe_data_world;
++layout(set = 1, binding = 43) uniform texture2D ddgi_irradiance_local;
++layout(set = 1, binding = 44) uniform texture2D ddgi_distance_local;
++layout(set = 1, binding = 45) uniform texture2D ddgi_probe_data_local;
++#define DDGI_VOLUMES ddgi_block.volumes
++#define DDGI_IRRADIANCE_0 ddgi_irradiance_world
++#define DDGI_DISTANCE_0 ddgi_distance_world
++#define DDGI_PROBE_DATA_0 ddgi_probe_data_world
++#define DDGI_IRRADIANCE_1 ddgi_irradiance_local
++#define DDGI_DISTANCE_1 ddgi_distance_local
++#define DDGI_PROBE_DATA_1 ddgi_probe_data_local
+ #define DDGI_SAMPLER SAMPLER_LINEAR_CLAMP
+ #include "../ddgi_sample_inc.glsl"
+ 
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl
+index dd58e5483..780e8361a 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl
+@@ -40,7 +40,7 @@ scene_data_block;
+ // (binding 4: lights, raytracing_lights_inc.glsl)
+ 
+ layout(set = 0, binding = 5, std140) uniform DDGIBlock {
+-	DDGIData data;
++	DDGIData volumes[DDGI_VOLUME_COUNT];
+ }
+ ddgi_block;
+ 
+@@ -58,9 +58,13 @@ layout(set = 0, binding = 10, std430) restrict writeonly buffer RayBuffer {
+ }
+ ray_buffer;
+ 
+-layout(set = 0, binding = 11) uniform texture2D ddgi_irradiance; // Previous frame.
+-layout(set = 0, binding = 12) uniform texture2D ddgi_distance;
+-layout(set = 0, binding = 13) uniform texture2D ddgi_probe_data; // Probe offsets (previous frame).
++// Both grids (previous frame) for the bounce light at hits.
++layout(set = 0, binding = 11) uniform texture2D ddgi_irradiance_world;
++layout(set = 0, binding = 12) uniform texture2D ddgi_distance_world;
++layout(set = 0, binding = 13) uniform texture2D ddgi_probe_data_world;
++layout(set = 0, binding = 16) uniform texture2D ddgi_irradiance_local;
++layout(set = 0, binding = 17) uniform texture2D ddgi_distance_local;
++layout(set = 0, binding = 18) uniform texture2D ddgi_probe_data_local;
+ 
+ layout(set = 0, binding = 14, std430) restrict readonly buffer ProbeStateBuffer {
+ 	DDGIProbeState probe_state[];
+@@ -82,13 +86,20 @@ layout(push_constant, std430) uniform Params {
+ 	uint flags;
+ 	float ray_length;
+ 	uint slot_count;
++	uint volume; // DDGI_VOLUME_* traced by this dispatch.
++	uint pad0;
++	uint pad1;
++	uint pad2;
+ }
+ params;
+ 
+-#define DDGI_PARAMS ddgi_block.data
+-#define DDGI_IRRADIANCE ddgi_irradiance
+-#define DDGI_DISTANCE ddgi_distance
+-#define DDGI_PROBE_DATA ddgi_probe_data
++#define DDGI_VOLUMES ddgi_block.volumes
++#define DDGI_IRRADIANCE_0 ddgi_irradiance_world
++#define DDGI_DISTANCE_0 ddgi_distance_world
++#define DDGI_PROBE_DATA_0 ddgi_probe_data_world
++#define DDGI_IRRADIANCE_1 ddgi_irradiance_local
++#define DDGI_DISTANCE_1 ddgi_distance_local
++#define DDGI_PROBE_DATA_1 ddgi_probe_data_local
+ #define DDGI_SAMPLER linear_clamp_sampler
+ #include "../ddgi_sample_inc.glsl"
+ 
+@@ -281,7 +292,7 @@ void main() {
+ 		return;
+ 	}
+ 	const uint slot_index = slot_list.slots[gl_GlobalInvocationID.y];
+-	const DDGIData d = ddgi_block.data;
++	const DDGIData d = ddgi_block.volumes[params.volume];
+ 	const ivec3 count = d.probe_count.xyz;
+ 	const uint ray_count = uint(d.probe_count.w);
+ 	if (ray_index >= ray_count || slot_index >= uint(count.x * count.y * count.z)) {
+@@ -293,8 +304,9 @@ void main() {
+ 	// The offset of this slot's probe, if the slot still holds this cell (else the probe starts over at the cell).
+ 	DDGIProbeState state = probe_buffer.probe_state[slot_index];
+ 	vec3 offset = state.cell_age.xyz == cell && (d.grid_min.w & DDGI_FLAG_RELOCATION) != 0 ? state.offset.xyz : vec3(0.0);
+-	vec3 origin = (vec3(cell) + offset) * d.spacing.x;
+-	vec3 dir = normalize(mat3(d.ray_rotation) * ddgi_ray_direction(ray_index, ray_count));
++	// Grid space -> world (the ship's grid moves with the ship; the ray directions of the maps stay in grid space).
++	vec3 origin = (d.grid_to_world * vec4((vec3(cell) + offset) * d.spacing.xyz, 1.0)).xyz;
++	vec3 dir = normalize(mat3(d.grid_to_world) * (mat3(d.ray_rotation) * ddgi_ray_direction(ray_index, ray_count)));
+ 
+ 	vec3 radiance;
+ 	float dist;
+@@ -352,9 +364,8 @@ void main() {
+ 					// Inside the grid the probes give the bounce light, also while they have none yet (they start dark
+ 					// and gather the light bounce by bounce, instead of starting at the sky light and taking many
+ 					// frames to lose it indoors); outside it, the sky / ambient light.
+-					float inside;
+-					vec4 gi = ddgi_sample(h.hit_pos, n, -dir, inside);
+-					indirect = mix(indirect, gi.rgb, inside);
++					float amount;
++					indirect = ddgi_apply(indirect, h.hit_pos, n, -dir, true, amount);
+ 				}
+ 				radiance += diffuse_albedo * (light + indirect);
+ 			}
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_update.glsl b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_update.glsl
+index b2019d1bc..61350b75a 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_update.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_update.glsl
+@@ -24,10 +24,18 @@ layout(local_size_x = DDGI_TILE, local_size_y = DDGI_TILE, local_size_z = 1) in;
+ // clang-format on
+ 
+ layout(set = 0, binding = 0, std140) uniform DDGIBlock {
+-	DDGIData data;
++	DDGIData volumes[DDGI_VOLUME_COUNT];
+ }
+ ddgi_block;
+ 
++layout(push_constant, std430) uniform Params {
++	uint volume; // DDGI_VOLUME_* updated by this dispatch.
++	uint pad0;
++	uint pad1;
++	uint pad2;
++}
++params;
++
+ layout(set = 0, binding = 1, std430) restrict readonly buffer RayBuffer {
+ 	uvec2 rays[];
+ }
+@@ -76,7 +84,7 @@ vec3 ddgi_texel_direction(ivec2 interior, int texels) {
+ }
+ 
+ void main() {
+-	const DDGIData d = ddgi_block.data;
++	const DDGIData d = ddgi_block.volumes[params.volume];
+ 	const ivec3 count = d.probe_count.xyz;
+ 	const uint ray_count = min(uint(d.probe_count.w), uint(DDGI_MAX_RAYS));
+ 	const uint slot_index = slot_list.slots[gl_WorkGroupID.x];
+@@ -170,8 +178,8 @@ void main() {
+ 	if (local_index == 0u) {
+ 		vec3 offset = s_offset;
+ 		if ((d.grid_min.w & DDGI_FLAG_RELOCATION) != 0) {
+-			const float spacing = d.spacing.x;
+-			const float min_frontface = 0.25 * spacing; // Closest surface a probe may have.
++			const vec3 spacing = d.spacing.xyz;
++			const float min_frontface = 0.25 * min(spacing.x, min(spacing.y, spacing.z)); // Closest surface a probe may have.
+ 			float closest_back = 1e27;
+ 			vec3 back_dir = vec3(0.0);
+ 			float closest_front = 1e27;
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_data_rd.h b/servers/rendering/renderer_rd/storage_rd/render_data_rd.h
+index ae0a3d093..d9cab5d43 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_data_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_data_rd.h
+@@ -102,4 +102,6 @@ public:
+ 	const PagedArray<RenderGeometryInstance *> *rt_instances = nullptr;
+ 	/* Mariner E12: omni / spot light instances within the raytracing range (also outside the view frustum). */
+ 	const PagedArray<RID> *rt_lights = nullptr;
++	/* Mariner E12 DG2: DDGI probe volume of the scenario (ship), nullptr for reflection probes. */
++	const RendererSceneRender::DDGIVolumeData *ddgi_volume = nullptr;
+ };
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+index ec083e93b..593e7a3d4 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+@@ -158,14 +158,30 @@ void RenderSceneBuffersRD::free_pathtracing() {
+ 	pathtracing_published_samples.set(0);
+ }
+ 
+-void RenderSceneBuffersRD::free_ddgi() {
++void RenderSceneBuffersRD::free_ddgi_volume(uint32_t p_volume) {
++	ERR_FAIL_UNSIGNED_INDEX(p_volume, uint32_t(DDGI_VOLUME_MAX));
++	DDGIVolume &v = ddgi.volumes[p_volume];
+ 	RD *rd = RD::get_singleton();
+-	RID *rids[] = { &ddgi.irradiance, &ddgi.distance, &ddgi.rays, &ddgi.probe_state, &ddgi.probe_data, &ddgi.slot_list, &ddgi.params_buffer, &ddgi.light_buffer };
++	RID *rids[] = { &v.irradiance, &v.distance, &v.rays, &v.probe_state, &v.probe_data, &v.slot_list };
+ 	for (RID *r : rids) {
+ 		if (r->is_valid()) {
+ 			rd->free_rid(*r);
+ 		}
+ 	}
++	v = DDGIVolume();
++}
++
++void RenderSceneBuffersRD::free_ddgi() {
++	for (uint32_t i = 0; i < DDGI_VOLUME_MAX; i++) {
++		free_ddgi_volume(i);
++	}
++	RD *rd = RD::get_singleton();
++	if (ddgi.params_buffer.is_valid()) {
++		rd->free_rid(ddgi.params_buffer);
++	}
++	if (ddgi.light_buffer.is_valid()) {
++		rd->free_rid(ddgi.light_buffer);
++	}
+ 	ddgi = DDGI();
+ }
+ 
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+index de46d1648..10ff61958 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+@@ -555,25 +555,37 @@ public:
+ 
+ 	/* Dynamic diffuse GI probes (Mariner E12, Environment.ddgi_enabled), owned by the Forward+ renderer. */
+ 
+-	struct DDGI {
++	enum {
++		DDGI_VOLUME_WORLD = 0, // Grid around the camera (Environment).
++		DDGI_VOLUME_LOCAL = 1, // Grid in the frame of a DDGIVolume3D (the ship, DG2).
++		DDGI_VOLUME_MAX = 2,
++	};
++
++	struct DDGIVolume {
+ 		RID irradiance; // RGBA16F atlas: 8x8 octahedral irradiance (+1 texel border) per probe, a = probe active.
+ 		RID distance; // RG16F atlas: 16x16 octahedral mean distance and mean squared distance (+1 texel border).
+ 		RID rays; // Storage buffer: radiance (half rgb) and signed hit distance (half) per ray.
+-		RID probe_state; // Storage buffer per probe slot: ivec4 (world cell, frames since reset), vec4 (offset).
++		RID probe_state; // Storage buffer per probe slot: ivec4 (cell, frames since reset), vec4 (offset).
+ 		RID probe_data; // RGBA16F, one texel per probe slot: offset from the cell (in spacings) for the scene shader.
+ 		RID slot_list; // Storage buffer: the probe slots updated this frame.
+-		uint32_t round_robin = 0; // Next slot of the round robin update (probes per frame).
+-		RID params_buffer; // DDGI parameters (scene shader layout).
+-		RID light_buffer;
+ 		Vector3i probe_count;
+-		Vector3i grid_min; // World cell of the first probe (the grid follows the camera).
++		Vector3i grid_min; // Cell of the first probe (the world grid follows the camera; 0 for the local grid).
+ 		bool has_grid = false;
+-		float probe_spacing = 0.0;
++		Vector3 spacing;
+ 		int rays_per_probe = 0;
++		uint32_t round_robin = 0; // Next slot of the round robin update (probes per frame).
++		bool active = false; // Updated this frame, scene shaders sample it.
++	};
++
++	struct DDGI {
++		DDGIVolume volumes[DDGI_VOLUME_MAX];
++		RID params_buffer; // Parameters of both volumes (scene shader layout).
++		RID light_buffer;
+ 		uint32_t frame_index = 0;
+ 		uint64_t frame = UINT64_MAX; // Frame the probes were last updated in.
+-		bool active = false; // Updated this frame, scene shaders sample it.
++		bool active = false; // Any volume updated this frame.
+ 	} ddgi;
+ 
++	void free_ddgi_volume(uint32_t p_volume);
+ 	void free_ddgi();
+ };
+diff --git a/servers/rendering/renderer_scene_cull.cpp b/servers/rendering/renderer_scene_cull.cpp
+index 36bda89cf..ea06b96e8 100644
+--- a/servers/rendering/renderer_scene_cull.cpp
++++ b/servers/rendering/renderer_scene_cull.cpp
+@@ -464,6 +464,18 @@ void RendererSceneCull::scenario_set_camera_attributes(RID p_scenario, RID p_cam
+ 	scenario->camera_attributes = p_camera_attributes;
+ }
+ 
++void RendererSceneCull::scenario_set_ddgi_volume(RID p_scenario, bool p_enable, const Transform3D &p_transform, const Vector3 &p_size, float p_probe_spacing, int p_rays_per_probe, int p_probes_per_frame) {
++	Scenario *scenario = scenario_owner.get_or_null(p_scenario);
++	ERR_FAIL_NULL(scenario);
++	RendererSceneRender::DDGIVolumeData &v = scenario->ddgi_volume;
++	v.enabled = p_enable;
++	v.transform = p_transform.orthonormalized();
++	v.size = p_size.maxf(0.1);
++	v.probe_spacing = CLAMP(p_probe_spacing, 0.1f, 64.0f);
++	v.rays_per_probe = CLAMP((p_rays_per_probe + 31) / 32 * 32, 32, 256);
++	v.probes_per_frame = MAX(p_probes_per_frame, 0);
++}
++
+ void RendererSceneCull::scenario_set_compositor(RID p_scenario, RID p_compositor) {
+ 	Scenario *scenario = scenario_owner.get_or_null(p_scenario);
+ 	ERR_FAIL_NULL(scenario);
+@@ -3933,9 +3945,11 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
+ 	RENDER_TIMESTAMP("Render 3D Scene");
+ 	scene_render->raytracing_instances = cull.rt_enabled ? &scene_cull_result.rt_geometry_instances : nullptr;
+ 	scene_render->raytracing_lights = cull.rt_enabled ? &scene_cull_result.rt_light_instances : nullptr;
++	scene_render->ddgi_volume = p_reflection_probe.is_null() ? &scenario->ddgi_volume : nullptr;
+ 	scene_render->render_scene(p_render_buffers, p_camera_data, prev_camera_data, scene_cull_result.geometry_instances, scene_cull_result.light_instances, scene_cull_result.reflections, scene_cull_result.voxel_gi_instances, scene_cull_result.decals, scene_cull_result.lightmaps, scene_cull_result.fog_volumes, p_environment, camera_attributes, p_compositor, p_shadow_atlas, occluders_tex, p_reflection_probe.is_valid() ? RID() : scenario->reflection_atlas, p_reflection_probe, p_reflection_probe_pass, p_screen_mesh_lod_threshold, render_shadow_data, max_shadows_used, render_sdfgi_data, cull.sdfgi.region_count, p_window_output_max_value, &sdfgi_update_data, r_render_info);
+ 	scene_render->raytracing_instances = nullptr;
+ 	scene_render->raytracing_lights = nullptr;
++	scene_render->ddgi_volume = nullptr;
+ 
+ 	if (p_viewport.is_valid()) {
+ 		RSG::viewport->viewport_set_prev_camera_data(p_viewport, p_camera_data);
+diff --git a/servers/rendering/renderer_scene_cull.h b/servers/rendering/renderer_scene_cull.h
+index 26bcf2ed0..3783c7fbf 100644
+--- a/servers/rendering/renderer_scene_cull.h
++++ b/servers/rendering/renderer_scene_cull.h
+@@ -342,6 +342,7 @@ public:
+ 		RID compositor;
+ 		RID reflection_probe_shadow_atlas;
+ 		RID reflection_atlas;
++		RendererSceneRender::DDGIVolumeData ddgi_volume; // Mariner E12 DG2.
+ 		uint64_t used_viewport_visibility_bits;
+ 		HashMap<RID, uint64_t> viewport_visibility_masks;
+ 
+@@ -374,6 +375,7 @@ public:
+ 
+ 	virtual void scenario_set_environment(RID p_scenario, RID p_environment);
+ 	virtual void scenario_set_camera_attributes(RID p_scenario, RID p_attributes);
++	virtual void scenario_set_ddgi_volume(RID p_scenario, bool p_enable, const Transform3D &p_transform, const Vector3 &p_size, float p_probe_spacing, int p_rays_per_probe, int p_probes_per_frame);
+ 	virtual void scenario_set_fallback_environment(RID p_scenario, RID p_environment);
+ 	virtual void scenario_set_compositor(RID p_scenario, RID p_compositor);
+ 	virtual void scenario_set_reflection_atlas_size(RID p_scenario, int p_reflection_size, int p_reflection_count);
+diff --git a/servers/rendering/renderer_scene_render.h b/servers/rendering/renderer_scene_render.h
+index 9f349204c..3333a3e88 100644
+--- a/servers/rendering/renderer_scene_render.h
++++ b/servers/rendering/renderer_scene_render.h
+@@ -368,6 +368,18 @@ public:
+ 	const PagedArray<RenderGeometryInstance *> *raytracing_instances = nullptr;
+ 	// Mariner E12: light instances (omni / spot) within the raytracing range, nullptr without a raytracing scene.
+ 	const PagedArray<RID> *raytracing_lights = nullptr;
++
++	// Mariner E12 DG2: DDGI probe volume of the scenario in a moving frame (the ship), see
++	// RenderingServer.scenario_set_ddgi_volume(); set by RendererSceneCull for the next render_scene() call.
++	struct DDGIVolumeData {
++		bool enabled = false;
++		Transform3D transform; // Center and orientation (scale ignored).
++		Vector3 size = Vector3(10, 4, 10);
++		float probe_spacing = 1.0;
++		int rays_per_probe = 128;
++		int probes_per_frame = 0;
++	};
++	const DDGIVolumeData *ddgi_volume = nullptr;
+ 	// Whether the renderer can build a raytracing scene (Forward+, ray query support, project setting on).
+ 	virtual bool raytracing_scene_is_supported() const { return false; }
+ 	virtual void set_time(double p_time, double p_step) = 0;
+diff --git a/servers/rendering/rendering_method.h b/servers/rendering/rendering_method.h
+index 392d73923..f3368bd90 100644
+--- a/servers/rendering/rendering_method.h
++++ b/servers/rendering/rendering_method.h
+@@ -70,6 +70,7 @@ public:
+ 
+ 	virtual void scenario_set_environment(RID p_scenario, RID p_environment) = 0;
+ 	virtual void scenario_set_camera_attributes(RID p_scenario, RID p_attributes) = 0;
++	virtual void scenario_set_ddgi_volume(RID p_scenario, bool p_enable, const Transform3D &p_transform, const Vector3 &p_size, float p_probe_spacing, int p_rays_per_probe, int p_probes_per_frame) = 0;
+ 	virtual void scenario_set_fallback_environment(RID p_scenario, RID p_environment) = 0;
+ 	virtual void scenario_set_compositor(RID p_scenario, RID p_compositor) = 0;
+ 	virtual void scenario_set_reflection_atlas_size(RID p_scenario, int p_reflection_size, int p_reflection_count) = 0;
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index bfdf085f8..8d313bf8f 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -3236,6 +3236,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("scenario_set_environment", "scenario", "environment"), &RenderingServer::scenario_set_environment);
+ 	ClassDB::bind_method(D_METHOD("scenario_set_fallback_environment", "scenario", "environment"), &RenderingServer::scenario_set_fallback_environment);
+ 	ClassDB::bind_method(D_METHOD("scenario_set_camera_attributes", "scenario", "effects"), &RenderingServer::scenario_set_camera_attributes);
++	ClassDB::bind_method(D_METHOD("scenario_set_ddgi_volume", "scenario", "enable", "transform", "size", "probe_spacing", "rays_per_probe", "probes_per_frame"), &RenderingServer::scenario_set_ddgi_volume);
+ 	ClassDB::bind_method(D_METHOD("scenario_set_compositor", "scenario", "compositor"), &RenderingServer::scenario_set_compositor);
+ 
+ 	/* INSTANCE */
+@@ -3818,6 +3819,7 @@ void RenderingServer::init() {
+ 
+ 	// Raytracing scene (TLAS of the visible scene for compositor effects, Forward+ on Vulkan with ray query support).
+ 	GLOBAL_DEF_RST("rendering/raytracing/scene_acceleration_structures", false);
++	GLOBAL_DEF("rendering/raytracing/include_indirect_multimesh", false); // Mariner E12 DG2.
+ 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/raytracing/multimesh_merged_blas_max_triangles", PROPERTY_HINT_RANGE, "0,16777216,1"), 1048576);
+ 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/raytracing/deformed_mesh_cache_ttl_frames", PROPERTY_HINT_RANGE, "1,3600,1"), 60);
+ 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/raytracing/multimesh_blas_cache_ttl_frames", PROPERTY_HINT_RANGE, "1,18000,1"), 3600);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 627aafe2d..4078a2d3a 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -735,6 +735,7 @@ public:
+ 	virtual void scenario_set_environment(RID p_scenario, RID p_environment) = 0;
+ 	virtual void scenario_set_fallback_environment(RID p_scenario, RID p_environment) = 0;
+ 	virtual void scenario_set_camera_attributes(RID p_scenario, RID p_camera_attributes) = 0;
++	virtual void scenario_set_ddgi_volume(RID p_scenario, bool p_enable, const Transform3D &p_transform, const Vector3 &p_size, float p_probe_spacing, int p_rays_per_probe, int p_probes_per_frame) = 0;
+ 	virtual void scenario_set_compositor(RID p_scenario, RID p_compositor) = 0;
+ 
+ 	/* INSTANCING API */
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 2e12738ed..b9389834e 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -942,6 +942,7 @@ public:
+ 
+ 	FUNC2(scenario_set_environment, RID, RID)
+ 	FUNC2(scenario_set_camera_attributes, RID, RID)
++	FUNC7(scenario_set_ddgi_volume, RID, bool, const Transform3D &, const Vector3 &, float, int, int)
+ 	FUNC2(scenario_set_fallback_environment, RID, RID)
+ 	FUNC2(scenario_set_compositor, RID, RID)
+ 
+diff --git a/servers/rendering/storage/environment_storage.cpp b/servers/rendering/storage/environment_storage.cpp
+index 99f652714..0ac42faf7 100644
+--- a/servers/rendering/storage/environment_storage.cpp
++++ b/servers/rendering/storage/environment_storage.cpp
+@@ -1028,6 +1028,12 @@ Vector3i RendererEnvironmentStorage::ddgi_clamp_probe_count(const Vector3i &p_co
+ 	return c;
+ }
+ 
++Vector3i RendererEnvironmentStorage::ddgi_volume_probe_count(const Vector3 &p_size, float p_spacing) {
++	const float spacing = MAX(p_spacing, 0.01f);
++	const Vector3 s = p_size.maxf(0.0);
++	return ddgi_clamp_probe_count(Vector3i(int(Math::round(s.x / spacing)) + 1, int(Math::round(s.y / spacing)) + 1, int(Math::round(s.z / spacing)) + 1));
++}
++
+ void RendererEnvironmentStorage::environment_set_ddgi(RID p_env, bool p_enable, const Vector3i &p_probe_count, float p_probe_spacing, int p_rays_per_probe, float p_hysteresis, float p_energy, float p_bias, float p_specular_occlusion) {
+ 	Environment *env = environment_owner.get_or_null(p_env);
+ 	ERR_FAIL_NULL(env);
+diff --git a/servers/rendering/storage/environment_storage.h b/servers/rendering/storage/environment_storage.h
+index 462c2e239..855e99f9c 100644
+--- a/servers/rendering/storage/environment_storage.h
++++ b/servers/rendering/storage/environment_storage.h
+@@ -369,6 +369,8 @@ public:
+ 
+ 	// Dynamic diffuse GI probes (Mariner E12)
+ 	static Vector3i ddgi_clamp_probe_count(const Vector3i &p_count);
++	// Probes per axis of a DDGI volume box (DG2): about one per spacing, corners included, within the atlas limits.
++	static Vector3i ddgi_volume_probe_count(const Vector3 &p_size, float p_spacing);
+ 	void environment_set_ddgi(RID p_env, bool p_enable, const Vector3i &p_probe_count, float p_probe_spacing, int p_rays_per_probe, float p_hysteresis, float p_energy, float p_bias, float p_specular_occlusion);
+ 	bool environment_get_ddgi_enabled(RID p_env) const;
+ 	Vector3i environment_get_ddgi_probe_count(RID p_env) const;
+diff --git a/tests/mariner/test_mariner_ddgi.cpp b/tests/mariner/test_mariner_ddgi.cpp
+index 431ace6db..920a18d57 100644
+--- a/tests/mariner/test_mariner_ddgi.cpp
++++ b/tests/mariner/test_mariner_ddgi.cpp
+@@ -32,9 +32,11 @@
+ 
+ TEST_FORCE_LINK(test_mariner_ddgi)
+ 
++#include "core/config/project_settings.h"
+ #include "core/object/class_db.h"
+ #include "core/object/method_bind.h"
+ #include "core/templates/hash_set.h"
++#include "scene/3d/ddgi_volume_3d.h"
+ #include "scene/resources/environment.h"
+ #include "servers/rendering/renderer_rd/forward_clustered/render_ddgi.h"
+ #include "servers/rendering/rendering_server.h"
+@@ -180,7 +182,8 @@ TEST_CASE("[Mariner][E12] Atlas layout and ray rotations") {
+ 		CHECK(b.is_equal_approx(RenderDDGI::ray_rotation(frame)));
+ 		CHECK_FALSE(b.is_equal_approx(RenderDDGI::ray_rotation(frame + 1)));
+ 	}
+-	CHECK(sizeof(DDGI_Params) == 144);
++	CHECK(sizeof(DDGI_Params) == 272);
++	CHECK(sizeof(DDGI_ParamsBlock) == 544);
+ }
+ 
+ TEST_CASE("[Mariner][E12] Probe slots to update: new cells first, then round robin") {
+@@ -236,4 +239,64 @@ TEST_CASE("[Mariner][E12] Probe slots to update: new cells first, then round rob
+ 	CHECK(unique.size() == 12); // No slot twice (two work groups would write the same texels).
+ }
+ 
++TEST_CASE("[Mariner][E12] DDGIVolume3D: properties, probe layout and the RenderingServer method") {
++	struct Prop {
++		const char *name;
++		Variant value;
++	};
++	const Prop props[] = {
++		{ "size", Vector3(20, 8, 60) },
++		{ "probe_spacing", 1.0 },
++		{ "rays_per_probe", 128 },
++		{ "probes_per_frame", 0 },
++	};
++	for (const Prop &p : props) {
++		bool valid = false;
++		Variant def = ClassDB::class_get_default_property_value("DDGIVolume3D", p.name, &valid);
++		CHECK_MESSAGE(valid, p.name);
++		CHECK_MESSAGE(def == p.value, p.name);
++	}
++	DDGIVolume3D *v = memnew(DDGIVolume3D);
++	v->set_size(Vector3(-1, 4, 10));
++	CHECK(v->get_size() == Vector3(0.1, 4, 10));
++	v->set_rays_per_probe(70);
++	CHECK(v->get_rays_per_probe() == 96);
++	v->set_probe_spacing(0.0);
++	CHECK(v->get_probe_spacing() == doctest::Approx(0.1));
++	CHECK(v->get_aabb() == AABB(Vector3(-0.05, -2, -5), Vector3(0.1, 4, 10)));
++	memdelete(v);
++
++	// About one probe per spacing, corners included; a long ship hits the x limit and the spacing grows.
++	CHECK(DDGIVolume3D::probe_count_for(Vector3(10, 4, 20), 1.0) == Vector3i(11, 5, 21));
++	CHECK(DDGIVolume3D::probe_count_for(Vector3(120, 20, 18), 1.0).x == 64);
++
++	Vector3i count;
++	Vector3 spacing;
++	Transform3D g2w;
++	const Transform3D ship(Basis(Vector3(0, 1, 0), 0.5), Vector3(100, 2, -40));
++	RenderDDGI::local_volume_layout(ship, Vector3(10, 4, 20), 1.0, count, spacing, g2w);
++	CHECK(count == Vector3i(11, 5, 21));
++	CHECK(spacing.is_equal_approx(Vector3(1, 1, 1)));
++	// Probe (0, 0, 0) at the box corner, the last probe at the opposite corner, in the ship's frame.
++	CHECK(g2w.xform(Vector3()).is_equal_approx(ship.xform(Vector3(-5, -2, -10))));
++	CHECK(g2w.xform(Vector3(10, 4, 20)).is_equal_approx(ship.xform(Vector3(5, 2, 10))));
++	RenderDDGI::local_volume_layout(ship, Vector3(120, 20, 18), 1.0, count, spacing, g2w);
++	CHECK(spacing.x == doctest::Approx(120.0 / 63.0));
++	CHECK(count.x * count.y <= 896);
++	CHECK(count.x * count.y * count.z <= 16384);
++	CHECK(spacing.y == doctest::Approx(20.0 / (count.y - 1)));
++	// Scale of the node does not reach the grid (rigid).
++	RenderDDGI::local_volume_layout(Transform3D(Basis().scaled(Vector3(2, 2, 2)), Vector3()), Vector3(4, 4, 4), 1.0, count, spacing, g2w);
++	CHECK(g2w.basis.is_orthonormal());
++
++	MethodBind *m = ClassDB::get_method("RenderingServer", "scenario_set_ddgi_volume");
++	REQUIRE(m != nullptr);
++	CHECK(m->get_argument_count() == 7);
++	CHECK(m->get_argument_type(2) == Variant::TRANSFORM3D);
++
++	// Indirect MultiMesh (GPU culled per camera) stays out of the raytracing scene by default.
++	CHECK(ProjectSettings::get_singleton()->has_setting("rendering/raytracing/include_indirect_multimesh"));
++	CHECK_FALSE(bool(GLOBAL_GET("rendering/raytracing/include_indirect_multimesh")));
++}
++
+ } // namespace TestMarinerDDGI
+-- 
+2.43.0
+

@@ -1,0 +1,841 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 11 Nov 2026 02:28:58 +0000
+Subject: [PATCH 055/119] Mariner G2: auto exposure from a histogram of the log
+ luminance
+
+CameraAttributes.auto_exposure_mode = Histogram (RS.camera_attributes_set_
+auto_exposure_histogram): the scene is measured by a histogram of the log
+luminance instead of the average of the frame (CryEngine's AutoExposure,
+X-Ray's net472; own implementation):
+* BUILD: the luminance of every pixel (the largest channel, as the average
+  mode) into 64 bins over the clamp range and 2 stops either side, weighted by
+  a Gaussian around the center (auto_exposure_center_weight); each bin also sums
+  where in it its pixels are, so the mean does not snap to bin centers;
+* RESOLVE: the weighted mean log luminance between auto_exposure_low_percentile
+  (0.5: the darker half left out) and auto_exposure_high_percentile (0.98: the
+  sun, lamps, a window left out), adapted in log space with auto_exposure_speed
+  toward brighter and auto_exposure_speed_dark toward darker scenes, clamped,
+  written as the 1x1 luminance the tone mapper and glow read (as the average
+  mode). Compute only: the raster effects (Mobile) keep the average.
+
+engine/tests/g/auto_exposure.gd (unshaded scene): the wall 0.402 in both modes;
+a lamp of 1.4 % of the frame at 300x the wall - average 0.402 -> 0.076,
+histogram 0.402 -> 0.402; 0.6 s after a 16x brighter scene the exposure has
+gone all the way (1.00), 0.6 s after a 16x darker one a quarter (0.26); bright
+corners - the center 0.084 with center weight 0, 0.352 with 1.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/CameraAttributes.xml              |  24 +++
+ doc/classes/RenderingServer.xml               |  12 ++
+ scene/resources/camera_attributes.cpp         |  80 ++++++++++
+ scene/resources/camera_attributes.h           |  28 ++++
+ .../renderer_rd/effects/luminance.cpp         |  83 +++++++++++
+ .../rendering/renderer_rd/effects/luminance.h |  40 +++++
+ .../renderer_rd/renderer_scene_render_rd.cpp  |  11 +-
+ .../shaders/effects/luminance_histogram.glsl  | 141 ++++++++++++++++++
+ servers/rendering/rendering_server.cpp        |   1 +
+ servers/rendering/rendering_server.h          |   1 +
+ servers/rendering/rendering_server_default.h  |   1 +
+ .../storage/camera_attributes_storage.cpp     |  23 +++
+ .../storage/camera_attributes_storage.h       |  16 ++
+ tests/mariner/test_mariner_g2.cpp             |  88 +++++++++++
+ 14 files changed, 548 insertions(+), 1 deletion(-)
+ create mode 100644 servers/rendering/renderer_rd/shaders/effects/luminance_histogram.glsl
+ create mode 100644 tests/mariner/test_mariner_g2.cpp
+
+diff --git a/doc/classes/CameraAttributes.xml b/doc/classes/CameraAttributes.xml
+index f89c4cccbd..357171583f 100644
+--- a/doc/classes/CameraAttributes.xml
++++ b/doc/classes/CameraAttributes.xml
+@@ -12,16 +12,32 @@
+ 	<tutorials>
+ 	</tutorials>
+ 	<members>
++		<member name="auto_exposure_center_weight" type="float" setter="set_auto_exposure_center_weight" getter="get_auto_exposure_center_weight" default="0.5">
++			With [constant AUTO_EXPOSURE_MODE_HISTOGRAM]: [code]0.0[/code] weighs the whole frame alike, [code]1.0[/code] by a Gaussian around its center (exposes for what is in the middle of the view).
++		</member>
+ 		<member name="auto_exposure_enabled" type="bool" setter="set_auto_exposure_enabled" getter="is_auto_exposure_enabled" default="false">
+ 			If [code]true[/code], enables the tonemapping auto exposure mode of the scene renderer. If [code]true[/code], the renderer will automatically determine the exposure setting to adapt to the scene's illumination and the observed light.
+ 			[b]Note:[/b] Auto-exposure is only supported in the Forward+ rendering method, not Mobile or Compatibility.
+ 		</member>
++		<member name="auto_exposure_high_percentile" type="float" setter="set_auto_exposure_high_percentile" getter="get_auto_exposure_high_percentile" default="0.98">
++			With [constant AUTO_EXPOSURE_MODE_HISTOGRAM]: the part of the frame's weight below which the measurement ends; the brightest rest is left out, e.g. [code]0.98[/code] ignores the brightest 2%: the sun, lamps, a window.
++		</member>
++		<member name="auto_exposure_low_percentile" type="float" setter="set_auto_exposure_low_percentile" getter="get_auto_exposure_low_percentile" default="0.5">
++			With [constant AUTO_EXPOSURE_MODE_HISTOGRAM]: the darker part of the frame (fraction of its weight) left out of the measurement, e.g. [code]0.5[/code] measures the brighter half: dark corners and shadows do not brighten the picture.
++		</member>
++		<member name="auto_exposure_mode" type="int" setter="set_auto_exposure_mode" getter="get_auto_exposure_mode" enum="CameraAttributes.AutoExposureMode" default="0">
++			How the auto exposure measures the scene. [constant AUTO_EXPOSURE_MODE_AVERAGE] (the default) averages the luminance of the whole frame: a small very bright light (the sun, a lamp, a window) darkens everything. [constant AUTO_EXPOSURE_MODE_HISTOGRAM] (Mariner G2) builds a histogram of the log luminance and exposes for the mean between [member auto_exposure_low_percentile] and [member auto_exposure_high_percentile], center weighted ([member auto_exposure_center_weight]), with a separate speed toward darker scenes ([member auto_exposure_speed_dark]).
++			[b]Note:[/b] The histogram needs compute: on the Mobile renderer (raster effects) the average is used.
++		</member>
+ 		<member name="auto_exposure_scale" type="float" setter="set_auto_exposure_scale" getter="get_auto_exposure_scale" default="0.4">
+ 			The scale of the auto exposure effect. Affects the intensity of auto exposure.
+ 		</member>
+ 		<member name="auto_exposure_speed" type="float" setter="set_auto_exposure_speed" getter="get_auto_exposure_speed" default="0.5">
+ 			The speed of the auto exposure effect. Affects the time needed for the camera to perform auto exposure.
+ 		</member>
++		<member name="auto_exposure_speed_dark" type="float" setter="set_auto_exposure_speed_dark" getter="get_auto_exposure_speed_dark" default="0.25">
++			With [constant AUTO_EXPOSURE_MODE_HISTOGRAM]: the speed of the adaptation toward a darker scene (going from the deck into a cabin); [member auto_exposure_speed] is the speed toward a brighter one. The adaptation is exponential in log luminance: [code]1 - exp(-speed * time)[/code] of the way per step.
++		</member>
+ 		<member name="exposure_multiplier" type="float" setter="set_exposure_multiplier" getter="get_exposure_multiplier" default="1.0">
+ 			Multiplier for the exposure amount. A higher value results in a brighter image.
+ 		</member>
+@@ -95,4 +111,12 @@
+ 			Longest blur, as a fraction of the view's height ([code]0.04[/code]: 43 pixels at 1080p). Longer blur costs more (larger tiles to search).
+ 		</member>
+ 	</members>
++	<constants>
++		<constant name="AUTO_EXPOSURE_MODE_AVERAGE" value="0" enum="AutoExposureMode">
++			The average luminance of the frame (stock Godot).
++		</constant>
++		<constant name="AUTO_EXPOSURE_MODE_HISTOGRAM" value="1" enum="AutoExposureMode">
++			A histogram of the log luminance between two percentiles, center weighted (Mariner G2).
++		</constant>
++	</constants>
+ </class>
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index 241dc4ecf5..2f8527b46b 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -63,6 +63,18 @@
+ 				Sets the parameters to use with the auto-exposure effect. These parameters take on the same meaning as their counterparts in [CameraAttributes] and [CameraAttributesPractical].
+ 			</description>
+ 		</method>
++		<method name="camera_attributes_set_auto_exposure_histogram">
++			<return type="void" />
++			<param index="0" name="camera_attributes" type="RID" />
++			<param index="1" name="histogram" type="bool" />
++			<param index="2" name="low_percentile" type="float" />
++			<param index="3" name="high_percentile" type="float" />
++			<param index="4" name="center_weight" type="float" />
++			<param index="5" name="speed_dark" type="float" />
++			<description>
++				Sets the histogram auto exposure of the camera attributes (Mariner G2): [param histogram] [code]true[/code] measures the scene by a histogram of the log luminance between [param low_percentile] and [param high_percentile] of its weight, center weighted by [param center_weight], adapting toward darker scenes at [param speed_dark]. See [member CameraAttributes.auto_exposure_mode].
++			</description>
++		</method>
+ 		<method name="camera_attributes_set_dof_blur">
+ 			<return type="void" />
+ 			<param index="0" name="camera_attributes" type="RID" />
+diff --git a/scene/resources/camera_attributes.cpp b/scene/resources/camera_attributes.cpp
+index 0beee2d765..a355c357b4 100644
+--- a/scene/resources/camera_attributes.cpp
++++ b/scene/resources/camera_attributes.cpp
+@@ -98,6 +98,60 @@ RID CameraAttributes::get_rid() const {
+ 	return camera_attributes;
+ }
+ 
++// Mariner G2.
++void CameraAttributes::_update_auto_exposure_histogram() {
++	RS::get_singleton()->camera_attributes_set_auto_exposure_histogram(get_rid(), auto_exposure_mode == AUTO_EXPOSURE_MODE_HISTOGRAM, auto_exposure_low_percentile, auto_exposure_high_percentile, auto_exposure_center_weight, auto_exposure_speed_dark);
++	emit_changed();
++}
++
++void CameraAttributes::set_auto_exposure_mode(AutoExposureMode p_mode) {
++	auto_exposure_mode = p_mode;
++	_update_auto_exposure_histogram();
++	notify_property_list_changed();
++}
++
++CameraAttributes::AutoExposureMode CameraAttributes::get_auto_exposure_mode() const {
++	return auto_exposure_mode;
++}
++
++void CameraAttributes::set_auto_exposure_low_percentile(float p_percentile) {
++	auto_exposure_low_percentile = CLAMP(p_percentile, 0.0f, 0.99f);
++	auto_exposure_high_percentile = MAX(auto_exposure_high_percentile, auto_exposure_low_percentile + 0.01f);
++	_update_auto_exposure_histogram();
++}
++
++float CameraAttributes::get_auto_exposure_low_percentile() const {
++	return auto_exposure_low_percentile;
++}
++
++void CameraAttributes::set_auto_exposure_high_percentile(float p_percentile) {
++	auto_exposure_high_percentile = CLAMP(p_percentile, 0.01f, 1.0f);
++	auto_exposure_low_percentile = MIN(auto_exposure_low_percentile, auto_exposure_high_percentile - 0.01f);
++	_update_auto_exposure_histogram();
++}
++
++float CameraAttributes::get_auto_exposure_high_percentile() const {
++	return auto_exposure_high_percentile;
++}
++
++void CameraAttributes::set_auto_exposure_center_weight(float p_weight) {
++	auto_exposure_center_weight = CLAMP(p_weight, 0.0f, 1.0f);
++	_update_auto_exposure_histogram();
++}
++
++float CameraAttributes::get_auto_exposure_center_weight() const {
++	return auto_exposure_center_weight;
++}
++
++void CameraAttributes::set_auto_exposure_speed_dark(float p_speed) {
++	auto_exposure_speed_dark = MAX(p_speed, 0.0f);
++	_update_auto_exposure_histogram();
++}
++
++float CameraAttributes::get_auto_exposure_speed_dark() const {
++	return auto_exposure_speed_dark;
++}
++
+ void CameraAttributes::_update_motion_blur() {
+ 	RS::get_singleton()->camera_attributes_set_motion_blur(get_rid(), motion_blur_enabled, motion_blur_intensity, motion_blur_camera_motion, motion_blur_max_length);
+ }
+@@ -316,6 +370,12 @@ void CameraAttributes::_validate_property(PropertyInfo &p_property) const {
+ 		p_property.usage = PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL;
+ 		return;
+ 	}
++
++	// Mariner G2: the histogram settings with the histogram mode.
++	if ((p_property.name == "auto_exposure_low_percentile" || p_property.name == "auto_exposure_high_percentile" || p_property.name == "auto_exposure_center_weight" || p_property.name == "auto_exposure_speed_dark") && auto_exposure_mode != AUTO_EXPOSURE_MODE_HISTOGRAM) {
++		p_property.usage = PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL;
++		return;
++	}
+ }
+ 
+ void CameraAttributes::_bind_methods() {
+@@ -340,6 +400,25 @@ void CameraAttributes::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "auto_exposure_scale", PROPERTY_HINT_RANGE, "0.01,64,0.01"), "set_auto_exposure_scale", "get_auto_exposure_scale");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "auto_exposure_speed", PROPERTY_HINT_RANGE, "0.01,64,0.01"), "set_auto_exposure_speed", "get_auto_exposure_speed");
+ 
++	// Mariner G2.
++	ClassDB::bind_method(D_METHOD("set_auto_exposure_mode", "mode"), &CameraAttributes::set_auto_exposure_mode);
++	ClassDB::bind_method(D_METHOD("get_auto_exposure_mode"), &CameraAttributes::get_auto_exposure_mode);
++	ClassDB::bind_method(D_METHOD("set_auto_exposure_low_percentile", "percentile"), &CameraAttributes::set_auto_exposure_low_percentile);
++	ClassDB::bind_method(D_METHOD("get_auto_exposure_low_percentile"), &CameraAttributes::get_auto_exposure_low_percentile);
++	ClassDB::bind_method(D_METHOD("set_auto_exposure_high_percentile", "percentile"), &CameraAttributes::set_auto_exposure_high_percentile);
++	ClassDB::bind_method(D_METHOD("get_auto_exposure_high_percentile"), &CameraAttributes::get_auto_exposure_high_percentile);
++	ClassDB::bind_method(D_METHOD("set_auto_exposure_center_weight", "weight"), &CameraAttributes::set_auto_exposure_center_weight);
++	ClassDB::bind_method(D_METHOD("get_auto_exposure_center_weight"), &CameraAttributes::get_auto_exposure_center_weight);
++	ClassDB::bind_method(D_METHOD("set_auto_exposure_speed_dark", "speed"), &CameraAttributes::set_auto_exposure_speed_dark);
++	ClassDB::bind_method(D_METHOD("get_auto_exposure_speed_dark"), &CameraAttributes::get_auto_exposure_speed_dark);
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "auto_exposure_mode", PROPERTY_HINT_ENUM, "Average,Histogram"), "set_auto_exposure_mode", "get_auto_exposure_mode");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "auto_exposure_low_percentile", PROPERTY_HINT_RANGE, "0,0.99,0.01"), "set_auto_exposure_low_percentile", "get_auto_exposure_low_percentile");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "auto_exposure_high_percentile", PROPERTY_HINT_RANGE, "0.01,1,0.001"), "set_auto_exposure_high_percentile", "get_auto_exposure_high_percentile");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "auto_exposure_center_weight", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_auto_exposure_center_weight", "get_auto_exposure_center_weight");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "auto_exposure_speed_dark", PROPERTY_HINT_RANGE, "0.01,64,0.01"), "set_auto_exposure_speed_dark", "get_auto_exposure_speed_dark");
++	BIND_ENUM_CONSTANT(AUTO_EXPOSURE_MODE_AVERAGE);
++	BIND_ENUM_CONSTANT(AUTO_EXPOSURE_MODE_HISTOGRAM);
++
+ 	ClassDB::bind_method(D_METHOD("set_motion_blur_enabled", "enabled"), &CameraAttributes::set_motion_blur_enabled);
+ 	ClassDB::bind_method(D_METHOD("is_motion_blur_enabled"), &CameraAttributes::is_motion_blur_enabled);
+ 	ClassDB::bind_method(D_METHOD("set_motion_blur_intensity", "intensity"), &CameraAttributes::set_motion_blur_intensity);
+@@ -412,6 +491,7 @@ void CameraAttributes::_bind_methods() {
+ 
+ CameraAttributes::CameraAttributes() {
+ 	camera_attributes = RS::get_singleton()->camera_attributes_create();
++	RS::get_singleton()->camera_attributes_set_auto_exposure_histogram(camera_attributes, false, auto_exposure_low_percentile, auto_exposure_high_percentile, auto_exposure_center_weight, auto_exposure_speed_dark); // Mariner G2.
+ }
+ 
+ CameraAttributes::~CameraAttributes() {
+diff --git a/scene/resources/camera_attributes.h b/scene/resources/camera_attributes.h
+index 55d3dc9e42..9d93226a1a 100644
+--- a/scene/resources/camera_attributes.h
++++ b/scene/resources/camera_attributes.h
+@@ -37,6 +37,13 @@
+ class CameraAttributes : public Resource {
+ 	GDCLASS(CameraAttributes, Resource);
+ 
++public:
++	// Mariner G2.
++	enum AutoExposureMode {
++		AUTO_EXPOSURE_MODE_AVERAGE,
++		AUTO_EXPOSURE_MODE_HISTOGRAM,
++	};
++
+ private:
+ 	RID camera_attributes;
+ 
+@@ -55,6 +62,14 @@ protected:
+ 	float auto_exposure_scale = 0.4;
+ 	virtual void _update_auto_exposure() {}
+ 
++	// Mariner G2: exposure from a histogram of the log luminance.
++	AutoExposureMode auto_exposure_mode = AUTO_EXPOSURE_MODE_AVERAGE;
++	float auto_exposure_low_percentile = 0.5;
++	float auto_exposure_high_percentile = 0.98;
++	float auto_exposure_center_weight = 0.5;
++	float auto_exposure_speed_dark = 0.25;
++	void _update_auto_exposure_histogram();
++
+ 	// Mariner E15a: motion blur.
+ 	bool motion_blur_enabled = false;
+ 	float motion_blur_intensity = 0.5;
+@@ -94,6 +109,17 @@ public:
+ 	float get_exposure_sensitivity() const;
+ 
+ 	void set_auto_exposure_enabled(bool p_enabled);
++	// Mariner G2.
++	void set_auto_exposure_mode(AutoExposureMode p_mode);
++	AutoExposureMode get_auto_exposure_mode() const;
++	void set_auto_exposure_low_percentile(float p_percentile);
++	float get_auto_exposure_low_percentile() const;
++	void set_auto_exposure_high_percentile(float p_percentile);
++	float get_auto_exposure_high_percentile() const;
++	void set_auto_exposure_center_weight(float p_weight);
++	float get_auto_exposure_center_weight() const;
++	void set_auto_exposure_speed_dark(float p_speed);
++	float get_auto_exposure_speed_dark() const;
+ 	bool is_auto_exposure_enabled() const;
+ 	void set_auto_exposure_speed(float p_auto_exposure_speed);
+ 	float get_auto_exposure_speed() const;
+@@ -251,3 +277,5 @@ public:
+ 	CameraAttributesPhysical();
+ 	~CameraAttributesPhysical();
+ };
++
++VARIANT_ENUM_CAST(CameraAttributes::AutoExposureMode); // Mariner G2.
+diff --git a/servers/rendering/renderer_rd/effects/luminance.cpp b/servers/rendering/renderer_rd/effects/luminance.cpp
+index 7d83aa1b3d..57346a0ef6 100644
+--- a/servers/rendering/renderer_rd/effects/luminance.cpp
++++ b/servers/rendering/renderer_rd/effects/luminance.cpp
+@@ -68,6 +68,16 @@ Luminance::Luminance(bool p_prefer_raster_effects) {
+ 		for (int i = 0; i < LUMINANCE_REDUCE_FRAGMENT_MAX; i++) {
+ 			luminance_reduce_raster.pipelines[i].clear();
+ 		}
++
++		// Mariner G2.
++		Vector<String> histogram_modes;
++		histogram_modes.push_back("\n#define MODE_BUILD\n");
++		histogram_modes.push_back("\n#define MODE_RESOLVE\n");
++		luminance_histogram.shader.initialize(histogram_modes);
++		luminance_histogram.shader_version = luminance_histogram.shader.version_create();
++		for (int i = 0; i < LUMINANCE_HISTOGRAM_MAX; i++) {
++			luminance_histogram.pipelines[i] = RD::get_singleton()->compute_pipeline_create(luminance_histogram.shader.version_get_shader(luminance_histogram.shader_version, i));
++		}
+ 	}
+ }
+ 
+@@ -76,6 +86,7 @@ Luminance::~Luminance() {
+ 		luminance_reduce_raster.shader.version_free(luminance_reduce_raster.shader_version);
+ 	} else {
+ 		luminance_reduce.shader.version_free(luminance_reduce.shader_version);
++		luminance_histogram.shader.version_free(luminance_histogram.shader_version); // Mariner G2.
+ 	}
+ }
+ 
+@@ -130,6 +141,11 @@ void Luminance::LuminanceBuffers::free_data() {
+ 		RD::get_singleton()->free_rid(current);
+ 		current = RID();
+ 	}
++
++	if (histogram.is_valid()) {
++		RD::get_singleton()->free_rid(histogram); // Mariner G2.
++		histogram = RID();
++	}
+ }
+ 
+ Ref<Luminance::LuminanceBuffers> Luminance::get_luminance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers) {
+@@ -255,3 +271,70 @@ void Luminance::luminance_reduction(RID p_source_texture, const Size2i p_source_
+ 
+ 	SWAP(p_luminance_buffers->current, p_luminance_buffers->reduce.write[p_luminance_buffers->reduce.size() - 1]);
+ }
++
++// Mariner G2.
++
++void Luminance::histogram_log_range(float p_min_luminance, float p_max_luminance, float &r_log_min, float &r_log_range) {
++	const float lo = Math::log2(MAX(p_min_luminance, 1e-8f));
++	const float hi = Math::log2(MAX(p_max_luminance, MAX(p_min_luminance, 1e-8f) * 2.0f));
++	r_log_min = lo - 2.0f;
++	r_log_range = (hi + 2.0f) - r_log_min;
++}
++
++void Luminance::luminance_histogram_exposure(RID p_source_texture, const Size2i p_source_size, Ref<LuminanceBuffers> p_luminance_buffers, float p_min_luminance, float p_max_luminance, float p_low_percentile, float p_high_percentile, float p_center_weight, float p_adapt_bright, float p_adapt_dark, bool p_set) {
++	ERR_FAIL_COND(prefer_raster_effects);
++	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
++	MaterialStorage *material_storage = MaterialStorage::get_singleton();
++	RD *rd = RD::get_singleton();
++
++	if (p_luminance_buffers->histogram.is_null()) {
++		Vector<uint8_t> zero;
++		zero.resize(HISTOGRAM_BINS * 2 * sizeof(uint32_t)); // Bins and their offsets.
++		zero.fill(0);
++		p_luminance_buffers->histogram = rd->storage_buffer_create(zero.size(), zero);
++		rd->set_resource_name(p_luminance_buffers->histogram, "Mariner luminance histogram");
++	}
++
++	LuminanceHistogramPushConstant pc = {};
++	pc.source_size[0] = p_source_size.x;
++	pc.source_size[1] = p_source_size.y;
++	histogram_log_range(p_min_luminance, p_max_luminance, pc.log_min, pc.log_range);
++	pc.center_weight = p_center_weight;
++	pc.low_percentile = p_low_percentile;
++	pc.high_percentile = p_high_percentile;
++	pc.min_luminance = p_min_luminance;
++	pc.max_luminance = p_max_luminance;
++	pc.adapt_bright = CLAMP(p_adapt_bright, 0.0f, 1.0f);
++	pc.adapt_dark = CLAMP(p_adapt_dark, 0.0f, 1.0f);
++	pc.set_immediate = p_set ? 1 : 0;
++
++	const RID nearest = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
++	const RID dest = p_luminance_buffers->reduce[p_luminance_buffers->reduce.size() - 1]; // 1x1, storage.
++	RD::Uniform u_bins(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, p_luminance_buffers->histogram);
++
++	RD::ComputeListID list = rd->compute_list_begin();
++	{
++		RID shader = luminance_histogram.shader.version_get_shader(luminance_histogram.shader_version, LUMINANCE_HISTOGRAM_BUILD);
++		RD::Uniform u_source(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_source_texture }));
++		rd->compute_list_bind_compute_pipeline(list, luminance_histogram.pipelines[LUMINANCE_HISTOGRAM_BUILD]);
++		rd->compute_list_bind_uniform_set(list, uniform_set_cache->get_cache(shader, 0, u_bins), 0);
++		rd->compute_list_bind_uniform_set(list, uniform_set_cache->get_cache(shader, 1, u_source), 1);
++		rd->compute_list_set_push_constant(list, &pc, sizeof(LuminanceHistogramPushConstant));
++		rd->compute_list_dispatch_threads(list, p_source_size.x, p_source_size.y, 1);
++		rd->compute_list_add_barrier(list);
++	}
++	{
++		RID shader = luminance_histogram.shader.version_get_shader(luminance_histogram.shader_version, LUMINANCE_HISTOGRAM_RESOLVE);
++		RD::Uniform u_prev(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_luminance_buffers->current }));
++		RD::Uniform u_dest(RD::UNIFORM_TYPE_IMAGE, 0, dest);
++		rd->compute_list_bind_compute_pipeline(list, luminance_histogram.pipelines[LUMINANCE_HISTOGRAM_RESOLVE]);
++		rd->compute_list_bind_uniform_set(list, uniform_set_cache->get_cache(shader, 0, u_bins), 0);
++		rd->compute_list_bind_uniform_set(list, uniform_set_cache->get_cache(shader, 1, u_prev), 1);
++		rd->compute_list_bind_uniform_set(list, uniform_set_cache->get_cache(shader, 2, u_dest), 2);
++		rd->compute_list_set_push_constant(list, &pc, sizeof(LuminanceHistogramPushConstant));
++		rd->compute_list_dispatch(list, 1, 1, 1);
++	}
++	rd->compute_list_end();
++
++	SWAP(p_luminance_buffers->current, p_luminance_buffers->reduce.write[p_luminance_buffers->reduce.size() - 1]);
++}
+diff --git a/servers/rendering/renderer_rd/effects/luminance.h b/servers/rendering/renderer_rd/effects/luminance.h
+index 31e1fd007d..4f516ee2a8 100644
+--- a/servers/rendering/renderer_rd/effects/luminance.h
++++ b/servers/rendering/renderer_rd/effects/luminance.h
+@@ -31,6 +31,7 @@
+ #pragma once
+ 
+ #include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
++#include "servers/rendering/renderer_rd/shaders/effects/luminance_histogram.glsl.gen.h"
+ #include "servers/rendering/renderer_rd/shaders/effects/luminance_reduce.glsl.gen.h"
+ #include "servers/rendering/renderer_rd/shaders/effects/luminance_reduce_raster.glsl.gen.h"
+ #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
+@@ -86,6 +87,36 @@ private:
+ 		PipelineCacheRD pipelines[LUMINANCE_REDUCE_FRAGMENT_MAX];
+ 	} luminance_reduce_raster;
+ 
++	// Mariner G2: histogram of the log luminance (compute only).
++	enum LuminanceHistogramMode {
++		LUMINANCE_HISTOGRAM_BUILD,
++		LUMINANCE_HISTOGRAM_RESOLVE,
++		LUMINANCE_HISTOGRAM_MAX
++	};
++
++	struct LuminanceHistogramPushConstant {
++		int32_t source_size[2];
++		float log_min;
++		float log_range;
++
++		float center_weight;
++		float low_percentile;
++		float high_percentile;
++		float min_luminance;
++
++		float max_luminance;
++		float adapt_bright;
++		float adapt_dark;
++		uint32_t set_immediate;
++	};
++	static_assert(sizeof(LuminanceHistogramPushConstant) == 48);
++
++	struct LuminanceHistogram {
++		LuminanceHistogramShaderRD shader;
++		RID shader_version;
++		RID pipelines[LUMINANCE_HISTOGRAM_MAX];
++	} luminance_histogram;
++
+ public:
+ 	class LuminanceBuffers : public RenderBufferCustomDataRD {
+ 		GDCLASS(LuminanceBuffers, RenderBufferCustomDataRD);
+@@ -96,6 +127,7 @@ public:
+ 	public:
+ 		Vector<RID> reduce;
+ 		RID current;
++		RID histogram; // Mariner G2: 64 uint bins and their offsets, created on first use.
+ 
+ 		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override;
+ 		virtual void free_data() override;
+@@ -107,6 +139,14 @@ public:
+ 	RID get_current_luminance_buffer(Ref<RenderSceneBuffersRD> p_render_buffers);
+ 	void luminance_reduction(RID p_source_texture, const Size2i p_source_size, Ref<LuminanceBuffers> p_luminance_buffers, float p_min_luminance, float p_max_luminance, float p_adjust, bool p_set = false);
+ 
++	// Mariner G2: the same result (the adapted luminance in the 1x1 current buffer) from a histogram of the log luminance
++	// between two percentiles, center weighted, with separate adaptation speeds; false if unsupported (raster effects).
++	static constexpr int HISTOGRAM_BINS = 64;
++	bool is_histogram_supported() const { return !prefer_raster_effects; }
++	void luminance_histogram_exposure(RID p_source_texture, const Size2i p_source_size, Ref<LuminanceBuffers> p_luminance_buffers, float p_min_luminance, float p_max_luminance, float p_low_percentile, float p_high_percentile, float p_center_weight, float p_adapt_bright, float p_adapt_dark, bool p_set);
++	// The log2 span of the bins for a luminance clamp range: the range and 2 stops on either side.
++	static void histogram_log_range(float p_min_luminance, float p_max_luminance, float &r_log_min, float &r_log_range);
++
+ 	Luminance(bool p_prefer_raster_effects);
+ 	~Luminance();
+ };
+diff --git a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+index 5b167a5cac..903c202908 100644
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+@@ -643,7 +643,16 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
+ 		double step = RSG::camera_attributes->camera_attributes_get_auto_exposure_adjust_speed(p_render_data->camera_attributes) * time_step;
+ 		float auto_exposure_min_sensitivity = RSG::camera_attributes->camera_attributes_get_auto_exposure_min_sensitivity(p_render_data->camera_attributes);
+ 		float auto_exposure_max_sensitivity = RSG::camera_attributes->camera_attributes_get_auto_exposure_max_sensitivity(p_render_data->camera_attributes);
+-		luminance->luminance_reduction(rb->get_internal_texture(0), rb->get_internal_size(), luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, step, set_immediate);
++		// Mariner G2: from a histogram of the log luminance (compute; the raster effects keep the average).
++		const RendererCameraAttributes::AutoExposureHistogram histogram = RSG::camera_attributes->camera_attributes_get_auto_exposure_histogram(p_render_data->camera_attributes);
++		if (histogram.enabled && luminance->is_histogram_supported()) {
++			const double speed_bright = RSG::camera_attributes->camera_attributes_get_auto_exposure_adjust_speed(p_render_data->camera_attributes);
++			const float adapt_bright = float(1.0 - Math::exp(-speed_bright * time_step));
++			const float adapt_dark = float(1.0 - Math::exp(-double(histogram.speed_dark) * time_step));
++			luminance->luminance_histogram_exposure(rb->get_internal_texture(), rb->get_internal_size(), luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, histogram.low_percentile, histogram.high_percentile, histogram.center_weight, adapt_bright, adapt_dark, set_immediate);
++		} else {
++			luminance->luminance_reduction(rb->get_internal_texture(), rb->get_internal_size(), luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, step, set_immediate);
++		}
+ 
+ 		// Swap final reduce with prev luminance.
+ 
+diff --git a/servers/rendering/renderer_rd/shaders/effects/luminance_histogram.glsl b/servers/rendering/renderer_rd/shaders/effects/luminance_histogram.glsl
+new file mode 100644
+index 0000000000..752ef995f4
+--- /dev/null
++++ b/servers/rendering/renderer_rd/shaders/effects/luminance_histogram.glsl
+@@ -0,0 +1,141 @@
++#[compute]
++
++#version 450
++
++#VERSION_DEFINES
++
++// Mariner G2: auto exposure from a histogram of the log luminance (CameraAttributes.auto_exposure_mode = Histogram).
++// Own implementation after the published method (histogram with percentile limits, e.g. CryEngine's AutoExposure and
++// Unreal's histogram exposure).
++// BUILD   - the luminance of every pixel (the largest channel, as the average mode) into 64 bins over log2, weighted by
++//           a Gaussian around the center of the frame (center_weight); shared bins per group, then the global ones.
++//           Each bin also sums where in the bin its pixels are (1/16 of a bin): a bin spans a third of a stop or more,
++//           and the mean must not snap to bin centers.
++// RESOLVE - one group: the weighted mean log luminance between the low and high percentiles of the weight (the darker
++//           part and the brightest outliers - the sun, lamps, a window - left out), adapted from the previous value in
++//           log space with its own speed toward brighter and toward darker; clamped to the minimum and maximum, written
++//           as the 1x1 luminance the tone mapper reads (as the average mode); the bins cleared for the next frame.
++
++#define BINS 64
++
++#ifdef MODE_BUILD
++layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
++#else
++layout(local_size_x = BINS, local_size_y = 1, local_size_z = 1) in;
++#endif
++
++layout(set = 0, binding = 0, std430) restrict buffer Histogram {
++	uint bins[BINS]; // Weight x 64.
++	uint offsets[BINS]; // Weight x 8 x position in the bin x 16.
++}
++histogram;
++
++#ifdef MODE_BUILD
++layout(set = 1, binding = 0) uniform sampler2D source_texture;
++#else
++layout(set = 1, binding = 0) uniform sampler2D prev_luminance;
++layout(r32f, set = 2, binding = 0) uniform restrict writeonly image2D dest_luminance;
++#endif
++
++layout(push_constant, std430) uniform Params {
++	ivec2 source_size;
++	float log_min; // log2 of the luminance at the bottom of bin 0.
++	float log_range; // log2 span of all the bins.
++
++	float center_weight;
++	float low_percentile;
++	float high_percentile;
++	float min_luminance;
++
++	float max_luminance;
++	float adapt_bright; // 1 - exp(-speed * time step) toward a brighter scene.
++	float adapt_dark; // The same toward a darker one.
++	uint set_immediate;
++}
++params;
++
++shared uint local_bins[BINS];
++shared uint local_offsets[BINS];
++
++#ifdef MODE_BUILD
++void main() {
++	uint t = gl_LocalInvocationIndex;
++	if (t < BINS) {
++		local_bins[t] = 0;
++		local_offsets[t] = 0;
++	}
++	barrier();
++
++	ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
++	if (all(lessThan(pos, params.source_size))) {
++		vec3 c = texelFetch(source_texture, pos, 0).rgb;
++		float l = max(c.r, max(c.g, c.b));
++		uint bin = 0;
++		float position = 0.0;
++		if (l > 0.0) {
++			float b = clamp((log2(l) - params.log_min) / params.log_range * float(BINS), 0.0, float(BINS) - 0.001);
++			bin = uint(b);
++			position = fract(b);
++		}
++		vec2 d = (vec2(pos) + 0.5) / vec2(params.source_size) * 2.0 - 1.0;
++		d.x *= float(params.source_size.x) / float(params.source_size.y);
++		float w = mix(1.0, exp(-2.0 * dot(d, d)), params.center_weight);
++		atomicAdd(local_bins[bin], uint(w * 64.0 + 0.5));
++		atomicAdd(local_offsets[bin], uint(w * 8.0 * position * 16.0 + 0.5));
++	}
++	barrier();
++
++	if (t < BINS && local_bins[t] > 0) {
++		atomicAdd(histogram.bins[t], local_bins[t]);
++		atomicAdd(histogram.offsets[t], local_offsets[t]);
++	}
++}
++#endif
++
++#ifdef MODE_RESOLVE
++void main() {
++	uint t = gl_LocalInvocationIndex;
++	local_bins[t] = histogram.bins[t];
++	local_offsets[t] = histogram.offsets[t];
++	barrier();
++
++	if (t == 0) {
++		float total = 0.0;
++		for (int i = 0; i < BINS; i++) {
++			total += float(local_bins[i]);
++		}
++		float prev = max(texelFetch(prev_luminance, ivec2(0, 0), 0).r, 1e-8);
++		float result = prev;
++		if (total > 0.0) {
++			float low = total * params.low_percentile;
++			float high = total * params.high_percentile;
++			float acc = 0.0;
++			float sum_w = 0.0;
++			float sum_l = 0.0;
++			for (int i = 0; i < BINS; i++) {
++				float h = float(local_bins[i]);
++				float w = clamp(min(acc + h, high) - max(acc, low), 0.0, h);
++				sum_w += w;
++				// The mean position in the bin: offsets / (bins / 64 x 8 x 16).
++				float position = h > 0.0 ? clamp(float(local_offsets[i]) * 0.5 / h, 0.0, 1.0) : 0.5;
++				sum_l += w * (params.log_min + (float(i) + position) / float(BINS) * params.log_range);
++				acc += h;
++			}
++			if (sum_w > 0.0) {
++				float target = sum_l / sum_w;
++				if (params.set_immediate != 0) {
++					result = exp2(target);
++				} else {
++					float lp = log2(prev);
++					float a = target > lp ? params.adapt_bright : params.adapt_dark;
++					result = exp2(mix(lp, target, a));
++				}
++			}
++		}
++		imageStore(dest_luminance, ivec2(0, 0), vec4(clamp(result, params.min_luminance, params.max_luminance)));
++	}
++	barrier();
++	histogram.bins[t] = 0;
++	histogram.offsets[t] = 0;
++}
++#endif
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index 36fb60fe9d..8a01facf7e 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -3262,6 +3262,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("camera_attributes_set_dof_blur", "camera_attributes", "far_enable", "far_distance", "far_transition", "near_enable", "near_distance", "near_transition", "amount"), &RenderingServer::camera_attributes_set_dof_blur);
+ 	ClassDB::bind_method(D_METHOD("camera_attributes_set_exposure", "camera_attributes", "multiplier", "normalization"), &RenderingServer::camera_attributes_set_exposure);
+ 	ClassDB::bind_method(D_METHOD("camera_attributes_set_auto_exposure", "camera_attributes", "enable", "min_sensitivity", "max_sensitivity", "speed", "scale"), &RenderingServer::camera_attributes_set_auto_exposure);
++	ClassDB::bind_method(D_METHOD("camera_attributes_set_auto_exposure_histogram", "camera_attributes", "histogram", "low_percentile", "high_percentile", "center_weight", "speed_dark"), &RenderingServer::camera_attributes_set_auto_exposure_histogram); // Mariner G2.
+ 
+ 	BIND_ENUM_CONSTANT(RSE::DOF_BOKEH_BOX);
+ 	BIND_ENUM_CONSTANT(RSE::DOF_BOKEH_HEXAGON);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index ed8d0c8d44..e59abbeff7 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -766,6 +766,7 @@ public:
+ 	virtual void camera_attributes_set_image_effects(RID p_camera_attributes, float p_chromatic_aberration, float p_lens_distortion, float p_film_grain, float p_film_grain_size, float p_sharpening) = 0; // Mariner E23.
+ 	virtual void camera_attributes_set_exposure(RID p_camera_attributes, float p_multiplier, float p_exposure_normalization) = 0;
+ 	virtual void camera_attributes_set_auto_exposure(RID p_camera_attributes, bool p_enable, float p_min_sensitivity, float p_max_sensitivity, float p_speed, float p_scale) = 0;
++	virtual void camera_attributes_set_auto_exposure_histogram(RID p_camera_attributes, bool p_histogram, float p_low_percentile, float p_high_percentile, float p_center_weight, float p_speed_dark) = 0; // Mariner G2.
+ 
+ 	/* SCENARIO API */
+ 
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 460ac938a5..cde2fd276e 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -966,6 +966,7 @@ public:
+ 	FUNC6(camera_attributes_set_image_effects, RID, float, float, float, float, float)
+ 	FUNC3(camera_attributes_set_exposure, RID, float, float)
+ 	FUNC6(camera_attributes_set_auto_exposure, RID, bool, float, float, float, float)
++	FUNC6(camera_attributes_set_auto_exposure_histogram, RID, bool, float, float, float, float) // Mariner G2.
+ 
+ 	/* SCENARIO API */
+ 
+diff --git a/servers/rendering/storage/camera_attributes_storage.cpp b/servers/rendering/storage/camera_attributes_storage.cpp
+index e4c68507fa..0e540f326f 100644
+--- a/servers/rendering/storage/camera_attributes_storage.cpp
++++ b/servers/rendering/storage/camera_attributes_storage.cpp
+@@ -272,6 +272,29 @@ float RendererCameraAttributes::camera_attributes_get_auto_exposure_scale(RID p_
+ 	return cam_attributes->auto_exposure_scale;
+ }
+ 
++// Mariner G2.
++void RendererCameraAttributes::camera_attributes_set_auto_exposure_histogram(RID p_camera_attributes, bool p_histogram, float p_low_percentile, float p_high_percentile, float p_center_weight, float p_speed_dark) {
++	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
++	ERR_FAIL_NULL(cam_attributes);
++	cam_attributes->auto_exposure_histogram = p_histogram;
++	cam_attributes->auto_exposure_low_percentile = CLAMP(p_low_percentile, 0.0f, 0.99f);
++	cam_attributes->auto_exposure_high_percentile = CLAMP(p_high_percentile, cam_attributes->auto_exposure_low_percentile + 0.01f, 1.0f);
++	cam_attributes->auto_exposure_center_weight = CLAMP(p_center_weight, 0.0f, 1.0f);
++	cam_attributes->auto_exposure_speed_dark = MAX(p_speed_dark, 0.0f);
++}
++
++RendererCameraAttributes::AutoExposureHistogram RendererCameraAttributes::camera_attributes_get_auto_exposure_histogram(RID p_camera_attributes) {
++	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
++	AutoExposureHistogram r;
++	ERR_FAIL_NULL_V(cam_attributes, r);
++	r.enabled = cam_attributes->auto_exposure_histogram;
++	r.low_percentile = cam_attributes->auto_exposure_low_percentile;
++	r.high_percentile = cam_attributes->auto_exposure_high_percentile;
++	r.center_weight = cam_attributes->auto_exposure_center_weight;
++	r.speed_dark = cam_attributes->auto_exposure_speed_dark;
++	return r;
++}
++
+ uint64_t RendererCameraAttributes::camera_attributes_get_auto_exposure_version(RID p_camera_attributes) {
+ 	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
+ 	ERR_FAIL_NULL_V(cam_attributes, 0);
+diff --git a/servers/rendering/storage/camera_attributes_storage.h b/servers/rendering/storage/camera_attributes_storage.h
+index 3c9e015185..6f25cc0773 100644
+--- a/servers/rendering/storage/camera_attributes_storage.h
++++ b/servers/rendering/storage/camera_attributes_storage.h
+@@ -48,6 +48,12 @@ private:
+ 		float auto_exposure_adjust_speed = 1.0;
+ 		float auto_exposure_scale = 1.0;
+ 		uint64_t auto_exposure_version = 0;
++		// Mariner G2: exposure from a histogram of the log luminance.
++		bool auto_exposure_histogram = false;
++		float auto_exposure_low_percentile = 0.5; // The darker part of the frame left out (fraction of the weight).
++		float auto_exposure_high_percentile = 0.98; // The brighter part above it left out.
++		float auto_exposure_center_weight = 0.5; // 0: the whole frame alike, 1: a Gaussian around the center.
++		float auto_exposure_speed_dark = 0.25; // Adaptation to a darker scene (auto_exposure_adjust_speed: to a brighter).
+ 
+ 		bool dof_blur_far_enabled = false;
+ 		float dof_blur_far_distance = 10;
+@@ -173,6 +179,16 @@ public:
+ 	float camera_attributes_get_auto_exposure_adjust_speed(RID p_camera_attributes);
+ 	float camera_attributes_get_auto_exposure_scale(RID p_camera_attributes);
+ 	uint64_t camera_attributes_get_auto_exposure_version(RID p_camera_attributes);
++	// Mariner G2.
++	struct AutoExposureHistogram {
++		bool enabled = false;
++		float low_percentile = 0.5;
++		float high_percentile = 0.98;
++		float center_weight = 0.5;
++		float speed_dark = 0.25;
++	};
++	void camera_attributes_set_auto_exposure_histogram(RID p_camera_attributes, bool p_histogram, float p_low_percentile, float p_high_percentile, float p_center_weight, float p_speed_dark);
++	AutoExposureHistogram camera_attributes_get_auto_exposure_histogram(RID p_camera_attributes);
+ 
+ 	_FORCE_INLINE_ bool camera_attributes_uses_auto_exposure(RID p_camera_attributes) {
+ 		CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
+diff --git a/tests/mariner/test_mariner_g2.cpp b/tests/mariner/test_mariner_g2.cpp
+new file mode 100644
+index 0000000000..72f65cac70
+--- /dev/null
++++ b/tests/mariner/test_mariner_g2.cpp
+@@ -0,0 +1,88 @@
++/**************************************************************************/
++/*  test_mariner_g2.cpp                                                   */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_g2)
++
++#include "core/object/class_db.h"
++#include "scene/resources/camera_attributes.h"
++#include "servers/rendering/renderer_rd/effects/luminance.h"
++#include "servers/rendering/rendering_server.h"
++
++// Mariner engine patch G2: auto exposure from a histogram of the log luminance (CameraAttributes.auto_exposure_mode =
++// Histogram): percentiles, center weight, separate adaptation toward darker scenes (images on lavapipe:
++// engine/tests/g/auto_exposure.gd).
++
++namespace TestMarinerG2 {
++
++TEST_CASE("[Mariner][G2] CameraAttributes histogram auto exposure properties") {
++	Ref<CameraAttributesPractical> attributes;
++	attributes.instantiate();
++	CHECK(attributes->get_auto_exposure_mode() == CameraAttributes::AUTO_EXPOSURE_MODE_AVERAGE);
++	CHECK(attributes->get_auto_exposure_low_percentile() == doctest::Approx(0.5));
++	CHECK(attributes->get_auto_exposure_high_percentile() == doctest::Approx(0.98));
++	CHECK(attributes->get_auto_exposure_center_weight() == doctest::Approx(0.5));
++	CHECK(attributes->get_auto_exposure_speed_dark() == doctest::Approx(0.25));
++
++	attributes->set_auto_exposure_mode(CameraAttributes::AUTO_EXPOSURE_MODE_HISTOGRAM);
++	CHECK(attributes->get_auto_exposure_mode() == CameraAttributes::AUTO_EXPOSURE_MODE_HISTOGRAM);
++	// The low percentile stays below the high one.
++	attributes->set_auto_exposure_low_percentile(0.99);
++	CHECK(attributes->get_auto_exposure_high_percentile() >= attributes->get_auto_exposure_low_percentile() + 0.0099);
++	attributes->set_auto_exposure_high_percentile(0.2);
++	CHECK(attributes->get_auto_exposure_low_percentile() <= 0.1901);
++	attributes->set_auto_exposure_center_weight(3.0);
++	CHECK(attributes->get_auto_exposure_center_weight() == doctest::Approx(1.0));
++	attributes->set_auto_exposure_speed_dark(-1.0);
++	CHECK(attributes->get_auto_exposure_speed_dark() == doctest::Approx(0.0));
++
++	for (const char *name : { "auto_exposure_mode", "auto_exposure_low_percentile", "auto_exposure_high_percentile", "auto_exposure_center_weight", "auto_exposure_speed_dark" }) {
++		PropertyInfo pi;
++		CHECK_MESSAGE(ClassDB::get_property_info("CameraAttributesPhysical", name, &pi), name);
++	}
++	MethodBind *m = ClassDB::get_method("RenderingServer", "camera_attributes_set_auto_exposure_histogram");
++	REQUIRE(m != nullptr);
++	CHECK(m->get_argument_count() == 6);
++}
++
++TEST_CASE("[Mariner][G2] Histogram range") {
++	// The bins span the luminance clamp range and 2 stops on either side.
++	float log_min = 0.0, log_range = 0.0;
++	RendererRD::Luminance::histogram_log_range(0.0625, 1.0, log_min, log_range);
++	CHECK(log_min == doctest::Approx(-6.0));
++	CHECK(log_range == doctest::Approx(8.0));
++	// A degenerate range still spans a stop (plus the margins).
++	RendererRD::Luminance::histogram_log_range(1.0, 1.0, log_min, log_range);
++	CHECK(log_range == doctest::Approx(5.0));
++	CHECK(RendererRD::Luminance::HISTOGRAM_BINS == 64);
++}
++
++} // namespace TestMarinerG2

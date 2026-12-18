@@ -1,0 +1,345 @@
+From 465426a662b4bc6abc2d58aac9a35755317ab281 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 5 Nov 2026 18:58:05 +0000
+Subject: [PATCH] Mariner E20d: ray traced directional shadows only beyond the
+ shadow maps
+
+DirectionalLight3D.restir_shadow_mode (RESTIR_SHADOW_REPLACE - as E20b -
+or RESTIR_SHADOW_BEYOND_SHADOW_MAPS), RenderingServer.
+light_directional_set_restir_shadow_mode. In the second mode the shadow of a
+Light3D.light_restir light keeps the shadow maps where they reach and the ray
+traced shadow takes over as the maps fade out (directional_shadow_fade_start
+to max_distance) and beyond: shadow = min(maps, mix(1, traced, fade)).
+
+For scenes whose near shadow casters are not in the raytracing scene -
+foliage and grass drawn by compute shaders (indirect MultiMesh), terrain
+displaced in the vertex shader, plants bent by planet curvature - while far
+occluders (mountains, given to the rays as a stand-in) cast shadows at any
+distance. Replacing the maps there would drop the shadows of everything the
+rays do not see.
+
+LightStorage passes the mode in DirectionalLightData.contact_shadow_params.z;
+opaque and late opaque passes alike.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/DirectionalLight3D.xml              | 10 ++++++++++
+ doc/classes/RenderingServer.xml                 |  9 +++++++++
+ scene/3d/light_3d.cpp                           | 17 +++++++++++++++++
+ scene/3d/light_3d.h                             | 11 +++++++++++
+ .../scene_forward_clustered.glsl                | 10 +++++++++-
+ .../renderer_rd/shaders/light_data_inc.glsl     |  2 +-
+ .../renderer_rd/storage_rd/light_storage.cpp    | 17 +++++++++++++++++
+ .../renderer_rd/storage_rd/light_storage.h      |  3 +++
+ servers/rendering/rendering_server.cpp          |  1 +
+ servers/rendering/rendering_server.h            |  1 +
+ servers/rendering/rendering_server_default.h    |  1 +
+ servers/rendering/storage/light_storage.h       |  2 ++
+ tests/mariner/test_mariner_e20.cpp              | 16 ++++++++++++++++
+ 13 files changed, 98 insertions(+), 2 deletions(-)
+
+diff --git a/doc/classes/DirectionalLight3D.xml b/doc/classes/DirectionalLight3D.xml
+index 3340aafdb..b28faa7a0 100644
+--- a/doc/classes/DirectionalLight3D.xml
++++ b/doc/classes/DirectionalLight3D.xml
+@@ -52,6 +52,10 @@
+ 			Size of the object shadow map in texels (square, power of two, 64 to 16384). The map is fitted to the bounds of the [member object_shadow_layers] casters along the light: a 150 m ship at 4096 has texels of about 4 cm.
+ 			[b]Note:[/b] Mariner fork (patch E10b).
+ 		</member>
++		<member name="restir_shadow_mode" type="int" setter="set_restir_shadow_mode" getter="get_restir_shadow_mode" enum="DirectionalLight3D.RestirShadowMode" default="0">
++			How the ray traced shadow of this light is used when [member Light3D.light_restir] is on (see [member Environment.restir_enabled]). [constant RESTIR_SHADOW_REPLACE] uses it everywhere in place of the shadow maps. [constant RESTIR_SHADOW_BEYOND_SHADOW_MAPS] keeps the shadow maps where they reach and takes the traced shadow over as they fade out ([member directional_shadow_fade_start] to [member directional_shadow_max_distance]) and beyond: for scenes whose near shadow casters are not in the raytracing scene (foliage and grass drawn by compute shaders, terrain displaced in the vertex shader), while far occluders such as mountains still cast shadows at any distance.
++			[b]Note:[/b] Mariner fork (patch E20d).
++		</member>
+ 		<member name="sky_mode" type="int" setter="set_sky_mode" getter="get_sky_mode" enum="DirectionalLight3D.SkyMode" default="0">
+ 			Whether this [DirectionalLight3D] is visible in the sky, in the scene, or both in the sky and in the scene.
+ 		</member>
+@@ -75,5 +79,11 @@
+ 		<constant name="SKY_MODE_SKY_ONLY" value="2" enum="SkyMode">
+ 			Makes the light visible to sky shaders only. When using this mode the light will not cast light into the scene (either through direct lighting or through global illumination), but can be accessed through sky shaders. This can be useful, for example, when you want to control sky effects without illuminating the scene (during a night cycle, for example).
+ 		</constant>
++		<constant name="RESTIR_SHADOW_REPLACE" value="0" enum="RestirShadowMode">
++			The ray traced shadow replaces the shadow maps at all distances.
++		</constant>
++		<constant name="RESTIR_SHADOW_BEYOND_SHADOW_MAPS" value="1" enum="RestirShadowMode">
++			Shadow maps within their range, the ray traced shadow where they fade out and beyond.
++		</constant>
+ 	</constants>
+ </class>
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index bfbee623a..79c4b4a3a 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -2363,6 +2363,15 @@
+ 				[b]Note:[/b] Mariner fork (patch E10b).
+ 			</description>
+ 		</method>
++		<method name="light_directional_set_restir_shadow_mode">
++			<return type="void" />
++			<param index="0" name="light" type="RID" />
++			<param index="1" name="mode" type="int" />
++			<description>
++				Sets how the ray traced shadow of a directional light with [method light_set_restir] is used: [code]0[/code] in place of the shadow maps, [code]1[/code] only where the shadow maps fade out and beyond. Equivalent to [member DirectionalLight3D.restir_shadow_mode].
++				[b]Note:[/b] Mariner fork (patch E20d).
++			</description>
++		</method>
+ 		<method name="light_directional_set_shadow_mode">
+ 			<return type="void" />
+ 			<param index="0" name="light" type="RID" />
+diff --git a/scene/3d/light_3d.cpp b/scene/3d/light_3d.cpp
+index 97812630a..440e862d9 100644
+--- a/scene/3d/light_3d.cpp
++++ b/scene/3d/light_3d.cpp
+@@ -610,6 +610,15 @@ float DirectionalLight3D::get_contact_shadow_length() const {
+ 	return contact_shadow_length;
+ }
+ 
++void DirectionalLight3D::set_restir_shadow_mode(RestirShadowMode p_mode) {
++	restir_shadow_mode = p_mode;
++	RS::get_singleton()->light_directional_set_restir_shadow_mode(light, int(p_mode));
++}
++
++DirectionalLight3D::RestirShadowMode DirectionalLight3D::get_restir_shadow_mode() const {
++	return restir_shadow_mode;
++}
++
+ void DirectionalLight3D::_validate_property(PropertyInfo &p_property) const {
+ 	if (Engine::get_singleton()->is_editor_hint()) {
+ 		if (shadow_mode == SHADOW_ORTHOGONAL && (p_property.name == "directional_shadow_split_1" || p_property.name == "directional_shadow_blend_splits")) {
+@@ -650,6 +659,8 @@ void DirectionalLight3D::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_object_shadow_from_cascade"), &DirectionalLight3D::get_object_shadow_from_cascade);
+ 	ClassDB::bind_method(D_METHOD("set_contact_shadow_length", "length"), &DirectionalLight3D::set_contact_shadow_length);
+ 	ClassDB::bind_method(D_METHOD("get_contact_shadow_length"), &DirectionalLight3D::get_contact_shadow_length);
++	ClassDB::bind_method(D_METHOD("set_restir_shadow_mode", "mode"), &DirectionalLight3D::set_restir_shadow_mode);
++	ClassDB::bind_method(D_METHOD("get_restir_shadow_mode"), &DirectionalLight3D::get_restir_shadow_mode);
+ 
+ 	ADD_GROUP("Directional Shadow", "directional_shadow_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "directional_shadow_mode", PROPERTY_HINT_ENUM, "Orthogonal (Fast),PSSM 2 Splits (Average),PSSM 4 Splits (Slow)"), "set_shadow_mode", "get_shadow_mode");
+@@ -671,6 +682,9 @@ void DirectionalLight3D::_bind_methods() {
+ 	ADD_GROUP("Contact Shadow", "contact_shadow_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "contact_shadow_length", PROPERTY_HINT_RANGE, "0,10,0.01,or_greater,suffix:m"), "set_contact_shadow_length", "get_contact_shadow_length");
+ 
++	ADD_GROUP("ReSTIR Shadow", "restir_shadow_");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "restir_shadow_mode", PROPERTY_HINT_ENUM, "Replace,Beyond Shadow Maps"), "set_restir_shadow_mode", "get_restir_shadow_mode");
++
+ 	BIND_ENUM_CONSTANT(SHADOW_ORTHOGONAL);
+ 	BIND_ENUM_CONSTANT(SHADOW_PARALLEL_2_SPLITS);
+ 	BIND_ENUM_CONSTANT(SHADOW_PARALLEL_4_SPLITS);
+@@ -678,6 +692,9 @@ void DirectionalLight3D::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(SKY_MODE_LIGHT_AND_SKY);
+ 	BIND_ENUM_CONSTANT(SKY_MODE_LIGHT_ONLY);
+ 	BIND_ENUM_CONSTANT(SKY_MODE_SKY_ONLY);
++
++	BIND_ENUM_CONSTANT(RESTIR_SHADOW_REPLACE);
++	BIND_ENUM_CONSTANT(RESTIR_SHADOW_BEYOND_SHADOW_MAPS);
+ }
+ 
+ DirectionalLight3D::DirectionalLight3D() :
+diff --git a/scene/3d/light_3d.h b/scene/3d/light_3d.h
+index 5bc015401..c25eff1d4 100644
+--- a/scene/3d/light_3d.h
++++ b/scene/3d/light_3d.h
+@@ -172,6 +172,12 @@ public:
+ 		SHADOW_PARALLEL_4_SPLITS,
+ 	};
+ 
++	// Mariner E20d: how the ray traced shadow of a Light3D.light_restir directional light is used.
++	enum RestirShadowMode {
++		RESTIR_SHADOW_REPLACE,
++		RESTIR_SHADOW_BEYOND_SHADOW_MAPS,
++	};
++
+ 	enum SkyMode {
+ 		SKY_MODE_LIGHT_AND_SKY,
+ 		SKY_MODE_LIGHT_ONLY,
+@@ -188,6 +194,7 @@ private:
+ 	int object_shadow_from_cascade = 1;
+ 	void _update_object_shadow();
+ 	float contact_shadow_length = 0.0; // Mariner E11.
++	RestirShadowMode restir_shadow_mode = RESTIR_SHADOW_REPLACE; // Mariner E20d.
+ 
+ protected:
+ 	static void _bind_methods();
+@@ -213,11 +220,15 @@ public:
+ 	void set_contact_shadow_length(float p_length);
+ 	float get_contact_shadow_length() const;
+ 
++	void set_restir_shadow_mode(RestirShadowMode p_mode);
++	RestirShadowMode get_restir_shadow_mode() const;
++
+ 	DirectionalLight3D();
+ };
+ 
+ VARIANT_ENUM_CAST(DirectionalLight3D::ShadowMode)
+ VARIANT_ENUM_CAST(DirectionalLight3D::SkyMode)
++VARIANT_ENUM_CAST(DirectionalLight3D::RestirShadowMode)
+ 
+ class OmniLight3D : public Light3D {
+ 	GDCLASS(OmniLight3D, Light3D);
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index a11491374..1fefc153d 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -2636,7 +2636,15 @@ void fragment_shader(in SceneData scene_data) {
+ 					// opaque passes (water), at any distance; transparent materials keep the shadow maps.
+ 					if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW) && directional_lights.data[i].contact_shadow_params.y > 0.5) {
+ 						vec4 rt_shadow = texelFetch(sampler2D(restir_shadow_mask, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0);
+-						shadow = directional_lights.data[i].contact_shadow_params.y > 1.5 ? rt_shadow.g : rt_shadow.r;
++						float rt = directional_lights.data[i].contact_shadow_params.y > 1.5 ? rt_shadow.g : rt_shadow.r;
++						if (directional_lights.data[i].contact_shadow_params.z > 0.5) {
++							// Mariner E20d: shadow maps near (casters outside the raytracing scene: GPU-driven foliage,
++							// displaced terrain), the traced shadow where they fade out and beyond.
++							float far_w = smoothstep(directional_lights.data[i].fade_from, directional_lights.data[i].fade_to, vertex.z);
++							shadow = min(shadow, mix(1.0, rt, far_w));
++						} else {
++							shadow = rt;
++						}
+ 					}
+ #endif
+ 
+diff --git a/servers/rendering/renderer_rd/shaders/light_data_inc.glsl b/servers/rendering/renderer_rd/shaders/light_data_inc.glsl
+index 6be48fd76..63b01bdc4 100644
+--- a/servers/rendering/renderer_rd/shaders/light_data_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/light_data_inc.glsl
+@@ -92,7 +92,7 @@ struct DirectionalLightData {
+ 	vec2 uv_scale4;
+ 	mat4 object_shadow_matrix; // Mariner E10b: view space -> object shadow map.
+ 	vec4 object_shadow_params; // Mariner E10b: x enabled, y bias, z normal bias, w pixel size.
+-	vec4 contact_shadow_params; // Mariner E11: x reads the contact shadow mask.
++	vec4 contact_shadow_params; // Mariner E11: x reads the contact shadow mask; E20b: y channel of the ray traced shadow (index + 1); E20d: z traced only beyond the shadow maps.
+ 	mat4 translucent_shadow_matrix; // Mariner E21: view space -> translucent shadow map (uv, distance / far).
+ 	vec4 translucent_shadow_params; // Mariner E21: x enabled, y far distance, z bias, w texel size.
+ };
+diff --git a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+index 929a77fe2..a0a48b389 100644
+--- a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+@@ -527,6 +527,21 @@ float LightStorage::light_directional_get_contact_shadow(RID p_light) const {
+ 	return light->directional_contact_shadow_length;
+ }
+ 
++void LightStorage::light_directional_set_restir_shadow_mode(RID p_light, int p_mode) {
++	Light *light = light_owner.get_or_null(p_light);
++	ERR_FAIL_NULL(light);
++	ERR_FAIL_INDEX(p_mode, 2);
++	light->directional_restir_shadow_mode = p_mode;
++	light->version++;
++	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
++}
++
++int LightStorage::light_directional_get_restir_shadow_mode(RID p_light) const {
++	const Light *light = light_owner.get_or_null(p_light);
++	ERR_FAIL_NULL_V(light, 0);
++	return light->directional_restir_shadow_mode;
++}
++
+ bool LightStorage::get_frame_sun(Vector3 &r_direction, Color &r_color, float &r_angular_diameter) const {
+ 	if (!frame_sun.active) {
+ 		return false;
+@@ -1076,6 +1091,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
+ 
+ 				// Mariner E20b: ray traced shadow (ReSTIR pass) for a shadowed directional light with light_restir.
+ 				light_data.contact_shadow_params[1] = 0.0;
++				// Mariner E20d: 1 - the traced shadow only takes over where the shadow maps fade out.
++				light_data.contact_shadow_params[2] = light->directional_restir_shadow_mode == 1 ? 1.0 : 0.0;
+ 				if (light->restir && !light->negative && p_render_data && p_render_data->restir_active && light_data.shadow_opacity > 0.001 && directional_rt_shadow_count < MAX_DIRECTIONAL_RT_SHADOWS) {
+ 					DirectionalRtShadow &rt = directional_rt_shadows[directional_rt_shadow_count];
+ 					rt.to_light = light_transform.basis.xform(Vector3(0, 0, 1)).normalized();
+diff --git a/servers/rendering/renderer_rd/storage_rd/light_storage.h b/servers/rendering/renderer_rd/storage_rd/light_storage.h
+index a62a37fad..7bb28c309 100644
+--- a/servers/rendering/renderer_rd/storage_rd/light_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/light_storage.h
+@@ -82,6 +82,7 @@ private:
+ 		int directional_object_shadow_size = 2048;
+ 		int directional_object_shadow_from_cascade = 1;
+ 		float directional_contact_shadow_length = 0.0; // Mariner E11.
++		int directional_restir_shadow_mode = 0; // Mariner E20d: 0 replace the shadow maps, 1 only beyond them.
+ 		RSE::LightDirectionalSkyMode directional_sky_mode = RSE::LIGHT_DIRECTIONAL_SKY_MODE_LIGHT_AND_SKY;
+ 		Vector2 area_size = Vector2(1, 1);
+ 		bool area_normalize_energy = true;
+@@ -551,6 +552,8 @@ public:
+ 	// Mariner E11.
+ 	virtual void light_directional_set_contact_shadow(RID p_light, float p_length) override;
+ 	virtual float light_directional_get_contact_shadow(RID p_light) const override;
++	virtual void light_directional_set_restir_shadow_mode(RID p_light, int p_mode) override;
++	virtual int light_directional_get_restir_shadow_mode(RID p_light) const override;
+ 	// The directional light with contact shadows chosen by the last update_light_buffers() (the first with shadows
+ 	// and a ray length): view space direction towards the light and the length. False if none.
+ 	bool get_directional_contact_shadow(Vector3 &r_direction, float &r_length) const;
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index 67abf8335..27245d993 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -2618,6 +2618,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("light_directional_set_blend_splits", "light", "enable"), &RenderingServer::light_directional_set_blend_splits);
+ 	ClassDB::bind_method(D_METHOD("light_directional_set_object_shadow", "light", "layers", "size", "from_cascade"), &RenderingServer::light_directional_set_object_shadow);
+ 	ClassDB::bind_method(D_METHOD("light_directional_set_contact_shadow", "light", "length"), &RenderingServer::light_directional_set_contact_shadow);
++	ClassDB::bind_method(D_METHOD("light_directional_set_restir_shadow_mode", "light", "mode"), &RenderingServer::light_directional_set_restir_shadow_mode);
+ 	ClassDB::bind_method(D_METHOD("light_directional_set_sky_mode", "light", "mode"), &RenderingServer::light_directional_set_sky_mode);
+ 
+ 	ClassDB::bind_method(D_METHOD("light_area_set_size", "light", "size"), &RenderingServer::light_area_set_size);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 2af886472..e771eeb2f 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -339,6 +339,7 @@ public:
+ 	virtual void light_directional_set_blend_splits(RID p_light, bool p_enable) = 0;
+ 	virtual void light_directional_set_object_shadow(RID p_light, uint32_t p_layers, int p_size, int p_from_cascade) = 0; // Mariner E10b.
+ 	virtual void light_directional_set_contact_shadow(RID p_light, float p_length) = 0; // Mariner E11.
++	virtual void light_directional_set_restir_shadow_mode(RID p_light, int p_mode) = 0; // Mariner E20d.
+ 	virtual void light_directional_set_sky_mode(RID p_light, RSE::LightDirectionalSkyMode p_mode) = 0;
+ 
+ 	virtual void light_area_set_size(RID p_light, const Vector2 &p_size) = 0;
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 30c96d9ea..50eaeaed5 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -520,6 +520,7 @@ public:
+ 	FUNC2(light_directional_set_blend_splits, RID, bool)
+ 	FUNC4(light_directional_set_object_shadow, RID, uint32_t, int, int)
+ 	FUNC2(light_directional_set_contact_shadow, RID, float)
++	FUNC2(light_directional_set_restir_shadow_mode, RID, int)
+ 	FUNC2(light_directional_set_sky_mode, RID, RSE::LightDirectionalSkyMode)
+ 
+ 	FUNC2(light_area_set_size, RID, const Vector2 &)
+diff --git a/servers/rendering/storage/light_storage.h b/servers/rendering/storage/light_storage.h
+index c1da926ba..80aa706db 100644
+--- a/servers/rendering/storage/light_storage.h
++++ b/servers/rendering/storage/light_storage.h
+@@ -89,6 +89,8 @@ public:
+ 	// Mariner E11: screen space contact shadows of a directional light, ray length in meters (0: off).
+ 	virtual void light_directional_set_contact_shadow(RID p_light, float p_length) {}
+ 	virtual float light_directional_get_contact_shadow(RID p_light) const { return 0.0; }
++	virtual void light_directional_set_restir_shadow_mode(RID p_light, int p_mode) {} // Mariner E20d.
++	virtual int light_directional_get_restir_shadow_mode(RID p_light) const { return 0; }
+ 	virtual void light_directional_set_sky_mode(RID p_light, RSE::LightDirectionalSkyMode p_mode) = 0;
+ 	virtual RSE::LightDirectionalSkyMode light_directional_get_sky_mode(RID p_light) const = 0;
+ 
+diff --git a/tests/mariner/test_mariner_e20.cpp b/tests/mariner/test_mariner_e20.cpp
+index d0c20a715..80deb39bc 100644
+--- a/tests/mariner/test_mariner_e20.cpp
++++ b/tests/mariner/test_mariner_e20.cpp
+@@ -183,4 +183,20 @@ TEST_CASE("[Mariner][E20c] Ray traced shadows of the late opaque pass: state") {
+ 	CHECK(sizeof(RenderRestirDI::ShadowParams) == 64);
+ }
+ 
++// Mariner E20d: the traced shadow only beyond the shadow maps (DirectionalLight3D.restir_shadow_mode) - for near casters
++// that are not in the raytracing scene. The image (map shadow near, traced shadow beyond max_distance) on lavapipe by
++// engine/tests/e20/sun_shadow.gd.
++TEST_CASE("[Mariner][E20d] Ray traced directional shadows beyond the shadow maps: the light property") {
++	DirectionalLight3D *sun = memnew(DirectionalLight3D);
++	CHECK(sun->get_restir_shadow_mode() == DirectionalLight3D::RESTIR_SHADOW_REPLACE);
++	sun->set_restir_shadow_mode(DirectionalLight3D::RESTIR_SHADOW_BEYOND_SHADOW_MAPS);
++	CHECK(sun->get_restir_shadow_mode() == DirectionalLight3D::RESTIR_SHADOW_BEYOND_SHADOW_MAPS);
++	CHECK(int(sun->get("restir_shadow_mode")) == 1);
++	sun->set("restir_shadow_mode", 0);
++	CHECK(sun->get_restir_shadow_mode() == DirectionalLight3D::RESTIR_SHADOW_REPLACE);
++	memdelete(sun);
++	CHECK(ClassDB::has_method("RenderingServer", "light_directional_set_restir_shadow_mode"));
++	CHECK(int(DirectionalLight3D::RESTIR_SHADOW_BEYOND_SHADOW_MAPS) == 1);
++}
++
+ } // namespace TestMarinerE20
+-- 
+2.43.0
+

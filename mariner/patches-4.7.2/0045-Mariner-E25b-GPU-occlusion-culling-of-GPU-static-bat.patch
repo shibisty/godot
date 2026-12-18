@@ -1,0 +1,754 @@
+From 2cca078e2d08a525aa24b0a67f56a13f9d97c1ea Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 6 Nov 2026 08:21:29 +0000
+Subject: [PATCH] Mariner E25b: GPU occlusion culling of GPU static batches
+
+The camera sections of indirect multimeshes with view culling (and so GPU static
+batches) are also culled by the occlusion depth pyramid the CPU culls the other
+instances with (occluder raster or the reprojected depth of
+Viewport.use_hiz_occlusion_culling): RendererSceneCull hands the buffer and the
+camera to the renderer, which uploads the pyramid and per section the view
+transform and mesh box; the cull compute applies HZBuffer::_is_occluded() to each
+instance's box in view space, with the occlusion timers of
+jitter_projection kept per instance. ignore_occlusion_culling reaches the
+renderer's geometry instances and disables it per section.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/GeometryInstance3D.xml            |   2 +-
+ doc/classes/RenderingServer.xml               |   3 +-
+ .../rendering/renderer_geometry_instance.h    |   6 +
+ .../effects/multimesh_shadow_cull.cpp         |  11 +-
+ .../effects/multimesh_shadow_cull.h           |  28 +++-
+ .../render_forward_clustered.cpp              | 111 ++++++++++++++-
+ .../render_forward_clustered.h                |   5 +
+ .../effects/multimesh_shadow_cull.glsl        | 129 +++++++++++++++++-
+ .../renderer_rd/storage_rd/mesh_storage.cpp   |  13 +-
+ .../renderer_rd/storage_rd/mesh_storage.h     |   2 +
+ servers/rendering/renderer_scene_cull.cpp     |  20 +++
+ .../rendering/renderer_scene_occlusion_cull.h |   8 ++
+ servers/rendering/renderer_scene_render.h     |  15 ++
+ tests/mariner/test_mariner_e25.cpp            |  61 +++++++++
+ 14 files changed, 399 insertions(+), 15 deletions(-)
+
+diff --git a/doc/classes/GeometryInstance3D.xml b/doc/classes/GeometryInstance3D.xml
+index 7c7e61243..165c46a44 100644
+--- a/doc/classes/GeometryInstance3D.xml
++++ b/doc/classes/GeometryInstance3D.xml
+@@ -59,7 +59,7 @@
+ 		</member>
+ 		<member name="gpu_static" type="bool" setter="set_gpu_static" getter="is_gpu_static" default="false">
+ 			If [code]true[/code], the instance is drawn by a GPU static batch: instances of the same scenario that share everything drawn per instance (mesh, material override and overlay, surface materials, layers, shadow casting, GI flags, LOD bias, sorting) go into one indirect [MultiMesh] that the renderer culls on the GPU for each camera and each shadow pass. The CPU no longer culls, sorts and uploads these instances one by one every frame: for maps with thousands of static objects (rocks, buildings, props). Picking and [method RenderingServer.instances_cull_ray] still find them.
+-			Only a [MeshInstance3D] without skeleton, blend shapes, instance shader parameters ([code]instance uniform[/code]), visibility range, [member transparency], baked lightmap and mirroring (negative scale) is batched; others are drawn as usual ([method is_gpu_static_active] tells which). Moving or editing a batched instance rebuilds its batch's data: meant for instances that rarely change. Batched instances are not in the raytracing scene (indirect multimeshes are not), and per-instance occlusion culling and mesh LOD are not applied yet (Mariner E25b / E25c).
++			Only a [MeshInstance3D] without skeleton, blend shapes, instance shader parameters ([code]instance uniform[/code]), visibility range, [member transparency], baked lightmap and mirroring (negative scale) is batched; others are drawn as usual ([method is_gpu_static_active] tells which). Moving or editing a batched instance rebuilds its batch's data: meant for instances that rarely change. With occlusion culling in use (occluders or [member Viewport.use_hiz_occlusion_culling]), the camera's batches also skip the instances the occlusion buffer hides, tested per instance on the GPU (patch E25b; [member ignore_occlusion_culling] puts instances into batches of their own that are not culled so). Batched instances are not in the raytracing scene (indirect multimeshes are not), and per-instance mesh LOD is not applied yet (Mariner E25c).
+ 			[b]Note:[/b] Mariner fork (patch E25a). Forward+ only; on other renderers the instance is drawn whole as a multimesh.
+ 		</member>
+ 		<member name="ignore_occlusion_culling" type="bool" setter="set_ignore_occlusion_culling" getter="is_ignoring_occlusion_culling" default="false">
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index 0c50798bb..fc4c221e6 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -3211,7 +3211,8 @@
+ 			<param index="1" name="enable" type="bool" />
+ 			<description>
+ 				If [param enable], the instances of an indirect multimesh are culled on the GPU for the camera of each scene render: before the depth pre-pass a compute pass copies the instances whose bounding sphere is inside the camera's side planes into a section of their own with draw commands of their own, which the camera's passes (depth pre-pass, opaque, motion vectors, late opaque, transparent) draw. Instances and count are read as for drawing (the first surface's command); the section holds the current transforms only (no per-instance motion vectors). Multiview renders draw all instances. Used by GPU static batches ([method instance_geometry_set_gpu_static]); combines with [method multimesh_set_indirect_shadow_culling].
+-				[b]Note:[/b] Mariner fork (patch E25a). Forward+ only.
++				When the scene render is occlusion culled (occluders with [member Viewport.use_occlusion_culling], or [member Viewport.use_hiz_occlusion_culling]), the compute pass also drops the instances the same occlusion buffer hides, with the CPU's test applied to each instance's box (unless the multimesh's instance ignores occlusion culling, see [constant INSTANCE_FLAG_IGNORE_OCCLUSION_CULLING]); with [code]rendering/occlusion_culling/jitter_projection[/code] an instance once seen stays drawn for some frames, as on the CPU.
++				[b]Note:[/b] Mariner fork (patches E25a, E25b). Forward+ only.
+ 			</description>
+ 		</method>
+ 		<method name="multimesh_set_mesh">
+diff --git a/servers/rendering/renderer_geometry_instance.h b/servers/rendering/renderer_geometry_instance.h
+index d852cb68c..d7170ed42 100644
+--- a/servers/rendering/renderer_geometry_instance.h
++++ b/servers/rendering/renderer_geometry_instance.h
+@@ -63,6 +63,8 @@ public:
+ 	virtual void set_cast_double_sided_shadows(bool p_enable) = 0;
+ 	// Mariner E12 DG-F: only in the raytracing scene (not drawn); share of rays the instance stops there (1: opaque).
+ 	virtual void set_raytracing_data(bool p_only, float p_opacity) {}
++	// Mariner E25b: GeometryInstance3D.ignore_occlusion_culling, for the occlusion culling done by the renderer.
++	virtual void set_ignore_occlusion_culling(bool p_enable) {}
+ 
+ 	virtual void reset_motion_vectors() = 0;
+ 
+@@ -112,6 +114,7 @@ public:
+ 	float force_alpha = 1.0;
+ 	float raytracing_opacity = 1.0; // Mariner E12 DG-F.
+ 	bool raytracing_only = false;
++	bool ignore_occlusion_culling = false; // Mariner E25b.
+ 
+ 	int32_t shader_uniforms_offset = -1;
+ 
+@@ -156,6 +159,9 @@ public:
+ 		raytracing_only = p_only;
+ 		raytracing_opacity = p_opacity;
+ 	}
++	virtual void set_ignore_occlusion_culling(bool p_enable) override {
++		ignore_occlusion_culling = p_enable;
++	}
+ 
+ 	virtual void reset_motion_vectors() override;
+ 
+diff --git a/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.cpp b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.cpp
+index 0c6133911..7c6baf2b9 100644
+--- a/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.cpp
++++ b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.cpp
+@@ -39,9 +39,11 @@ MultiMeshShadowCull::MultiMeshShadowCull() {
+ 	shader.initialize(modes);
+ 	shader_version = shader.version_create();
+ 	pipeline = RD::get_singleton()->compute_pipeline_create(shader.version_get_shader(shader_version, 0));
++	dummy_buffer = RD::get_singleton()->storage_buffer_create(sizeof(OcclusionHeader) + sizeof(OcclusionPass));
+ }
+ 
+ MultiMeshShadowCull::~MultiMeshShadowCull() {
++	RD::get_singleton()->free_rid(dummy_buffer);
+ 	shader.version_free(shader_version);
+ }
+ 
+@@ -59,7 +61,7 @@ void MultiMeshShadowCull::get_side_planes(const Projection &p_clip, Vector4 r_pl
+ 	}
+ }
+ 
+-void MultiMeshShadowCull::process(const MeshStorage::MultiMeshShadowCull &p_cull, const Pass *p_passes, uint32_t p_pass_count, uint32_t p_sections) {
++void MultiMeshShadowCull::process(const MeshStorage::MultiMeshShadowCull &p_cull, const Pass *p_passes, uint32_t p_pass_count, uint32_t p_sections, const Occlusion *p_occlusion) {
+ 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+ 	ERR_FAIL_NULL(uniform_set_cache);
+ 	RD *rd = RD::get_singleton();
+@@ -73,7 +75,11 @@ void MultiMeshShadowCull::process(const MeshStorage::MultiMeshShadowCull &p_cull
+ 	RD::Uniform u_source_commands(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, p_cull.source_command_buffer);
+ 	RD::Uniform u_counters(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, p_cull.counter_buffer);
+ 	RD::Uniform u_dest_commands(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_cull.command_buffer);
+-	const RID uniform_set = uniform_set_cache->get_cache(shader_rd, 0, u_source, u_dest, u_source_commands, u_counters, u_dest_commands);
++	const bool occlusion = p_occlusion != nullptr && p_occlusion->depth_buffer.is_valid() && p_occlusion->pass_buffer.is_valid() && p_occlusion->timeout_buffer.is_valid();
++	RD::Uniform u_occlusion_depth(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, occlusion ? p_occlusion->depth_buffer : dummy_buffer);
++	RD::Uniform u_occlusion(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, occlusion ? p_occlusion->pass_buffer : dummy_buffer);
++	RD::Uniform u_occlusion_timeouts(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, occlusion ? p_occlusion->timeout_buffer : dummy_buffer);
++	const RID uniform_set = uniform_set_cache->get_cache(shader_rd, 0, u_source, u_dest, u_source_commands, u_counters, u_dest_commands, u_occlusion_depth, u_occlusion, u_occlusion_timeouts);
+ 
+ 	PushConstant push_constant = {};
+ 	const Vector3 center = p_cull.mesh_aabb.get_center();
+@@ -86,6 +92,7 @@ void MultiMeshShadowCull::process(const MeshStorage::MultiMeshShadowCull &p_cull
+ 	push_constant.capacity = p_cull.capacity;
+ 	push_constant.surface_count = p_cull.surface_count;
+ 	push_constant.sections = p_sections;
++	push_constant.occlusion = occlusion ? p_occlusion->first_pass + 1 : 0;
+ 
+ 	RD::ComputeListID compute_list = rd->compute_list_begin();
+ 	rd->compute_list_bind_compute_pipeline(compute_list, pipeline);
+diff --git a/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h
+index 584713e39..cdb655b44 100644
+--- a/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h
++++ b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h
+@@ -48,13 +48,14 @@ class MultiMeshShadowCull {
+ 		uint32_t mode;
+ 		uint32_t surface_count;
+ 		uint32_t sections;
+-		uint32_t pad;
++		uint32_t occlusion;
+ 	};
+ 	static_assert(sizeof(PushConstant) == 112);
+ 
+ 	MultimeshShadowCullShaderRD shader;
+ 	RID shader_version;
+ 	RID pipeline;
++	RID dummy_buffer; // Occlusion bindings of the passes without occlusion culling.
+ 
+ public:
+ 	struct Pass {
+@@ -62,6 +63,28 @@ public:
+ 		uint32_t section = 0;
+ 	};
+ 
++	// Mariner E25b: occlusion culling of camera sections (see multimesh_shadow_cull.glsl).
++	static constexpr uint32_t OCCLUSION_MAX_MIPS = 24;
++	struct OcclusionHeader {
++		uint32_t mips[OCCLUSION_MAX_MIPS][4];
++		uint32_t info[4]; // Mip count, frame, timers, orthogonal.
++		float misc[4]; // Z near.
++	};
++	static_assert(sizeof(OcclusionHeader) == 416);
++	struct OcclusionPass {
++		float view_rows[3][4];
++		float projection[16];
++		float aabb_min[4]; // w: 1 to cull by occlusion.
++		float aabb_max[4];
++	};
++	static_assert(sizeof(OcclusionPass) == 144);
++	struct Occlusion {
++		RID depth_buffer; // Floats: the pyramid.
++		RID pass_buffer; // OcclusionHeader followed by OcclusionPass[].
++		uint32_t first_pass = 0; // The OcclusionPass of section 0.
++		RID timeout_buffer; // Per instance (MeshStorage::MultiMeshShadowCull::timeout_buffer).
++	};
++
+ 	MultiMeshShadowCull();
+ 	~MultiMeshShadowCull();
+ 
+@@ -69,7 +92,8 @@ public:
+ 	static void get_side_planes(const Projection &p_clip, Vector4 r_planes[4]);
+ 
+ 	// Fills p_sections sections of p_cull: one per pass.
+-	void process(const MeshStorage::MultiMeshShadowCull &p_cull, const Pass *p_passes, uint32_t p_pass_count, uint32_t p_sections);
++	// p_occlusion: also cull the instances hidden in the depth pyramid (camera sections), nullptr: no.
++	void process(const MeshStorage::MultiMeshShadowCull &p_cull, const Pass *p_passes, uint32_t p_pass_count, uint32_t p_sections, const Occlusion *p_occlusion = nullptr);
+ };
+ 
+ } // namespace RendererRD
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 7a54f4dba..20f023701 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -3516,16 +3516,110 @@ void RenderForwardClustered::_view_cull_indirect_multimeshes(const RenderDataRD
+ 	if (passes.is_empty()) {
+ 		return;
+ 	}
+-	RD::get_singleton()->draw_command_begin_label("Cull Indirect MultiMeshes (Camera)");
++	RD *rd = RD::get_singleton();
++	rd->draw_command_begin_label("Cull Indirect MultiMeshes (Camera)");
++
++	HashMap<RID, RendererRD::MeshStorage::MultiMeshShadowCull> culls;
+ 	for (const KeyValue<RID, LocalVector<RendererRD::MultiMeshShadowCull::Pass>> &E : passes) {
+ 		RendererRD::MeshStorage::MultiMeshShadowCull cull;
+-		if (!mesh_storage->multimesh_view_cull_prepare(E.key, E.value.size(), scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET, cull)) {
+-			continue; // Drawn whole, as before.
++		if (mesh_storage->multimesh_view_cull_prepare(E.key, E.value.size(), scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET, cull)) {
++			culls[E.key] = cull;
++		} // Otherwise drawn whole, as before.
++	}
++
++	// Mariner E25b: also by the occlusion pyramid the CPU culled the other instances with, if there is one.
++	const GPUOcclusionData *occ = gpu_occlusion;
++	const bool use_occlusion = !culls.is_empty() && occ != nullptr && occ->buffer != nullptr && !occ->buffer->is_empty() && occ->buffer->get_mip_sizes().size() <= RendererRD::MultiMeshShadowCull::OCCLUSION_MAX_MIPS;
++	LocalVector<RendererRD::MultiMeshShadowCull::OcclusionPass> occlusion_passes;
++	HashMap<RID, uint32_t> occlusion_first_pass;
++	if (use_occlusion) {
++		const Transform3D cam_inv = occ->cam_transform.affine_inverse();
++		for (const KeyValue<RID, LocalVector<RendererRD::MultiMeshShadowCull::Pass>> &E : passes) {
++			if (culls.has(E.key)) {
++				occlusion_first_pass[E.key] = occlusion_passes.size();
++				occlusion_passes.resize(occlusion_passes.size() + E.value.size());
++			}
+ 		}
+-		multimesh_shadow_cull->process(cull, E.value.ptr(), E.value.size(), E.value.size());
+-		scene_state.view_cull_data[E.key] = cull;
++		for (uint32_t i = 0; i < p_render_data->instances->size(); i++) {
++			const GeometryInstanceForwardClustered *inst = static_cast<const GeometryInstanceForwardClustered *>((*p_render_data->instances)[i]);
++			const uint32_t *section = scene_state.view_cull_sections.getptr(uint64_t(inst));
++			const RendererRD::MeshStorage::MultiMeshShadowCull *cull = culls.getptr(inst->data->base);
++			if (section == nullptr || cull == nullptr) {
++				continue;
++			}
++			RendererRD::MultiMeshShadowCull::OcclusionPass &op = occlusion_passes[occlusion_first_pass[inst->data->base] + *section];
++			const Transform3D view_from_mm = cam_inv * inst->transform;
++			for (int r = 0; r < 3; r++) {
++				op.view_rows[r][0] = view_from_mm.basis.rows[r].x;
++				op.view_rows[r][1] = view_from_mm.basis.rows[r].y;
++				op.view_rows[r][2] = view_from_mm.basis.rows[r].z;
++				op.view_rows[r][3] = view_from_mm.origin[r];
++			}
++			RendererRD::MaterialStorage::store_camera(occ->cam_projection, op.projection);
++			const AABB &aabb = cull->mesh_aabb;
++			op.aabb_min[0] = aabb.position.x;
++			op.aabb_min[1] = aabb.position.y;
++			op.aabb_min[2] = aabb.position.z;
++			op.aabb_min[3] = inst->ignore_occlusion_culling ? 0.0f : 1.0f;
++			op.aabb_max[0] = aabb.position.x + aabb.size.x;
++			op.aabb_max[1] = aabb.position.y + aabb.size.y;
++			op.aabb_max[2] = aabb.position.z + aabb.size.z;
++			op.aabb_max[3] = 0.0f;
++		}
++
++		// The pyramid.
++		const LocalVector<float> &depth = occ->buffer->get_data();
++		const uint32_t depth_size = depth.size() * sizeof(float);
++		if (scene_state.occlusion_depth_buffer.is_null() || scene_state.occlusion_depth_size < depth_size) {
++			if (scene_state.occlusion_depth_buffer.is_valid()) {
++				rd->free_rid(scene_state.occlusion_depth_buffer);
++			}
++			scene_state.occlusion_depth_size = depth_size;
++			scene_state.occlusion_depth_buffer = rd->storage_buffer_create(depth_size);
++		}
++		rd->buffer_update(scene_state.occlusion_depth_buffer, 0, depth_size, depth.ptr());
++
++		// Header and passes.
++		RendererRD::MultiMeshShadowCull::OcclusionHeader header = {};
++		const LocalVector<Size2i> &mip_sizes = occ->buffer->get_mip_sizes();
++		for (uint32_t m = 0; m < mip_sizes.size(); m++) {
++			header.mips[m][0] = mip_sizes[m].x;
++			header.mips[m][1] = mip_sizes[m].y;
++			header.mips[m][2] = occ->buffer->get_mip_offset(m);
++		}
++		header.info[0] = mip_sizes.size();
++		header.info[1] = uint32_t(occ->buffer->get_occlusion_frame());
++		header.info[2] = occ->jitter ? 1 : 0;
++		header.info[3] = occ->is_orthogonal ? 1 : 0;
++		header.misc[0] = occ->z_near;
++		const uint32_t pass_size = sizeof(header) + occlusion_passes.size() * sizeof(RendererRD::MultiMeshShadowCull::OcclusionPass);
++		if (scene_state.occlusion_pass_buffer.is_null() || scene_state.occlusion_pass_size < pass_size) {
++			if (scene_state.occlusion_pass_buffer.is_valid()) {
++				rd->free_rid(scene_state.occlusion_pass_buffer);
++			}
++			scene_state.occlusion_pass_size = MAX(pass_size, uint32_t(sizeof(header) + 64 * sizeof(RendererRD::MultiMeshShadowCull::OcclusionPass)));
++			scene_state.occlusion_pass_buffer = rd->storage_buffer_create(scene_state.occlusion_pass_size);
++		}
++		rd->buffer_update(scene_state.occlusion_pass_buffer, 0, sizeof(header), &header);
++		rd->buffer_update(scene_state.occlusion_pass_buffer, sizeof(header), occlusion_passes.size() * sizeof(RendererRD::MultiMeshShadowCull::OcclusionPass), occlusion_passes.ptr());
++	}
++
++	for (const KeyValue<RID, RendererRD::MeshStorage::MultiMeshShadowCull> &C : culls) {
++		const RendererRD::MeshStorage::MultiMeshShadowCull &cull = C.value;
++		const LocalVector<RendererRD::MultiMeshShadowCull::Pass> &list = passes[C.key];
++		if (use_occlusion) {
++			RendererRD::MultiMeshShadowCull::Occlusion occlusion;
++			occlusion.depth_buffer = scene_state.occlusion_depth_buffer;
++			occlusion.pass_buffer = scene_state.occlusion_pass_buffer;
++			occlusion.first_pass = occlusion_first_pass[C.key];
++			occlusion.timeout_buffer = cull.timeout_buffer;
++			multimesh_shadow_cull->process(cull, list.ptr(), list.size(), list.size(), &occlusion);
++		} else {
++			multimesh_shadow_cull->process(cull, list.ptr(), list.size(), list.size());
++		}
++		scene_state.view_cull_data[C.key] = cull;
+ 	}
+-	RD::get_singleton()->draw_command_end_label();
++	rd->draw_command_end_label();
+ }
+ 
+ void RenderForwardClustered::_apply_view_cull(RenderListParameters &r_params) const {
+@@ -6247,6 +6341,11 @@ RenderForwardClustered::~RenderForwardClustered() {
+ 		memdelete(contact_shadows); // Mariner E11.
+ 		contact_shadows = nullptr;
+ 	}
++	for (RID rid : { scene_state.occlusion_depth_buffer, scene_state.occlusion_pass_buffer }) {
++		if (rid.is_valid()) {
++			RD::get_singleton()->free_rid(rid); // Mariner E25b.
++		}
++	}
+ 	if (multimesh_shadow_cull) {
+ 		memdelete(multimesh_shadow_cull); // Mariner E14b.
+ 		multimesh_shadow_cull = nullptr;
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index 42ae007fd..ccc3ddb07 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -484,6 +484,11 @@ private:
+ 		// section of its multimesh), and their buffers.
+ 		HashMap<uint64_t, uint32_t> view_cull_sections;
+ 		HashMap<RID, RendererRD::MeshStorage::MultiMeshShadowCull> view_cull_data;
++		// Mariner E25b: the occlusion pyramid of RendererSceneRender::gpu_occlusion and the occlusion passes.
++		RID occlusion_depth_buffer;
++		uint32_t occlusion_depth_size = 0; // Bytes.
++		RID occlusion_pass_buffer;
++		uint32_t occlusion_pass_size = 0;
+ 
+ 		LocalVector<ShadowPass> shadow_passes;
+ 
+diff --git a/servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl b/servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl
+index 923d4c5c7..fc4bdc6e2 100644
+--- a/servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl
++++ b/servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl
+@@ -36,6 +36,34 @@ layout(set = 0, binding = 4, std430) restrict writeonly buffer DestCommands {
+ }
+ dest_commands;
+ 
++// Mariner E25b: occlusion culling of the camera sections by the depth pyramid the CPU culls instances with
++// (RendererSceneOcclusionCull::HZBuffer: the occluder raster or the reprojected depth of earlier frames), the same
++// test as HZBuffer::_is_occluded() with each instance's box.
++layout(set = 0, binding = 5, std430) restrict readonly buffer OcclusionDepth {
++	float data[]; // All mips, rows from the bottom of the view.
++}
++occlusion_depth;
++
++struct OcclusionPass {
++	vec4 view_rows[3]; // View from the multimesh's space (rows of the affine transform).
++	mat4 projection;
++	vec4 aabb_min; // Mesh box; w: 1 to cull this section by occlusion, 0 not (ignore_occlusion_culling).
++	vec4 aabb_max;
++};
++
++layout(set = 0, binding = 6, std430) restrict readonly buffer Occlusion {
++	uvec4 mips[24]; // Width, height, offset in occlusion_depth.
++	uvec4 info; // Mip count, frame, occlusion timers (jitter), orthogonal.
++	vec4 misc; // Z near.
++	OcclusionPass passes[];
++}
++occlusion;
++
++layout(set = 0, binding = 7, std430) restrict buffer OcclusionTimeouts {
++	uint data[]; // Per source instance: the frame until which it stays visible (occlusion timers).
++}
++occlusion_timeouts;
++
+ layout(push_constant, std430) uniform Params {
+ 	vec4 planes[4]; // Side planes of the pass in the multimesh's space (normalized), inside: dot >= 0.
+ 	vec4 sphere; // Bounding sphere of the mesh: center, radius.
+@@ -46,7 +74,7 @@ layout(push_constant, std430) uniform Params {
+ 	uint mode;
+ 	uint surface_count;
+ 	uint sections;
+-	uint pad;
++	uint occlusion; // 0: none, otherwise the index of the first section's OcclusionPass + 1.
+ }
+ params;
+ 
+@@ -54,6 +82,86 @@ params;
+ #define MODE_COMMANDS 1
+ #define COMMAND_STRIDE 5
+ 
++#define OCCLUSION_MAX_SAMPLES 512
++
++bool is_occluded(uint p_pass, vec4 r0, vec4 r1, vec4 r2) {
++	OcclusionPass pass = occlusion.passes[p_pass];
++	if (pass.aabb_min.w == 0.0) {
++		return false;
++	}
++	// View from the instance: view_from_multimesh * instance.
++	mat4 instance = transpose(mat4(r0, r1, r2, vec4(0.0, 0.0, 0.0, 1.0)));
++	mat4 view = transpose(mat4(pass.view_rows[0], pass.view_rows[1], pass.view_rows[2], vec4(0.0, 0.0, 0.0, 1.0)));
++	mat4 view_from_instance = view * instance;
++
++	float z_near = occlusion.misc.x;
++	bool orthogonal = occlusion.info.w != 0;
++	vec3 view_min = vec3(1e30);
++	vec3 view_max = vec3(-1e30);
++	vec2 rect_min = vec2(1e30);
++	vec2 rect_max = vec2(-1e30);
++	for (uint j = 0; j < 8; j++) {
++		vec3 corner = vec3((j & 4) != 0 ? pass.aabb_min.x : pass.aabb_max.x, (j & 2) != 0 ? pass.aabb_min.y : pass.aabb_max.y, (j & 1) != 0 ? pass.aabb_min.z : pass.aabb_max.z);
++		vec3 v = (view_from_instance * vec4(corner, 1.0)).xyz;
++		if (-v.z < z_near) {
++			return false; // Reaches the near plane (or behind the camera): visible, as the CPU test treats the camera's surroundings.
++		}
++		view_min = min(view_min, v);
++		view_max = max(view_max, v);
++		vec4 clip = pass.projection * vec4(v, 1.0);
++		vec2 normalized = (clip.xy / clip.w) * 0.5 + 0.5;
++		rect_min = min(rect_min, normalized);
++		rect_max = max(rect_max, normalized);
++	}
++
++	// Nearest distance of the box: the closest point of the view space box of the instance's box (conservative).
++	float min_depth;
++	if (orthogonal) {
++		min_depth = -view_max.z;
++	} else {
++		min_depth = length(clamp(vec3(0.0), view_min, view_max));
++	}
++
++	rect_max = min(rect_max, vec2(1.0));
++	rect_min = max(rect_min, vec2(0.0));
++
++	int mip_count = int(occlusion.info.x);
++	vec2 screen_diagonal = (rect_max - rect_min) * vec2(occlusion.mips[0].xy);
++	float size = max(screen_diagonal.x, screen_diagonal.y);
++	int lod = clamp(int(ceil(log2(max(size, 1e-6)))), 0, mip_count - 1);
++
++	int sample_count = 0;
++	for (; lod >= 0; lod--) {
++		int w = int(occlusion.mips[lod].x);
++		int h = int(occlusion.mips[lod].y);
++		uint offset = occlusion.mips[lod].z;
++
++		int minx = clamp(int(rect_min.x * float(w) - 1.0), 0, w - 1);
++		int maxx = clamp(int(rect_max.x * float(w) + 1.0), 0, w - 1);
++		int miny = clamp(int(rect_min.y * float(h) - 1.0), 0, h - 1);
++		int maxy = clamp(int(rect_max.y * float(h) + 1.0), 0, h - 1);
++
++		sample_count += (maxx - minx + 1) * (maxy - miny + 1);
++		if (sample_count > OCCLUSION_MAX_SAMPLES) {
++			return false;
++		}
++
++		bool visible = false;
++		for (int y = miny; y <= maxy && !visible; y++) {
++			for (int x = minx; x <= maxx; x++) {
++				if (occlusion_depth.data[offset + uint(y * w + x)] > min_depth) {
++					visible = true;
++					break;
++				}
++			}
++		}
++		if (!visible) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ void main() {
+ 	uint index = gl_GlobalInvocationID.x;
+ 
+@@ -90,6 +198,25 @@ void main() {
+ 			return;
+ 		}
+ 	}
++	if (params.occlusion != 0) {
++		bool occluded = is_occluded(params.occlusion - 1 + params.section, r0, r1, r2);
++		if (occlusion.info.z != 0) {
++			// Occlusion timers (as HZBuffer::is_occluded()): an instance seen stays visible for some frames, so that a
++			// jittered occluder raster doesn't make it flicker.
++			uint frame = occlusion.info.y;
++			uint timeout = occlusion_timeouts.data[index];
++			if (!occluded) {
++				occlusion_timeouts.data[index] = frame + 9;
++			} else if (timeout != 0 && frame >= timeout) {
++				occlusion_timeouts.data[index] = 0;
++				timeout = 0;
++			}
++			occluded = occluded && timeout == 0;
++		}
++		if (occluded) {
++			return;
++		}
++	}
+ 	uint slot = atomicAdd(counters.data[params.section], 1);
+ 	uint dst = (params.section * params.capacity + slot) * vec4s;
+ 	for (uint k = 0; k < vec4s; k++) {
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+index 9a49dcf08..1caa5fdfe 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+@@ -1663,7 +1663,7 @@ RID MeshStorage::multimesh_get_view_command_buffer_rd_rid(RID p_multimesh) const
+ 
+ void MeshStorage::_multimesh_free_view_cull(MultiMesh *multimesh) {
+ 	RD *rd = RD::get_singleton();
+-	for (RID *rid : { &multimesh->view_data_buffer, &multimesh->view_command_buffer, &multimesh->view_counter_buffer }) {
++	for (RID *rid : { &multimesh->view_data_buffer, &multimesh->view_command_buffer, &multimesh->view_counter_buffer, &multimesh->view_timeout_buffer }) {
+ 		if (rid->is_valid()) {
+ 			rd->free_rid(*rid);
+ 			*rid = RID();
+@@ -1676,7 +1676,16 @@ void MeshStorage::_multimesh_free_view_cull(MultiMesh *multimesh) {
+ bool MeshStorage::multimesh_view_cull_prepare(RID p_multimesh, uint32_t p_sections, RID p_shader, uint32_t p_set, MultiMeshShadowCull &r_cull) {
+ 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+ 	ERR_FAIL_NULL_V(multimesh, false);
+-	return _multimesh_cull_prepare(multimesh, p_sections, 1, multimesh->view_sections, multimesh->view_data_buffer, multimesh->view_command_buffer, multimesh->view_counter_buffer, multimesh->view_uniform_set, p_shader, p_set, r_cull);
++	if (!_multimesh_cull_prepare(multimesh, p_sections, 1, multimesh->view_sections, multimesh->view_data_buffer, multimesh->view_command_buffer, multimesh->view_counter_buffer, multimesh->view_uniform_set, p_shader, p_set, r_cull)) {
++		return false;
++	}
++	if (multimesh->view_timeout_buffer.is_null()) {
++		// Zeroed: no timer runs (instances found occluded are culled at once, as on the CPU).
++		multimesh->view_timeout_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * multimesh->instances);
++		RD::get_singleton()->buffer_clear(multimesh->view_timeout_buffer, 0, sizeof(uint32_t) * multimesh->instances);
++	}
++	r_cull.timeout_buffer = multimesh->view_timeout_buffer;
++	return true;
+ }
+ 
+ bool MeshStorage::_multimesh_cull_prepare(MultiMesh *multimesh, uint32_t p_sections, uint32_t p_min_sections, uint32_t &r_sections, RID &r_data, RID &r_commands, RID &r_counters, RID &r_uniform_set, RID p_shader, uint32_t p_set, MultiMeshShadowCull &r_cull) {
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+index 89e8aff09..4389c38ae 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+@@ -281,6 +281,7 @@ private:
+ 		RID view_command_buffer;
+ 		RID view_counter_buffer;
+ 		RID view_uniform_set;
++		RID view_timeout_buffer; // Mariner E25b: occlusion timers, one per instance.
+ 
+ 		bool dirty = false;
+ 		MultiMesh *dirty_list = nullptr;
+@@ -776,6 +777,7 @@ public:
+ 		RID command_buffer;
+ 		RID counter_buffer;
+ 		RID uniform_set;
++		RID timeout_buffer; // Mariner E25b: view culling only.
+ 		uint32_t capacity = 0; // Instances per section.
+ 		uint32_t stride = 0; // Floats per instance.
+ 		uint32_t source_offset = 0; // Instances (motion vectors: the current half).
+diff --git a/servers/rendering/renderer_scene_cull.cpp b/servers/rendering/renderer_scene_cull.cpp
+index 7e4301f78..01968ac23 100644
+--- a/servers/rendering/renderer_scene_cull.cpp
++++ b/servers/rendering/renderer_scene_cull.cpp
+@@ -737,6 +737,7 @@ void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
+ 
+ 				ERR_FAIL_NULL(geom->geometry_instance);
+ 				geom->geometry_instance->set_raytracing_data(instance->raytracing_mode == RSE::RAYTRACING_MODE_ONLY, instance->raytracing_opacity); // Mariner E12 DG-F.
++				geom->geometry_instance->set_ignore_occlusion_culling(instance->ignore_occlusion_culling); // Mariner E25b.
+ 
+ 				geom->geometry_instance->set_skeleton(instance->skeleton);
+ 				geom->geometry_instance->set_material_override(instance->material_override);
+@@ -1324,6 +1325,12 @@ void RendererSceneCull::instance_geometry_set_flag(RID p_instance, RSE::Instance
+ 		} break;
+ 		case RSE::INSTANCE_FLAG_IGNORE_OCCLUSION_CULLING: {
+ 			instance->ignore_occlusion_culling = p_enabled;
++			if (((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) && instance->base_data) {
++				InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(instance->base_data);
++				if (geom->geometry_instance) {
++					geom->geometry_instance->set_ignore_occlusion_culling(p_enabled); // Mariner E25b.
++				}
++			}
+ 
+ 			if (instance->scenario && instance->array_index >= 0) {
+ 				InstanceData &idata = instance->scenario->instance_data[instance->array_index];
+@@ -3787,6 +3794,9 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
+ 
+ 	scene_cull_result.clear();
+ 
++	// Mariner E25b: the occlusion buffer this render is culled with, for the renderer's GPU instance culling.
++	RendererSceneRender::GPUOcclusionData gpu_occlusion;
++
+ 	{
+ 		uint64_t cull_from = 0;
+ 		uint64_t cull_to = scenario->instance_data.size();
+@@ -3806,6 +3816,14 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
+ 			cull_data.occlusion_buffer = p_render_buffers->hiz_occlusion.ready ? &p_render_buffers->hiz_occlusion.buffer : nullptr;
+ 		}
+ 		cull_data.camera_matrix = &p_camera_data->main_projection;
++		if (p_reflection_probe.is_null() && cull_data.occlusion_buffer && !cull_data.occlusion_buffer->is_empty()) {
++			gpu_occlusion.buffer = cull_data.occlusion_buffer;
++			gpu_occlusion.cam_transform = p_camera_data->main_transform;
++			gpu_occlusion.cam_projection = p_camera_data->main_projection;
++			gpu_occlusion.z_near = p_camera_data->main_projection.get_z_near();
++			gpu_occlusion.is_orthogonal = p_camera_data->main_projection.is_orthogonal();
++			gpu_occlusion.jitter = RendererSceneOcclusionCull::HZBuffer::occlusion_jitter_enabled;
++		}
+ 		cull_data.visibility_viewport_mask = scenario->viewport_visibility_masks.has(p_viewport) ? scenario->viewport_visibility_masks[p_viewport] : 0;
+ 		cull_data.texture_streaming = p_reflection_probe.is_null() && texture_streaming_view_height > 0.0f && texture_streaming.is_active();
+ #ifdef DEBUG_CULL_TIME
+@@ -4177,10 +4195,12 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
+ 
+ 	RENDER_TIMESTAMP("Render 3D Scene");
+ 	scene_render->raytracing_instances = cull.rt_enabled ? &scene_cull_result.rt_geometry_instances : nullptr;
++	scene_render->gpu_occlusion = gpu_occlusion.buffer ? &gpu_occlusion : nullptr; // Mariner E25b.
+ 	scene_render->raytracing_lights = cull.rt_enabled ? &scene_cull_result.rt_light_instances : nullptr;
+ 	scene_render->ddgi_volume = p_reflection_probe.is_null() ? &scenario->ddgi_volume : nullptr;
+ 	scene_render->render_scene(p_render_buffers, p_camera_data, prev_camera_data, scene_cull_result.geometry_instances, scene_cull_result.light_instances, scene_cull_result.reflections, scene_cull_result.voxel_gi_instances, scene_cull_result.decals, scene_cull_result.lightmaps, scene_cull_result.fog_volumes, p_environment, camera_attributes, p_compositor, p_shadow_atlas, occluders_tex, p_reflection_probe.is_valid() ? RID() : scenario->reflection_atlas, p_reflection_probe, p_reflection_probe_pass, p_screen_mesh_lod_threshold, render_shadow_data, max_shadows_used, render_sdfgi_data, cull.sdfgi.region_count, p_window_output_max_value, &sdfgi_update_data, r_render_info);
+ 	scene_render->raytracing_instances = nullptr;
++	scene_render->gpu_occlusion = nullptr;
+ 	scene_render->raytracing_lights = nullptr;
+ 	scene_render->ddgi_volume = nullptr;
+ 
+diff --git a/servers/rendering/renderer_scene_occlusion_cull.h b/servers/rendering/renderer_scene_occlusion_cull.h
+index 675a80f48..383f8b46d 100644
+--- a/servers/rendering/renderer_scene_occlusion_cull.h
++++ b/servers/rendering/renderer_scene_occlusion_cull.h
+@@ -164,6 +164,14 @@ public:
+ 			return sizes.is_empty();
+ 		}
+ 
++		// Mariner E25b: the pyramid for the renderer's GPU occlusion culling (same test as _is_occluded()). All mips
++		// are in get_data(), mip i starting get_mip_offset(i) floats in; rows from the bottom of the view; perspective
++		// views hold distances from the camera, orthogonal views the depth along the view axis.
++		_FORCE_INLINE_ const LocalVector<float> &get_data() const { return data; }
++		_FORCE_INLINE_ const LocalVector<Size2i> &get_mip_sizes() const { return sizes; }
++		_FORCE_INLINE_ uint32_t get_mip_offset(uint32_t p_mip) const { return uint32_t(mips[p_mip] - data.ptr()); }
++		_FORCE_INLINE_ uint64_t get_occlusion_frame() const { return occlusion_frame; }
++
+ 		virtual void clear();
+ 		virtual void resize(const Size2i &p_size);
+ 
+diff --git a/servers/rendering/renderer_scene_render.h b/servers/rendering/renderer_scene_render.h
+index 8318b9c9b..15faa8f1b 100644
+--- a/servers/rendering/renderer_scene_render.h
++++ b/servers/rendering/renderer_scene_render.h
+@@ -33,6 +33,7 @@
+ #include "core/math/projection.h"
+ #include "core/templates/paged_array.h"
+ #include "servers/rendering/renderer_geometry_instance.h"
++#include "servers/rendering/renderer_scene_occlusion_cull.h"
+ #include "servers/rendering/rendering_server_types.h"
+ #include "servers/rendering/storage/compositor_storage.h"
+ #include "servers/rendering/storage/environment_storage.h"
+@@ -375,6 +376,20 @@ public:
+ 	// Mariner E12: light instances (omni / spot) within the raytracing range, nullptr without a raytracing scene.
+ 	const PagedArray<RID> *raytracing_lights = nullptr;
+ 
++	// Mariner E25b: the occlusion depth pyramid the instances of the next render_scene() call were culled with (the
++	// occluder raster of the viewport or the reprojected depth of Viewport.use_hiz_occlusion_culling) and the camera it
++	// is tested with, for culling instances on the GPU (indirect multimeshes with view culling, GPU static batches);
++	// set by RendererSceneCull for camera renders, nullptr otherwise.
++	struct GPUOcclusionData {
++		const RendererSceneOcclusionCull::HZBuffer *buffer = nullptr;
++		Transform3D cam_transform;
++		Projection cam_projection;
++		float z_near = 0.0;
++		bool is_orthogonal = false;
++		bool jitter = false; // Occlusion timers (rendering/occlusion_culling/jitter_projection).
++	};
++	const GPUOcclusionData *gpu_occlusion = nullptr;
++
+ 	// Mariner E12 DG2: DDGI probe volume of the scenario in a moving frame (the ship), see
+ 	// RenderingServer.scenario_set_ddgi_volume(); set by RendererSceneCull for the next render_scene() call.
+ 	struct DDGIVolumeData {
+diff --git a/tests/mariner/test_mariner_e25.cpp b/tests/mariner/test_mariner_e25.cpp
+index 752c9251b..0b805b819 100644
+--- a/tests/mariner/test_mariner_e25.cpp
++++ b/tests/mariner/test_mariner_e25.cpp
+@@ -35,7 +35,9 @@ TEST_FORCE_LINK(test_mariner_e25)
+ 
+ #include "core/object/class_db.h"
+ #include "scene/3d/mesh_instance_3d.h"
++#include "servers/rendering/renderer_geometry_instance.h"
+ #include "servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h"
++#include "servers/rendering/renderer_scene_occlusion_cull.h"
+ 
+ // Mariner engine patch E25a: GPU static batches. Geometry instances with GeometryInstance3D.gpu_static go into
+ // indirect multimeshes of the scenario that the renderer culls on the GPU per camera (and per shadow pass, E14b).
+@@ -107,4 +109,63 @@ TEST_CASE("[Mariner][E25a] GeometryInstance3D.gpu_static") {
+ 	memdelete(mi);
+ }
+ 
++// Mariner E25b: the camera sections of GPU static batches are also culled by the occlusion depth pyramid the CPU
++// culls the other instances with (RendererSceneOcclusionCull::HZBuffer), uploaded as is. Here: the layout the renderer
++// uploads (mips back to back, offsets as the shader reads them) and the size limits. The culling itself (as many
++// hidden as on the CPU, the same frame, above the wall all drawn, ignore_occlusion_culling, the depth of earlier
++// frames) on lavapipe by engine/tests/e25/gpu_occlusion.gd.
++
++class TestHZBuffer : public RendererSceneOcclusionCull::HZBuffer {
++public:
++	void fill(float p_value) {
++		for (float &f : data) {
++			f = p_value;
++		}
++	}
++};
++
++TEST_CASE("[Mariner][E25b] Occlusion pyramid layout for the GPU") {
++	TestHZBuffer hz;
++	CHECK(hz.is_empty());
++	hz.resize(Size2i(320, 180));
++	REQUIRE_FALSE(hz.is_empty());
++	const LocalVector<Size2i> &sizes = hz.get_mip_sizes();
++	CHECK(sizes[0] == Size2i(320, 180));
++	CHECK(sizes[sizes.size() - 1] == Size2i(1, 1));
++	CHECK(sizes.size() <= RendererRD::MultiMeshShadowCull::OCCLUSION_MAX_MIPS);
++	uint32_t offset = 0;
++	for (uint32_t i = 0; i < sizes.size(); i++) {
++		CHECK(hz.get_mip_offset(i) == offset); // Back to back from the start.
++		offset += sizes[i].x * sizes[i].y;
++	}
++	CHECK(offset == hz.get_data().size());
++	hz.fill(7.0f);
++	CHECK(hz.get_data()[hz.get_mip_offset(sizes.size() - 1)] == 7.0f);
++
++	// The largest viewport occlusion buffer still fits the shader's mip table.
++	TestHZBuffer big;
++	big.resize(Size2i(8192, 8192));
++	CHECK(big.get_mip_sizes().size() <= RendererRD::MultiMeshShadowCull::OCCLUSION_MAX_MIPS);
++}
++
++TEST_CASE("[Mariner][E25b] ignore_occlusion_culling reaches the renderer's geometry instance") {
++	class TestInstance : public RenderGeometryInstanceBase {
++	public:
++		virtual void _mark_dirty() override {}
++		virtual void set_use_lightmap(RID, const Rect2 &, int) override {}
++		virtual void set_lightmap_capture(const Color *) override {}
++		virtual void clear_light_instances() override {}
++		virtual void pair_light_instance(const RID, RSE::LightType, uint32_t) override {}
++		virtual void pair_reflection_probe_instances(const RID *, uint32_t) override {}
++		virtual void pair_decal_instances(const RID *, uint32_t) override {}
++		virtual void pair_voxel_gi_instances(const RID *, uint32_t) override {}
++		virtual void set_softshadow_projector_pairing(bool, bool) override {}
++	};
++	TestInstance inst;
++	CHECK_FALSE(inst.ignore_occlusion_culling);
++	RenderGeometryInstance *base = &inst;
++	base->set_ignore_occlusion_culling(true);
++	CHECK(inst.ignore_occlusion_culling);
++}
++
+ } // namespace TestMarinerE25
+-- 
+2.43.0
+

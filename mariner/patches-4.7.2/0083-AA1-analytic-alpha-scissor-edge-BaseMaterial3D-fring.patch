@@ -1,0 +1,553 @@
+From 69674c68e2755c433fbcaa3e3b6332ddf4a67109 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 13 Nov 2026 05:44:34 +0000
+Subject: [PATCH] AA1: analytic alpha-scissor edge (BaseMaterial3D fringe,
+ render_mode alpha_fringe)
+
+BaseMaterial3D.ALPHA_ANTIALIASING_FRINGE / render_mode alpha_fringe
+(Forward+): the pixel's coverage is the alpha sharpened at the scissor
+threshold, (alpha - threshold) / fwidth(alpha) + 0.5. The fully covered
+core is drawn opaque (depth pre-pass, colour, motion vectors); the same
+surface is also in the alpha list, where the edge pixels (0 < coverage < 1)
+are blended over what is behind (specialization bit alpha_fringe_pass).
+Far away (the mask's mip level within ALPHA_FRINGE_FAR, default 0.5..1.5,
+from ALPHA_FRINGE_COORDINATE = texel coordinate) the mipmapped alpha itself
+is the coverage, so thin alpha-tested geometry (distant grass) no longer
+vanishes. Shadows use the plain threshold.
+
+The edge writes motion vectors (the alpha pass binds them when such a
+surface is present, so a moving surface is not skipped there) and leaves
+the colour alpha (FSR's reactive mask) alone.
+
+Mobile and Compatibility: the built-ins are declared, the mode is the plain
+alpha scissor.
+
+AA bench (aa_bench_results.md), 1080p, edge error / flicker:
+leaves 0.083 / 1.7 (FSR 3.1 0.101 / 3.3, TAA 0.140 / 4.7),
+grass 0.109 (FSR 3.1 0.217, distant blades lost), with FSR 3.1:
+leaves 0.058 / 2.0, grass 0.086 / 5.7. Cost about 0.1 ms (bush).
+
+Tests: tests/mariner/test_mariner_aa1.cpp, engine/tests/aa/fringe.gd.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/BaseMaterial3D.xml                |   3 +
+ drivers/gles3/shaders/scene.glsl              |   4 +
+ drivers/gles3/storage/material_storage.cpp    |   2 +
+ scene/resources/material.cpp                  |  16 ++-
+ scene/resources/material.h                    |   1 +
+ .../render_forward_clustered.cpp              |  17 ++-
+ .../render_forward_clustered.h                |   1 +
+ .../scene_shader_forward_clustered.cpp        |  14 ++-
+ .../scene_shader_forward_clustered.h          |   2 +
+ .../scene_shader_forward_mobile.cpp           |   2 +
+ .../scene_forward_clustered.glsl              |  43 ++++++-
+ .../scene_forward_clustered_inc.glsl          |   5 +
+ .../forward_mobile/scene_forward_mobile.glsl  |   4 +
+ servers/rendering/shader_types.cpp            |   5 +
+ tests/mariner/test_mariner_aa1.cpp            | 107 ++++++++++++++++++
+ 15 files changed, 218 insertions(+), 8 deletions(-)
+ create mode 100644 tests/mariner/test_mariner_aa1.cpp
+
+diff --git a/doc/classes/BaseMaterial3D.xml b/doc/classes/BaseMaterial3D.xml
+index c0c290560..795ec04c9 100644
+--- a/doc/classes/BaseMaterial3D.xml
++++ b/doc/classes/BaseMaterial3D.xml
+@@ -928,6 +928,9 @@
+ 		<constant name="ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE_AND_TO_ONE" value="2" enum="AlphaAntiAliasing">
+ 			Enables AlphaToCoverage and forces all non-zero alpha values to [code]1[/code]. Alpha values in the material are passed to the AntiAliasing sample mask.
+ 		</constant>
++		<constant name="ALPHA_ANTIALIASING_FRINGE" value="3" enum="AlphaAntiAliasing">
++			Analytic edge of the alpha scissor (Forward+ only, needs [constant TRANSPARENCY_ALPHA_SCISSOR]; no MSAA or temporal history). The pixel's coverage is the alpha sharpened at [member alpha_scissor_threshold] ([code](alpha - threshold) / fwidth(alpha) + 0.5[/code]); fully covered pixels are drawn opaque, the edge pixels are blended over what is behind in the transparent pass. Far away (the albedo texture minified past mip level 0.5…1.5) the mipmapped alpha itself is the coverage, so thin alpha-tested geometry (distant grass, leaves) does not vanish. Shadows use the plain threshold. Mobile and Compatibility renderers fall back to the plain alpha scissor. In a [Shader], use [code]render_mode alpha_fringe[/code] with [code]ALPHA_SCISSOR_THRESHOLD[/code], and optionally [code]ALPHA_FRINGE_COORDINATE[/code] (texel coordinate of the mask) and [code]ALPHA_FRINGE_FAR[/code] (mip range of the transition).
++		</constant>
+ 		<constant name="DEPTH_DRAW_OPAQUE_ONLY" value="0" enum="DepthDrawMode">
+ 			Default depth draw mode. Depth is drawn only for opaque objects during the opaque prepass (if any) and during the opaque pass.
+ 		</constant>
+diff --git a/drivers/gles3/shaders/scene.glsl b/drivers/gles3/shaders/scene.glsl
+index 951af2697..898ba24da 100644
+--- a/drivers/gles3/shaders/scene.glsl
++++ b/drivers/gles3/shaders/scene.glsl
+@@ -2313,6 +2313,10 @@ void main() {
+ 	vec2 alpha_texture_coordinate = vec2(0.0, 0.0);
+ #endif // ALPHA_ANTIALIASING_EDGE_USED
+ 
++	// Mariner AA: render_mode alpha_fringe is Forward+ only; here it is the plain alpha scissor.
++	vec2 alpha_fringe_coordinate = vec2(0.0);
++	vec2 alpha_fringe_far = vec2(0.5, 1.5);
++
+ #ifdef LIGHT_VERTEX_USED
+ 	vec3 light_vertex = vertex;
+ #endif //LIGHT_VERTEX_USED
+diff --git a/drivers/gles3/storage/material_storage.cpp b/drivers/gles3/storage/material_storage.cpp
+index cbad0f2ab..18d7358a3 100644
+--- a/drivers/gles3/storage/material_storage.cpp
++++ b/drivers/gles3/storage/material_storage.cpp
+@@ -1286,6 +1286,8 @@ MaterialStorage::MaterialStorage() {
+ 		actions.renames["ALPHA_HASH_SCALE"] = "alpha_hash_scale";
+ 		actions.renames["ALPHA_ANTIALIASING_EDGE"] = "alpha_antialiasing_edge";
+ 		actions.renames["ALPHA_TEXTURE_COORDINATE"] = "alpha_texture_coordinate";
++		actions.renames["ALPHA_FRINGE_COORDINATE"] = "alpha_fringe_coordinate"; // Mariner AA (Forward+ only).
++		actions.renames["ALPHA_FRINGE_FAR"] = "alpha_fringe_far";
+ 
+ 		//builtins
+ 
+diff --git a/scene/resources/material.cpp b/scene/resources/material.cpp
+index b951ce0a3..31d6b62a1 100644
+--- a/scene/resources/material.cpp
++++ b/scene/resources/material.cpp
+@@ -931,6 +931,8 @@ void BaseMaterial3D::_update_shader() {
+ 			code += ", alpha_to_coverage";
+ 		} else if (alpha_antialiasing_mode == ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE_AND_TO_ONE) {
+ 			code += ", alpha_to_coverage_and_one";
++		} else if (alpha_antialiasing_mode == ALPHA_ANTIALIASING_FRINGE && transparency == TRANSPARENCY_ALPHA_SCISSOR) {
++			code += ", alpha_fringe";
+ 		}
+ 	}
+ 
+@@ -1033,7 +1035,7 @@ uniform float msdf_outline_size : hint_range(0.0, 250.0, 1.0);
+ 		code += "uniform float alpha_hash_scale : hint_range(0.0, 2.0, 0.01);\n";
+ 	}
+ 	// If alpha antialiasing isn't off, add in the edge variable.
+-	if (alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF &&
++	if (alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF && alpha_antialiasing_mode != ALPHA_ANTIALIASING_FRINGE &&
+ 			(transparency == TRANSPARENCY_ALPHA_SCISSOR || transparency == TRANSPARENCY_ALPHA_HASH)) {
+ 		code += "uniform float alpha_antialiasing_edge : hint_range(0.0, 1.0, 0.01);\n";
+ 	}
+@@ -2272,7 +2274,12 @@ void fragment() {)";
+ 	} else if (transparency == TRANSPARENCY_ALPHA_SCISSOR) {
+ 		code += "	ALPHA_SCISSOR_THRESHOLD = alpha_scissor_threshold;\n";
+ 	}
+-	if (alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF && (transparency == TRANSPARENCY_ALPHA_HASH || transparency == TRANSPARENCY_ALPHA_SCISSOR)) {
++	if (alpha_antialiasing_mode == ALPHA_ANTIALIASING_FRINGE) {
++		if (transparency == TRANSPARENCY_ALPHA_SCISSOR) {
++			// Mariner AA: the albedo texture's texels drive the mip selector (far away the edge is the mask's own coverage).
++			code += "	ALPHA_FRINGE_COORDINATE = UV * vec2(albedo_texture_size);\n";
++		}
++	} else if (alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF && (transparency == TRANSPARENCY_ALPHA_HASH || transparency == TRANSPARENCY_ALPHA_SCISSOR)) {
+ 		code += "	ALPHA_ANTIALIASING_EDGE = alpha_antialiasing_edge;\n";
+ 		code += "	ALPHA_TEXTURE_COORDINATE = UV * vec2(albedo_texture_size);\n";
+ 	}
+@@ -3288,7 +3295,7 @@ void BaseMaterial3D::_validate_property(PropertyInfo &p_property) const {
+ 	// you can only enable anti-aliasing (in materials) on alpha scissor and alpha hash
+ 	const bool can_select_aa = (transparency == TRANSPARENCY_ALPHA_SCISSOR || transparency == TRANSPARENCY_ALPHA_HASH);
+ 	// alpha anti aliasiasing is only enabled when you can select aa
+-	const bool alpha_aa_enabled = (alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF) && can_select_aa;
++	const bool alpha_aa_enabled = (alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF) && (alpha_antialiasing_mode != ALPHA_ANTIALIASING_FRINGE) && can_select_aa;
+ 
+ 	// alpha scissor slider isn't needed when alpha antialiasing is enabled
+ 	if (p_property.name == "alpha_scissor_threshold" && transparency != TRANSPARENCY_ALPHA_SCISSOR) {
+@@ -4763,7 +4770,7 @@ void BaseMaterial3D::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "transparency", PROPERTY_HINT_ENUM, "Disabled,Alpha,Alpha Scissor,Alpha Hash,Depth Pre-Pass"), "set_transparency", "get_transparency");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "alpha_scissor_threshold", PROPERTY_HINT_RANGE, "0,1,0.001"), "set_alpha_scissor_threshold", "get_alpha_scissor_threshold");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "alpha_hash_scale", PROPERTY_HINT_RANGE, "0,2,0.01"), "set_alpha_hash_scale", "get_alpha_hash_scale");
+-	ADD_PROPERTY(PropertyInfo(Variant::INT, "alpha_antialiasing_mode", PROPERTY_HINT_ENUM, "Disabled,Alpha Edge Blend,Alpha Edge Clip"), "set_alpha_antialiasing", "get_alpha_antialiasing");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "alpha_antialiasing_mode", PROPERTY_HINT_ENUM, "Disabled,Alpha Edge Blend,Alpha Edge Clip,Fringe"), "set_alpha_antialiasing", "get_alpha_antialiasing");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "alpha_antialiasing_edge", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_alpha_antialiasing_edge", "get_alpha_antialiasing_edge");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "blend_mode", PROPERTY_HINT_ENUM, "Mix,Add,Subtract,Multiply,Premultiplied Alpha"), "set_blend_mode", "get_blend_mode");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "cull_mode", PROPERTY_HINT_ENUM, "Back,Front,Disabled"), "set_cull_mode", "get_cull_mode");
+@@ -5127,6 +5134,7 @@ void BaseMaterial3D::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(ALPHA_ANTIALIASING_OFF);
+ 	BIND_ENUM_CONSTANT(ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE);
+ 	BIND_ENUM_CONSTANT(ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE_AND_TO_ONE);
++	BIND_ENUM_CONSTANT(ALPHA_ANTIALIASING_FRINGE);
+ 
+ 	BIND_ENUM_CONSTANT(DEPTH_DRAW_OPAQUE_ONLY);
+ 	BIND_ENUM_CONSTANT(DEPTH_DRAW_ALWAYS);
+diff --git a/scene/resources/material.h b/scene/resources/material.h
+index cc6463566..58ffb8e59 100644
+--- a/scene/resources/material.h
++++ b/scene/resources/material.h
+@@ -202,6 +202,7 @@ public:
+ 		ALPHA_ANTIALIASING_OFF,
+ 		ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE,
+ 		ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE_AND_TO_ONE,
++		ALPHA_ANTIALIASING_FRINGE, // Mariner AA: analytic edge of the alpha scissor (Forward+), no MSAA.
+ 		ALPHA_ANTIALIASING_MAX
+ 	};
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index bfd56a018..e9c063a82 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -502,6 +502,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
+ 
+ 				if constexpr ((p_color_pass_flags & COLOR_PASS_FLAG_TRANSPARENT) != 0) {
+ 					pipeline_key.color_pass_flags |= SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_TRANSPARENT;
++					pipeline_specialization.alpha_fringe_pass = shader->uses_alpha_fringe; // Mariner AA.
+ 				}
+ 
+ 				if constexpr ((p_color_pass_flags & COLOR_PASS_FLAG_MULTIVIEW) != 0) {
+@@ -1275,6 +1276,15 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
+ 					surf->color_pass_inclusion_mask = 0;
+ 				}
+ 
++				// Mariner AA: render_mode alpha_fringe - the opaque core is in the lists above, the edge is blended in the
++				// alpha pass (the inclusion mask above is 0 or motion vectors: both include the alpha pass).
++				if (!opaque_late && !force_alpha && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA_FRINGE)) {
++					render_list[RENDER_LIST_ALPHA].add_element(surf);
++					if (uses_gi) {
++						surf->sort.uses_forward_gi = 1;
++					}
++				}
++
+ 				if (uses_lightmap) {
+ 					surf->sort.uses_lightmap = 1;
+ 					scene_state.used_lightmap = true;
+@@ -2889,7 +2899,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 		if (transparent_color_pass_flags & COLOR_PASS_FLAG_MOTION_VECTORS) {
+ 			for (uint32_t i = 0; i < render_list[RENDER_LIST_ALPHA].elements.size(); i++) {
+ 				const GeometryInstanceSurfaceDataCache *ts = render_list[RENDER_LIST_ALPHA].elements[i];
+-				if (ts->shader && ts->shader->uses_transparent_motion_vectors) {
++				// Mariner AA: render_mode alpha_fringe - the edge writes motion vectors, and a surface in the motion list
++				// (inclusion mask: motion vectors) must not be skipped here.
++				if (ts->shader && (ts->shader->uses_transparent_motion_vectors || ts->shader->uses_alpha_fringe)) {
+ 					transparent_mv = true;
+ 					break;
+ 				}
+@@ -5551,6 +5563,9 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
+ 		if (p_material->shader_data->uses_opaque_late) {
+ 			flags |= GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE_LATE;
+ 		}
++		if (p_material->shader_data->uses_alpha_fringe) {
++			flags |= GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA_FRINGE;
++		}
+ 	}
+ 
+ 	if (p_material->shader_data->uses_particle_trails) {
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index ad5f3454d..2728b21a4 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -567,6 +567,7 @@ private:
+ 			FLAG_USES_MOTION_VECTOR = 131072,
+ 			FLAG_USES_STENCIL = 262144,
+ 			FLAG_PASS_OPAQUE_LATE = 524288, // Mariner: render_mode opaque_late
++			FLAG_PASS_ALPHA_FRINGE = 1048576, // Mariner AA: render_mode alpha_fringe - opaque core plus the edge in the alpha pass
+ 		};
+ 
+ 		union {
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+index 1968c223e..69990255a 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+@@ -66,6 +66,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
+ 	uses_depth_prepass_alpha = false;
+ 	uses_transparent_motion_vectors = false;
+ 	uses_opaque_late = false;
++	uses_alpha_fringe = false;
+ 	uses_discard = false;
+ 	uses_roughness = false;
+ 	uses_normal = false;
+@@ -133,6 +134,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
+ 	actions.render_mode_flags["depth_prepass_alpha"] = &uses_depth_prepass_alpha;
+ 	actions.render_mode_flags["motion_vectors_transparent"] = &uses_transparent_motion_vectors;
+ 	actions.render_mode_flags["opaque_late"] = &uses_opaque_late;
++	actions.render_mode_flags["alpha_fringe"] = &uses_alpha_fringe;
+ 	actions.usage_flag_pointers["PREVIOUS_FRAME"] = &uses_time; // animated: include in the motion pass
+ 
+ 	actions.usage_flag_pointers["SSS_STRENGTH"] = &uses_sss;
+@@ -451,7 +453,14 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
+ 			}
+ 
+ 			blend_state = blend_state_color_blend;
+-			if ((p_pipeline_key.color_pass_flags & PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS) && !uses_transparent_motion_vectors) {
++			if (uses_alpha_fringe && blend_state.attachments.size() > 0) {
++				// Mariner AA: the edge of render_mode alpha_fringe leaves the colour buffer's alpha alone - it is the
++				// reactive mask of FSR 2/3, and the edge is exact every frame (it must accumulate like opaque geometry).
++				blend_state.attachments.write[0].write_a = false;
++			}
++			// Mariner AA: the edge of render_mode alpha_fringe writes the surface's motion vectors too (temporal AA and
++			// upscalers reproject the edge pixels with the leaf, not with what is behind it).
++			if ((p_pipeline_key.color_pass_flags & PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS) && !uses_transparent_motion_vectors && !uses_alpha_fringe) {
+ 				// Mariner: transparent pass with motion vectors bound - only materials that opted in write them.
+ 				RD::PipelineColorBlendState::Attachment &mv = blend_state.attachments.write[2];
+ 				mv.write_r = false;
+@@ -748,6 +757,8 @@ void SceneShaderForwardClustered::init(const String p_defines) {
+ 		actions.renames["ALPHA_HASH_SCALE"] = "alpha_hash_scale";
+ 		actions.renames["ALPHA_ANTIALIASING_EDGE"] = "alpha_antialiasing_edge";
+ 		actions.renames["ALPHA_TEXTURE_COORDINATE"] = "alpha_texture_coordinate";
++		actions.renames["ALPHA_FRINGE_COORDINATE"] = "alpha_fringe_coordinate";
++		actions.renames["ALPHA_FRINGE_FAR"] = "alpha_fringe_far";
+ 
+ 		//builtins
+ 
+@@ -907,6 +918,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
+ 		actions.render_mode_defines["cull_disabled"] = "#define DO_SIDE_CHECK\n";
+ 		actions.render_mode_defines["particle_trails"] = "#define USE_PARTICLE_TRAILS\n";
+ 		actions.render_mode_defines["depth_prepass_alpha"] = "#define USE_OPAQUE_PREPASS\n";
++		actions.render_mode_defines["alpha_fringe"] = "#define ALPHA_FRINGE_USED\n";
+ 
+ 		bool force_lambert = GLOBAL_GET("rendering/shading/overrides/force_lambert_over_burley");
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
+index e65217ccf..868f4654f 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
+@@ -129,6 +129,7 @@ public:
+ 				uint32_t fog_use_legacy_blending : 1;
+ 				uint32_t cluster_has_area_light : 1;
+ 				uint32_t multimesh_has_custom_data2 : 1; // Mariner E14c.
++				uint32_t alpha_fringe_pass : 1; // Mariner AA: render_mode alpha_fringe, drawing the edge (transparent pass).
+ 			};
+ 		};
+ 
+@@ -266,6 +267,7 @@ public:
+ 		bool uses_time = false;
+ 		bool uses_transparent_motion_vectors = false; // Mariner: render_mode motion_vectors_transparent
+ 		bool uses_opaque_late = false; // Mariner: render_mode opaque_late
++		bool uses_alpha_fringe = false; // Mariner AA: render_mode alpha_fringe (also drawn in the transparent pass: the edge)
+ 		bool uses_vertex_time = false;
+ 		bool uses_fragment_time = false;
+ 		bool writes_modelview_or_projection = false;
+diff --git a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+index 4aa9d61ea..fa2c66de1 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
++++ b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+@@ -675,6 +675,8 @@ void SceneShaderForwardMobile::init(const String p_defines) {
+ 		actions.renames["ALPHA_HASH_SCALE"] = "alpha_hash_scale_highp";
+ 		actions.renames["ALPHA_ANTIALIASING_EDGE"] = "alpha_antialiasing_edge_highp";
+ 		actions.renames["ALPHA_TEXTURE_COORDINATE"] = "alpha_texture_coordinate";
++		actions.renames["ALPHA_FRINGE_COORDINATE"] = "alpha_fringe_coordinate"; // Mariner AA (Forward+ only).
++		actions.renames["ALPHA_FRINGE_FAR"] = "alpha_fringe_far";
+ 
+ 		//builtins
+ 
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index 666473b7a..31604d067 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -1345,6 +1345,10 @@ void fragment_shader(in SceneData scene_data) {
+ 	vec2 alpha_texture_coordinate = vec2(0.0, 0.0);
+ #endif // ALPHA_ANTIALIASING_EDGE_USED
+ 
++	// Mariner AA (render_mode alpha_fringe): ALPHA_FRINGE_COORDINATE, ALPHA_FRINGE_FAR.
++	vec2 alpha_fringe_coordinate = vec2(0.0);
++	vec2 alpha_fringe_far = vec2(0.5, 1.5);
++
+ 	mat4 inv_view_matrix = transpose(mat4(scene_data.inv_view_matrix[0],
+ 			scene_data.inv_view_matrix[1],
+ 			scene_data.inv_view_matrix[2],
+@@ -1430,7 +1434,42 @@ void fragment_shader(in SceneData scene_data) {
+ 
+ #ifndef USE_SHADOW_TO_OPACITY
+ 
+-#ifdef ALPHA_SCISSOR_USED
++#if defined(ALPHA_FRINGE_USED) && defined(ALPHA_SCISSOR_USED)
++	// Mariner AA (render_mode alpha_fringe): an analytic alpha-scissor edge without MSAA or history.
++	// cov  - the pixel's coverage: the mask sharpened at the threshold, (alpha - threshold) / fwidth(alpha) + 0.5, and,
++	//        far away (the mask's mip level within ALPHA_FRINGE_FAR), the mask's own value (the mip average = coverage);
++	// core - fully covered, near: drawn opaque (depth pre-pass and colour), the rest of the pixels are blended in the
++	//        transparent pass (sc_alpha_fringe_pass()) over what is behind; shadows use the plain threshold.
++	{
++		float fringe_sharp = clamp((alpha - alpha_scissor_threshold) / max(fwidth(alpha), 1e-4) + 0.5, 0.0, 1.0);
++		vec2 fringe_dx = dFdx(alpha_fringe_coordinate);
++		vec2 fringe_dy = dFdy(alpha_fringe_coordinate);
++		float fringe_lod = 0.5 * log2(max(max(dot(fringe_dx, fringe_dx), dot(fringe_dy, fringe_dy)), 1e-12));
++		float fringe_far = alpha_fringe_far.y > alpha_fringe_far.x ? smoothstep(alpha_fringe_far.x, alpha_fringe_far.y, fringe_lod) : 0.0;
++		float fringe_cov = mix(fringe_sharp, clamp(alpha + 0.5 - alpha_scissor_threshold, 0.0, 1.0), fringe_far);
++		bool fringe_core = fringe_sharp >= 0.999 && fringe_far <= 0.0;
++#if defined(MODE_RENDER_MATERIAL)
++		alpha = alpha < alpha_scissor_threshold ? 0.0 : 1.0;
++#elif defined(MODE_RENDER_DEPTH)
++		if (bool(scene_data.flags & SCENE_DATA_FLAGS_IN_SHADOW_PASS) ? alpha < alpha_scissor_threshold : !fringe_core) {
++			discard;
++		}
++		alpha = 1.0;
++#else
++		if (sc_alpha_fringe_pass()) {
++			if (fringe_core || fringe_cov <= 0.002) {
++				discard;
++			}
++			alpha = fringe_cov;
++		} else {
++			if (!fringe_core) {
++				discard;
++			}
++			alpha = 1.0;
++		}
++#endif
++	}
++#elif defined(ALPHA_SCISSOR_USED)
+ #ifdef MODE_RENDER_MATERIAL
+ 	if (alpha < alpha_scissor_threshold) {
+ 		alpha = 0.0;
+@@ -1461,7 +1500,7 @@ void fragment_shader(in SceneData scene_data) {
+ #endif // ALPHA_HASH_USED
+ 
+ // If we are not edge antialiasing, we need to remove the output alpha channel from scissor and hash
+-#if (defined(ALPHA_SCISSOR_USED) || defined(ALPHA_HASH_USED)) && !defined(ALPHA_ANTIALIASING_EDGE_USED) && !defined(MODE_RENDER_MATERIAL)
++#if (defined(ALPHA_SCISSOR_USED) || defined(ALPHA_HASH_USED)) && !defined(ALPHA_ANTIALIASING_EDGE_USED) && !defined(MODE_RENDER_MATERIAL) && !defined(ALPHA_FRINGE_USED)
+ 	alpha = 1.0;
+ #endif
+ 
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+index 97e75e4f9..cca3ba648 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+@@ -151,6 +151,11 @@ bool sc_cluster_has_area_light() {
+ 	return ((sc_packed_1() >> 5) & 1U) != 0;
+ }
+ 
++// Mariner AA: render_mode alpha_fringe, drawing the edge (transparent pass).
++bool sc_alpha_fringe_pass() {
++	return ((sc_packed_1() >> 7) & 1U) != 0;
++}
++
+ float sc_luminance_multiplier() {
+ 	// Not used in clustered renderer but we share some code with the mobile renderer that requires this.
+ 	return 1.0;
+diff --git a/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl b/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
+index 28bf2b4b4..194c0885b 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
+@@ -1259,6 +1259,10 @@ void main() {
+ 	vec2 alpha_texture_coordinate = vec2(0.0, 0.0);
+ #endif // ALPHA_ANTIALIASING_EDGE_USED
+ 
++	// Mariner AA: render_mode alpha_fringe is Forward+ only; here it is the plain alpha scissor.
++	vec2 alpha_fringe_coordinate = vec2(0.0);
++	vec2 alpha_fringe_far = vec2(0.5, 1.5);
++
+ 	mat4 inv_view_matrix = transpose(mat4(scene_data.inv_view_matrix[0],
+ 			scene_data.inv_view_matrix[1],
+ 			scene_data.inv_view_matrix[2],
+diff --git a/servers/rendering/shader_types.cpp b/servers/rendering/shader_types.cpp
+index 8bb589537..9b78d7a30 100644
+--- a/servers/rendering/shader_types.cpp
++++ b/servers/rendering/shader_types.cpp
+@@ -222,6 +222,10 @@ ShaderTypes::ShaderTypes() {
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["ALPHA_HASH_SCALE"] = ShaderLanguage::TYPE_FLOAT;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["ALPHA_ANTIALIASING_EDGE"] = ShaderLanguage::TYPE_FLOAT;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["ALPHA_TEXTURE_COORDINATE"] = ShaderLanguage::TYPE_VEC2;
++	// Mariner AA: render_mode alpha_fringe - texel coordinate of the mask (mip selector) and the mip range where the
++	// sharpened edge turns into the mask's own (mip-averaged) coverage.
++	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["ALPHA_FRINGE_COORDINATE"] = ShaderLanguage::TYPE_VEC2;
++	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["ALPHA_FRINGE_FAR"] = ShaderLanguage::TYPE_VEC2;
+ 
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["light"].built_ins["MODEL_MATRIX"] = constt(ShaderLanguage::TYPE_MAT4);
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["light"].built_ins["VIEW_MATRIX"] = constt(ShaderLanguage::TYPE_MAT4);
+@@ -279,6 +283,7 @@ ShaderTypes::ShaderTypes() {
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("particle_trails") });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("alpha_to_coverage") });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("alpha_to_coverage_and_one") });
++		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("alpha_fringe") }); // Mariner AA: analytic alpha-scissor edge (Forward+)
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("debug_shadow_splits") });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("fog_disabled") });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("specular_occlusion_disabled") });
+diff --git a/tests/mariner/test_mariner_aa1.cpp b/tests/mariner/test_mariner_aa1.cpp
+new file mode 100644
+index 000000000..b02d5a6ea
+--- /dev/null
++++ b/tests/mariner/test_mariner_aa1.cpp
+@@ -0,0 +1,107 @@
++/**************************************************************************/
++/*  test_mariner_aa1.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_aa1)
++
++#include "scene/resources/material.h"
++#include "servers/rendering/rendering_server.h"
++#include "servers/rendering/shader_language.h"
++#include "servers/rendering/shader_types.h"
++
++// Mariner engine patch AA1: an analytic alpha-scissor edge (BaseMaterial3D.ALPHA_ANTIALIASING_FRINGE, render_mode
++// alpha_fringe, Forward+). The fully covered core is opaque, the edge pixels are blended in the transparent pass, far
++// away the mipmapped alpha is the coverage. Measured on the AA bench (aa_bench_results.md); images and checks on
++// lavapipe: engine/tests/aa/fringe.gd.
++
++namespace TestMarinerAA1 {
++
++static Error compile_spatial(const String &p_code, String *r_error) {
++	ShaderLanguage sl;
++	ShaderLanguage::ShaderCompileInfo info;
++	info.functions = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL);
++	info.render_modes = ShaderTypes::get_singleton()->get_modes(RSE::SHADER_SPATIAL);
++	info.stencil_modes = ShaderTypes::get_singleton()->get_stencil_modes(RSE::SHADER_SPATIAL);
++	info.shader_types = ShaderTypes::get_singleton()->get_types();
++	ERR_PRINT_OFF;
++	const Error err = sl.compile(p_code, info);
++	ERR_PRINT_ON;
++	*r_error = sl.get_error_text();
++	return err;
++}
++
++static String material_code(const Ref<BaseMaterial3D> &p_material) {
++	BaseMaterial3D::flush_changes();
++	return RS::get_singleton()->shader_get_code(p_material->get_shader_rid());
++}
++
++TEST_CASE("[Mariner][AA1] render_mode alpha_fringe and its built-ins") {
++	const ShaderLanguage::FunctionInfo &fragment = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL)["fragment"];
++	REQUIRE(fragment.built_ins.has("ALPHA_FRINGE_COORDINATE"));
++	REQUIRE(fragment.built_ins.has("ALPHA_FRINGE_FAR"));
++	CHECK(fragment.built_ins["ALPHA_FRINGE_COORDINATE"].type == ShaderLanguage::TYPE_VEC2);
++	CHECK(fragment.built_ins["ALPHA_FRINGE_FAR"].type == ShaderLanguage::TYPE_VEC2);
++	String error;
++	CHECK_MESSAGE(compile_spatial("shader_type spatial;\nrender_mode alpha_fringe;\nuniform sampler2D t;\nvoid fragment() {\n\tALPHA = texture(t, UV).a;\n\tALPHA_SCISSOR_THRESHOLD = 0.5;\n\tALPHA_FRINGE_COORDINATE = UV * vec2(textureSize(t, 0));\n\tALPHA_FRINGE_FAR = vec2(1.0, 2.0);\n}\n", &error) == OK, error);
++	CHECK(compile_spatial("shader_type spatial;\nvoid vertex() { ALPHA_FRINGE_FAR = vec2(1.0); }\n", &error) != OK); // Fragment only.
++}
++
++TEST_CASE("[Mariner][AA1] BaseMaterial3D alpha antialiasing: fringe") {
++	CHECK(int(BaseMaterial3D::ALPHA_ANTIALIASING_FRINGE) == 3);
++	Ref<StandardMaterial3D> material;
++	material.instantiate();
++	material->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA_SCISSOR);
++	material->set_alpha_antialiasing(BaseMaterial3D::ALPHA_ANTIALIASING_FRINGE);
++	String code = material_code(material);
++	CHECK(code.contains("alpha_fringe"));
++	CHECK(code.contains("ALPHA_FRINGE_COORDINATE = UV * vec2(albedo_texture_size);"));
++	CHECK_FALSE(code.contains("alpha_to_coverage"));
++	CHECK_FALSE(code.contains("ALPHA_ANTIALIASING_EDGE")); // Not the alpha to coverage path (would make it transparent).
++	String error;
++	CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
++
++	// Only with the alpha scissor: with the alpha hash the mode does nothing.
++	material->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA_HASH);
++	code = material_code(material);
++	CHECK_FALSE(code.contains("alpha_fringe"));
++	CHECK_FALSE(code.contains("ALPHA_ANTIALIASING_EDGE"));
++	CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
++
++	// The alpha to coverage modes are unchanged.
++	material->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA_SCISSOR);
++	material->set_alpha_antialiasing(BaseMaterial3D::ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE_AND_TO_ONE);
++	code = material_code(material);
++	CHECK(code.contains("alpha_to_coverage_and_one"));
++	CHECK(code.contains("ALPHA_ANTIALIASING_EDGE = alpha_antialiasing_edge;"));
++	CHECK_FALSE(code.contains("alpha_fringe"));
++}
++
++} // namespace TestMarinerAA1
+-- 
+2.43.0
+

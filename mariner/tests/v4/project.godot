@@ -1,0 +1,11 @@
+; Engine configuration file.
+config_version=5
+
+[application]
+
+config/name="mariner_v4_e2e"
+config/features=PackedStringArray("4.7")
+
+[rendering]
+
+mesh_lod/cluster_streaming/pool_size_mb=1

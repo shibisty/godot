@@ -1,0 +1,766 @@
+From 621547bd76f988e2cceae554df601567385dad50 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 20:07:02 +0000
+Subject: [PATCH] V5a: software raster in orthogonal shadow passes
+
+An indirect multimesh with software_raster and indirect_shadow_culling gets a
+software bucket in each orthogonal shadow pass (directional cascades, the
+object map E10b): instances at most 32 texels across are rasterized by
+compute (sw_raster.glsl MODE_SHADOW, pancaking as the scene shader) into a
+scratch R32UI of the pass's rectangle, merged into the shadow map after the
+pass's hardware draws with the depth test (sw_raster_shadow.glsl). The
+counters of the shadow passes go to the viewport's mariner_swraster/
+shadow_stats.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ .../effects/multimesh_shadow_cull.h           |   1 +
+ .../render_forward_clustered.cpp              |  80 ++++-
+ .../render_forward_clustered.h                |  12 +
+ .../forward_clustered/render_sw_raster.cpp    | 292 ++++++++++++------
+ .../forward_clustered/render_sw_raster.h      |  36 ++-
+ .../effects/multimesh_shadow_cull.glsl        |   5 +-
+ .../shaders/forward_clustered/sw_raster.glsl  |  16 +-
+ .../forward_clustered/sw_raster_shadow.glsl   |  40 +++
+ 8 files changed, 378 insertions(+), 104 deletions(-)
+ create mode 100644 servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster_shadow.glsl
+
+diff --git a/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h
+index 328ef1f30..f4d767c44 100644
+--- a/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h
++++ b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h
+@@ -68,6 +68,7 @@ public:
+ 		SECTION_LOD = 4, // Into LOD buckets by the distance from camera (lod_limits, lod_counts).
+ 		SECTION_LOD_ORTHOGONAL = 8, // LOD distance 1 (orthogonal camera, as the renderer).
+ 		SECTION_SOFTWARE = 16, // Mariner V5-T3: the last bucket - small on screen (info[2]: float radius / distance limit).
++		SECTION_SOFTWARE_ORTHOGONAL = 32, // Mariner V5a: SECTION_SOFTWARE in an orthogonal shadow pass (info[2]: radius limit).
+ 	};
+ 	struct SectionData {
+ 		float view_rows[3][4];
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 488652822..1211663fd 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -2694,6 +2694,19 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 	}
+ 	_pre_opaque_render(p_render_data, using_ssao, using_ssil, using_ssr, using_sdfgi || using_voxelgi, normal_roughness_views, rb_data.is_valid() && rb_data->has_voxelgi() ? rb_data->get_voxelgi() : RID());
+ 
++	if (sw_raster && rb.is_valid() && !is_reflection_probe) {
++		// Mariner V5a: the software raster's shadow stats of this render, for the viewport's buffers (tests, tools).
++		const RID shadow_stats = sw_raster->get_shadow_stats(get_scene_pass());
++		if (shadow_stats.is_valid()) {
++			const StringName scope = SNAME("mariner_swraster");
++			const StringName name = SNAME("shadow_stats");
++			if (!rb->has_texture(scope, name)) {
++				rb->create_texture(scope, name, RD::DATA_FORMAT_R32_UINT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT, RD::TEXTURE_SAMPLES_1, Size2i(4, 1));
++			}
++			RD::get_singleton()->texture_copy(shadow_stats, rb->get_texture(scope, name), Vector3(), Vector3(), Vector3(4, 1, 1), 0, 0, 0, 0);
++		}
++	}
++
+ 	if (using_contact_shadows) {
+ 		RENDER_TIMESTAMP("Contact Shadows");
+ 		RD::get_singleton()->draw_command_begin_label("Contact Shadows");
+@@ -4321,6 +4334,16 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
+ 			// Mariner E14b: indirect multimeshes that cull their instances per shadow pass get a section of this pass.
+ 			RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+ 			const Projection light_clip = p_projection * Projection(p_transform.affine_inverse());
++			// Mariner V5a: in an orthogonal pass (cascades, the object map) the instances of a software rasterized
++			// multimesh at most MAX_TEXELS_SHADOW texels across (bounding sphere) go to the software raster.
++			float software_limit = 0.0f;
++			if (p_projection.is_orthogonal() && viewport_size.height > 0 && Math::abs(p_projection.columns[1][1]) > 0.0f) {
++				software_limit = float(RenderSoftwareRaster::MAX_TEXELS_SHADOW) / (Math::abs(p_projection.columns[1][1]) * float(viewport_size.height));
++				Projection correction;
++				correction.set_depth_correction(scene_data.flip_y);
++				shadow_pass.software_view_projection = correction * light_clip;
++				shadow_pass.software_pancake = p_use_pancake;
++			}
+ 			for (uint32_t i = 0; i < p_instances.size(); i++) {
+ 				const GeometryInstanceForwardClustered *inst = static_cast<const GeometryInstanceForwardClustered *>(p_instances[i]);
+ 				if (!(inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT) || !mesh_storage->multimesh_get_indirect_shadow_culling(inst->data->base)) {
+@@ -4347,6 +4370,12 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
+ 					}
+ 					pass.data.info[1] = RendererRD::MultiMeshShadowCull::SECTION_RANGE;
+ 				}
++				if (software_limit > 0.0f && mesh_storage->multimesh_get_software_raster(multimesh)) {
++					pass.has_data = true;
++					pass.data.info[1] |= uint32_t(RendererRD::MultiMeshShadowCull::SECTION_SOFTWARE) | uint32_t(RendererRD::MultiMeshShadowCull::SECTION_SOFTWARE_ORTHOGONAL);
++					memcpy(&pass.data.info[2], &software_limit, sizeof(float));
++					shadow_pass.software_items.push_back({ multimesh, inst->transform, pass.section });
++				}
+ 				passes.push_back(pass);
+ 				shadow_pass.shadow_cull_sections[uint64_t(inst)] = pass.section;
+ 			}
+@@ -4379,15 +4408,26 @@ void RenderForwardClustered::_render_shadow_process() {
+ 			RendererRD::MeshStorage::MultiMeshShadowCull lods;
+ 			LocalVector<float> limits;
+ 			uint32_t lod_counts[RendererRD::MultiMeshShadowCull::MAX_LOD_BUCKETS * RendererRD::MultiMeshShadowCull::MAX_LOD_SURFACES] = {};
+-			const uint32_t buckets = _indirect_lod_buckets(E.key, scene_state.shadow_cull_lod_threshold, limits, lods, lod_counts);
++			uint32_t lod_buckets = _indirect_lod_buckets(E.key, scene_state.shadow_cull_lod_threshold, limits, lods, lod_counts);
++			// Mariner V5a: a software rasterized multimesh in an orthogonal pass gets one more bucket (small in texels).
++			bool software = false;
++			for (const RendererRD::MultiMeshShadowCull::Pass &pass : E.value) {
++				software = software || (pass.data.info[1] & RendererRD::MultiMeshShadowCull::SECTION_SOFTWARE);
++			}
++			if (software && lod_buckets >= RendererRD::MultiMeshShadowCull::MAX_LOD_BUCKETS) {
++				limits.resize(RendererRD::MultiMeshShadowCull::MAX_LOD_BUCKETS - 2);
++				lod_buckets = RendererRD::MultiMeshShadowCull::MAX_LOD_BUCKETS - 1;
++			}
++			const uint32_t buckets = lod_buckets + (software ? 1 : 0);
+ 			RendererRD::MeshStorage::MultiMeshShadowCull cull;
+ 			if (!mesh_storage->multimesh_shadow_cull_prepare(E.key, E.value.size() * buckets, scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET, cull)) {
+ 				continue; // Not drawn from sections (whole, as before).
+ 			}
+ 			cull.buckets = buckets;
++			cull.software_bucket = software;
+ 			memcpy(cull.bucket_lods, lods.bucket_lods, sizeof(cull.bucket_lods));
+ 			for (RendererRD::MultiMeshShadowCull::Pass &pass : E.value) {
+-				if (buckets > 1) {
++				if (lod_buckets > 1) {
+ 					_set_section_lods(pass.data, limits, lod_counts, false);
+ 					pass.has_data = true;
+ 				}
+@@ -4428,11 +4468,47 @@ void RenderForwardClustered::_render_shadow_end() {
+ 			render_list_parameters.cluster_requests = &shadow_pass.cluster_requests; // Mariner V3.
+ 		}
+ 		_render_list_with_draw_list(&render_list_parameters, shadow_pass.framebuffer, shadow_pass.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, shadow_pass.rect);
++		if (!shadow_pass.software_items.is_empty()) {
++			_render_shadow_software(shadow_pass); // Mariner V5a.
++		}
+ 	}
+ 
+ 	RD::get_singleton()->draw_command_end_label();
+ }
+ 
++// Mariner V5a: the software bucket of each software rasterized multimesh culled for an orthogonal shadow pass, merged
++// into the pass's rectangle after its hardware draws.
++void RenderForwardClustered::_render_shadow_software(const SceneState::ShadowPass &p_shadow_pass) {
++	LocalVector<RenderSoftwareRaster::Item> items;
++	for (const SceneState::ShadowPass::SoftwareItem &software_item : p_shadow_pass.software_items) {
++		const RendererRD::MeshStorage::MultiMeshShadowCull *cull = scene_state.shadow_cull_data.getptr(software_item.multimesh);
++		if (!cull || !cull->software_bucket) {
++			continue; // Drawn whole by the GPU.
++		}
++		const uint32_t region = software_item.section * cull->buckets + cull->buckets - 1;
++		RenderSoftwareRaster::Item item;
++		item.multimesh = software_item.multimesh;
++		item.transform = software_item.transform;
++		item.source_buffer = cull->data_buffer;
++		item.source_offset = region * cull->capacity;
++		item.source_capacity = cull->capacity;
++		item.command_buffer = cull->command_buffer;
++		item.command_word = region * cull->surface_count * RendererRD::MeshStorage::INDIRECT_MULTIMESH_COMMAND_STRIDE;
++		items.push_back(item);
++	}
++	if (items.is_empty()) {
++		return;
++	}
++	if (!sw_raster) {
++		sw_raster = memnew(RenderSoftwareRaster);
++	}
++	Rect2i rect = p_shadow_pass.rect;
++	if (rect.size == Size2i()) {
++		rect.size = RD::get_singleton()->framebuffer_get_size(p_shadow_pass.framebuffer);
++	}
++	sw_raster->render_shadow(items, p_shadow_pass.software_view_projection, p_shadow_pass.software_pancake, p_shadow_pass.framebuffer, rect, get_scene_pass());
++}
++
+ void RenderForwardClustered::_render_particle_collider_heightfield(RID p_fb, const Transform3D &p_cam_transform, const Projection &p_cam_projection, const PagedArray<RenderGeometryInstance *> &p_instances) {
+ 	RENDER_TIMESTAMP("Setup GPUParticlesCollisionHeightField3D");
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index acbd76ee3..7fd4723e1 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -519,6 +519,17 @@ private:
+ 
+ 			// Mariner E14b: indirect multimeshes culled for this pass: geometry instance (pointer) -> section of its multimesh.
+ 			HashMap<uint64_t, uint32_t> shadow_cull_sections;
++
++			// Mariner V5a: software rasterized multimeshes culled for this orthogonal pass - their software bucket's depth
++			// (sw_raster.glsl MODE_SHADOW), with the pass's clip from world (depth corrected) and pancaking.
++			struct SoftwareItem {
++				RID multimesh;
++				Transform3D transform;
++				uint32_t section = 0;
++			};
++			LocalVector<SoftwareItem> software_items;
++			Projection software_view_projection;
++			bool software_pancake = false;
+ 		};
+ 
+ 		// Mariner E14b: the passes of each culled indirect multimesh in this batch of shadow passes.
+@@ -969,6 +980,7 @@ private:
+ 	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_reverse_cull_face, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Size2i &p_viewport_size = Size2i(1, 1), const Transform3D &p_main_cam_transform = Transform3D());
+ 	void _render_shadow_process();
+ 	void _render_shadow_end();
++	void _render_shadow_software(const SceneState::ShadowPass &p_shadow_pass); // Mariner V5a.
+ 
+ 	/* Render Scene */
+ 	void _process_ssao(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const RID *p_normal_buffers, const Projection *p_projections);
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp
+index 5041bc8e1..95a3e2424 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp
+@@ -48,9 +48,10 @@ void RenderSoftwareRaster::_initialize() {
+ 	Vector<String> modes;
+ 	modes.push_back("\n#define MODE_DEPTH\n");
+ 	modes.push_back("\n#define MODE_PAYLOAD\n");
++	modes.push_back("\n#define MODE_DEPTH\n#define MODE_SHADOW\n");
+ 	shader.initialize(modes);
+ 	version = shader.version_create();
+-	for (int i = 0; i < 2; i++) {
++	for (int i = 0; i < MODE_MAX; i++) {
+ 		shader_rd[i] = shader.version_get_shader(version, i);
+ 		pipeline[i] = shader_rd[i].is_valid() ? RD::get_singleton()->compute_pipeline_create(shader_rd[i]) : RID();
+ 	}
+@@ -99,14 +100,123 @@ struct SwRasterPushConstant {
+ };
+ static_assert(sizeof(SwRasterPushConstant) == 128);
+ 
++bool RenderSoftwareRaster::_dispatch(RD::ComputeListID p_list, int p_mode, const Item &p_item, uint32_t p_object_id, const Projection &p_view_projection, const Size2i &p_size, uint32_t p_extra_flags, RID p_depth, RID p_payload, RID p_stats, RID p_attributes) {
++	RD *rd = RD::get_singleton();
++	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
++	const RID mesh = mesh_storage->_multimesh_get_mesh(p_item.multimesh);
++	if (mesh.is_null() || mesh_storage->mesh_get_surface_count(mesh) == 0) {
++		return false;
++	}
++	void *surface = mesh_storage->mesh_get_surface(mesh, 0u);
++	const uint64_t format = mesh_storage->mesh_surface_get_format(surface);
++	const RID vertex_buffer = mesh_storage->mesh_surface_get_vertex_buffer(surface);
++	const RID index_buffer = mesh_storage->mesh_surface_get_index_buffer(surface);
++	const uint32_t index_count = mesh_storage->mesh_surface_get_index_count(surface);
++	const bool culled = p_item.source_buffer.is_valid() && p_item.command_buffer.is_valid(); // Mariner V5-T3.
++	const RID instance_buffer = culled ? p_item.source_buffer : mesh_storage->_multimesh_get_buffer_rd_rid(p_item.multimesh);
++	if (vertex_buffer.is_null() || index_buffer.is_null() || index_count < 3 || instance_buffer.is_null() || (format & RSE::ARRAY_FLAG_USE_2D_VERTICES) || mesh_storage->multimesh_get_transform_format(p_item.multimesh) != RSE::MULTIMESH_TRANSFORM_3D) {
++		return false;
++	}
++	const bool indirect = culled || mesh_storage->multimesh_is_indirect(p_item.multimesh);
++	const RID commands = culled ? p_item.command_buffer : (indirect ? mesh_storage->_multimesh_get_command_buffer_rd_rid(p_item.multimesh) : RID());
++	const int allocated = mesh_storage->_multimesh_get_instance_count(p_item.multimesh);
++	int visible = mesh_storage->_multimesh_get_visible_instances(p_item.multimesh);
++	const uint32_t max_instances = culled ? p_item.source_capacity : uint32_t(visible < 0 ? allocated : MIN(visible, allocated));
++	if (max_instances == 0) {
++		return false;
++	}
++
++	SwRasterPushConstant push = {};
++	RendererRD::MaterialStorage::store_camera(p_view_projection * Projection(p_item.transform), push.view_projection);
++	const bool compressed = format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES;
++	if (compressed) {
++		const AABB aabb = mesh_storage->mesh_surface_get_aabb(surface);
++		push.position_scale[0] = aabb.size.x;
++		push.position_scale[1] = aabb.size.y;
++		push.position_scale[2] = aabb.size.z;
++		push.position_offset[0] = aabb.position.x;
++		push.position_offset[1] = aabb.position.y;
++		push.position_offset[2] = aabb.position.z;
++	}
++	push.instance_count = indirect ? 0xFFFFFFFF : max_instances;
++	push.stride = mesh_storage->multimesh_get_stride(p_item.multimesh);
++	push.base_offset = (culled ? p_item.source_offset : mesh_storage->multimesh_get_current_offset(p_item.multimesh)) * push.stride;
++	push.object_id = p_object_id;
++	push.width = p_size.width;
++	push.height = p_size.height;
++	push.triangle_count = index_count / 3;
++	const uint32_t vertex_count = mesh_storage->mesh_surface_get_vertex_count(surface);
++	const bool index_16 = vertex_count <= 65536 && vertex_count > 0; // As the mesh storage creates the index buffer.
++	push.flags = (index_16 ? 1 : 0) | (compressed ? 2 : 0) | ((culled ? p_item.command_word : 0u) << 8) | p_extra_flags;
++	// Normals and tangents follow the positions in the vertex buffer; colour and UV are in the attribute buffer.
++	uint32_t offsets[RSE::ARRAY_MAX];
++	uint32_t vertex_size = 0, normal_size = 0, attrib_size = 0, skin_size = 0;
++	RenderingServer::get_singleton()->mesh_surface_make_offsets_from_format(format, vertex_count, index_count, offsets, vertex_size, normal_size, attrib_size, skin_size);
++	const RID attribute_buffer = mesh_storage->mesh_surface_get_attribute_buffer(surface);
++	if (format & RSE::ARRAY_FORMAT_NORMAL) {
++		push.flags |= 4;
++		const uint32_t normal_word = offsets[RSE::ARRAY_NORMAL] / 4;
++		memcpy(&push.position_scale[3], &normal_word, 4);
++	}
++	if (format & RSE::ARRAY_FORMAT_TANGENT) {
++		push.flags |= 8;
++	}
++	uint32_t attrib_packed = (attrib_size / 4) << 16;
++	if (attribute_buffer.is_valid() && (format & RSE::ARRAY_FORMAT_COLOR)) {
++		push.flags |= 16;
++		attrib_packed |= (offsets[RSE::ARRAY_COLOR] / 4) << 8;
++	}
++	if (attribute_buffer.is_valid() && (format & RSE::ARRAY_FORMAT_TEX_UV)) {
++		push.flags |= 32;
++		attrib_packed |= offsets[RSE::ARRAY_TEX_UV] / 4;
++	}
++	memcpy(&push.position_offset[3], &attrib_packed, 4);
++
++	UniformSetCacheRD *cache = UniformSetCacheRD::get_singleton();
++	RID set;
++	if (p_mode == MODE_SHADOW) {
++		set = cache->get_cache(shader_rd[p_mode], 0,
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, vertex_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, index_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, instance_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, commands.is_valid() ? commands : dummy_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, p_depth),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, p_stats),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, attribute_buffer.is_valid() ? attribute_buffer : dummy_buffer));
++	} else {
++		set = cache->get_cache(shader_rd[p_mode], 0,
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, vertex_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, index_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, instance_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, commands.is_valid() ? commands : dummy_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, p_depth),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, p_payload),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, p_stats),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, p_attributes),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, attribute_buffer.is_valid() ? attribute_buffer : dummy_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, bounds_buffer));
++	}
++	if (set.is_null()) {
++		return false;
++	}
++	// One invocation per triangle of an instance; work groups over two dimensions (65535 per dimension).
++	const uint64_t threads = uint64_t(max_instances) * push.triangle_count;
++	const uint64_t groups = (threads + 63) / 64;
++	const uint32_t gx = uint32_t(MIN(groups, uint64_t(65535)));
++	const uint32_t gy = uint32_t((groups + gx - 1) / gx);
++	rd->compute_list_bind_uniform_set(p_list, set, 0);
++	rd->compute_list_set_push_constant(p_list, &push, sizeof(push));
++	rd->compute_list_dispatch(p_list, gx, gy, 1);
++	return true;
++}
++
+ void RenderSoftwareRaster::render(const RenderDataRD *p_render_data) {
+ 	ERR_FAIL_NULL(p_render_data);
+ 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
+ 	ERR_FAIL_COND(rb.is_null());
+ 	_initialize();
+-	ERR_FAIL_COND(pipeline[0].is_null() || pipeline[1].is_null());
++	ERR_FAIL_COND(pipeline[MODE_DEPTH].is_null() || pipeline[MODE_PAYLOAD].is_null());
+ 	RD *rd = RD::get_singleton();
+-	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+ 
+ 	const StringName scope = SNAME("mariner_swraster");
+ 	const Size2i size = rb->get_internal_size();
+@@ -128,115 +238,103 @@ void RenderSoftwareRaster::render(const RenderDataRD *p_render_data) {
+ 	rd->buffer_clear(bounds_buffer, 0, (MAX_OBJECTS + 1) * 4 * sizeof(uint32_t));
+ 
+ 	const Projection camera = p_render_data->scene_data->get_cam_projection() * Projection(p_render_data->scene_data->cam_transform.affine_inverse());
+-	UniformSetCacheRD *cache = UniformSetCacheRD::get_singleton();
+ 
+ 	rd->draw_command_begin_label("Software raster (Mariner V5)");
+-	for (int mode = 0; mode < 2; mode++) {
++	for (int mode = MODE_DEPTH; mode <= MODE_PAYLOAD; mode++) {
+ 		RD::ComputeListID cl = rd->compute_list_begin();
+ 		rd->compute_list_bind_compute_pipeline(cl, pipeline[mode]);
+ 		for (uint32_t object = 0; object < items.size(); object++) {
+-			const Item &item = items[object];
+-			const RID mesh = mesh_storage->_multimesh_get_mesh(item.multimesh);
+-			if (mesh.is_null() || mesh_storage->mesh_get_surface_count(mesh) == 0) {
+-				continue;
+-			}
+-			void *surface = mesh_storage->mesh_get_surface(mesh, 0u);
+-			const uint64_t format = mesh_storage->mesh_surface_get_format(surface);
+-			const RID vertex_buffer = mesh_storage->mesh_surface_get_vertex_buffer(surface);
+-			const RID index_buffer = mesh_storage->mesh_surface_get_index_buffer(surface);
+-			const uint32_t index_count = mesh_storage->mesh_surface_get_index_count(surface);
+-			const bool culled = item.source_buffer.is_valid() && item.command_buffer.is_valid(); // Mariner V5-T3.
+-			const RID instance_buffer = culled ? item.source_buffer : mesh_storage->_multimesh_get_buffer_rd_rid(item.multimesh);
+-			if (vertex_buffer.is_null() || index_buffer.is_null() || index_count < 3 || instance_buffer.is_null() || (format & RSE::ARRAY_FLAG_USE_2D_VERTICES) || mesh_storage->multimesh_get_transform_format(item.multimesh) != RSE::MULTIMESH_TRANSFORM_3D) {
+-				continue;
+-			}
+-			const bool indirect = culled || mesh_storage->multimesh_is_indirect(item.multimesh);
+-			const RID commands = culled ? item.command_buffer : (indirect ? mesh_storage->_multimesh_get_command_buffer_rd_rid(item.multimesh) : RID());
+-			const int allocated = mesh_storage->_multimesh_get_instance_count(item.multimesh);
+-			int visible = mesh_storage->_multimesh_get_visible_instances(item.multimesh);
+-			const uint32_t max_instances = culled ? item.source_capacity : uint32_t(visible < 0 ? allocated : MIN(visible, allocated));
+-			if (max_instances == 0) {
+-				continue;
+-			}
+-
+-			SwRasterPushConstant push = {};
+-			RendererRD::MaterialStorage::store_camera(camera * Projection(item.transform), push.view_projection);
+-			const bool compressed = format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES;
+-			if (compressed) {
+-				const AABB aabb = mesh_storage->mesh_surface_get_aabb(surface);
+-				push.position_scale[0] = aabb.size.x;
+-				push.position_scale[1] = aabb.size.y;
+-				push.position_scale[2] = aabb.size.z;
+-				push.position_offset[0] = aabb.position.x;
+-				push.position_offset[1] = aabb.position.y;
+-				push.position_offset[2] = aabb.position.z;
+-			}
+-			push.instance_count = indirect ? 0xFFFFFFFF : max_instances;
+-			push.stride = mesh_storage->multimesh_get_stride(item.multimesh);
+-			push.base_offset = (culled ? item.source_offset : mesh_storage->multimesh_get_current_offset(item.multimesh)) * push.stride;
+-			push.object_id = object + 1;
+-			push.width = size.width;
+-			push.height = size.height;
+-			push.triangle_count = index_count / 3;
+-			const uint32_t vertex_count = mesh_storage->mesh_surface_get_vertex_count(surface);
+-			const bool index_16 = vertex_count <= 65536 && vertex_count > 0; // As the mesh storage creates the index buffer.
+-			push.flags = (index_16 ? 1 : 0) | (compressed ? 2 : 0) | ((culled ? item.command_word : 0u) << 8);
+-			// Normals and tangents follow the positions in the vertex buffer; colour and UV are in the attribute buffer.
+-			uint32_t offsets[RSE::ARRAY_MAX];
+-			uint32_t vertex_size = 0, normal_size = 0, attrib_size = 0, skin_size = 0;
+-			RenderingServer::get_singleton()->mesh_surface_make_offsets_from_format(format, vertex_count, index_count, offsets, vertex_size, normal_size, attrib_size, skin_size);
+-			const RID attribute_buffer = mesh_storage->mesh_surface_get_attribute_buffer(surface);
+-			if (format & RSE::ARRAY_FORMAT_NORMAL) {
+-				push.flags |= 4;
+-				const uint32_t normal_word = offsets[RSE::ARRAY_NORMAL] / 4;
+-				memcpy(&push.position_scale[3], &normal_word, 4);
+-			}
+-			if (format & RSE::ARRAY_FORMAT_TANGENT) {
+-				push.flags |= 8;
+-			}
+-			uint32_t attrib_packed = (attrib_size / 4) << 16;
+-			if (attribute_buffer.is_valid() && (format & RSE::ARRAY_FORMAT_COLOR)) {
+-				push.flags |= 16;
+-				attrib_packed |= (offsets[RSE::ARRAY_COLOR] / 4) << 8;
+-			}
+-			if (attribute_buffer.is_valid() && (format & RSE::ARRAY_FORMAT_TEX_UV)) {
+-				push.flags |= 32;
+-				attrib_packed |= offsets[RSE::ARRAY_TEX_UV] / 4;
+-			}
+-			memcpy(&push.position_offset[3], &attrib_packed, 4);
+-
+-			RID set = cache->get_cache(shader_rd[mode], 0,
+-					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, vertex_buffer),
+-					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, index_buffer),
+-					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, instance_buffer),
+-					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, commands.is_valid() ? commands : dummy_buffer),
+-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, depth),
+-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, payload),
+-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, stats),
+-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, attributes),
+-					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, attribute_buffer.is_valid() ? attribute_buffer : dummy_buffer),
+-					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, bounds_buffer));
+-			if (set.is_null()) {
+-				continue;
+-			}
+-			// One invocation per triangle of an instance; work groups over two dimensions (65535 per dimension).
+-			const uint64_t threads = uint64_t(max_instances) * push.triangle_count;
+-			const uint64_t groups = (threads + 63) / 64;
+-			const uint32_t gx = uint32_t(MIN(groups, uint64_t(65535)));
+-			const uint32_t gy = uint32_t((groups + gx - 1) / gx);
+-			rd->compute_list_bind_uniform_set(cl, set, 0);
+-			rd->compute_list_set_push_constant(cl, &push, sizeof(push));
+-			rd->compute_list_dispatch(cl, gx, gy, 1);
++			_dispatch(cl, mode, items[object], object + 1, camera, size, 0, depth, payload, stats, attributes);
+ 		}
+ 		rd->compute_list_end();
+ 	}
+ 	rd->draw_command_end_label();
+ }
+ 
++void RenderSoftwareRaster::render_shadow(const LocalVector<Item> &p_items, const Projection &p_view_projection, bool p_pancake, RID p_framebuffer, const Rect2i &p_rect, uint64_t p_scene_pass) {
++	if (p_items.is_empty() || p_rect.size.width <= 0 || p_rect.size.height <= 0) {
++		return;
++	}
++	_initialize();
++	ERR_FAIL_COND(pipeline[MODE_SHADOW].is_null());
++	RD *rd = RD::get_singleton();
++	const uint32_t usage = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
++	if (shadow_merge_version.is_null()) {
++		Vector<String> modes;
++		modes.push_back("");
++		shadow_merge_shader.initialize(modes);
++		shadow_merge_version = shadow_merge_shader.version_create();
++		RD::PipelineDepthStencilState dss;
++		dss.enable_depth_test = true;
++		dss.depth_compare_operator = RD::COMPARE_OP_GREATER_OR_EQUAL; // Reverse Z, as the shadow passes.
++		dss.enable_depth_write = true;
++		shadow_merge_pipeline.setup(shadow_merge_shader.version_get_shader(shadow_merge_version, 0), RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), dss, RD::PipelineColorBlendState::create_disabled(0), 0);
++		RD::TextureFormat tf;
++		tf.format = RD::DATA_FORMAT_R32_UINT;
++		tf.width = 4;
++		tf.height = 1;
++		tf.usage_bits = usage;
++		shadow_stats = rd->texture_create(tf, RD::TextureView());
++	}
++	if (shadow_scratch.is_null() || shadow_scratch_size.width < p_rect.size.width || shadow_scratch_size.height < p_rect.size.height) {
++		if (shadow_scratch.is_valid()) {
++			rd->free_rid(shadow_scratch);
++		}
++		shadow_scratch_size = Size2i(MAX(shadow_scratch_size.width, p_rect.size.width), MAX(shadow_scratch_size.height, p_rect.size.height));
++		RD::TextureFormat tf;
++		tf.format = RD::DATA_FORMAT_R32_UINT;
++		tf.width = shadow_scratch_size.width;
++		tf.height = shadow_scratch_size.height;
++		tf.usage_bits = usage;
++		shadow_scratch = rd->texture_create(tf, RD::TextureView());
++		rd->set_resource_name(shadow_scratch, "Mariner software raster shadow scratch");
++	}
++	if (shadow_stats_pass != p_scene_pass) {
++		shadow_stats_pass = p_scene_pass;
++		shadow_stats_used = false;
++		rd->texture_clear(shadow_stats, Color(0, 0, 0, 0), 0, 1, 0, 1);
++	}
++	shadow_stats_used = true;
++	rd->texture_clear(shadow_scratch, Color(0, 0, 0, 0), 0, 1, 0, 1);
++
++	rd->draw_command_begin_label("Software raster shadow (Mariner V5a)");
++	RD::ComputeListID cl = rd->compute_list_begin();
++	rd->compute_list_bind_compute_pipeline(cl, pipeline[MODE_SHADOW]);
++	bool drawn = false;
++	for (const Item &item : p_items) {
++		drawn = _dispatch(cl, MODE_SHADOW, item, 0, p_view_projection, p_rect.size, p_pancake ? 64u : 0u, shadow_scratch, RID(), shadow_stats, RID()) || drawn;
++	}
++	rd->compute_list_end();
++
++	if (drawn) {
++		struct {
++			int32_t origin[2];
++			int32_t size[2];
++		} push = { { p_rect.position.x, p_rect.position.y }, { p_rect.size.width, p_rect.size.height } };
++		RID merge_shader = shadow_merge_shader.version_get_shader(shadow_merge_version, 0);
++		RID set = UniformSetCacheRD::get_singleton()->get_cache(merge_shader, 0, RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, shadow_scratch));
++		RD::DrawListID draw_list = rd->draw_list_begin(p_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, p_rect);
++		rd->draw_list_bind_render_pipeline(draw_list, shadow_merge_pipeline.get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(p_framebuffer)));
++		rd->draw_list_bind_uniform_set(draw_list, set, 0);
++		rd->draw_list_set_push_constant(draw_list, &push, sizeof(push));
++		rd->draw_list_draw(draw_list, false, 1, 3);
++		rd->draw_list_end();
++	}
++	rd->draw_command_end_label();
++}
++
+ RenderSoftwareRaster::~RenderSoftwareRaster() {
+ 	if (initialized) {
+ 		RD::get_singleton()->free_rid(dummy_buffer);
+ 		RD::get_singleton()->free_rid(bounds_buffer);
+ 		shader.version_free(version);
+ 	}
++	if (shadow_scratch.is_valid()) {
++		RD::get_singleton()->free_rid(shadow_scratch);
++	}
++	if (shadow_merge_version.is_valid()) {
++		shadow_merge_pipeline.clear();
++		RD::get_singleton()->free_rid(shadow_stats);
++		shadow_merge_shader.version_free(shadow_merge_version);
++	}
+ }
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h
+index 92d03ed6b..b7d7779d0 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h
+@@ -39,10 +39,15 @@
+ // "stats" R32UI 4x1 (triangles, pixels, too large, crossing the near plane)). A material with render_mode
+ // visibility_resolve shades it (V5-T2): its surface is drawn as one full screen triangle in the depth prepass and the
+ // opaque pass, the fragment function gets VERTEX, NORMAL, TANGENT, UV, COLOR of the pixel from these textures.
++// Mariner V5a: the depth of orthogonal shadow passes (directional cascades, the object map E10b) - the instances of a
++// pass's software bucket (at most MAX_TEXELS_SHADOW texels across in it) into a scratch R32UI, merged into the shadow
++// map after the pass's hardware draws.
+ 
+ #include "core/math/projection.h"
+ #include "core/templates/local_vector.h"
++#include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
+ #include "servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster.glsl.gen.h"
++#include "servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster_shadow.glsl.gen.h"
+ #include "servers/rendering/rendering_device.h"
+ 
+ class RenderDataRD;
+@@ -66,21 +71,41 @@ public:
+ 	};
+ 
+ private:
++	enum {
++		MODE_DEPTH,
++		MODE_PAYLOAD,
++		MODE_SHADOW, // Mariner V5a.
++		MODE_MAX,
++	};
+ 	SwRasterShaderRD shader;
+ 	RID version;
+-	RID shader_rd[2];
+-	RID pipeline[2];
++	RID shader_rd[MODE_MAX];
++	RID pipeline[MODE_MAX];
+ 	RID dummy_buffer; // Commands of a non indirect multimesh.
+ 	RID bounds_buffer; // The screen rectangle of each object (see sw_raster.glsl), for the resolve draws.
+ 	bool initialized = false;
+ 	LocalVector<Item> items;
+ 
++	// Mariner V5a: shadow passes.
++	SwRasterShadowShaderRD shadow_merge_shader;
++	RID shadow_merge_version;
++	PipelineCacheRD shadow_merge_pipeline;
++	RID shadow_scratch; // R32UI, grown to the largest pass.
++	Size2i shadow_scratch_size;
++	RID shadow_stats; // R32UI 4x1, as "stats", summed over the shadow passes of a scene render.
++	uint64_t shadow_stats_pass = UINT64_MAX;
++	bool shadow_stats_used = false;
++
+ 	void _initialize();
++	// Dispatches the triangles of an item (one invocation each) into p_depth (MODE_DEPTH / MODE_PAYLOAD: the visibility
++	// buffer; MODE_SHADOW: the scratch, p_size its used part). False if the item can't be drawn.
++	bool _dispatch(RD::ComputeListID p_list, int p_mode, const Item &p_item, uint32_t p_object_id, const Projection &p_view_projection, const Size2i &p_size, uint32_t p_extra_flags, RID p_depth, RID p_payload, RID p_stats, RID p_attributes);
+ 
+ public:
+ 	enum {
+ 		MAX_OBJECTS = 127, // Object ids 1-127: 7 bits of the instance flags of the resolve draw (8 in the payload).
+ 		MAX_PIXELS_SOFTWARE = 32, // V5-T3: instances at most this many pixels across (bounding sphere) are drawn here.
++		MAX_TEXELS_SHADOW = 32, // V5a: the same in the texels of an orthogonal shadow pass.
+ 	};
+ 
+ 	void clear() { items.clear(); }
+@@ -94,6 +119,13 @@ public:
+ 	// Rasterizes the items of the frame into the visibility buffer of the viewport (cleared first).
+ 	void render(const RenderDataRD *p_render_data);
+ 
++	// Mariner V5a: rasterizes p_items (their sources: the pass's software bucket) with p_view_projection (clip from
++	// world, depth corrected as the pass's) into the scratch (p_size: the pass's rectangle), then merges it into the
++	// shadow map p_framebuffer at p_rect with the depth test. Call between scene passes p_scene_pass (the stats).
++	void render_shadow(const LocalVector<Item> &p_items, const Projection &p_view_projection, bool p_pancake, RID p_framebuffer, const Rect2i &p_rect, uint64_t p_scene_pass);
++	// The shadow stats of the scene pass (triangles, pixels, too large, near), RID() if no shadow pass drew.
++	RID get_shadow_stats(uint64_t p_scene_pass) const { return shadow_stats_used && shadow_stats_pass == p_scene_pass ? shadow_stats : RID(); }
++
+ 	~RenderSoftwareRaster();
+ };
+ 
+diff --git a/servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl b/servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl
+index 28f962fd3..0d9774fc9 100644
+--- a/servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl
++++ b/servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl
+@@ -50,6 +50,7 @@ occlusion_depth;
+ #define SECTION_LOD 4
+ #define SECTION_LOD_ORTHOGONAL 8
+ #define SECTION_SOFTWARE 16 // Mariner V5-T3: the last bucket is the software raster's (small on screen), info.z its limit.
++#define SECTION_SOFTWARE_ORTHOGONAL 32 // Mariner V5a: an orthogonal shadow pass - info.z limits the radius itself.
+ 
+ #define MAX_LOD_BUCKETS 8
+ #define MAX_LOD_SURFACES 8
+@@ -307,11 +308,11 @@ void main() {
+ 		}
+ 		if ((flags & SECTION_SOFTWARE) != 0 && buckets > 1) {
+ 			// Mariner V5-T3: small on screen (bounding sphere radius over its distance from the camera below the limit;
+-			// orthogonal: the radius) - the software raster draws it.
++			// orthogonal: the radius) - the software raster draws it. V5a: in an orthogonal shadow pass, the radius.
+ 			vec3 sphere_center = (world_from_instance * vec4(params.sphere.xyz, 1.0)).xyz;
+ 			mat3 sphere_basis = mat3(world_from_instance);
+ 			float sphere_radius = params.sphere.w * max(length(sphere_basis[0]), max(length(sphere_basis[1]), length(sphere_basis[2])));
+-			float sphere_distance = (flags & SECTION_LOD_ORTHOGONAL) != 0 ? 1.0 : max(distance(section_data.camera.xyz, sphere_center) - sphere_radius, 1e-4);
++			float sphere_distance = (flags & (SECTION_LOD_ORTHOGONAL | SECTION_SOFTWARE_ORTHOGONAL)) != 0 ? 1.0 : max(distance(section_data.camera.xyz, sphere_center) - sphere_radius, 1e-4);
+ 			if (sphere_radius / sphere_distance < uintBitsToFloat(section_data.info.z)) {
+ 				bucket = buckets - 1u;
+ 			}
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster.glsl
+index dbc08c626..8312dda6a 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster.glsl
+@@ -13,6 +13,8 @@
+ //                 and the mesh attributes there (perspective correct) into the attributes, for render_mode
+ //                 visibility_resolve (V5-T2): normal and tangent of the mesh (object space), UV, vertex colour.
+ // 32-bit atomics only (Vulkan and Direct3D 12 alike).
++// Mariner V5a: MODE_SHADOW (with MODE_DEPTH) - the depth of a shadow pass (orthogonal: cascades, the object map) into
++// a scratch R32UI of the pass's rectangle; RenderSoftwareRaster merges it into the shadow map with the depth test.
+ 
+ #define MAX_PIXELS_ACROSS 32 // Larger triangles are not drawn by this path.
+ 
+@@ -39,23 +41,29 @@ layout(set = 0, binding = 3, std430) restrict readonly buffer Commands {
+ commands;
+ 
+ layout(set = 0, binding = 4, r32ui) uniform restrict uimage2D depth_image;
++#ifndef MODE_SHADOW
+ // x: object << 24 | instance, y: triangle, z: vertex colour (RGBA8), w: bit 0 - the binormal is negative.
+ layout(set = 0, binding = 5, rgba32ui) uniform restrict uimage2D payload_image;
++#endif
+ layout(set = 0, binding = 6, r32ui) uniform restrict uimage2D stats_image; // Triangles drawn, pixels, too large, near.
++#ifndef MODE_SHADOW
+ // x: normal, y: tangent (octahedral, snorm 16 x 2, object space), zw: UV (float bits, as stored: compressed 0-1).
+ layout(set = 0, binding = 7, rgba32ui) uniform restrict uimage2D attribute_image;
++#endif
+ 
+ layout(set = 0, binding = 8, std430) restrict readonly buffer Attributes {
+ 	uint data[];
+ }
+ attributes;
+ 
++#ifndef MODE_SHADOW
+ // Per object (4 words at object id * 4), the screen rectangle of its triangles (MODE_DEPTH): ~min x, ~min y, max x + 1,
+ // max y + 1 (all by atomicMax from 0: 0 - nothing), for the resolve draw.
+ layout(set = 0, binding = 9, std430) restrict buffer Bounds {
+ 	uint data[];
+ }
+ bounds;
++#endif
+ 
+ layout(push_constant, std430) uniform Params {
+ 	mat4 view_projection; // Camera projection * view * the multimesh node's transform.
+@@ -78,6 +86,7 @@ params;
+ #define FLAG_TANGENT 8u
+ #define FLAG_COLOR 16u
+ #define FLAG_UV 32u
++#define FLAG_PANCAKE 64u // Mariner V5a: casters in front of the near plane flattened onto it (as the shadow pass).
+ 
+ #define M_PI 3.14159265359
+ 
+@@ -193,6 +202,11 @@ void rasterize(uint id, inout uvec4 r_bounds) {
+ 		vec4 p = vec4(vertex_position(vi[k]), 1.0);
+ 		vec4 w = vec4(dot(r0, p), dot(r1, p), dot(r2, p), 1.0);
+ 		clip[k] = params.view_projection * w;
++#ifdef MODE_SHADOW
++		if ((params.flags & FLAG_PANCAKE) != 0u) {
++			clip[k].z = min(clip[k].z, 0.9999 * clip[k].w); // The scene shader's pancaking (reverse Z).
++		}
++#endif
+ 	}
+ 	if (min(clip[0].w, min(clip[1].w, clip[2].w)) <= 1e-4) {
+ #ifdef MODE_DEPTH
+@@ -303,7 +317,7 @@ void main() {
+ 	barrier();
+ 	uvec4 b = uvec4(0u);
+ 	rasterize((gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x, b);
+-#ifdef MODE_DEPTH
++#if defined(MODE_DEPTH) && !defined(MODE_SHADOW)
+ 	// The object's screen rectangle: reduced in the work group, then 4 atomics per group.
+ 	if (b.z != 0u) {
+ 		atomicMax(group_bounds[0], b.x);
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster_shadow.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster_shadow.glsl
+new file mode 100644
+index 000000000..bf1493820
+--- /dev/null
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/sw_raster_shadow.glsl
+@@ -0,0 +1,40 @@
++#[vertex]
++
++#version 450
++
++#VERSION_DEFINES
++
++// Mariner V5a: merges the software rasterized depth of a shadow pass (sw_raster.glsl, MODE_SHADOW: an R32UI of the
++// pass's rectangle, reverse Z float bits, 0 empty) into the shadow map. One triangle over the draw region (the pass's
++// rectangle), the depth test keeps the nearer of it and the hardware casters.
++
++void main() {
++	vec2 base_arr[3] = vec2[](vec2(-1.0, -1.0), vec2(-1.0, 3.0), vec2(3.0, -1.0));
++	gl_Position = vec4(base_arr[gl_VertexIndex], 0.0, 1.0);
++}
++
++#[fragment]
++
++#version 450
++
++#VERSION_DEFINES
++
++layout(set = 0, binding = 0, r32ui) uniform restrict readonly uimage2D source_depth;
++
++layout(push_constant, std430) uniform Params {
++	ivec2 origin; // The rectangle's corner in the framebuffer.
++	ivec2 size;
++}
++params;
++
++void main() {
++	ivec2 p = ivec2(gl_FragCoord.xy) - params.origin;
++	if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, params.size))) {
++		discard;
++	}
++	uint d = imageLoad(source_depth, p).r;
++	if (d == 0u) {
++		discard; // Nothing drawn here.
++	}
++	gl_FragDepth = uintBitsToFloat(d);
++}
+-- 
+2.43.0
+

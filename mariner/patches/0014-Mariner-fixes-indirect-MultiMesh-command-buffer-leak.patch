@@ -1,0 +1,437 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mariner <mariner@local>
+Date: Mon, 2 Nov 2026 17:52:02 +0000
+Subject: [PATCH 014/119] Mariner fixes: indirect MultiMesh command buffer
+ leak, readback callbacks on exit
+
+- MeshStorage (RD): _multimesh_allocate_data() dropped the indirect command buffer without freeing it (leak on every
+  reallocation and on free) and left an indirect MultiMesh without one until the mesh was set again. The buffer is now
+  rebuilt after reallocation (instance count = visible instances if set, else 0), freed on free and when indirect is
+  turned off; changing only the indirect flag is no longer ignored. Scripts that free the buffer themselves (the
+  workaround on stock Godot) don't cause errors: RenderingDevice::buffer_is_valid().
+- RenderingDevice: pending buffer_get_data_async() / texture_get_data_async() callbacks were kept until
+  RenderingDevice::finalize(), after the script languages finished; a GDScript lambda destroyed or called then
+  corrupted the heap on exit. Main::cleanup() now calls discard_pending_data_callbacks() on the render thread before
+  ScriptServer::finish_languages(). A callback whose object is gone is skipped silently.
+- SCU builds with tests=yes link the Mariner tests (tests/mariner in the tests unit; files including the Vulkan
+  context get units of their own).
+- Tests: [Mariner][fixes] (tests/mariner/test_mariner_fixes.cpp).
+---
+ main/main.cpp                                 |  13 ++
+ scu_builders.py                               |   4 +-
+ .../renderer_rd/storage_rd/mesh_storage.cpp   |  52 +++++-
+ .../renderer_rd/storage_rd/mesh_storage.h     |   2 +
+ servers/rendering/rendering_device.cpp        |  21 ++-
+ servers/rendering/rendering_device.h          |   6 +
+ tests/mariner/test_mariner_fixes.cpp          | 176 ++++++++++++++++++
+ 7 files changed, 261 insertions(+), 13 deletions(-)
+ create mode 100644 tests/mariner/test_mariner_fixes.cpp
+
+diff --git a/main/main.cpp b/main/main.cpp
+index 6eeddef9b0..79ac73aa5d 100644
+--- a/main/main.cpp
++++ b/main/main.cpp
+@@ -48,6 +48,7 @@
+ #include "core/io/image_loader.h"
+ #include "core/io/resource_loader.h"
+ #include "core/io/resource_saver.h"
++#include "core/object/callable_mp.h"
+ #include "core/object/class_db.h"
+ #include "core/object/message_queue.h"
+ #include "core/object/script_language.h"
+@@ -5312,6 +5313,12 @@ void Main::force_redraw() {
+  * so that the engine closes cleanly without leaking memory or crashing.
+  * The order matters as some of those steps are linked with each other.
+  */
++static void _discard_rendering_device_data_callbacks() {
++	if (RenderingDevice::get_singleton()) {
++		RenderingDevice::get_singleton()->discard_pending_data_callbacks();
++	}
++}
++
+ void Main::cleanup(bool p_force) {
+ 	Thread::make_main_thread();
+ 
+@@ -5369,6 +5376,12 @@ void Main::cleanup(bool p_force) {
+ 
+ 	WorkerThreadPool::get_singleton()->exit_languages_threads();
+ 
++	// Mariner fix: pending RenderingDevice readbacks hold their callbacks until the GPU frame completes, which on exit is
++	// in RenderingDevice::finalize() - after the script languages are gone. A GDScript lambda destroyed (or called) then
++	// corrupts the heap. Drop the callbacks while the languages are still alive.
++	RenderingServer::get_singleton()->call_on_render_thread(callable_mp_static(&_discard_rendering_device_data_callbacks));
++	RenderingServer::get_singleton()->sync();
++
+ 	ScriptServer::finish_languages();
+ 
+ 	if (rendering_server) {
+diff --git a/scu_builders.py b/scu_builders.py
+index 405a5277b6..a5a2deb977 100644
+--- a/scu_builders.py
++++ b/scu_builders.py
+@@ -433,11 +433,13 @@ def generate_scu_files(max_includes_per_scu):
+             "/core/templates",
+             "/core/threads",
+             "/core/variant",
++            "/mariner",
+             "/scene",
+             "/servers",
+             "/servers/rendering",
+         ],
+-        ["test_macros", "test_main"],
++        # Mariner: tests that include the Vulkan context (X11 headers: "Window") need units of their own.
++        ["test_macros", "test_main", "test_mariner_fixes", "test_mariner_mesh_shaders", "test_mariner_second_gpu"],
+     )
+ 
+     # Finally change back the path to the calling folder
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+index 6054f2d909..66c08f5275 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+@@ -1610,10 +1610,48 @@ void MeshStorage::_multimesh_free(RID p_rid) {
+ 	_update_dirty_multimeshes();
+ 	multimesh_allocate_data(p_rid, 0, RSE::MULTIMESH_TRANSFORM_2D);
+ 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_rid);
++	// Mariner fix: the indirect command buffer is owned by the multimesh (allocate_data() above may return early).
++	_multimesh_free_command_buffer(multimesh);
+ 	multimesh->dependency.deleted_notify(p_rid);
+ 	multimesh_owner.free(p_rid);
+ }
+ 
++void MeshStorage::_multimesh_free_command_buffer(MultiMesh *multimesh) {
++	if (multimesh->command_buffer.is_valid()) {
++		// Scripts written for stock Godot free the buffer themselves (from multimesh_get_command_buffer_rd_rid()) to work
++		// around the leak; don't report that as an error.
++		if (RD::get_singleton()->buffer_is_valid(multimesh->command_buffer)) {
++			RD::get_singleton()->free_rid(multimesh->command_buffer);
++		}
++		multimesh->command_buffer = RID();
++	}
++}
++
++void MeshStorage::_multimesh_update_command_buffer(MultiMesh *multimesh) {
++	_multimesh_free_command_buffer(multimesh);
++	if (!multimesh->indirect) {
++		return;
++	}
++	Mesh *mesh = mesh_owner.get_or_null(multimesh->mesh);
++	if (mesh == nullptr || mesh->surface_count == 0) {
++		return;
++	}
++
++	// One command per surface: {vertex or index count, instance count, 0, 0, 0}. The instance count is the visible
++	// instance count if it was set, otherwise 0 - the user writes it (usually from a compute shader).
++	const uint32_t stride = sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE;
++	const uint32_t instance_count = multimesh->visible_instances >= 0 ? uint32_t(multimesh->visible_instances) : 0u;
++	Vector<uint8_t> commands;
++	commands.resize_initialized(stride * mesh->surface_count);
++	uint8_t *w = commands.ptrw();
++	for (uint32_t i = 0; i < mesh->surface_count; i++) {
++		const uint32_t count = mesh_surface_get_vertices_drawn_count(mesh->surfaces[i]);
++		memcpy(w + i * stride, &count, sizeof(uint32_t));
++		memcpy(w + i * stride + sizeof(uint32_t), &instance_count, sizeof(uint32_t));
++	}
++	multimesh->command_buffer = RD::get_singleton()->storage_buffer_create(commands.size(), commands, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
++}
++
+ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE::MultimeshTransformFormat p_transform_format, bool p_use_colors, bool p_use_custom_data, bool p_use_indirect) {
+ 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+ 	ERR_FAIL_NULL(multimesh);
+@@ -1657,15 +1695,14 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
+ 
+ 	multimesh->indirect = p_use_indirect;
+ 
+-	if (p_use_indirect && multimesh->mesh.is_valid()) {
+-		_multimesh_create_indirect_command_buffer(multimesh);
+-	}
+-
+ 	//print_line("allocate, elements: " + itos(p_instances) + " 2D: " + itos(p_transform_format == RSE::MULTIMESH_TRANSFORM_2D) + " colors " + itos(multimesh->uses_colors) + " data " + itos(multimesh->uses_custom_data) + " stride " + itos(multimesh->stride_cache) + " total size " + itos(multimesh->stride_cache * multimesh->instances));
+ 	multimesh->data_cache = Vector<float>();
+ 	multimesh->aabb = AABB();
+ 	multimesh->aabb_dirty = false;
+ 	multimesh->visible_instances = MIN(multimesh->visible_instances, multimesh->instances);
++	// Mariner fix: the old command buffer was dropped here without being freed (leaked on every reallocation and on
++	// free), and an indirect multimesh lost its command buffer until the mesh was set again.
++	_multimesh_update_command_buffer(multimesh);
+ 	multimesh->motion_vectors_current_offset = 0;
+ 	multimesh->motion_vectors_previous_offset = 0;
+ 	multimesh->motion_vectors_last_change = -1;
+@@ -1753,12 +1790,7 @@ void MeshStorage::_multimesh_set_mesh(RID p_multimesh, RID p_mesh) {
+ 	multimesh->mesh = p_mesh;
+ 
+ 	if (multimesh->indirect) {
+-		ERR_FAIL_COND(p_mesh.is_null());
+-		if (multimesh->command_buffer.is_valid()) {
+-			RD::get_singleton()->free_rid(multimesh->command_buffer);
+-			multimesh->command_buffer = RID();
+-		}
+-		_multimesh_create_indirect_command_buffer(multimesh);
++		_multimesh_update_command_buffer(multimesh);
+ 	}
+ 
+ 	if (multimesh->instances == 0) {
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+index e7dd28298e..b2005c52d9 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+@@ -278,6 +278,8 @@ private:
+ 	MultiMesh *multimesh_dirty_list = nullptr;
+ 
+ 	_FORCE_INLINE_ void _multimesh_make_local(MultiMesh *multimesh) const;
++	void _multimesh_free_command_buffer(MultiMesh *multimesh);
++	void _multimesh_update_command_buffer(MultiMesh *multimesh);
+ 	_FORCE_INLINE_ void _multimesh_enable_motion_vectors(MultiMesh *multimesh);
+ 	_FORCE_INLINE_ void _multimesh_update_motion_vectors_data_cache(MultiMesh *multimesh);
+ 	_FORCE_INLINE_ bool _multimesh_uses_motion_vectors(MultiMesh *multimesh);
+diff --git a/servers/rendering/rendering_device.cpp b/servers/rendering/rendering_device.cpp
+index 2e3a42158a..304a8a6071 100644
+--- a/servers/rendering/rendering_device.cpp
++++ b/servers/rendering/rendering_device.cpp
+@@ -9551,7 +9551,9 @@ void RenderingDevice::_stall_for_frame(uint32_t p_frame) {
+ 					array_offset += region.size;
+ 				}
+ 
+-				request.callback.call(packed_byte_array);
++				if (request.callback.is_valid()) {
++					request.callback.call(packed_byte_array);
++				}
+ 			}
+ 
+ 			frames[p_frame].download_buffer_staging_buffers.clear();
+@@ -9602,7 +9604,9 @@ void RenderingDevice::_stall_for_frame(uint32_t p_frame) {
+ 					driver->buffer_unmap(frames[p_frame].download_texture_staging_buffers[local_index]);
+ 				}
+ 
+-				request.callback.call(packed_byte_array);
++				if (request.callback.is_valid()) {
++					request.callback.call(packed_byte_array);
++				}
+ 			}
+ 
+ 			GodotProfileZoneGrouped(_profile_zone, "clear buffers");
+@@ -9614,6 +9618,19 @@ void RenderingDevice::_stall_for_frame(uint32_t p_frame) {
+ 	}
+ }
+ 
++void RenderingDevice::discard_pending_data_callbacks() {
++	ERR_RENDER_THREAD_GUARD();
++
++	for (Frame &f : frames) {
++		for (BufferGetDataRequest &request : f.download_buffer_get_data_requests) {
++			request.callback = Callable();
++		}
++		for (TextureGetDataRequest &request : f.download_texture_get_data_requests) {
++			request.callback = Callable();
++		}
++	}
++}
++
+ void RenderingDevice::_stall_for_previous_frames() {
+ 	for (uint32_t i = 0; i < frames.size(); i++) {
+ 		_stall_for_frame(i);
+diff --git a/servers/rendering/rendering_device.h b/servers/rendering/rendering_device.h
+index 08af483da4..aa1bb65b5b 100644
+--- a/servers/rendering/rendering_device.h
++++ b/servers/rendering/rendering_device.h
+@@ -273,6 +273,8 @@ public:
+ 	Error buffer_update(RID p_buffer, uint32_t p_offset, uint32_t p_size, const void *p_data, bool p_skip_check = false);
+ 	Error buffer_clear(RID p_buffer, uint32_t p_offset, uint32_t p_size);
+ 	Vector<uint8_t> buffer_get_data(RID p_buffer, uint32_t p_offset = 0, uint32_t p_size = 0); // This causes stall, only use to retrieve large buffers for saving.
++	// Mariner: true while p_buffer is a live storage, uniform or texture buffer of this device (RIDs are never reused).
++	bool buffer_is_valid(RID p_buffer) const { return storage_buffer_owner.owns(p_buffer) || uniform_buffer_owner.owns(p_buffer) || texture_buffer_owner.owns(p_buffer); }
+ 	Error buffer_get_data_async(RID p_buffer, const Callable &p_callback, uint32_t p_offset = 0, uint32_t p_size = 0);
+ 	uint64_t buffer_get_device_address(RID p_buffer);
+ 	uint8_t *buffer_persistent_map_advance(RID p_buffer);
+@@ -475,6 +477,10 @@ public:
+ 	Error texture_update(RID p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data);
+ 	Vector<uint8_t> texture_get_data(RID p_texture, uint32_t p_layer); // CPU textures will return immediately, while GPU textures will most likely force a flush
+ 	Error texture_get_data_async(RID p_texture, uint32_t p_layer, const Callable &p_callback);
++	// Mariner fix: forgets the callbacks of pending buffer_get_data_async() / texture_get_data_async() requests (the copies
++	// still complete, nobody is called). Main::cleanup() calls it before the script languages finish: a pending
++	// callback that is a GDScript lambda must not outlive GDScript (heap corruption on exit).
++	void discard_pending_data_callbacks();
+ 
+ 	bool texture_is_format_supported_for_usage(DataFormat p_format, BitField<TextureUsageBits> p_usage) const;
+ 	bool texture_is_shared(RID p_texture);
+diff --git a/tests/mariner/test_mariner_fixes.cpp b/tests/mariner/test_mariner_fixes.cpp
+new file mode 100644
+index 0000000000..d2808ba0a0
+--- /dev/null
++++ b/tests/mariner/test_mariner_fixes.cpp
+@@ -0,0 +1,176 @@
++/**************************************************************************/
++/*  test_mariner_fixes.cpp                                                */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_fixes)
++
++#include "core/object/callable_mp.h"
++#include "core/os/os.h"
++#include "servers/rendering/rendering_device.h"
++
++#ifdef VULKAN_ENABLED
++#include "drivers/vulkan/rendering_context_driver_vulkan.h"
++#endif
++
++// Mariner engine fixes found in the game (Terra flora, docs/veg_perf_plan.md):
++// 1. Pending RenderingDevice readbacks (buffer_get_data_async / texture_get_data_async) kept their callbacks until the GPU
++//    frame completed - on exit that is RenderingDevice::finalize(), after the script languages finished, and a GDScript
++//    lambda destroyed or called then corrupted the heap. Main::cleanup() now calls
++//    RenderingDevice::discard_pending_data_callbacks() before ScriptServer::finish_languages().
++// 2. An indirect MultiMesh leaked its command buffer on every reallocation and on free (MeshStorage set the RID to null
++//    without freeing it) and lost it until the mesh was set again. The MeshStorage path needs a full renderer; it is
++//    checked by the exit leak report of RenderingDevice::finalize() (engine/README.md, "Engine fixes"), here only the new
++//    RenderingDevice::buffer_is_valid() it relies on.
++// The Vulkan cases run on any Vulkan driver (on the build server Mesa lavapipe); GODOT_MARINER_TEST_NO_VULKAN=1 skips them.
++
++namespace TestMarinerFixes {
++
++using RD = RenderingDevice;
++
++#ifdef VULKAN_ENABLED
++
++class ReadbackCounter : public Object {
++public:
++	int calls = 0;
++	int last_size = -1;
++	void on_data(const Vector<uint8_t> &p_data) {
++		calls++;
++		last_size = p_data.size();
++	}
++};
++
++static RenderingContextDriverVulkan *create_vulkan_context() {
++	if (OS::get_singleton()->get_environment("GODOT_MARINER_TEST_NO_VULKAN") == "1") {
++		MESSAGE("GODOT_MARINER_TEST_NO_VULKAN=1: skipped.");
++		return nullptr;
++	}
++	RenderingContextDriverVulkan *ctx = memnew(RenderingContextDriverVulkan);
++	ERR_PRINT_OFF;
++	const Error err = ctx->initialize();
++	ERR_PRINT_ON;
++	if (err != OK || ctx->device_get_count() == 0) {
++		memdelete(ctx);
++		MESSAGE("No Vulkan driver (ICD) here: skipped. On the build server Mesa lavapipe provides one.");
++		return nullptr;
++	}
++	return ctx;
++}
++
++TEST_CASE("[Mariner][fixes] Pending readback callbacks: called normally, dropped by discard_pending_data_callbacks()") {
++	RenderingContextDriverVulkan *ctx = create_vulkan_context();
++	if (ctx == nullptr) {
++		return;
++	}
++	REQUIRE(RenderingDevice::get_singleton() == nullptr);
++	RenderingDevice *main_rd = memnew(RenderingDevice);
++	REQUIRE(main_rd->initialize(ctx) == OK);
++	RenderingDevice *rd = main_rd->create_local_device();
++	REQUIRE(rd != nullptr);
++
++	Vector<uint8_t> data;
++	data.resize(256);
++	for (int i = 0; i < data.size(); i++) {
++		data.write[i] = uint8_t(i);
++	}
++	const RID buffer = rd->storage_buffer_create(data.size(), data);
++	REQUIRE(buffer.is_valid());
++
++	ReadbackCounter counter;
++
++	// Without discarding: the callback gets the data once the frame completes.
++	REQUIRE(rd->buffer_get_data_async(buffer, callable_mp(&counter, &ReadbackCounter::on_data)) == OK);
++	rd->submit();
++	rd->sync();
++	CHECK(counter.calls == 1);
++	CHECK(counter.last_size == 256);
++
++	// Discarded while pending: the copy completes, the callback is never called (and no error is printed).
++	REQUIRE(rd->buffer_get_data_async(buffer, callable_mp(&counter, &ReadbackCounter::on_data), 16, 64) == OK);
++	REQUIRE(rd->buffer_get_data_async(buffer, callable_mp(&counter, &ReadbackCounter::on_data)) == OK);
++	rd->discard_pending_data_callbacks();
++	rd->submit();
++	rd->sync();
++	CHECK(counter.calls == 1);
++
++	// The device keeps working: a new request after the discard is answered.
++	REQUIRE(rd->buffer_get_data_async(buffer, callable_mp(&counter, &ReadbackCounter::on_data), 0, 32) == OK);
++	rd->submit();
++	rd->sync();
++	CHECK(counter.calls == 2);
++	CHECK(counter.last_size == 32);
++
++	// A callback whose object is gone is skipped instead of being called (the request was made, the object freed).
++	ReadbackCounter *gone = memnew(ReadbackCounter);
++	REQUIRE(rd->buffer_get_data_async(buffer, callable_mp(gone, &ReadbackCounter::on_data)) == OK);
++	memdelete(gone);
++	rd->submit();
++	rd->sync();
++
++	// Discarding with nothing pending is harmless.
++	rd->discard_pending_data_callbacks();
++
++	rd->free_rid(buffer);
++	memdelete(rd);
++	memdelete(main_rd);
++	memdelete(ctx);
++}
++
++TEST_CASE("[Mariner][fixes] RenderingDevice::buffer_is_valid()") {
++	RenderingContextDriverVulkan *ctx = create_vulkan_context();
++	if (ctx == nullptr) {
++		return;
++	}
++	REQUIRE(RenderingDevice::get_singleton() == nullptr);
++	RenderingDevice *main_rd = memnew(RenderingDevice);
++	REQUIRE(main_rd->initialize(ctx) == OK);
++	RenderingDevice *rd = main_rd->create_local_device();
++	REQUIRE(rd != nullptr);
++
++	CHECK_FALSE(rd->buffer_is_valid(RID()));
++	const RID storage = rd->storage_buffer_create(64, Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
++	const RID uniform = rd->uniform_buffer_create(64);
++	CHECK(rd->buffer_is_valid(storage));
++	CHECK(rd->buffer_is_valid(uniform));
++	CHECK_FALSE(main_rd->buffer_is_valid(storage)); // Another device's buffer.
++	rd->free_rid(storage);
++	CHECK_FALSE(rd->buffer_is_valid(storage)); // Freed: not valid (RIDs are not reused).
++	CHECK(rd->buffer_is_valid(uniform));
++	rd->free_rid(uniform);
++	CHECK_FALSE(rd->buffer_is_valid(uniform));
++
++	memdelete(rd);
++	memdelete(main_rd);
++	memdelete(ctx);
++}
++
++#endif // VULKAN_ENABLED
++
++} // namespace TestMarinerFixes

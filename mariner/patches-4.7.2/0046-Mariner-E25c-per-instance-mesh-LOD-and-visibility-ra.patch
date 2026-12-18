@@ -1,0 +1,1297 @@
+From b268da23beb828b4c8d6e658557dd4fe724d9c96 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 6 Nov 2026 09:21:05 +0000
+Subject: [PATCH] Mariner E25c: per-instance mesh LOD and visibility range on
+ the GPU
+
+GPU static batches (and indirect multimeshes with view / shadow culling) pick
+the mesh LOD per instance on the GPU, as the renderer does per instance
+(distance from the camera to the instance's box over its largest scale): the
+cull compute splits each section into LOD buckets (the breakpoints of all
+surfaces' LODs), one draw per bucket and surface with the bucket's LOD index
+buffer and count. Shadow sections too (LOD from the camera, as stock).
+
+A visibility range without fade no longer keeps an instance out of a batch: it
+goes into the batch key and the compute culls by it per instance (camera and
+shadows, the CPU's hysteresis kept per instance). Fades and dependencies stay
+on the CPU; Forward+ only.
+
+Fix: indirect multimeshes picked a LOD on the CPU for the whole multimesh but
+drew with commands holding the full mesh's index count, reading the LOD's
+index buffer past its end. They are drawn with the full mesh now (Forward+ and
+Mobile).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/GeometryInstance3D.xml            |   2 +-
+ doc/classes/RenderingServer.xml               |   3 +-
+ .../rendering/renderer_geometry_instance.h    |  11 +
+ .../effects/multimesh_shadow_cull.cpp         |  94 +++++-
+ .../effects/multimesh_shadow_cull.h           |  60 +++-
+ .../render_forward_clustered.cpp              | 279 ++++++++++++------
+ .../render_forward_clustered.h                |   5 +-
+ .../forward_mobile/render_forward_mobile.cpp  |   4 +-
+ .../effects/multimesh_shadow_cull.glsl        | 197 +++++++++----
+ .../renderer_rd/storage_rd/mesh_storage.cpp   |  19 +-
+ .../renderer_rd/storage_rd/mesh_storage.h     |  24 +-
+ servers/rendering/renderer_scene_cull.cpp     |  26 +-
+ servers/rendering/renderer_scene_cull.h       |   5 +
+ tests/mariner/test_mariner_e25.cpp            |  39 +++
+ 14 files changed, 580 insertions(+), 188 deletions(-)
+
+diff --git a/doc/classes/GeometryInstance3D.xml b/doc/classes/GeometryInstance3D.xml
+index 165c46a44..fdb281bc3 100644
+--- a/doc/classes/GeometryInstance3D.xml
++++ b/doc/classes/GeometryInstance3D.xml
+@@ -59,7 +59,7 @@
+ 		</member>
+ 		<member name="gpu_static" type="bool" setter="set_gpu_static" getter="is_gpu_static" default="false">
+ 			If [code]true[/code], the instance is drawn by a GPU static batch: instances of the same scenario that share everything drawn per instance (mesh, material override and overlay, surface materials, layers, shadow casting, GI flags, LOD bias, sorting) go into one indirect [MultiMesh] that the renderer culls on the GPU for each camera and each shadow pass. The CPU no longer culls, sorts and uploads these instances one by one every frame: for maps with thousands of static objects (rocks, buildings, props). Picking and [method RenderingServer.instances_cull_ray] still find them.
+-			Only a [MeshInstance3D] without skeleton, blend shapes, instance shader parameters ([code]instance uniform[/code]), visibility range, [member transparency], baked lightmap and mirroring (negative scale) is batched; others are drawn as usual ([method is_gpu_static_active] tells which). Moving or editing a batched instance rebuilds its batch's data: meant for instances that rarely change. With occlusion culling in use (occluders or [member Viewport.use_hiz_occlusion_culling]), the camera's batches also skip the instances the occlusion buffer hides, tested per instance on the GPU (patch E25b; [member ignore_occlusion_culling] puts instances into batches of their own that are not culled so). Batched instances are not in the raytracing scene (indirect multimeshes are not), and per-instance mesh LOD is not applied yet (Mariner E25c).
++			Only a [MeshInstance3D] without skeleton, blend shapes, instance shader parameters ([code]instance uniform[/code]), visibility range fade or dependencies ([member visibility_range_fade_mode] other than [constant VISIBILITY_RANGE_FADE_DISABLED], [member visibility_parent]), [member transparency], baked lightmap and mirroring (negative scale) is batched; others are drawn as usual ([method is_gpu_static_active] tells which). Moving or editing a batched instance rebuilds its batch's data: meant for instances that rarely change. With occlusion culling in use (occluders or [member Viewport.use_hiz_occlusion_culling]), the camera's batches also skip the instances the occlusion buffer hides, tested per instance on the GPU (patch E25b; [member ignore_occlusion_culling] puts instances into batches of their own that are not culled so). Mesh LOD and a visibility range (without fade, Forward+) apply per instance on the GPU, from the camera as for other instances, for the camera and the shadows (patch E25c). Batched instances are not in the raytracing scene (indirect multimeshes are not).
+ 			[b]Note:[/b] Mariner fork (patch E25a). Forward+ only; on other renderers the instance is drawn whole as a multimesh.
+ 		</member>
+ 		<member name="ignore_occlusion_culling" type="bool" setter="set_ignore_occlusion_culling" getter="is_ignoring_occlusion_culling" default="false">
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index fc4c221e6..442685d4c 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -3212,7 +3212,8 @@
+ 			<description>
+ 				If [param enable], the instances of an indirect multimesh are culled on the GPU for the camera of each scene render: before the depth pre-pass a compute pass copies the instances whose bounding sphere is inside the camera's side planes into a section of their own with draw commands of their own, which the camera's passes (depth pre-pass, opaque, motion vectors, late opaque, transparent) draw. Instances and count are read as for drawing (the first surface's command); the section holds the current transforms only (no per-instance motion vectors). Multiview renders draw all instances. Used by GPU static batches ([method instance_geometry_set_gpu_static]); combines with [method multimesh_set_indirect_shadow_culling].
+ 				When the scene render is occlusion culled (occluders with [member Viewport.use_occlusion_culling], or [member Viewport.use_hiz_occlusion_culling]), the compute pass also drops the instances the same occlusion buffer hides, with the CPU's test applied to each instance's box (unless the multimesh's instance ignores occlusion culling, see [constant INSTANCE_FLAG_IGNORE_OCCLUSION_CULLING]); with [code]rendering/occlusion_culling/jitter_projection[/code] an instance once seen stays drawn for some frames, as on the CPU.
+-				[b]Note:[/b] Mariner fork (patches E25a, E25b). Forward+ only.
++				If the mesh has LODs (and the viewport's [member Viewport.mesh_lod_threshold] is above 0), each instance is drawn with the LOD the renderer picks for a single instance (distance from the camera to its box, its largest scale, [member GeometryInstance3D.lod_bias]): the section is split by LOD, one draw per LOD and surface; the shadow sections ([method multimesh_set_indirect_shadow_culling]) too. Without view culling an indirect multimesh is always drawn with the full mesh (its draw commands hold the full mesh's index count).
++				[b]Note:[/b] Mariner fork (patches E25a, E25b, E25c). Forward+ only.
+ 			</description>
+ 		</method>
+ 		<method name="multimesh_set_mesh">
+diff --git a/servers/rendering/renderer_geometry_instance.h b/servers/rendering/renderer_geometry_instance.h
+index d7170ed42..011b25af0 100644
+--- a/servers/rendering/renderer_geometry_instance.h
++++ b/servers/rendering/renderer_geometry_instance.h
+@@ -65,6 +65,9 @@ public:
+ 	virtual void set_raytracing_data(bool p_only, float p_opacity) {}
+ 	// Mariner E25b: GeometryInstance3D.ignore_occlusion_culling, for the occlusion culling done by the renderer.
+ 	virtual void set_ignore_occlusion_culling(bool p_enable) {}
++	// Mariner E25c: visibility range (fade disabled) applied per instance by the renderer's GPU culling of an indirect
++	// multimesh with view culling (GPU static batches); all 0: none.
++	virtual void set_gpu_visibility_range(float p_begin, float p_end, float p_begin_margin, float p_end_margin) {}
+ 
+ 	virtual void reset_motion_vectors() = 0;
+ 
+@@ -115,6 +118,7 @@ public:
+ 	float raytracing_opacity = 1.0; // Mariner E12 DG-F.
+ 	bool raytracing_only = false;
+ 	bool ignore_occlusion_culling = false; // Mariner E25b.
++	float gpu_visibility_range[4] = {}; // Mariner E25c: begin, end, begin margin, end margin.
+ 
+ 	int32_t shader_uniforms_offset = -1;
+ 
+@@ -162,6 +166,13 @@ public:
+ 	virtual void set_ignore_occlusion_culling(bool p_enable) override {
+ 		ignore_occlusion_culling = p_enable;
+ 	}
++	virtual void set_gpu_visibility_range(float p_begin, float p_end, float p_begin_margin, float p_end_margin) override {
++		gpu_visibility_range[0] = p_begin;
++		gpu_visibility_range[1] = p_end;
++		gpu_visibility_range[2] = p_begin_margin;
++		gpu_visibility_range[3] = p_end_margin;
++	}
++	_FORCE_INLINE_ bool has_gpu_visibility_range() const { return gpu_visibility_range[0] > 0.0f || gpu_visibility_range[1] > 0.0f; }
+ 
+ 	virtual void reset_motion_vectors() override;
+ 
+diff --git a/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.cpp b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.cpp
+index 7c6baf2b9..e5afd3209 100644
+--- a/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.cpp
++++ b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.cpp
+@@ -39,11 +39,14 @@ MultiMeshShadowCull::MultiMeshShadowCull() {
+ 	shader.initialize(modes);
+ 	shader_version = shader.version_create();
+ 	pipeline = RD::get_singleton()->compute_pipeline_create(shader.version_get_shader(shader_version, 0));
+-	dummy_buffer = RD::get_singleton()->storage_buffer_create(sizeof(OcclusionHeader) + sizeof(OcclusionPass));
++	dummy_buffer = RD::get_singleton()->storage_buffer_create(MAX(sizeof(OcclusionHeader), sizeof(SectionData)));
+ }
+ 
+ MultiMeshShadowCull::~MultiMeshShadowCull() {
+ 	RD::get_singleton()->free_rid(dummy_buffer);
++	if (section_buffer.is_valid()) {
++		RD::get_singleton()->free_rid(section_buffer);
++	}
+ 	shader.version_free(shader_version);
+ }
+ 
+@@ -61,6 +64,38 @@ void MultiMeshShadowCull::get_side_planes(const Projection &p_clip, Vector4 r_pl
+ 	}
+ }
+ 
++void MultiMeshShadowCull::SectionData::set_view(const Transform3D &p_view_from_multimesh, const Projection &p_projection) {
++	for (int r = 0; r < 3; r++) {
++		view_rows[r][0] = p_view_from_multimesh.basis.rows[r].x;
++		view_rows[r][1] = p_view_from_multimesh.basis.rows[r].y;
++		view_rows[r][2] = p_view_from_multimesh.basis.rows[r].z;
++		view_rows[r][3] = p_view_from_multimesh.origin[r];
++	}
++	for (int c = 0; c < 4; c++) {
++		for (int r = 0; r < 4; r++) {
++			projection[c * 4 + r] = p_projection.columns[c][r];
++		}
++	}
++}
++
++void MultiMeshShadowCull::SectionData::set_world(const Transform3D &p_world_from_multimesh) {
++	for (int r = 0; r < 3; r++) {
++		world_rows[r][0] = p_world_from_multimesh.basis.rows[r].x;
++		world_rows[r][1] = p_world_from_multimesh.basis.rows[r].y;
++		world_rows[r][2] = p_world_from_multimesh.basis.rows[r].z;
++		world_rows[r][3] = p_world_from_multimesh.origin[r];
++	}
++}
++
++void MultiMeshShadowCull::SectionData::set_aabb(const AABB &p_aabb) {
++	aabb_min[0] = p_aabb.position.x;
++	aabb_min[1] = p_aabb.position.y;
++	aabb_min[2] = p_aabb.position.z;
++	aabb_max[0] = p_aabb.position.x + p_aabb.size.x;
++	aabb_max[1] = p_aabb.position.y + p_aabb.size.y;
++	aabb_max[2] = p_aabb.position.z + p_aabb.size.z;
++}
++
+ void MultiMeshShadowCull::process(const MeshStorage::MultiMeshShadowCull &p_cull, const Pass *p_passes, uint32_t p_pass_count, uint32_t p_sections, const Occlusion *p_occlusion) {
+ 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+ 	ERR_FAIL_NULL(uniform_set_cache);
+@@ -68,18 +103,55 @@ void MultiMeshShadowCull::process(const MeshStorage::MultiMeshShadowCull &p_cull
+ 	const RID shader_rd = shader.version_get_shader(shader_version, 0);
+ 	ERR_FAIL_COND(shader_rd.is_null());
+ 
+-	rd->buffer_clear(p_cull.counter_buffer, 0, sizeof(uint32_t) * p_sections);
++	const uint32_t buckets = CLAMP(p_cull.buckets, 1u, MAX_LOD_BUCKETS);
++	const uint32_t regions = p_sections * buckets;
++	rd->buffer_clear(p_cull.counter_buffer, 0, sizeof(uint32_t) * regions);
++
++	// The passes' SectionData (all of them if any pass has some; by section, as the shader indexes them).
++	bool has_data = false;
++	for (uint32_t i = 0; i < p_pass_count; i++) {
++		has_data = has_data || p_passes[i].has_data;
++	}
++	uint32_t first_section_data = 0;
++	if (has_data) {
++		const uint64_t frame = rd->get_frames_drawn();
++		if (frame != section_frame) {
++			section_frame = frame;
++			section_cursor = 0;
++		}
++		if (section_cursor + p_sections > section_capacity) {
++			// The buffer in use this frame is freed after the frame (RenderingDevice defers it).
++			if (section_buffer.is_valid()) {
++				rd->free_rid(section_buffer);
++			}
++			section_capacity = MAX(section_capacity * 2, MAX(p_sections, 64u));
++			section_buffer = rd->storage_buffer_create(section_capacity * sizeof(SectionData));
++			section_cursor = 0;
++		}
++		LocalVector<SectionData> data;
++		data.resize(p_sections);
++		memset((void *)data.ptr(), 0, sizeof(SectionData) * p_sections);
++		for (uint32_t i = 0; i < p_pass_count; i++) {
++			if (p_passes[i].has_data && p_passes[i].section < p_sections) {
++				data[p_passes[i].section] = p_passes[i].data;
++			}
++		}
++		rd->buffer_update(section_buffer, section_cursor * sizeof(SectionData), p_sections * sizeof(SectionData), data.ptr());
++		first_section_data = section_cursor;
++		section_cursor += p_sections;
++	}
++	const bool occlusion = p_occlusion != nullptr && p_occlusion->depth_buffer.is_valid() && p_occlusion->header_buffer.is_valid();
+ 
+ 	RD::Uniform u_source(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, p_cull.source_buffer);
+ 	RD::Uniform u_dest(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, p_cull.data_buffer);
+ 	RD::Uniform u_source_commands(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, p_cull.source_command_buffer);
+ 	RD::Uniform u_counters(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, p_cull.counter_buffer);
+ 	RD::Uniform u_dest_commands(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_cull.command_buffer);
+-	const bool occlusion = p_occlusion != nullptr && p_occlusion->depth_buffer.is_valid() && p_occlusion->pass_buffer.is_valid() && p_occlusion->timeout_buffer.is_valid();
+ 	RD::Uniform u_occlusion_depth(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, occlusion ? p_occlusion->depth_buffer : dummy_buffer);
+-	RD::Uniform u_occlusion(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, occlusion ? p_occlusion->pass_buffer : dummy_buffer);
+-	RD::Uniform u_occlusion_timeouts(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, occlusion ? p_occlusion->timeout_buffer : dummy_buffer);
+-	const RID uniform_set = uniform_set_cache->get_cache(shader_rd, 0, u_source, u_dest, u_source_commands, u_counters, u_dest_commands, u_occlusion_depth, u_occlusion, u_occlusion_timeouts);
++	RD::Uniform u_sections(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, has_data ? section_buffer : dummy_buffer);
++	RD::Uniform u_state(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, p_cull.state_buffer.is_valid() ? p_cull.state_buffer : dummy_buffer);
++	RD::Uniform u_occlusion(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, occlusion ? p_occlusion->header_buffer : dummy_buffer);
++	const RID uniform_set = uniform_set_cache->get_cache(shader_rd, 0, u_source, u_dest, u_source_commands, u_counters, u_dest_commands, u_occlusion_depth, u_sections, u_state, u_occlusion);
+ 
+ 	PushConstant push_constant = {};
+ 	const Vector3 center = p_cull.mesh_aabb.get_center();
+@@ -91,13 +163,13 @@ void MultiMeshShadowCull::process(const MeshStorage::MultiMeshShadowCull &p_cull
+ 	push_constant.source_offset = p_cull.source_offset;
+ 	push_constant.capacity = p_cull.capacity;
+ 	push_constant.surface_count = p_cull.surface_count;
+-	push_constant.sections = p_sections;
+-	push_constant.occlusion = occlusion ? p_occlusion->first_pass + 1 : 0;
++	push_constant.sections = regions;
++	push_constant.section_data = has_data ? first_section_data + 1 : 0;
+ 
+ 	RD::ComputeListID compute_list = rd->compute_list_begin();
+ 	rd->compute_list_bind_compute_pipeline(compute_list, pipeline);
+ 	rd->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
+-	push_constant.mode = 0;
++	push_constant.mode = 0 | (buckets << 8);
+ 	for (uint32_t i = 0; i < p_pass_count; i++) {
+ 		const Pass &pass = p_passes[i];
+ 		for (int p = 0; p < 4; p++) {
+@@ -112,8 +184,8 @@ void MultiMeshShadowCull::process(const MeshStorage::MultiMeshShadowCull &p_cull
+ 		rd->compute_list_dispatch_threads(compute_list, p_cull.capacity, 1, 1);
+ 	}
+ 	rd->compute_list_add_barrier(compute_list);
+-	push_constant.mode = 1;
++	push_constant.mode = 1 | (buckets << 8);
+ 	rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(PushConstant));
+-	rd->compute_list_dispatch_threads(compute_list, p_sections * p_cull.surface_count, 1, 1);
++	rd->compute_list_dispatch_threads(compute_list, regions * p_cull.surface_count, 1, 1);
+ 	rd->compute_list_end();
+ }
+diff --git a/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h
+index cdb655b44..6940b86bf 100644
+--- a/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h
++++ b/servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h
+@@ -45,25 +45,55 @@ class MultiMeshShadowCull {
+ 		uint32_t source_offset;
+ 		uint32_t section;
+ 		uint32_t capacity;
+-		uint32_t mode;
++		uint32_t mode; // Mode, LOD buckets << 8.
+ 		uint32_t surface_count;
+ 		uint32_t sections;
+-		uint32_t occlusion;
++		uint32_t section_data; // First SectionData + 1, 0: none.
+ 	};
+ 	static_assert(sizeof(PushConstant) == 112);
+ 
+ 	MultimeshShadowCullShaderRD shader;
+ 	RID shader_version;
+ 	RID pipeline;
+-	RID dummy_buffer; // Occlusion bindings of the passes without occlusion culling.
++	RID dummy_buffer; // Bindings a pass doesn't use.
+ 
+ public:
++	static constexpr uint32_t MAX_LOD_BUCKETS = MeshStorage::MultiMeshShadowCull::MAX_LOD_BUCKETS;
++	static constexpr uint32_t MAX_LOD_SURFACES = MeshStorage::MultiMeshShadowCull::MAX_LOD_SURFACES;
++
++	// Mariner E25b / E25c: what else than the side planes culls the instances of a section (multimesh_shadow_cull.glsl).
++	enum SectionFlags : uint32_t {
++		SECTION_OCCLUSION = 1, // By the occlusion pyramid (Occlusion), with view_rows, projection and the mesh box.
++		SECTION_RANGE = 2, // By the visibility range (fade disabled) from camera, with world_rows and the mesh box.
++		SECTION_LOD = 4, // Into LOD buckets by the distance from camera (lod_limits, lod_counts).
++		SECTION_LOD_ORTHOGONAL = 8, // LOD distance 1 (orthogonal camera, as the renderer).
++	};
++	struct SectionData {
++		float view_rows[3][4];
++		float projection[16];
++		float aabb_min[4];
++		float aabb_max[4];
++		float world_rows[3][4];
++		float camera[4]; // xyz: camera position (world); w: lod_distance_multiplier / lod_bias.
++		float range[4]; // Begin, end, begin margin, end margin.
++		float lod_limits[MAX_LOD_BUCKETS];
++		uint32_t info[4]; // Buckets, SectionFlags.
++		uint32_t lod_counts[MAX_LOD_BUCKETS * MAX_LOD_SURFACES];
++
++		void set_view(const Transform3D &p_view_from_multimesh, const Projection &p_projection);
++		void set_world(const Transform3D &p_world_from_multimesh);
++		void set_aabb(const AABB &p_aabb);
++	};
++	static_assert(sizeof(SectionData) == 528);
++
+ 	struct Pass {
+ 		Vector4 planes[4]; // Side planes of the pass in the multimesh's space: inside where dot(xyz, p) + w >= 0.
+ 		uint32_t section = 0;
++		bool has_data = false; // Use data (otherwise only the side planes).
++		SectionData data = {};
+ 	};
+ 
+-	// Mariner E25b: occlusion culling of camera sections (see multimesh_shadow_cull.glsl).
++	// Mariner E25b: the occlusion pyramid of a scene render.
+ 	static constexpr uint32_t OCCLUSION_MAX_MIPS = 24;
+ 	struct OcclusionHeader {
+ 		uint32_t mips[OCCLUSION_MAX_MIPS][4];
+@@ -71,28 +101,26 @@ public:
+ 		float misc[4]; // Z near.
+ 	};
+ 	static_assert(sizeof(OcclusionHeader) == 416);
+-	struct OcclusionPass {
+-		float view_rows[3][4];
+-		float projection[16];
+-		float aabb_min[4]; // w: 1 to cull by occlusion.
+-		float aabb_max[4];
+-	};
+-	static_assert(sizeof(OcclusionPass) == 144);
+ 	struct Occlusion {
+ 		RID depth_buffer; // Floats: the pyramid.
+-		RID pass_buffer; // OcclusionHeader followed by OcclusionPass[].
+-		uint32_t first_pass = 0; // The OcclusionPass of section 0.
+-		RID timeout_buffer; // Per instance (MeshStorage::MultiMeshShadowCull::timeout_buffer).
++		RID header_buffer; // OcclusionHeader.
+ 	};
+ 
++private:
++	RID section_buffer; // SectionData of the passes, written from section_cursor on for each process() of a frame.
++	uint32_t section_capacity = 0;
++	uint32_t section_cursor = 0;
++	uint64_t section_frame = UINT64_MAX;
++
++public:
+ 	MultiMeshShadowCull();
+ 	~MultiMeshShadowCull();
+ 
+ 	// Side planes (left, right, bottom, top) of p_clip (clip from the multimesh's space), normalized, normals inside.
+ 	static void get_side_planes(const Projection &p_clip, Vector4 r_planes[4]);
+ 
+-	// Fills p_sections sections of p_cull: one per pass.
+-	// p_occlusion: also cull the instances hidden in the depth pyramid (camera sections), nullptr: no.
++	// Fills p_sections sections of p_cull (times p_cull.buckets): one per pass. p_occlusion: the pyramid for passes
++	// with SECTION_OCCLUSION, nullptr: none.
+ 	void process(const MeshStorage::MultiMeshShadowCull &p_cull, const Pass *p_passes, uint32_t p_pass_count, uint32_t p_sections, const Occlusion *p_occlusion = nullptr);
+ };
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 20f023701..41657a1e8 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -634,8 +634,8 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
+ 				push_constant.multimesh_motion_vectors_previous_offset = 0;
+ 			}
+ 			if (shadow_cull) {
+-				// Mariner E14b: the section's instances.
+-				push_constant.multimesh_motion_vectors_current_offset = shadow_cull_section * shadow_cull->capacity;
++				// Mariner E14b: the section's instances (E25c: its first LOD bucket).
++				push_constant.multimesh_motion_vectors_current_offset = shadow_cull_section * shadow_cull->buckets * shadow_cull->capacity;
+ 				push_constant.multimesh_motion_vectors_previous_offset = push_constant.multimesh_motion_vectors_current_offset;
+ 			}
+ 
+@@ -663,9 +663,23 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
+ 					WARN_PRINT("Indirect draws are not supported when emulating point size.");
+ 				}
+ 				RD::get_singleton()->draw_list_draw(draw_list, false, mesh_storage->mesh_surface_get_vertex_count(mesh_surface), instance_count * 6);
++			} else if (indirect && shadow_cull && shadow_cull->buckets > 1 && surf->surface_index < RendererRD::MeshStorage::MultiMeshShadowCull::MAX_LOD_SURFACES) {
++				// Mariner E25c: one draw per LOD bucket of the section, with the bucket's LOD of this surface.
++				for (uint32_t b = 0; b < shadow_cull->buckets; b++) {
++					const uint32_t region = shadow_cull_section * shadow_cull->buckets + b;
++					RID bucket_index_array = mesh_storage->mesh_surface_get_index_array(mesh_surface, shadow_cull->bucket_lods[b][surf->surface_index]);
++					if (bucket_index_array.is_valid() && prev_index_array_rd != bucket_index_array) {
++						RD::get_singleton()->draw_list_bind_index_array(draw_list, bucket_index_array);
++						prev_index_array_rd = bucket_index_array;
++					}
++					push_constant.multimesh_motion_vectors_current_offset = region * shadow_cull->capacity;
++					push_constant.multimesh_motion_vectors_previous_offset = push_constant.multimesh_motion_vectors_current_offset;
++					RD::get_singleton()->draw_list_set_push_constant(draw_list, &push_constant, push_constant_size);
++					RD::get_singleton()->draw_list_draw_indirect(draw_list, bucket_index_array.is_valid(), shadow_cull->command_buffer, (region * shadow_cull->surface_count + surf->surface_index) * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
++				}
+ 			} else if (indirect && shadow_cull) {
+-				// Mariner E14b: the section's commands.
+-				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), shadow_cull->command_buffer, (shadow_cull_section * shadow_cull->surface_count + surf->surface_index) * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
++				// Mariner E14b: the section's commands (E25c: the section's first LOD bucket, the full mesh).
++				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), shadow_cull->command_buffer, (shadow_cull_section * shadow_cull->buckets * shadow_cull->surface_count + surf->surface_index) * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
+ 			} else if (indirect) {
+ 				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), mesh_storage->_multimesh_get_command_buffer_rd_rid(surf->owner->data->base), surf->surface_index * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
+ 			} else {
+@@ -1182,7 +1196,9 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
+ 			surf->sort.uses_lightmap = 0;
+ 
+ 			// LOD
+-			if (p_render_data->scene_data->screen_mesh_lod_threshold > 0.0 && mesh_storage->mesh_surface_has_lod(surf->surface)) {
++			// Mariner E25c: not for indirect multimeshes - their draw commands hold the full mesh's index count, a LOD's
++			// index buffer would be read past its end (camera-culled ones pick a LOD per instance on the GPU instead).
++			if (p_render_data->scene_data->screen_mesh_lod_threshold > 0.0 && mesh_storage->mesh_surface_has_lod(surf->surface) && !(inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT)) {
+ 				uint32_t indices = 0;
+ 				surf->sort.lod_index = mesh_storage->mesh_surface_get_lod(surf->surface, inst->lod_model_scale * inst->lod_bias, lod_distance * p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, indices);
+ 				if (p_render_data->render_info) {
+@@ -3487,6 +3503,61 @@ Dictionary RenderForwardClustered::directional_shadow_cache_get_stats() const {
+ 	return stats;
+ }
+ 
++// Mariner E25c: LOD buckets of an indirect multimesh's GPU culling. The breakpoints of all surfaces' LODs in "LOD
++// distance over model scale" (the renderer picks LOD i of a surface per instance where edge_length_i * model_scale *
++// lod_bias / (distance * lod_distance_multiplier) <= threshold); each bucket draws each surface with the LOD at its
++// lower end. Returns the bucket count (1: no LOD), r_limits the upper ends of the buckets but the last.
++uint32_t RenderForwardClustered::_indirect_lod_buckets(RID p_multimesh, float p_threshold, LocalVector<float> &r_limits, RendererRD::MeshStorage::MultiMeshShadowCull &r_lods, uint32_t *r_lod_counts) const {
++	using Cull = RendererRD::MultiMeshShadowCull;
++	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
++	r_limits.clear();
++	const RID mesh = mesh_storage->_multimesh_get_mesh(p_multimesh);
++	const uint32_t surface_count = mesh.is_valid() ? uint32_t(mesh_storage->mesh_get_surface_count(mesh)) : 0u;
++	if (p_threshold <= 0.0f || surface_count == 0 || surface_count > Cull::MAX_LOD_SURFACES) {
++		return 1;
++	}
++	for (uint32_t s = 0; s < surface_count; s++) {
++		void *surface = mesh_storage->mesh_get_surface(mesh, s);
++		for (uint32_t l = 0; l < mesh_storage->mesh_surface_get_lod_count(surface); l++) {
++			const float limit = mesh_storage->mesh_surface_get_lod_edge_length(surface, l) / p_threshold;
++			if (limit > 0.0f && !r_limits.has(limit)) {
++				r_limits.push_back(limit);
++			}
++		}
++	}
++	r_limits.sort();
++	if (r_limits.size() > Cull::MAX_LOD_BUCKETS - 1) {
++		r_limits.resize(Cull::MAX_LOD_BUCKETS - 1); // The farthest bucket keeps a finer LOD than needed.
++	}
++	const uint32_t buckets = r_limits.size() + 1;
++	for (uint32_t b = 0; b < buckets && buckets > 1; b++) {
++		for (uint32_t s = 0; s < surface_count; s++) {
++			void *surface = mesh_storage->mesh_get_surface(mesh, s);
++			uint32_t lod = 0; // As mesh_surface_get_lod() at the bucket's lower end, with the limits' own arithmetic.
++			for (uint32_t l = 0; b > 0 && l < mesh_storage->mesh_surface_get_lod_count(surface); l++) {
++				if (mesh_storage->mesh_surface_get_lod_edge_length(surface, l) / p_threshold > r_limits[b - 1]) {
++					break;
++				}
++				lod = l + 1;
++			}
++			r_lods.bucket_lods[b][s] = lod;
++			r_lod_counts[b * Cull::MAX_LOD_SURFACES + s] = mesh_storage->mesh_surface_get_lod_index_count(surface, lod);
++		}
++	}
++	return buckets;
++}
++
++// Mariner E25c: fills the LOD part of a section's data.
++static void _set_section_lods(RendererRD::MultiMeshShadowCull::SectionData &r_data, const LocalVector<float> &p_limits, const uint32_t *p_lod_counts, bool p_orthogonal) {
++	using Cull = RendererRD::MultiMeshShadowCull;
++	for (uint32_t b = 0; b < p_limits.size(); b++) {
++		r_data.lod_limits[b] = p_limits[b];
++	}
++	memcpy(r_data.lod_counts, p_lod_counts, sizeof(uint32_t) * Cull::MAX_LOD_BUCKETS * Cull::MAX_LOD_SURFACES);
++	r_data.info[0] = p_limits.size() + 1;
++	r_data.info[1] |= Cull::SECTION_LOD | (p_orthogonal ? Cull::SECTION_LOD_ORTHOGONAL : 0);
++}
++
+ // Mariner E25a: indirect multimeshes with view culling (MultiMesh / RenderingServer.multimesh_set_indirect_view_culling,
+ // GPU static batches): their instances inside the camera's side planes are copied into a section of their own (one per
+ // geometry instance), with draw commands of their own, before the depth pre-pass; the camera's passes draw the section.
+@@ -3498,76 +3569,33 @@ void RenderForwardClustered::_view_cull_indirect_multimeshes(const RenderDataRD
+ 	if (!multimesh_shadow_cull || p_render_data->scene_data->view_count != 1) {
+ 		return;
+ 	}
++	using Cull = RendererRD::MultiMeshShadowCull;
+ 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+-	HashMap<RID, LocalVector<RendererRD::MultiMeshShadowCull::Pass>> passes;
+-	const Projection view_clip = p_render_data->scene_data->cam_projection * Projection(p_render_data->scene_data->cam_transform.affine_inverse());
++	RD *rd = RD::get_singleton();
++	const RenderSceneDataRD *scene_data = p_render_data->scene_data;
++
++	HashMap<RID, LocalVector<const GeometryInstanceForwardClustered *>> users;
+ 	for (uint32_t i = 0; i < p_render_data->instances->size(); i++) {
+ 		const GeometryInstanceForwardClustered *inst = static_cast<const GeometryInstanceForwardClustered *>((*p_render_data->instances)[i]);
+ 		if (!(inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT) || !mesh_storage->multimesh_get_indirect_view_culling(inst->data->base)) {
+ 			continue;
+ 		}
+-		LocalVector<RendererRD::MultiMeshShadowCull::Pass> &list = passes[inst->data->base];
+-		RendererRD::MultiMeshShadowCull::Pass pass;
+-		pass.section = list.size();
+-		RendererRD::MultiMeshShadowCull::get_side_planes(view_clip * Projection(inst->transform), pass.planes);
+-		list.push_back(pass);
+-		scene_state.view_cull_sections[uint64_t(inst)] = pass.section;
++		LocalVector<const GeometryInstanceForwardClustered *> &list = users[inst->data->base];
++		scene_state.view_cull_sections[uint64_t(inst)] = list.size();
++		list.push_back(inst);
+ 	}
+-	if (passes.is_empty()) {
++	if (users.is_empty()) {
+ 		return;
+ 	}
+-	RD *rd = RD::get_singleton();
+ 	rd->draw_command_begin_label("Cull Indirect MultiMeshes (Camera)");
+ 
+-	HashMap<RID, RendererRD::MeshStorage::MultiMeshShadowCull> culls;
+-	for (const KeyValue<RID, LocalVector<RendererRD::MultiMeshShadowCull::Pass>> &E : passes) {
+-		RendererRD::MeshStorage::MultiMeshShadowCull cull;
+-		if (mesh_storage->multimesh_view_cull_prepare(E.key, E.value.size(), scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET, cull)) {
+-			culls[E.key] = cull;
+-		} // Otherwise drawn whole, as before.
+-	}
+-
+-	// Mariner E25b: also by the occlusion pyramid the CPU culled the other instances with, if there is one.
++	// Mariner E25b: the occlusion pyramid the CPU culled the other instances with, if there is one.
+ 	const GPUOcclusionData *occ = gpu_occlusion;
+-	const bool use_occlusion = !culls.is_empty() && occ != nullptr && occ->buffer != nullptr && !occ->buffer->is_empty() && occ->buffer->get_mip_sizes().size() <= RendererRD::MultiMeshShadowCull::OCCLUSION_MAX_MIPS;
+-	LocalVector<RendererRD::MultiMeshShadowCull::OcclusionPass> occlusion_passes;
+-	HashMap<RID, uint32_t> occlusion_first_pass;
++	const bool use_occlusion = occ != nullptr && occ->buffer != nullptr && !occ->buffer->is_empty() && occ->buffer->get_mip_sizes().size() <= Cull::OCCLUSION_MAX_MIPS;
++	Cull::Occlusion occlusion;
++	Transform3D occlusion_cam_inv;
+ 	if (use_occlusion) {
+-		const Transform3D cam_inv = occ->cam_transform.affine_inverse();
+-		for (const KeyValue<RID, LocalVector<RendererRD::MultiMeshShadowCull::Pass>> &E : passes) {
+-			if (culls.has(E.key)) {
+-				occlusion_first_pass[E.key] = occlusion_passes.size();
+-				occlusion_passes.resize(occlusion_passes.size() + E.value.size());
+-			}
+-		}
+-		for (uint32_t i = 0; i < p_render_data->instances->size(); i++) {
+-			const GeometryInstanceForwardClustered *inst = static_cast<const GeometryInstanceForwardClustered *>((*p_render_data->instances)[i]);
+-			const uint32_t *section = scene_state.view_cull_sections.getptr(uint64_t(inst));
+-			const RendererRD::MeshStorage::MultiMeshShadowCull *cull = culls.getptr(inst->data->base);
+-			if (section == nullptr || cull == nullptr) {
+-				continue;
+-			}
+-			RendererRD::MultiMeshShadowCull::OcclusionPass &op = occlusion_passes[occlusion_first_pass[inst->data->base] + *section];
+-			const Transform3D view_from_mm = cam_inv * inst->transform;
+-			for (int r = 0; r < 3; r++) {
+-				op.view_rows[r][0] = view_from_mm.basis.rows[r].x;
+-				op.view_rows[r][1] = view_from_mm.basis.rows[r].y;
+-				op.view_rows[r][2] = view_from_mm.basis.rows[r].z;
+-				op.view_rows[r][3] = view_from_mm.origin[r];
+-			}
+-			RendererRD::MaterialStorage::store_camera(occ->cam_projection, op.projection);
+-			const AABB &aabb = cull->mesh_aabb;
+-			op.aabb_min[0] = aabb.position.x;
+-			op.aabb_min[1] = aabb.position.y;
+-			op.aabb_min[2] = aabb.position.z;
+-			op.aabb_min[3] = inst->ignore_occlusion_culling ? 0.0f : 1.0f;
+-			op.aabb_max[0] = aabb.position.x + aabb.size.x;
+-			op.aabb_max[1] = aabb.position.y + aabb.size.y;
+-			op.aabb_max[2] = aabb.position.z + aabb.size.z;
+-			op.aabb_max[3] = 0.0f;
+-		}
+-
+-		// The pyramid.
++		occlusion_cam_inv = occ->cam_transform.affine_inverse();
+ 		const LocalVector<float> &depth = occ->buffer->get_data();
+ 		const uint32_t depth_size = depth.size() * sizeof(float);
+ 		if (scene_state.occlusion_depth_buffer.is_null() || scene_state.occlusion_depth_size < depth_size) {
+@@ -3579,8 +3607,7 @@ void RenderForwardClustered::_view_cull_indirect_multimeshes(const RenderDataRD
+ 		}
+ 		rd->buffer_update(scene_state.occlusion_depth_buffer, 0, depth_size, depth.ptr());
+ 
+-		// Header and passes.
+-		RendererRD::MultiMeshShadowCull::OcclusionHeader header = {};
++		Cull::OcclusionHeader header = {};
+ 		const LocalVector<Size2i> &mip_sizes = occ->buffer->get_mip_sizes();
+ 		for (uint32_t m = 0; m < mip_sizes.size(); m++) {
+ 			header.mips[m][0] = mip_sizes[m].x;
+@@ -3592,32 +3619,70 @@ void RenderForwardClustered::_view_cull_indirect_multimeshes(const RenderDataRD
+ 		header.info[2] = occ->jitter ? 1 : 0;
+ 		header.info[3] = occ->is_orthogonal ? 1 : 0;
+ 		header.misc[0] = occ->z_near;
+-		const uint32_t pass_size = sizeof(header) + occlusion_passes.size() * sizeof(RendererRD::MultiMeshShadowCull::OcclusionPass);
+-		if (scene_state.occlusion_pass_buffer.is_null() || scene_state.occlusion_pass_size < pass_size) {
+-			if (scene_state.occlusion_pass_buffer.is_valid()) {
+-				rd->free_rid(scene_state.occlusion_pass_buffer);
++		if (scene_state.occlusion_header_buffer.is_null()) {
++			scene_state.occlusion_header_buffer = rd->storage_buffer_create(sizeof(Cull::OcclusionHeader));
++		}
++		rd->buffer_update(scene_state.occlusion_header_buffer, 0, sizeof(header), &header);
++		occlusion.depth_buffer = scene_state.occlusion_depth_buffer;
++		occlusion.header_buffer = scene_state.occlusion_header_buffer;
++	}
++
++	const Vector3 camera_position = scene_data->main_cam_transform.origin;
++	const float lod_threshold = scene_data->screen_mesh_lod_threshold;
++	for (const KeyValue<RID, LocalVector<const GeometryInstanceForwardClustered *>> &E : users) {
++		const RID multimesh = E.key;
++		const uint32_t section_count = E.value.size();
++
++		RendererRD::MeshStorage::MultiMeshShadowCull lods;
++		LocalVector<float> limits;
++		uint32_t lod_counts[Cull::MAX_LOD_BUCKETS * Cull::MAX_LOD_SURFACES] = {};
++		const uint32_t buckets = _indirect_lod_buckets(multimesh, lod_threshold, limits, lods, lod_counts);
++
++		RendererRD::MeshStorage::MultiMeshShadowCull cull;
++		if (!mesh_storage->multimesh_view_cull_prepare(multimesh, section_count * buckets, scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET, cull)) {
++			for (const GeometryInstanceForwardClustered *inst : E.value) {
++				scene_state.view_cull_sections.erase(uint64_t(inst)); // Drawn whole, as before.
+ 			}
+-			scene_state.occlusion_pass_size = MAX(pass_size, uint32_t(sizeof(header) + 64 * sizeof(RendererRD::MultiMeshShadowCull::OcclusionPass)));
+-			scene_state.occlusion_pass_buffer = rd->storage_buffer_create(scene_state.occlusion_pass_size);
+-		}
+-		rd->buffer_update(scene_state.occlusion_pass_buffer, 0, sizeof(header), &header);
+-		rd->buffer_update(scene_state.occlusion_pass_buffer, sizeof(header), occlusion_passes.size() * sizeof(RendererRD::MultiMeshShadowCull::OcclusionPass), occlusion_passes.ptr());
+-	}
+-
+-	for (const KeyValue<RID, RendererRD::MeshStorage::MultiMeshShadowCull> &C : culls) {
+-		const RendererRD::MeshStorage::MultiMeshShadowCull &cull = C.value;
+-		const LocalVector<RendererRD::MultiMeshShadowCull::Pass> &list = passes[C.key];
+-		if (use_occlusion) {
+-			RendererRD::MultiMeshShadowCull::Occlusion occlusion;
+-			occlusion.depth_buffer = scene_state.occlusion_depth_buffer;
+-			occlusion.pass_buffer = scene_state.occlusion_pass_buffer;
+-			occlusion.first_pass = occlusion_first_pass[C.key];
+-			occlusion.timeout_buffer = cull.timeout_buffer;
+-			multimesh_shadow_cull->process(cull, list.ptr(), list.size(), list.size(), &occlusion);
+-		} else {
+-			multimesh_shadow_cull->process(cull, list.ptr(), list.size(), list.size());
++			continue;
++		}
++		cull.buckets = buckets;
++		memcpy(cull.bucket_lods, lods.bucket_lods, sizeof(cull.bucket_lods));
++
++		LocalVector<Cull::Pass> passes;
++		passes.resize(section_count);
++		const Projection view_clip = scene_data->cam_projection * Projection(scene_data->cam_transform.affine_inverse());
++		for (uint32_t i = 0; i < section_count; i++) {
++			const GeometryInstanceForwardClustered *inst = E.value[i];
++			Cull::Pass &pass = passes[i];
++			pass.section = i;
++			Cull::get_side_planes(view_clip * Projection(inst->transform), pass.planes);
++			Cull::SectionData &data = pass.data;
++			uint32_t flags = 0;
++			data.set_aabb(cull.mesh_aabb);
++			data.set_world(inst->transform);
++			data.camera[0] = camera_position.x;
++			data.camera[1] = camera_position.y;
++			data.camera[2] = camera_position.z;
++			data.camera[3] = scene_data->lod_distance_multiplier / MAX(inst->lod_bias, 0.0001f);
++			if (use_occlusion && !inst->ignore_occlusion_culling) {
++				data.set_view(occlusion_cam_inv * inst->transform, occ->cam_projection);
++				flags |= Cull::SECTION_OCCLUSION;
++			}
++			if (inst->has_gpu_visibility_range()) {
++				for (int k = 0; k < 4; k++) {
++					data.range[k] = inst->gpu_visibility_range[k];
++				}
++				flags |= Cull::SECTION_RANGE;
++			}
++			data.info[0] = 1;
++			data.info[1] = flags;
++			if (buckets > 1) {
++				_set_section_lods(data, limits, lod_counts, scene_data->cam_orthogonal);
++			}
++			pass.has_data = data.info[1] != 0;
+ 		}
+-		scene_state.view_cull_data[C.key] = cull;
++		multimesh_shadow_cull->process(cull, passes.ptr(), section_count, section_count, use_occlusion ? &occlusion : nullptr);
++		scene_state.view_cull_data[multimesh] = cull;
+ 	}
+ 	rd->draw_command_end_label();
+ }
+@@ -3728,9 +3793,25 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
+ 				RendererRD::MultiMeshShadowCull::Pass pass;
+ 				pass.section = passes.size();
+ 				RendererRD::MultiMeshShadowCull::get_side_planes(light_clip * Projection(inst->transform), pass.planes);
++				// Mariner E25c: visibility range and LOD from the camera, as the CPU does for shadow casters.
++				pass.data.set_world(inst->transform);
++				pass.data.camera[0] = p_main_cam_transform.origin.x;
++				pass.data.camera[1] = p_main_cam_transform.origin.y;
++				pass.data.camera[2] = p_main_cam_transform.origin.z;
++				pass.data.camera[3] = p_lod_distance_multiplier / MAX(inst->lod_bias, 0.0001f);
++				pass.data.info[0] = 1;
++				if (inst->has_gpu_visibility_range()) {
++					// Instances out of the visibility range from the camera cast no shadow.
++					pass.has_data = true;
++					for (int k = 0; k < 4; k++) {
++						pass.data.range[k] = inst->gpu_visibility_range[k];
++					}
++					pass.data.info[1] = RendererRD::MultiMeshShadowCull::SECTION_RANGE;
++				}
+ 				passes.push_back(pass);
+ 				shadow_pass.shadow_cull_sections[uint64_t(inst)] = pass.section;
+ 			}
++			scene_state.shadow_cull_lod_threshold = scene_data.screen_mesh_lod_threshold;
+ 		}
+ 
+ 		scene_state.shadow_passes.push_back(shadow_pass);
+@@ -3754,11 +3835,27 @@ void RenderForwardClustered::_render_shadow_process() {
+ 	// Mariner E14b: the instances of each culled indirect multimesh per pass, before the passes are drawn.
+ 	if (!scene_state.shadow_cull_passes.is_empty()) {
+ 		RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+-		for (const KeyValue<RID, LocalVector<RendererRD::MultiMeshShadowCull::Pass>> &E : scene_state.shadow_cull_passes) {
++		for (KeyValue<RID, LocalVector<RendererRD::MultiMeshShadowCull::Pass>> &E : scene_state.shadow_cull_passes) {
++			// Mariner E25c: LOD buckets by the distance from the camera (the stock path picks shadow LODs so too).
++			RendererRD::MeshStorage::MultiMeshShadowCull lods;
++			LocalVector<float> limits;
++			uint32_t lod_counts[RendererRD::MultiMeshShadowCull::MAX_LOD_BUCKETS * RendererRD::MultiMeshShadowCull::MAX_LOD_SURFACES] = {};
++			const uint32_t buckets = _indirect_lod_buckets(E.key, scene_state.shadow_cull_lod_threshold, limits, lods, lod_counts);
+ 			RendererRD::MeshStorage::MultiMeshShadowCull cull;
+-			if (!mesh_storage->multimesh_shadow_cull_prepare(E.key, E.value.size(), scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET, cull)) {
++			if (!mesh_storage->multimesh_shadow_cull_prepare(E.key, E.value.size() * buckets, scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET, cull)) {
+ 				continue; // Not drawn from sections (whole, as before).
+ 			}
++			cull.buckets = buckets;
++			memcpy(cull.bucket_lods, lods.bucket_lods, sizeof(cull.bucket_lods));
++			for (RendererRD::MultiMeshShadowCull::Pass &pass : E.value) {
++				if (buckets > 1) {
++					_set_section_lods(pass.data, limits, lod_counts, false);
++					pass.has_data = true;
++				}
++				if (pass.has_data) {
++					pass.data.set_aabb(cull.mesh_aabb); // The range is to the box's center, LOD to the box.
++				}
++			}
+ 			multimesh_shadow_cull->process(cull, E.value.ptr(), E.value.size(), E.value.size());
+ 			scene_state.shadow_cull_data[E.key] = cull;
+ 		}
+@@ -6341,7 +6438,7 @@ RenderForwardClustered::~RenderForwardClustered() {
+ 		memdelete(contact_shadows); // Mariner E11.
+ 		contact_shadows = nullptr;
+ 	}
+-	for (RID rid : { scene_state.occlusion_depth_buffer, scene_state.occlusion_pass_buffer }) {
++	for (RID rid : { scene_state.occlusion_depth_buffer, scene_state.occlusion_header_buffer }) {
+ 		if (rid.is_valid()) {
+ 			RD::get_singleton()->free_rid(rid); // Mariner E25b.
+ 		}
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index ccc3ddb07..3e19d12ca 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -479,6 +479,7 @@ private:
+ 		// Mariner E14b: the passes of each culled indirect multimesh in this batch of shadow passes.
+ 		HashMap<RID, LocalVector<RendererRD::MultiMeshShadowCull::Pass>> shadow_cull_passes;
+ 		HashMap<RID, RendererRD::MeshStorage::MultiMeshShadowCull> shadow_cull_data;
++		float shadow_cull_lod_threshold = 0.0; // Mariner E25c: of the shadow passes appended last.
+ 
+ 		// Mariner E25a: indirect multimeshes culled for the camera of the scene render being drawn (geometry instance ->
+ 		// section of its multimesh), and their buffers.
+@@ -487,8 +488,7 @@ private:
+ 		// Mariner E25b: the occlusion pyramid of RendererSceneRender::gpu_occlusion and the occlusion passes.
+ 		RID occlusion_depth_buffer;
+ 		uint32_t occlusion_depth_size = 0; // Bytes.
+-		RID occlusion_pass_buffer;
+-		uint32_t occlusion_pass_size = 0;
++		RID occlusion_header_buffer;
+ 
+ 		LocalVector<ShadowPass> shadow_passes;
+ 
+@@ -815,6 +815,7 @@ private:
+ 	RendererRD::HiZOcclusionDepth *hiz_occlusion_depth = nullptr; // Mariner E13.
+ 	RendererRD::ParticlesScreenCollision *particles_screen_collision = nullptr; // Mariner E22.
+ 	RendererRD::MultiMeshShadowCull *multimesh_shadow_cull = nullptr; // Mariner E14b.
++	uint32_t _indirect_lod_buckets(RID p_multimesh, float p_threshold, LocalVector<float> &r_limits, RendererRD::MeshStorage::MultiMeshShadowCull &r_lods, uint32_t *r_lod_counts) const; // Mariner E25c.
+ 	RID contact_shadow_mask; // Mariner E11: the mask of the frame being drawn (for the opaque pass), else null.
+ 	// Mariner E21: the translucent shadow map of this frame, drawn after the shadow passes.
+ 	struct TranslucentShadowJob {
+diff --git a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
+index b30e19ca7..b0bedf608 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
++++ b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
+@@ -2281,7 +2281,9 @@ void RenderForwardMobile::_fill_render_list(RenderListType p_render_list, const
+ 
+ 			// LOD
+ 
+-			if (p_render_data->scene_data->screen_mesh_lod_threshold > 0.0 && mesh_storage->mesh_surface_has_lod(surf->surface)) {
++			// Mariner E25c: not for indirect multimeshes - their draw commands hold the full mesh's index count, a LOD's
++			// index buffer would be read past its end.
++			if (p_render_data->scene_data->screen_mesh_lod_threshold > 0.0 && mesh_storage->mesh_surface_has_lod(surf->surface) && !(inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT)) {
+ 				uint32_t indices = 0;
+ 				surf->sort.lod_index = mesh_storage->mesh_surface_get_lod(surf->surface, inst->lod_model_scale * inst->lod_bias, lod_distance * p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, indices);
+ 				if (p_render_data->render_info) {
+diff --git a/servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl b/servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl
+index fc4bdc6e2..a6326f086 100644
+--- a/servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl
++++ b/servers/rendering/renderer_rd/shaders/effects/multimesh_shadow_cull.glsl
+@@ -8,6 +8,7 @@
+ // the game) writes its instances and their count (instance count of the first surface's command) as for the camera;
+ // for each shadow pass (a cascade, a spot light, a face of an omni light) the instances whose bounding sphere touches
+ // the pass are copied into a section of their own, with draw commands of their own.
++// Mariner E25a: the same for the camera of each scene render.
+ 
+ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+ 
+@@ -44,37 +45,56 @@ layout(set = 0, binding = 5, std430) restrict readonly buffer OcclusionDepth {
+ }
+ occlusion_depth;
+ 
+-struct OcclusionPass {
+-	vec4 view_rows[3]; // View from the multimesh's space (rows of the affine transform).
+-	mat4 projection;
+-	vec4 aabb_min; // Mesh box; w: 1 to cull this section by occlusion, 0 not (ignore_occlusion_culling).
++#define SECTION_OCCLUSION 1
++#define SECTION_RANGE 2
++#define SECTION_LOD 4
++#define SECTION_LOD_ORTHOGONAL 8
++
++#define MAX_LOD_BUCKETS 8
++#define MAX_LOD_SURFACES 8
++
++// Per section (pass), optional: what else than the side planes culls its instances.
++struct SectionData {
++	vec4 view_rows[3]; // View from the multimesh's space (rows of the affine transform), for occlusion.
++	mat4 projection; // For occlusion.
++	vec4 aabb_min; // Mesh box.
+ 	vec4 aabb_max;
++	vec4 world_rows[3]; // World from the multimesh's space, for the visibility range and LOD distances.
++	vec4 camera; // xyz: the camera's position (world); w: LOD distance factor (lod_distance_multiplier / lod_bias).
++	vec4 range; // Mariner E25c: visibility range begin, end, begin margin, end margin (0: no limit).
++	vec4 lod_limits[2]; // Mariner E25c: upper end of each LOD bucket but the last (LOD distance / model scale).
++	uvec4 info; // Buckets, SECTION_* flags.
++	uvec4 lod_counts[MAX_LOD_BUCKETS * MAX_LOD_SURFACES / 4]; // Index count per bucket and surface.
+ };
+ 
+-layout(set = 0, binding = 6, std430) restrict readonly buffer Occlusion {
++layout(set = 0, binding = 6, std430) restrict readonly buffer Sections {
++	SectionData data[];
++}
++sections;
++
++layout(set = 0, binding = 7, std430) restrict buffer CullState {
++	uint data[]; // Per source instance: occlusion timeout frame, visibility range state (1: in range).
++}
++cull_state;
++
++layout(set = 0, binding = 8, std430) restrict readonly buffer Occlusion {
+ 	uvec4 mips[24]; // Width, height, offset in occlusion_depth.
+ 	uvec4 info; // Mip count, frame, occlusion timers (jitter), orthogonal.
+ 	vec4 misc; // Z near.
+-	OcclusionPass passes[];
+ }
+ occlusion;
+ 
+-layout(set = 0, binding = 7, std430) restrict buffer OcclusionTimeouts {
+-	uint data[]; // Per source instance: the frame until which it stays visible (occlusion timers).
+-}
+-occlusion_timeouts;
+-
+ layout(push_constant, std430) uniform Params {
+ 	vec4 planes[4]; // Side planes of the pass in the multimesh's space (normalized), inside: dot >= 0.
+ 	vec4 sphere; // Bounding sphere of the mesh: center, radius.
+ 	uint stride; // Floats per instance.
+ 	uint source_offset; // Instances.
+ 	uint section;
+-	uint capacity; // Instances per section.
+-	uint mode;
++	uint capacity; // Instances per section (and LOD bucket).
++	uint mode; // MODE_*, LOD buckets per section << 8.
+ 	uint surface_count;
+-	uint sections;
+-	uint occlusion; // 0: none, otherwise the index of the first section's OcclusionPass + 1.
++	uint sections; // Sections times buckets.
++	uint section_data; // 0: none, otherwise the index of the first section's SectionData + 1.
+ }
+ params;
+ 
+@@ -84,15 +104,9 @@ params;
+ 
+ #define OCCLUSION_MAX_SAMPLES 512
+ 
+-bool is_occluded(uint p_pass, vec4 r0, vec4 r1, vec4 r2) {
+-	OcclusionPass pass = occlusion.passes[p_pass];
+-	if (pass.aabb_min.w == 0.0) {
+-		return false;
+-	}
+-	// View from the instance: view_from_multimesh * instance.
+-	mat4 instance = transpose(mat4(r0, r1, r2, vec4(0.0, 0.0, 0.0, 1.0)));
+-	mat4 view = transpose(mat4(pass.view_rows[0], pass.view_rows[1], pass.view_rows[2], vec4(0.0, 0.0, 0.0, 1.0)));
+-	mat4 view_from_instance = view * instance;
++bool is_occluded(SectionData p_section, mat4 p_instance) {
++	mat4 view = transpose(mat4(p_section.view_rows[0], p_section.view_rows[1], p_section.view_rows[2], vec4(0.0, 0.0, 0.0, 1.0)));
++	mat4 view_from_instance = view * p_instance;
+ 
+ 	float z_near = occlusion.misc.x;
+ 	bool orthogonal = occlusion.info.w != 0;
+@@ -101,14 +115,14 @@ bool is_occluded(uint p_pass, vec4 r0, vec4 r1, vec4 r2) {
+ 	vec2 rect_min = vec2(1e30);
+ 	vec2 rect_max = vec2(-1e30);
+ 	for (uint j = 0; j < 8; j++) {
+-		vec3 corner = vec3((j & 4) != 0 ? pass.aabb_min.x : pass.aabb_max.x, (j & 2) != 0 ? pass.aabb_min.y : pass.aabb_max.y, (j & 1) != 0 ? pass.aabb_min.z : pass.aabb_max.z);
++		vec3 corner = vec3((j & 4) != 0 ? p_section.aabb_min.x : p_section.aabb_max.x, (j & 2) != 0 ? p_section.aabb_min.y : p_section.aabb_max.y, (j & 1) != 0 ? p_section.aabb_min.z : p_section.aabb_max.z);
+ 		vec3 v = (view_from_instance * vec4(corner, 1.0)).xyz;
+ 		if (-v.z < z_near) {
+ 			return false; // Reaches the near plane (or behind the camera): visible, as the CPU test treats the camera's surroundings.
+ 		}
+ 		view_min = min(view_min, v);
+ 		view_max = max(view_max, v);
+-		vec4 clip = pass.projection * vec4(v, 1.0);
++		vec4 clip = p_section.projection * vec4(v, 1.0);
+ 		vec2 normalized = (clip.xy / clip.w) * 0.5 + 0.5;
+ 		rect_min = min(rect_min, normalized);
+ 		rect_max = max(rect_max, normalized);
+@@ -164,9 +178,11 @@ bool is_occluded(uint p_pass, vec4 r0, vec4 r1, vec4 r2) {
+ 
+ void main() {
+ 	uint index = gl_GlobalInvocationID.x;
++	uint buckets = max(params.mode >> 8, 1u);
+ 
+-	if (params.mode == MODE_COMMANDS) {
+-		// One thread per section and surface: the source command with the section's instance count.
++	if ((params.mode & 0xFF) == MODE_COMMANDS) {
++		// One thread per section (and bucket) and surface: the source command with the section's instance count and, per
++		// LOD bucket, the index count of the bucket's LOD.
+ 		if (index >= params.sections * params.surface_count) {
+ 			return;
+ 		}
+@@ -176,6 +192,14 @@ void main() {
+ 			dest_commands.data[index * COMMAND_STRIDE + k] = source_commands.data[surface * COMMAND_STRIDE + k];
+ 		}
+ 		dest_commands.data[index * COMMAND_STRIDE + 1] = counters.data[section];
++		if (buckets > 1 && params.section_data != 0 && surface < MAX_LOD_SURFACES) {
++			uint bucket = section % buckets;
++			uint entry = bucket * MAX_LOD_SURFACES + surface;
++			uint count = sections.data[params.section_data - 1 + section / buckets].lod_counts[entry / 4][entry % 4];
++			if (count != 0) {
++				dest_commands.data[index * COMMAND_STRIDE + 0] = count;
++			}
++		}
+ 		return;
+ 	}
+ 
+@@ -189,36 +213,103 @@ void main() {
+ 	vec4 r0 = source.data[base + 0];
+ 	vec4 r1 = source.data[base + 1];
+ 	vec4 r2 = source.data[base + 2];
+-	vec4 c = vec4(params.sphere.xyz, 1.0);
+-	vec3 center = vec3(dot(r0, c), dot(r1, c), dot(r2, c));
+-	float scale = max(length(vec3(r0.x, r1.x, r2.x)), max(length(vec3(r0.y, r1.y, r2.y)), length(vec3(r0.z, r1.z, r2.z))));
+-	float radius = params.sphere.w * scale;
+-	for (uint p = 0; p < 4; p++) {
+-		if (dot(params.planes[p].xyz, center) + params.planes[p].w < -radius) {
+-			return;
++
++	uint bucket = 0;
++	if (params.section_data != 0) {
++		SectionData section_data = sections.data[params.section_data - 1 + params.section];
++		uint flags = section_data.info.y;
++		mat4 instance = transpose(mat4(r0, r1, r2, vec4(0.0, 0.0, 0.0, 1.0)));
++		mat4 world = transpose(mat4(section_data.world_rows[0], section_data.world_rows[1], section_data.world_rows[2], vec4(0.0, 0.0, 0.0, 1.0)));
++		mat4 world_from_instance = world * instance;
++
++		if ((flags & SECTION_RANGE) != 0) {
++			// Mariner E25c: visibility range (fade disabled), as RendererSceneCull::_visibility_range_check(): the distance
++			// from the camera to the center of the instance's box, the range widened by the margins while in range
++			// (hysteresis), narrowed while out of it. Camera and shadow passes evaluate the same state.
++			vec3 center = (world_from_instance * vec4((section_data.aabb_min.xyz + section_data.aabb_max.xyz) * 0.5, 1.0)).xyz;
++			float dist = distance(section_data.camera.xyz, center);
++			bool was_in_range = cull_state.data[index * 2 + 1] != 0;
++			float begin_offset = was_in_range ? -section_data.range.z : section_data.range.z;
++			float end_offset = was_in_range ? section_data.range.w : -section_data.range.w;
++			bool in_range = !(section_data.range.y > 0.0 && dist > section_data.range.y + end_offset) && !(section_data.range.x > 0.0 && dist < section_data.range.x + begin_offset);
++			if (in_range != was_in_range) {
++				cull_state.data[index * 2 + 1] = in_range ? 1 : 0;
++			}
++			if (!in_range) {
++				return;
++			}
+ 		}
+-	}
+-	if (params.occlusion != 0) {
+-		bool occluded = is_occluded(params.occlusion - 1 + params.section, r0, r1, r2);
+-		if (occlusion.info.z != 0) {
+-			// Occlusion timers (as HZBuffer::is_occluded()): an instance seen stays visible for some frames, so that a
+-			// jittered occluder raster doesn't make it flicker.
+-			uint frame = occlusion.info.y;
+-			uint timeout = occlusion_timeouts.data[index];
+-			if (!occluded) {
+-				occlusion_timeouts.data[index] = frame + 9;
+-			} else if (timeout != 0 && frame >= timeout) {
+-				occlusion_timeouts.data[index] = 0;
+-				timeout = 0;
++
++		vec4 c = vec4(params.sphere.xyz, 1.0);
++		vec3 center = vec3(dot(r0, c), dot(r1, c), dot(r2, c));
++		float scale = max(length(vec3(r0.x, r1.x, r2.x)), max(length(vec3(r0.y, r1.y, r2.y)), length(vec3(r0.z, r1.z, r2.z))));
++		float radius = params.sphere.w * scale;
++		for (uint p = 0; p < 4; p++) {
++			if (dot(params.planes[p].xyz, center) + params.planes[p].w < -radius) {
++				return;
+ 			}
+-			occluded = occluded && timeout == 0;
+ 		}
+-		if (occluded) {
+-			return;
++
++		if ((flags & SECTION_OCCLUSION) != 0) {
++			bool occluded = is_occluded(section_data, instance);
++			if (occlusion.info.z != 0) {
++				// Occlusion timers (as HZBuffer::is_occluded()): an instance seen stays visible for some frames, so that a
++				// jittered occluder raster doesn't make it flicker.
++				uint frame = occlusion.info.y;
++				uint timeout = cull_state.data[index * 2];
++				if (!occluded) {
++					cull_state.data[index * 2] = frame + 9;
++				} else if (timeout != 0 && frame >= timeout) {
++					cull_state.data[index * 2] = 0;
++					timeout = 0;
++				}
++				occluded = occluded && timeout == 0;
++			}
++			if (occluded) {
++				return;
++			}
++		}
++
++		if ((flags & SECTION_LOD) != 0 && buckets > 1) {
++			// Mariner E25c: mesh LOD per instance, as the renderer picks it per instance (distance from the camera to the
++			// instance's world box, over its largest scale); the bucket's LODs are picked on the CPU.
++			float lod_distance = 1.0;
++			if ((flags & SECTION_LOD_ORTHOGONAL) == 0) {
++				vec3 box_min = vec3(1e30);
++				vec3 box_max = vec3(-1e30);
++				for (uint j = 0; j < 8; j++) {
++					vec3 corner = vec3((j & 4) != 0 ? section_data.aabb_min.x : section_data.aabb_max.x, (j & 2) != 0 ? section_data.aabb_min.y : section_data.aabb_max.y, (j & 1) != 0 ? section_data.aabb_min.z : section_data.aabb_max.z);
++					vec3 w = (world_from_instance * vec4(corner, 1.0)).xyz;
++					box_min = min(box_min, w);
++					box_max = max(box_max, w);
++				}
++				vec3 camera = section_data.camera.xyz;
++				lod_distance = length(max(vec3(0.0), max(box_min - camera, camera - box_max)));
++			}
++			mat3 basis = mat3(world_from_instance);
++			float model_scale = max(length(basis[0]), max(length(basis[1]), length(basis[2])));
++			float normalized = lod_distance * section_data.camera.w / max(model_scale, 1e-6);
++			for (uint b = 0; b < buckets - 1; b++) {
++				if (normalized >= section_data.lod_limits[b / 4][b % 4]) {
++					bucket = b + 1;
++				}
++			}
++		}
++	} else {
++		vec4 c = vec4(params.sphere.xyz, 1.0);
++		vec3 center = vec3(dot(r0, c), dot(r1, c), dot(r2, c));
++		float scale = max(length(vec3(r0.x, r1.x, r2.x)), max(length(vec3(r0.y, r1.y, r2.y)), length(vec3(r0.z, r1.z, r2.z))));
++		float radius = params.sphere.w * scale;
++		for (uint p = 0; p < 4; p++) {
++			if (dot(params.planes[p].xyz, center) + params.planes[p].w < -radius) {
++				return;
++			}
+ 		}
+ 	}
+-	uint slot = atomicAdd(counters.data[params.section], 1);
+-	uint dst = (params.section * params.capacity + slot) * vec4s;
++
++	uint region = params.section * buckets + bucket;
++	uint slot = atomicAdd(counters.data[region], 1);
++	uint dst = (region * params.capacity + slot) * vec4s;
+ 	for (uint k = 0; k < vec4s; k++) {
+ 		dest.data[dst + k] = source.data[base + k];
+ 	}
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+index 1caa5fdfe..3f2034e4a 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+@@ -1623,7 +1623,7 @@ RID MeshStorage::multimesh_get_shadow_command_buffer_rd_rid(RID p_multimesh) con
+ 
+ void MeshStorage::_multimesh_free_shadow_cull(MultiMesh *multimesh) {
+ 	RD *rd = RD::get_singleton();
+-	for (RID *rid : { &multimesh->shadow_data_buffer, &multimesh->shadow_command_buffer, &multimesh->shadow_counter_buffer }) {
++	for (RID *rid : { &multimesh->shadow_data_buffer, &multimesh->shadow_command_buffer, &multimesh->shadow_counter_buffer, &multimesh->cull_state_buffer }) {
+ 		if (rid->is_valid()) {
+ 			rd->free_rid(*rid);
+ 			*rid = RID();
+@@ -1663,7 +1663,7 @@ RID MeshStorage::multimesh_get_view_command_buffer_rd_rid(RID p_multimesh) const
+ 
+ void MeshStorage::_multimesh_free_view_cull(MultiMesh *multimesh) {
+ 	RD *rd = RD::get_singleton();
+-	for (RID *rid : { &multimesh->view_data_buffer, &multimesh->view_command_buffer, &multimesh->view_counter_buffer, &multimesh->view_timeout_buffer }) {
++	for (RID *rid : { &multimesh->view_data_buffer, &multimesh->view_command_buffer, &multimesh->view_counter_buffer, &multimesh->cull_state_buffer }) {
+ 		if (rid->is_valid()) {
+ 			rd->free_rid(*rid);
+ 			*rid = RID();
+@@ -1679,12 +1679,6 @@ bool MeshStorage::multimesh_view_cull_prepare(RID p_multimesh, uint32_t p_sectio
+ 	if (!_multimesh_cull_prepare(multimesh, p_sections, 1, multimesh->view_sections, multimesh->view_data_buffer, multimesh->view_command_buffer, multimesh->view_counter_buffer, multimesh->view_uniform_set, p_shader, p_set, r_cull)) {
+ 		return false;
+ 	}
+-	if (multimesh->view_timeout_buffer.is_null()) {
+-		// Zeroed: no timer runs (instances found occluded are culled at once, as on the CPU).
+-		multimesh->view_timeout_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * multimesh->instances);
+-		RD::get_singleton()->buffer_clear(multimesh->view_timeout_buffer, 0, sizeof(uint32_t) * multimesh->instances);
+-	}
+-	r_cull.timeout_buffer = multimesh->view_timeout_buffer;
+ 	return true;
+ }
+ 
+@@ -1726,6 +1720,15 @@ bool MeshStorage::_multimesh_cull_prepare(MultiMesh *multimesh, uint32_t p_secti
+ 	r_cull.source_offset = multimesh->motion_vectors_current_offset;
+ 	r_cull.surface_count = mesh->surface_count;
+ 	r_cull.mesh_aabb = mesh->custom_aabb != AABB() ? mesh->custom_aabb : mesh->aabb; // Custom: room for wind sway etc.
++	if (multimesh->cull_state_buffer.is_null()) {
++		// Mariner E25b / E25c, shared by camera and shadow culling. Zeroed: no occlusion timer runs (instances found
++		// occluded are culled at once, as on the CPU), outside the visibility range (the CPU's state of a new instance).
++		const uint32_t size = sizeof(uint32_t) * 2 * multimesh->instances;
++		multimesh->cull_state_buffer = rd->storage_buffer_create(size);
++		rd->buffer_clear(multimesh->cull_state_buffer, 0, size);
++	}
++	r_cull.state_buffer = multimesh->cull_state_buffer;
++	r_cull.buckets = 1;
+ 	return true;
+ }
+ 
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+index 4389c38ae..26b821b6a 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+@@ -281,7 +281,7 @@ private:
+ 		RID view_command_buffer;
+ 		RID view_counter_buffer;
+ 		RID view_uniform_set;
+-		RID view_timeout_buffer; // Mariner E25b: occlusion timers, one per instance.
++		RID cull_state_buffer; // Mariner E25b / E25c: per instance occlusion timer and visibility range state (2 uints).
+ 
+ 		bool dirty = false;
+ 		MultiMesh *dirty_list = nullptr;
+@@ -569,6 +569,19 @@ public:
+ 		}
+ 	}
+ 
++	// Mariner E25c: the LODs of a surface for the GPU LOD selection of indirect multimeshes.
++	_FORCE_INLINE_ uint32_t mesh_surface_get_lod_count(void *p_surface) const {
++		return reinterpret_cast<Mesh::Surface *>(p_surface)->lod_count;
++	}
++	_FORCE_INLINE_ float mesh_surface_get_lod_edge_length(void *p_surface, uint32_t p_lod) const {
++		return reinterpret_cast<Mesh::Surface *>(p_surface)->lods[p_lod].edge_length;
++	}
++	// p_lod 0: the full mesh, otherwise LOD p_lod - 1 (as mesh_surface_get_index_array()).
++	_FORCE_INLINE_ uint32_t mesh_surface_get_lod_index_count(void *p_surface, uint32_t p_lod) const {
++		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
++		return p_lod == 0 ? (s->index_count ? s->index_count : s->vertex_count) : s->lods[p_lod - 1].index_count;
++	}
++
+ 	_FORCE_INLINE_ RID mesh_surface_get_index_array(void *p_surface, uint32_t p_lod) const {
+ 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+ 
+@@ -777,12 +790,19 @@ public:
+ 		RID command_buffer;
+ 		RID counter_buffer;
+ 		RID uniform_set;
+-		RID timeout_buffer; // Mariner E25b: view culling only.
++		RID state_buffer; // Mariner E25b / E25c: MultiMesh::cull_state_buffer.
+ 		uint32_t capacity = 0; // Instances per section.
+ 		uint32_t stride = 0; // Floats per instance.
+ 		uint32_t source_offset = 0; // Instances (motion vectors: the current half).
+ 		uint32_t surface_count = 0;
+ 		AABB mesh_aabb;
++		// Mariner E25c: mesh LOD per instance (camera sections). Each section is split into `buckets` sections by the
++		// instances' LOD distance; bucket b draws surface s with LOD bucket_lods[b][s] (0: the full mesh). Set by the
++		// renderer after preparing for passes x buckets sections.
++		static constexpr uint32_t MAX_LOD_BUCKETS = 8;
++		static constexpr uint32_t MAX_LOD_SURFACES = 8;
++		uint32_t buckets = 1;
++		uint8_t bucket_lods[MAX_LOD_BUCKETS][MAX_LOD_SURFACES] = {};
+ 	};
+ 	// Buffers for p_sections sections (grown as needed); false if the multimesh can't be culled (no data, no mesh).
+ 	bool multimesh_shadow_cull_prepare(RID p_multimesh, uint32_t p_sections, RID p_shader, uint32_t p_set, MultiMeshShadowCull &r_cull);
+diff --git a/servers/rendering/renderer_scene_cull.cpp b/servers/rendering/renderer_scene_cull.cpp
+index 01968ac23..f98de1879 100644
+--- a/servers/rendering/renderer_scene_cull.cpp
++++ b/servers/rendering/renderer_scene_cull.cpp
+@@ -35,6 +35,7 @@
+ #include "core/math/geometry_3d.h"
+ #include "core/object/callable_mp.h"
+ #include "core/object/worker_thread_pool.h"
++#include "core/os/os.h"
+ #include "servers/rendering/rendering_light_culler.h"
+ #include "servers/rendering/rendering_server.h"
+ #include "servers/rendering/rendering_server_default.h"
+@@ -4860,7 +4861,7 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
+ /* Mariner E25a: GPU static batches */
+ 
+ bool RendererSceneCull::GPUStaticKey::operator==(const GPUStaticKey &p_other) const {
+-	return mesh == p_other.mesh && material_override == p_other.material_override && material_overlay == p_other.material_overlay && materials == p_other.materials && layer_mask == p_other.layer_mask && cast_shadows == p_other.cast_shadows && shadow_cache_mode == p_other.shadow_cache_mode && raytracing_mode == p_other.raytracing_mode && raytracing_opacity == p_other.raytracing_opacity && lod_bias == p_other.lod_bias && sorting_offset == p_other.sorting_offset && use_aabb_center == p_other.use_aabb_center && baked_light == p_other.baked_light && dynamic_gi == p_other.dynamic_gi && ignore_occlusion_culling == p_other.ignore_occlusion_culling && shadow_translucent == p_other.shadow_translucent;
++	return mesh == p_other.mesh && material_override == p_other.material_override && material_overlay == p_other.material_overlay && materials == p_other.materials && layer_mask == p_other.layer_mask && cast_shadows == p_other.cast_shadows && shadow_cache_mode == p_other.shadow_cache_mode && raytracing_mode == p_other.raytracing_mode && raytracing_opacity == p_other.raytracing_opacity && lod_bias == p_other.lod_bias && sorting_offset == p_other.sorting_offset && use_aabb_center == p_other.use_aabb_center && baked_light == p_other.baked_light && dynamic_gi == p_other.dynamic_gi && ignore_occlusion_culling == p_other.ignore_occlusion_culling && shadow_translucent == p_other.shadow_translucent && visibility_range_begin == p_other.visibility_range_begin && visibility_range_end == p_other.visibility_range_end && visibility_range_begin_margin == p_other.visibility_range_begin_margin && visibility_range_end_margin == p_other.visibility_range_end_margin;
+ }
+ 
+ uint32_t RendererSceneCull::GPUStaticKey::hash() const {
+@@ -4875,11 +4876,20 @@ uint32_t RendererSceneCull::GPUStaticKey::hash() const {
+ 	h = hash_murmur3_one_float(raytracing_opacity, h);
+ 	h = hash_murmur3_one_float(lod_bias, h);
+ 	h = hash_murmur3_one_float(sorting_offset, h);
++	h = hash_murmur3_one_float(visibility_range_begin, h);
++	h = hash_murmur3_one_float(visibility_range_end, h);
++	h = hash_murmur3_one_float(visibility_range_begin_margin, h);
++	h = hash_murmur3_one_float(visibility_range_end_margin, h);
+ 	return hash_fmix32(h);
+ }
+ 
+ bool RendererSceneCull::_gpu_static_eligible(const Instance *p_instance) const {
+-	return p_instance->gpu_static && p_instance->scenario && p_instance->visible && p_instance->base_type == RSE::INSTANCE_MESH && p_instance->base.is_valid() && p_instance->base_data && p_instance->skeleton.is_null() && p_instance->mesh_instance.is_null() && !p_instance->instance_uniforms.is_allocated() && p_instance->visibility_range_begin == 0.0f && p_instance->visibility_range_end == 0.0f && p_instance->visibility_parent == nullptr && p_instance->visibility_dependencies.is_empty() && p_instance->transparency == 0.0f && p_instance->lightmap == nullptr && !p_instance->ignore_all_culling && p_instance->transform.basis.determinant() > 0.0f;
++	// Mariner E25c: a visibility range without fade is culled per instance by the renderer's GPU culling (Forward+ only;
++	// elsewhere batches are drawn whole). Fades and dependencies (HLOD) stay on the CPU.
++	static const bool gpu_visibility_range = ::OS::get_singleton()->get_current_rendering_method() == "forward_plus";
++	const bool has_range = p_instance->visibility_range_begin > 0.0f || p_instance->visibility_range_end > 0.0f;
++	const bool range_ok = !has_range || (gpu_visibility_range && p_instance->visibility_range_fade_mode == RSE::VISIBILITY_RANGE_FADE_DISABLED);
++	return p_instance->gpu_static && p_instance->scenario && p_instance->visible && p_instance->base_type == RSE::INSTANCE_MESH && p_instance->base.is_valid() && p_instance->base_data && p_instance->skeleton.is_null() && p_instance->mesh_instance.is_null() && !p_instance->instance_uniforms.is_allocated() && range_ok && p_instance->visibility_parent == nullptr && p_instance->visibility_dependencies.is_empty() && p_instance->transparency == 0.0f && p_instance->lightmap == nullptr && !p_instance->ignore_all_culling && p_instance->transform.basis.determinant() > 0.0f;
+ }
+ 
+ void RendererSceneCull::_gpu_static_make_key(const Instance *p_instance, GPUStaticKey &r_key) const {
+@@ -4899,6 +4909,12 @@ void RendererSceneCull::_gpu_static_make_key(const Instance *p_instance, GPUStat
+ 	r_key.dynamic_gi = p_instance->dynamic_gi;
+ 	r_key.ignore_occlusion_culling = p_instance->ignore_occlusion_culling;
+ 	r_key.shadow_translucent = p_instance->shadow_translucent;
++	if (p_instance->visibility_range_begin > 0.0f || p_instance->visibility_range_end > 0.0f) {
++		r_key.visibility_range_begin = p_instance->visibility_range_begin;
++		r_key.visibility_range_end = p_instance->visibility_range_end;
++		r_key.visibility_range_begin_margin = p_instance->visibility_range_begin_margin;
++		r_key.visibility_range_end_margin = p_instance->visibility_range_end_margin;
++	}
+ }
+ 
+ void RendererSceneCull::_gpu_static_mark_dirty(GPUStaticBatch *p_batch) const {
+@@ -5047,6 +5063,12 @@ void RendererSceneCull::_gpu_static_flush() const {
+ 			self->instance_geometry_set_shadow_translucent(instance, k.shadow_translucent);
+ 			self->instance_set_pivot_data(instance, k.sorting_offset, k.use_aabb_center);
+ 			self->instance_set_scenario(instance, scenario->self);
++			Instance *internal = instance_owner.get_or_null(instance);
++			if (internal && internal->base_data) {
++				// Mariner E25c: the members' visibility range, per instance on the GPU (the batch itself has none).
++				InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(internal->base_data);
++				geom->geometry_instance->set_gpu_visibility_range(k.visibility_range_begin, k.visibility_range_end, k.visibility_range_begin_margin, k.visibility_range_end_margin);
++			}
+ 			batch->instance = instance;
+ 		}
+ 	}
+diff --git a/servers/rendering/renderer_scene_cull.h b/servers/rendering/renderer_scene_cull.h
+index 1c3c21d53..da2f58f1b 100644
+--- a/servers/rendering/renderer_scene_cull.h
++++ b/servers/rendering/renderer_scene_cull.h
+@@ -351,6 +351,11 @@ public:
+ 		bool dynamic_gi = false;
+ 		bool ignore_occlusion_culling = false;
+ 		bool shadow_translucent = false;
++		// Mariner E25c: visibility range (fade disabled), culled per instance on the GPU.
++		float visibility_range_begin = 0.0;
++		float visibility_range_end = 0.0;
++		float visibility_range_begin_margin = 0.0;
++		float visibility_range_end_margin = 0.0;
+ 
+ 		bool operator==(const GPUStaticKey &p_other) const;
+ 		uint32_t hash() const;
+diff --git a/tests/mariner/test_mariner_e25.cpp b/tests/mariner/test_mariner_e25.cpp
+index 0b805b819..1caf776e7 100644
+--- a/tests/mariner/test_mariner_e25.cpp
++++ b/tests/mariner/test_mariner_e25.cpp
+@@ -166,6 +166,45 @@ TEST_CASE("[Mariner][E25b] ignore_occlusion_culling reaches the renderer's geome
+ 	RenderGeometryInstance *base = &inst;
+ 	base->set_ignore_occlusion_culling(true);
+ 	CHECK(inst.ignore_occlusion_culling);
++
++	// Mariner E25c: the visibility range of a GPU static batch's members.
++	CHECK_FALSE(inst.has_gpu_visibility_range());
++	base->set_gpu_visibility_range(0.0, 30.0, 0.0, 2.0);
++	CHECK(inst.has_gpu_visibility_range());
++	CHECK(inst.gpu_visibility_range[1] == 30.0f);
++	CHECK(inst.gpu_visibility_range[3] == 2.0f);
++	base->set_gpu_visibility_range(0.0, 0.0, 0.0, 0.0);
++	CHECK_FALSE(inst.has_gpu_visibility_range());
++}
++
++// Mariner E25c: mesh LOD and visibility range per instance in the GPU culling (camera and shadow sections), and the
++// fix of LOD for indirect multimeshes (their commands hold the full mesh's index count: no LOD index buffer for them).
++// Here: the section data the shader reads (layout, transforms as rows, the box). The culling itself (the same frame as
++// the stock way with LOD and with a visibility range, shadows too; two LOD buckets drawn; an indirect multimesh far
++// away drawn whole) on lavapipe by engine/tests/e25/gpu_lod.gd.
++TEST_CASE("[Mariner][E25c] Section data for LOD and visibility range") {
++	using Cull = RendererRD::MultiMeshShadowCull;
++	CHECK(sizeof(Cull::SectionData) == 528); // std430 struct of 33 vec4.
++	CHECK(Cull::MAX_LOD_BUCKETS == 8);
++	CHECK(Cull::MAX_LOD_SURFACES == 8);
++	Cull::SectionData data = {};
++	Transform3D t(Basis(Vector3(0, 1, 0), Math::PI / 2.0) * Basis::from_scale(Vector3(2, 2, 2)), Vector3(10, 20, 30));
++	data.set_world(t);
++	// Rows: the shader's dot(row, (p, 1)) is t.xform(p).
++	const Vector3 p(1, 2, 3);
++	const Vector3 expected = t.xform(p);
++	for (int r = 0; r < 3; r++) {
++		const float v = data.world_rows[r][0] * p.x + data.world_rows[r][1] * p.y + data.world_rows[r][2] * p.z + data.world_rows[r][3];
++		CHECK(v == doctest::Approx(expected[r]));
++	}
++	data.set_aabb(AABB(Vector3(-1, -2, -3), Vector3(2, 4, 6)));
++	CHECK(data.aabb_min[1] == -2.0f);
++	CHECK(data.aabb_max[2] == 3.0f);
++	Projection proj;
++	proj.set_perspective(60.0, 1.0, 0.1, 100.0);
++	data.set_view(Transform3D(), proj);
++	CHECK(data.projection[0] == doctest::Approx(proj.columns[0][0])); // Column major, as mat4.
++	CHECK(data.projection[11] == doctest::Approx(proj.columns[2][3]));
+ }
+ 
+ } // namespace TestMarinerE25
+-- 
+2.43.0
+

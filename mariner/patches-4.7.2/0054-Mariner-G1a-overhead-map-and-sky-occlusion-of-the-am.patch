@@ -1,0 +1,1402 @@
+From 5ff397c858863333d1ba32bf0695e36ea7eb62a0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 11 Nov 2026 00:17:35 +0000
+Subject: [PATCH] Mariner G1a: overhead map and sky occlusion of the ambient
+ light
+
+Environment.overhead_map_* (RS.environment_set_overhead_map): the depth of
+the scene seen from above, drawn each frame into a map around the camera of
+each viewport (Forward+), and the sky occlusion of the sky / color ambient light
+and the sky reflection computed from it - under roofs, decks and bridges,
+between walls, in streets and valleys (as CryEngine's height map ambient
+occlusion; own implementation).
+
+* RendererSceneCull: the box around the camera (center in whole texels, half
+  the height above and below the camera), the geometry in it by the cull mask
+  (no particles); RendererSceneRender::overhead_map for render_scene().
+* Forward+: the depth pass as GPUParticlesCollisionHeightField3D's, then
+  effects/overhead_map: heights in an RG16 texture with mipmaps - the average
+  (the covered part of a footprint) and the maximum, dilated by a texel per
+  level (thin walls keep their height).
+* Scene shader (overhead_map_inc.glsl): per direction (8), rings from two
+  texels to the radius (8, geometric). The map is a height field, so whether a
+  point is covered tells an overhang from a wall: covered - the sky below the
+  elevation of the cover's edge (where its average drops to half, interpolated
+  between rings), open - above the horizon of the maximum heights; both blended
+  by the covered part of a 4 texel footprint (no seams at edges and wall feet).
+  Not where SDFGI, VoxelGI, lightmaps or DDGI apply.
+
+engine/tests/g/overhead_map.gd (ambient light only, against the true cosine
+weighted sky visibility ray cast in the test): canopy 0.430 (true 0.433),
+bridge 0.701 (0.755), foot of a wall 0.511 (0.570), open ground 0.946 (0.969);
+a camera move of 0.1 m changes nothing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/Environment.xml                   |  26 ++
+ doc/classes/RenderingServer.xml               |  15 ++
+ scene/resources/environment.cpp               | 107 ++++++++
+ scene/resources/environment.h                 |  29 +++
+ .../renderer_rd/effects/overhead_map.cpp      | 240 ++++++++++++++++++
+ .../renderer_rd/effects/overhead_map.h        | 114 +++++++++
+ .../render_forward_clustered.cpp              |  36 +++
+ .../render_forward_clustered.h                |   2 +
+ .../renderer_rd/renderer_scene_render_rd.cpp  |   1 +
+ .../shaders/effects/overhead_map.glsl         |  59 +++++
+ .../scene_forward_clustered.glsl              |  15 ++
+ .../scene_forward_clustered_inc.glsl          |  10 +
+ .../shaders/overhead_map_data_inc.glsl        |   8 +
+ .../renderer_rd/shaders/overhead_map_inc.glsl |  91 +++++++
+ .../renderer_rd/storage_rd/render_data_rd.h   |   1 +
+ servers/rendering/renderer_scene_cull.cpp     |  31 +++
+ servers/rendering/renderer_scene_cull.h       |   2 +
+ servers/rendering/renderer_scene_render.cpp   |   9 +
+ servers/rendering/renderer_scene_render.h     |  12 +
+ servers/rendering/rendering_method.h          |   1 +
+ servers/rendering/rendering_server.cpp        |   1 +
+ servers/rendering/rendering_server.h          |   1 +
+ servers/rendering/rendering_server_default.h  |   1 +
+ .../rendering/storage/environment_storage.cpp |  31 +++
+ .../rendering/storage/environment_storage.h   |  27 ++
+ tests/mariner/test_mariner_g1.cpp             | 121 +++++++++
+ 26 files changed, 991 insertions(+)
+ create mode 100644 servers/rendering/renderer_rd/effects/overhead_map.cpp
+ create mode 100644 servers/rendering/renderer_rd/effects/overhead_map.h
+ create mode 100644 servers/rendering/renderer_rd/shaders/effects/overhead_map.glsl
+ create mode 100644 servers/rendering/renderer_rd/shaders/overhead_map_data_inc.glsl
+ create mode 100644 servers/rendering/renderer_rd/shaders/overhead_map_inc.glsl
+ create mode 100644 tests/mariner/test_mariner_g1.cpp
+
+diff --git a/doc/classes/Environment.xml b/doc/classes/Environment.xml
+index 1a54b390d..6f1988e37 100644
+--- a/doc/classes/Environment.xml
++++ b/doc/classes/Environment.xml
+@@ -318,6 +318,32 @@
+ 			The strength that is used when blurring across the screen to generate the glow effect. This affects the distance and intensity of the blur. When using the Mobile rendering method, this should be increased to compensate for the lower dynamic range.
+ 			[b]Note:[/b] [member glow_strength] has no effect when using the Compatibility rendering method, due to this rendering method using a simpler glow implementation optimized for low-end devices.
+ 		</member>
++		<member name="overhead_map_bias" type="float" setter="set_overhead_map_bias" getter="get_overhead_map_bias" default="0.3">
++			How far a point is moved off its surface (along the normal, plus 1.5 texels of the map) before its sky occlusion is computed, in meters: a surface does not occlude itself. Also the least height of something above a point for it to count as a cover.
++		</member>
++		<member name="overhead_map_cull_mask" type="int" setter="set_overhead_map_cull_mask" getter="get_overhead_map_cull_mask" default="1048575">
++			The render layers drawn into the overhead map. Exclude what should not shade the ground below it, e.g. foliage that has its own canopy light, or the sea surface.
++		</member>
++		<member name="overhead_map_enabled" type="bool" setter="set_overhead_map_enabled" getter="is_overhead_map_enabled" default="false">
++			If [code]true[/code], the depth of the scene seen from above is drawn each frame into a map around the camera of each viewport (Mariner G1a), and the sky / color ambient light and the sky reflection are darkened by the sky occlusion computed from it: under roofs, decks and bridges, between walls, in streets and valleys (as CryEngine's height map ambient occlusion). Not where SDFGI, VoxelGI, lightmaps or DDGI apply: they see the occluders themselves; reflection probes replace the sky reflection where they apply.
++			The map is a height field: under a cover, the sky is seen from below the elevation of the cover's edge; next to a wall, above the wall's top. Glass and other transparent surfaces are not drawn into it.
++			[b]Note:[/b] Only supported in the Forward+ rendering method.
++		</member>
++		<member name="overhead_map_height" type="float" setter="set_overhead_map_height" getter="get_overhead_map_height" default="256.0">
++			The vertical extent of the map, in meters: half above the camera, half below (the top snapped to whole meters). Points above or below get no occlusion.
++		</member>
++		<member name="overhead_map_resolution" type="int" setter="set_overhead_map_resolution" getter="get_overhead_map_resolution" default="1024">
++			The size of the map in texels per side (a power of two from 128 to 4096). The texel size is [member overhead_map_size] divided by the resolution: the map moves with the camera in whole texels.
++		</member>
++		<member name="overhead_map_size" type="float" setter="set_overhead_map_size" getter="get_overhead_map_size" default="512.0">
++			The side of the square map around the camera, in meters. Points outside it get no occlusion.
++		</member>
++		<member name="overhead_map_sky_occlusion" type="float" setter="set_overhead_map_sky_occlusion" getter="get_overhead_map_sky_occlusion" default="1.0">
++			The amount of the sky occlusion: [code]0.0[/code] leaves the ambient light unchanged, [code]1.0[/code] applies the full occlusion.
++		</member>
++		<member name="overhead_map_sky_occlusion_radius" type="float" setter="set_overhead_map_sky_occlusion_radius" getter="get_overhead_map_sky_occlusion_radius" default="16.0">
++			How far from a point the occluders are looked for, in meters (at most half of [member overhead_map_size]). Larger radii see larger shapes (valleys, streets) and lower horizons; the samples are spaced geometrically from two texels to the radius.
++		</member>
+ 		<member name="pathtracing_accumulate" type="bool" setter="set_pathtracing_accumulate" getter="is_pathtracing_accumulate" default="true">
+ 			If [code]true[/code], samples are accumulated over frames into a converging image; the accumulation restarts when the camera, the internal size, the scene (instances, transforms, meshes, materials), the lights or the path tracing settings change, or when [method Viewport.reset_pathtracing] is called. If [code]false[/code], every frame is traced from scratch.
+ 		</member>
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index e4f0210d2..059c2075a 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -1566,6 +1566,21 @@
+ 				Configures glow for the specified environment RID. See [code]glow_*[/code] properties in [Environment] for more information.
+ 			</description>
+ 		</method>
++		<method name="environment_set_overhead_map">
++			<return type="void" />
++			<param index="0" name="env" type="RID" />
++			<param index="1" name="enable" type="bool" />
++			<param index="2" name="size" type="float" />
++			<param index="3" name="height" type="float" />
++			<param index="4" name="resolution" type="int" />
++			<param index="5" name="cull_mask" type="int" />
++			<param index="6" name="sky_occlusion" type="float" />
++			<param index="7" name="sky_occlusion_radius" type="float" />
++			<param index="8" name="bias" type="float" />
++			<description>
++				Sets the overhead map of the environment (Mariner G1a): the depth of the scene from above around each camera, and the sky occlusion of the ambient light and the sky reflection computed from it. See [member Environment.overhead_map_enabled] and the other [code]overhead_map_*[/code] properties of [Environment] for the parameters.
++			</description>
++		</method>
+ 		<method name="environment_set_pathtracing">
+ 			<return type="void" />
+ 			<param index="0" name="env" type="RID" />
+diff --git a/scene/resources/environment.cpp b/scene/resources/environment.cpp
+index 738fd40f6..31734ed88 100644
+--- a/scene/resources/environment.cpp
++++ b/scene/resources/environment.cpp
+@@ -1634,6 +1634,84 @@ void Environment::_update_ddgi() {
+ 	RS::get_singleton()->environment_set_ddgi_sea(environment, ddgi_sea_enabled, ddgi_sea_level, ddgi_sea_color);
+ }
+ 
++// Overhead map (Mariner G1a).
++
++void Environment::set_overhead_map_enabled(bool p_enabled) {
++	overhead_map_enabled = p_enabled;
++	_update_overhead_map();
++}
++
++bool Environment::is_overhead_map_enabled() const {
++	return overhead_map_enabled;
++}
++
++void Environment::set_overhead_map_size(float p_size) {
++	overhead_map_size = CLAMP(p_size, 16.0f, 8192.0f);
++	_update_overhead_map();
++}
++
++float Environment::get_overhead_map_size() const {
++	return overhead_map_size;
++}
++
++void Environment::set_overhead_map_height(float p_height) {
++	overhead_map_height = CLAMP(p_height, 4.0f, 4096.0f);
++	_update_overhead_map();
++}
++
++float Environment::get_overhead_map_height() const {
++	return overhead_map_height;
++}
++
++void Environment::set_overhead_map_resolution(int p_resolution) {
++	overhead_map_resolution = CLAMP(int(Math::next_power_of_2(uint32_t(MAX(p_resolution, 1)))), 128, 4096);
++	_update_overhead_map();
++}
++
++int Environment::get_overhead_map_resolution() const {
++	return overhead_map_resolution;
++}
++
++void Environment::set_overhead_map_cull_mask(uint32_t p_mask) {
++	overhead_map_cull_mask = p_mask;
++	_update_overhead_map();
++}
++
++uint32_t Environment::get_overhead_map_cull_mask() const {
++	return overhead_map_cull_mask;
++}
++
++void Environment::set_overhead_map_sky_occlusion(float p_amount) {
++	overhead_map_sky_occlusion = CLAMP(p_amount, 0.0f, 1.0f);
++	_update_overhead_map();
++}
++
++float Environment::get_overhead_map_sky_occlusion() const {
++	return overhead_map_sky_occlusion;
++}
++
++void Environment::set_overhead_map_sky_occlusion_radius(float p_radius) {
++	overhead_map_sky_occlusion_radius = MAX(p_radius, 0.5f);
++	_update_overhead_map();
++}
++
++float Environment::get_overhead_map_sky_occlusion_radius() const {
++	return overhead_map_sky_occlusion_radius;
++}
++
++void Environment::set_overhead_map_bias(float p_bias) {
++	overhead_map_bias = CLAMP(p_bias, 0.0f, 16.0f);
++	_update_overhead_map();
++}
++
++float Environment::get_overhead_map_bias() const {
++	return overhead_map_bias;
++}
++
++void Environment::_update_overhead_map() {
++	RS::get_singleton()->environment_set_overhead_map(environment, overhead_map_enabled, overhead_map_size, overhead_map_height, overhead_map_resolution, overhead_map_cull_mask, overhead_map_sky_occlusion, overhead_map_sky_occlusion_radius, overhead_map_bias);
++}
++
+ // Private methods, constructor and destructor
+ 
+ void Environment::_validate_property(PropertyInfo &p_property) const {
+@@ -2311,6 +2389,34 @@ void Environment::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_sea_level", PROPERTY_HINT_RANGE, "-100,100,0.01,or_less,or_greater,suffix:m"), "set_ddgi_sea_level", "get_ddgi_sea_level");
+ 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "ddgi_sea_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_ddgi_sea_color", "get_ddgi_sea_color");
+ 
++	// Overhead map (Mariner G1a).
++	ClassDB::bind_method(D_METHOD("set_overhead_map_enabled", "enabled"), &Environment::set_overhead_map_enabled);
++	ClassDB::bind_method(D_METHOD("is_overhead_map_enabled"), &Environment::is_overhead_map_enabled);
++	ClassDB::bind_method(D_METHOD("set_overhead_map_size", "size"), &Environment::set_overhead_map_size);
++	ClassDB::bind_method(D_METHOD("get_overhead_map_size"), &Environment::get_overhead_map_size);
++	ClassDB::bind_method(D_METHOD("set_overhead_map_height", "height"), &Environment::set_overhead_map_height);
++	ClassDB::bind_method(D_METHOD("get_overhead_map_height"), &Environment::get_overhead_map_height);
++	ClassDB::bind_method(D_METHOD("set_overhead_map_resolution", "resolution"), &Environment::set_overhead_map_resolution);
++	ClassDB::bind_method(D_METHOD("get_overhead_map_resolution"), &Environment::get_overhead_map_resolution);
++	ClassDB::bind_method(D_METHOD("set_overhead_map_cull_mask", "mask"), &Environment::set_overhead_map_cull_mask);
++	ClassDB::bind_method(D_METHOD("get_overhead_map_cull_mask"), &Environment::get_overhead_map_cull_mask);
++	ClassDB::bind_method(D_METHOD("set_overhead_map_sky_occlusion", "amount"), &Environment::set_overhead_map_sky_occlusion);
++	ClassDB::bind_method(D_METHOD("get_overhead_map_sky_occlusion"), &Environment::get_overhead_map_sky_occlusion);
++	ClassDB::bind_method(D_METHOD("set_overhead_map_sky_occlusion_radius", "radius"), &Environment::set_overhead_map_sky_occlusion_radius);
++	ClassDB::bind_method(D_METHOD("get_overhead_map_sky_occlusion_radius"), &Environment::get_overhead_map_sky_occlusion_radius);
++	ClassDB::bind_method(D_METHOD("set_overhead_map_bias", "bias"), &Environment::set_overhead_map_bias);
++	ClassDB::bind_method(D_METHOD("get_overhead_map_bias"), &Environment::get_overhead_map_bias);
++
++	ADD_GROUP("Overhead Map", "overhead_map_");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "overhead_map_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_overhead_map_enabled", "is_overhead_map_enabled");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "overhead_map_size", PROPERTY_HINT_RANGE, "16,8192,1,suffix:m"), "set_overhead_map_size", "get_overhead_map_size");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "overhead_map_height", PROPERTY_HINT_RANGE, "4,4096,1,suffix:m"), "set_overhead_map_height", "get_overhead_map_height");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "overhead_map_resolution", PROPERTY_HINT_ENUM, "128:128,256:256,512:512,1024:1024,2048:2048,4096:4096"), "set_overhead_map_resolution", "get_overhead_map_resolution");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "overhead_map_cull_mask", PROPERTY_HINT_LAYERS_3D_RENDER), "set_overhead_map_cull_mask", "get_overhead_map_cull_mask");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "overhead_map_sky_occlusion", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_overhead_map_sky_occlusion", "get_overhead_map_sky_occlusion");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "overhead_map_sky_occlusion_radius", PROPERTY_HINT_RANGE, "0.5,256,0.1,or_greater,suffix:m"), "set_overhead_map_sky_occlusion_radius", "get_overhead_map_sky_occlusion_radius");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "overhead_map_bias", PROPERTY_HINT_RANGE, "0,4,0.01,or_greater,suffix:m"), "set_overhead_map_bias", "get_overhead_map_bias");
++
+ 	// Constants
+ 
+ 	BIND_ENUM_CONSTANT(BG_CLEAR_COLOR);
+@@ -2401,6 +2507,7 @@ Environment::Environment() {
+ 	_update_color_grading();
+ 	_update_pathtracing();
+ 	_update_ddgi();
++	_update_overhead_map();
+ 	_update_volumetric_fog();
+ 	_update_bg_energy();
+ 	notify_property_list_changed();
+diff --git a/scene/resources/environment.h b/scene/resources/environment.h
+index fc01fcb62..7092b9c84 100644
+--- a/scene/resources/environment.h
++++ b/scene/resources/environment.h
+@@ -322,6 +322,17 @@ private:
+ 	Color ddgi_sea_color = Color(0.02, 0.08, 0.1);
+ 	void _update_ddgi();
+ 
++	// Overhead map (Mariner G1a).
++	bool overhead_map_enabled = false;
++	float overhead_map_size = 512.0;
++	float overhead_map_height = 256.0;
++	int overhead_map_resolution = 1024;
++	uint32_t overhead_map_cull_mask = 0xFFFFF;
++	float overhead_map_sky_occlusion = 1.0;
++	float overhead_map_sky_occlusion_radius = 16.0;
++	float overhead_map_bias = 0.3;
++	void _update_overhead_map();
++
+ protected:
+ 	static void _bind_methods();
+ 	void _validate_property(PropertyInfo &p_property) const;
+@@ -666,6 +677,24 @@ public:
+ 	void set_ddgi_sea_color(const Color &p_color);
+ 	Color get_ddgi_sea_color() const;
+ 
++	// Overhead map (Mariner G1a).
++	void set_overhead_map_enabled(bool p_enabled);
++	bool is_overhead_map_enabled() const;
++	void set_overhead_map_size(float p_size);
++	float get_overhead_map_size() const;
++	void set_overhead_map_height(float p_height);
++	float get_overhead_map_height() const;
++	void set_overhead_map_resolution(int p_resolution);
++	int get_overhead_map_resolution() const;
++	void set_overhead_map_cull_mask(uint32_t p_mask);
++	uint32_t get_overhead_map_cull_mask() const;
++	void set_overhead_map_sky_occlusion(float p_amount);
++	float get_overhead_map_sky_occlusion() const;
++	void set_overhead_map_sky_occlusion_radius(float p_radius);
++	float get_overhead_map_sky_occlusion_radius() const;
++	void set_overhead_map_bias(float p_bias);
++	float get_overhead_map_bias() const;
++
+ 	Environment();
+ 	~Environment();
+ };
+diff --git a/servers/rendering/renderer_rd/effects/overhead_map.cpp b/servers/rendering/renderer_rd/effects/overhead_map.cpp
+new file mode 100644
+index 000000000..15573bb87
+--- /dev/null
++++ b/servers/rendering/renderer_rd/effects/overhead_map.cpp
+@@ -0,0 +1,240 @@
++/**************************************************************************/
++/*  overhead_map.cpp                                                      */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "overhead_map.h"
++
++#include "core/io/image.h"
++#include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
++#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
++#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
++#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
++
++using namespace RendererRD;
++
++void OverheadMap::Buffers::free_data() {
++	RD *rd = RD::get_singleton();
++	if (!rd) {
++		return;
++	}
++	for (const RID &mip : height_mips) {
++		if (mip.is_valid() && rd->texture_is_valid(mip)) {
++			rd->free_rid(mip);
++		}
++	}
++	height_mips.clear();
++	if (height.is_valid()) {
++		rd->free_rid(height);
++		height = RID();
++	}
++	framebuffer = RID(); // From the framebuffer cache: freed with the depth texture.
++	if (depth.is_valid()) {
++		rd->free_rid(depth);
++		depth = RID();
++	}
++	if (uniform_buffer.is_valid()) {
++		rd->free_rid(uniform_buffer);
++		uniform_buffer = RID();
++	}
++	resolution = 0;
++	active = false;
++}
++
++const StringName &OverheadMap::custom_data_name() {
++	static const StringName name = SNAME("mariner_overhead_map");
++	return name;
++}
++
++OverheadMap::OverheadMap() {
++	Vector<String> modes;
++	modes.push_back("\n#define MODE_COPY\n");
++	modes.push_back("\n#define MODE_DOWNSAMPLE\n");
++	shader.initialize(modes);
++	shader_version = shader.version_create();
++	for (int i = 0; i < MODE_MAX; i++) {
++		pipelines[i].create_compute_pipeline(shader.version_get_shader(shader_version, i));
++	}
++
++	RD *rd = RD::get_singleton();
++	UBO ubo = {};
++	default_uniform_buffer = rd->uniform_buffer_create(sizeof(UBO), Span<uint8_t>((uint8_t *)&ubo, sizeof(UBO)));
++
++	RD::TextureFormat tf;
++	tf.format = RD::DATA_FORMAT_R16G16_UNORM;
++	tf.width = 1;
++	tf.height = 1;
++	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_UPDATE_BIT;
++	Vector<uint8_t> zero;
++	zero.resize(4);
++	zero.fill(0);
++	default_height = rd->texture_create(tf, RD::TextureView(), Vector<Vector<uint8_t>>({ zero }));
++}
++
++OverheadMap::~OverheadMap() {
++	RD *rd = RD::get_singleton();
++	for (int i = 0; i < MODE_MAX; i++) {
++		pipelines[i].free();
++	}
++	shader.version_free(shader_version);
++	rd->free_rid(default_uniform_buffer);
++	rd->free_rid(default_height);
++}
++
++void OverheadMap::get_camera(const Vector3 &p_box_min, const Vector3 &p_box_max, Transform3D &r_transform, Projection &r_projection) {
++	// As the height field of GPUParticlesCollisionHeightField3D: texture x along +X, y along +Z, depth 1 at the top.
++	const Vector3 extents = (p_box_max - p_box_min) * 0.5f;
++	const Vector3 center = (p_box_max + p_box_min) * 0.5f;
++	r_projection.set_orthogonal(-extents.x, extents.x, -extents.z, extents.z, 0, extents.y * 2.0f);
++	const Vector3 cam_pos = center + Vector3(0, extents.y, 0);
++	r_transform = Transform3D();
++	r_transform.set_look_at(cam_pos, cam_pos - Vector3(0, 1, 0), Vector3(0, 0, -1));
++}
++
++Ref<OverheadMap::Buffers> OverheadMap::get_buffers(RenderSceneBuffersRD *p_render_buffers, int p_resolution) {
++	Ref<Buffers> b;
++	if (p_render_buffers->has_custom_data(custom_data_name())) {
++		b = p_render_buffers->get_custom_data(custom_data_name());
++	}
++	if (b.is_null()) {
++		b.instantiate();
++		p_render_buffers->set_custom_data(custom_data_name(), b);
++	}
++	if (b->resolution == p_resolution && b->depth.is_valid()) {
++		return b;
++	}
++	b->free_data();
++
++	RD *rd = RD::get_singleton();
++	RD::TextureFormat tf;
++	tf.format = RD::DATA_FORMAT_D32_SFLOAT;
++	tf.width = p_resolution;
++	tf.height = p_resolution;
++	tf.usage_bits = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
++	b->depth = rd->texture_create(tf, RD::TextureView());
++	rd->set_resource_name(b->depth, "Mariner overhead map depth");
++	b->framebuffer = FramebufferCacheRD::get_singleton()->get_cache(b->depth);
++
++	const uint32_t mips = Image::get_image_required_mipmaps(p_resolution, p_resolution, Image::FORMAT_L8) + 1;
++	tf.format = RD::DATA_FORMAT_R16G16_UNORM;
++	tf.mipmaps = mips;
++	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
++	b->height = rd->texture_create(tf, RD::TextureView());
++	rd->set_resource_name(b->height, "Mariner overhead map heights");
++	for (uint32_t i = 0; i < mips; i++) {
++		b->height_mips.push_back(rd->texture_create_shared_from_slice(RD::TextureView(), b->height, 0, i));
++	}
++
++	UBO ubo = {};
++	b->uniform_buffer = rd->uniform_buffer_create(sizeof(UBO), Span<uint8_t>((uint8_t *)&ubo, sizeof(UBO)));
++	b->resolution = p_resolution;
++	return b;
++}
++
++void OverheadMap::update(Ref<Buffers> p_buffers, const RendererSceneRender::OverheadMapData &p_data) {
++	ERR_FAIL_COND(p_buffers.is_null() || p_buffers->depth.is_null());
++	RD *rd = RD::get_singleton();
++	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
++	MaterialStorage *material_storage = MaterialStorage::get_singleton();
++	const RID nearest = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
++
++	RD::get_singleton()->draw_command_begin_label("Overhead Map Heights");
++	RD::ComputeListID list = rd->compute_list_begin();
++	PushConstant pc = {};
++	const int mips = p_buffers->height_mips.size();
++	for (int i = 0; i < mips; i++) {
++		const int size = MAX(p_buffers->resolution >> i, 1);
++		pc.size[0] = size;
++		pc.size[1] = size;
++		RID set;
++		if (i == 0) {
++			RD::Uniform u_src(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_buffers->depth }));
++			RD::Uniform u_dst(RD::UNIFORM_TYPE_IMAGE, 1, p_buffers->height_mips[0]);
++			set = uniform_set_cache->get_cache(shader.version_get_shader(shader_version, MODE_COPY), 0, u_src, u_dst);
++		} else {
++			RD::Uniform u_src(RD::UNIFORM_TYPE_IMAGE, 0, p_buffers->height_mips[i - 1]);
++			RD::Uniform u_dst(RD::UNIFORM_TYPE_IMAGE, 1, p_buffers->height_mips[i]);
++			set = uniform_set_cache->get_cache(shader.version_get_shader(shader_version, MODE_DOWNSAMPLE), 0, u_src, u_dst);
++		}
++		rd->compute_list_bind_compute_pipeline(list, pipelines[i == 0 ? MODE_COPY : MODE_DOWNSAMPLE].get_rid());
++		rd->compute_list_bind_uniform_set(list, set, 0);
++		rd->compute_list_set_push_constant(list, &pc, sizeof(PushConstant));
++		rd->compute_list_dispatch_threads(list, size, size, 1);
++		rd->compute_list_add_barrier(list);
++	}
++	rd->compute_list_end();
++	RD::get_singleton()->draw_command_end_label();
++
++	const RendererEnvironmentStorage::OverheadMapSettings &s = p_data.settings;
++	const Vector3 size = p_data.box_max - p_data.box_min;
++	UBO ubo = {};
++	ubo.box_min[0] = p_data.box_min.x;
++	ubo.box_min[1] = p_data.box_min.y;
++	ubo.box_min[2] = p_data.box_min.z;
++	ubo.box_min[3] = size.x / float(p_buffers->resolution);
++	ubo.box_size[0] = size.x;
++	ubo.box_size[1] = size.y;
++	ubo.box_size[2] = 1.0f / size.x;
++	ubo.box_size[3] = 1.0f / size.y;
++	ubo.params[0] = s.sky_occlusion;
++	ubo.params[1] = s.sky_occlusion_radius;
++	ubo.params[2] = s.bias;
++	ubo.params[3] = 1.0f;
++	ubo.params2[0] = float(mips);
++	rd->buffer_update(p_buffers->uniform_buffer, 0, sizeof(UBO), &ubo);
++	p_buffers->active = true;
++}
++
++void OverheadMap::deactivate(RenderSceneBuffersRD *p_render_buffers) {
++	if (p_render_buffers && p_render_buffers->has_custom_data(custom_data_name())) {
++		Ref<Buffers> b = p_render_buffers->get_custom_data(custom_data_name());
++		if (b.is_valid() && b->depth.is_valid()) {
++			b->free_data(); // Disabled: free the textures.
++		}
++	}
++}
++
++RID OverheadMap::get_uniform_buffer(RenderSceneBuffersRD *p_render_buffers) const {
++	if (p_render_buffers && p_render_buffers->has_custom_data(custom_data_name())) {
++		Ref<Buffers> b = p_render_buffers->get_custom_data(custom_data_name());
++		if (b.is_valid() && b->active && b->uniform_buffer.is_valid()) {
++			return b->uniform_buffer;
++		}
++	}
++	return default_uniform_buffer;
++}
++
++RID OverheadMap::get_height_texture(RenderSceneBuffersRD *p_render_buffers) const {
++	if (p_render_buffers && p_render_buffers->has_custom_data(custom_data_name())) {
++		Ref<Buffers> b = p_render_buffers->get_custom_data(custom_data_name());
++		if (b.is_valid() && b->active && b->height.is_valid()) {
++			return b->height;
++		}
++	}
++	return default_height;
++}
+diff --git a/servers/rendering/renderer_rd/effects/overhead_map.h b/servers/rendering/renderer_rd/effects/overhead_map.h
+new file mode 100644
+index 000000000..f6ac7fbc2
+--- /dev/null
++++ b/servers/rendering/renderer_rd/effects/overhead_map.h
+@@ -0,0 +1,114 @@
++/**************************************************************************/
++/*  overhead_map.h                                                        */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "servers/rendering/renderer_rd/pipeline_deferred_rd.h"
++#include "servers/rendering/renderer_rd/shaders/effects/overhead_map.glsl.gen.h"
++#include "servers/rendering/renderer_rd/storage_rd/render_buffer_custom_data_rd.h"
++#include "servers/rendering/renderer_scene_render.h"
++#include "servers/rendering/rendering_device.h"
++
++class RenderSceneBuffersRD;
++
++namespace RendererRD {
++
++// Mariner G1a: the overhead map (Environment.overhead_map_*) - the depth of the scene from above around the camera,
++// as normalized heights with mipmaps (average and maximum), for the sky occlusion of the ambient light and the sky reflection in
++// the scene shader (CryEngine HeightMapAO; own implementation). Forward+.
++class OverheadMap {
++public:
++	// The uniform block of the scene shader (overhead_map_inc.glsl), std140.
++	struct UBO {
++		float box_min[4]; // xyz: the box's minimum (world), w: texel size (m).
++		float box_size[4]; // x: size (m), y: height (m), z: 1 / size, w: 1 / height.
++		float params[4]; // x: sky occlusion amount, y: radius (m), z: bias (m), w: active (1 / 0).
++		float params2[4]; // x: mipmap count, yzw: unused.
++	};
++	static_assert(sizeof(UBO) == 64);
++
++	enum Mode {
++		MODE_COPY, // The depth (normalized height) into mipmap 0.
++		MODE_DOWNSAMPLE, // Mipmap n + 1 from 2x2 of mipmap n: the average and the maximum.
++		MODE_MAX
++	};
++
++	struct PushConstant {
++		int32_t size[2]; // Of the destination.
++		int32_t pad[2];
++	};
++	static_assert(sizeof(PushConstant) == 16);
++
++	// Per viewport: the map's textures and uniform block (RenderSceneBuffersRD custom data).
++	class Buffers : public RenderBufferCustomDataRD {
++		GDCLASS(Buffers, RenderBufferCustomDataRD);
++
++	public:
++		int resolution = 0;
++		RID depth; // D32, the depth pass target.
++		RID framebuffer;
++		RID height; // RG16 UNORM (average, maximum), mipmaps.
++		Vector<RID> height_mips; // Views of single mipmaps.
++		RID uniform_buffer;
++		bool active = false;
++
++		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override {}
++		virtual void free_data() override;
++		~Buffers() { free_data(); }
++	};
++
++private:
++	OverheadMapShaderRD shader;
++	RID shader_version;
++	PipelineDeferredRD pipelines[MODE_MAX];
++	RID default_uniform_buffer; // Inactive.
++	RID default_height; // 1x1, 0 (nothing above).
++
++public:
++	static const StringName &custom_data_name();
++
++	OverheadMap();
++	~OverheadMap();
++
++	// The viewport's buffers for p_resolution (created or recreated as needed).
++	Ref<Buffers> get_buffers(RenderSceneBuffersRD *p_render_buffers, int p_resolution);
++	// After the depth pass into the buffers' framebuffer: the height mipmaps and the uniform block.
++	void update(Ref<Buffers> p_buffers, const RendererSceneRender::OverheadMapData &p_data);
++
++	// For the scene shader: the viewport's uniform block and heights, or inactive defaults.
++	RID get_uniform_buffer(RenderSceneBuffersRD *p_render_buffers) const;
++	RID get_height_texture(RenderSceneBuffersRD *p_render_buffers) const;
++	void deactivate(RenderSceneBuffersRD *p_render_buffers);
++
++	// The camera of the depth pass for the box (orthographic, looking down, the depth = normalized height).
++	static void get_camera(const Vector3 &p_box_min, const Vector3 &p_box_max, Transform3D &r_transform, Projection &r_projection);
++};
++
++} // namespace RendererRD
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 865010dfd..5f56114cf 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -2489,6 +2489,23 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 		RD::get_singleton()->draw_command_end_label();
+ 	}
+ 
++	// Mariner G1a: the overhead map of the camera (Environment.overhead_map_*): depth from above, then the height
++	// mipmaps, before the color passes sample it.
++	if (rb.is_valid() && !is_reflection_probe) {
++		if (p_render_data->overhead_map && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED) {
++			const RendererSceneRender::OverheadMapData &om = *p_render_data->overhead_map;
++			Ref<RendererRD::OverheadMap::Buffers> om_buffers = overhead_map->get_buffers(rb.ptr(), om.settings.resolution);
++			Transform3D om_xform;
++			Projection om_proj;
++			RendererRD::OverheadMap::get_camera(om.box_min, om.box_max, om_xform, om_proj);
++			RENDER_TIMESTAMP("Overhead Map");
++			_render_particle_collider_heightfield(om_buffers->framebuffer, om_xform, om_proj, om.instances);
++			overhead_map->update(om_buffers, om);
++		} else {
++			overhead_map->deactivate(rb.ptr());
++		}
++	}
++
+ 	// Mariner E12: DDGI probes (Environment.ddgi_enabled) on the raytracing scene, sampled by the color passes.
+ 	if (rb.is_valid() && !is_reflection_probe) {
+ 		const bool want_ddgi = !using_pathtracing && is_environment(p_render_data->environment) && environment_get_ddgi_enabled(p_render_data->environment) && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED;
+@@ -4940,6 +4957,20 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
+ 		m.append_id(use && mask.is_valid() ? mask : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
+ 		uniforms.push_back(m);
+ 	}
++	{
++		// Mariner G1a: the overhead map of the viewport when it was drawn for this camera, else inactive.
++		RenderSceneBuffersRD *om_rb = (p_render_data && p_render_data->overhead_map && p_render_data->reflection_probe.is_null()) ? p_render_data->render_buffers.ptr() : nullptr;
++		RD::Uniform u;
++		u.binding = 53;
++		u.uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
++		u.append_id(overhead_map->get_uniform_buffer(om_rb));
++		uniforms.push_back(u);
++		RD::Uniform t;
++		t.binding = 54;
++		t.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
++		t.append_id(overhead_map->get_height_texture(om_rb));
++		uniforms.push_back(t);
++	}
+ 
+ 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);
+ }
+@@ -6435,6 +6466,7 @@ RenderForwardClustered::RenderForwardClustered() {
+ 	contact_shadows = memnew(RendererRD::ContactShadows); // Mariner E11.
+ 	hiz_occlusion_depth = memnew(RendererRD::HiZOcclusionDepth); // Mariner E13.
+ 	particles_screen_collision = memnew(RendererRD::ParticlesScreenCollision); // Mariner E22.
++	overhead_map = memnew(RendererRD::OverheadMap); // Mariner G1a.
+ 	multimesh_shadow_cull = memnew(RendererRD::MultiMeshShadowCull); // Mariner E14b.
+ 	ddgi = memnew(RenderDDGI); // Mariner E12 (shaders are created on first use).
+ #ifdef METAL_MFXTEMPORAL_ENABLED
+@@ -6474,6 +6506,10 @@ RenderForwardClustered::~RenderForwardClustered() {
+ 		memdelete(particles_screen_collision); // Mariner E22.
+ 		particles_screen_collision = nullptr;
+ 	}
++	if (overhead_map) {
++		memdelete(overhead_map); // Mariner G1a.
++		overhead_map = nullptr;
++	}
+ 	if (pathtracer) {
+ 		memdelete(pathtracer);
+ 		pathtracer = nullptr;
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index 3e19d12ca..511e36332 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -41,6 +41,7 @@
+ #include "servers/rendering/renderer_rd/effects/hiz_occlusion_depth.h"
+ #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
+ #include "servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h"
++#include "servers/rendering/renderer_rd/effects/overhead_map.h"
+ #include "servers/rendering/renderer_rd/effects/particles_screen_collision.h"
+ #include "servers/rendering/renderer_rd/effects/ss_effects.h"
+ #include "servers/rendering/renderer_rd/effects/taa.h"
+@@ -814,6 +815,7 @@ private:
+ 	RendererRD::ContactShadows *contact_shadows = nullptr; // Mariner E11.
+ 	RendererRD::HiZOcclusionDepth *hiz_occlusion_depth = nullptr; // Mariner E13.
+ 	RendererRD::ParticlesScreenCollision *particles_screen_collision = nullptr; // Mariner E22.
++	RendererRD::OverheadMap *overhead_map = nullptr; // Mariner G1a.
+ 	RendererRD::MultiMeshShadowCull *multimesh_shadow_cull = nullptr; // Mariner E14b.
+ 	uint32_t _indirect_lod_buckets(RID p_multimesh, float p_threshold, LocalVector<float> &r_limits, RendererRD::MeshStorage::MultiMeshShadowCull &r_lods, uint32_t *r_lod_counts) const; // Mariner E25c.
+ 	RID contact_shadow_mask; // Mariner E11: the mask of the frame being drawn (for the opaque pass), else null.
+diff --git a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+index 2f3af36ee..7091fc617 100644
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+@@ -1572,6 +1572,7 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
+ 		render_data.rt_instances = raytracing_instances;
+ 		render_data.rt_lights = raytracing_lights;
+ 		render_data.ddgi_volume = ddgi_volume;
++		render_data.overhead_map = overhead_map; // Mariner G1a.
+ 
+ 		if (p_render_buffers.is_valid() && p_reflection_probe.is_null()) {
+ 			render_data.transparent_bg = texture_storage->render_target_get_transparent(rb->get_render_target());
+diff --git a/servers/rendering/renderer_rd/shaders/effects/overhead_map.glsl b/servers/rendering/renderer_rd/shaders/effects/overhead_map.glsl
+new file mode 100644
+index 000000000..6185cc8ef
+--- /dev/null
++++ b/servers/rendering/renderer_rd/shaders/effects/overhead_map.glsl
+@@ -0,0 +1,59 @@
++#[compute]
++
++#version 450
++
++#VERSION_DEFINES
++
++// Mariner G1a: heights of the overhead map (Environment.overhead_map_*). The depth pass from above writes the
++// normalized height (0 at the bottom of the box - also where nothing was drawn -, 1 at the top); COPY puts it into
++// mipmap 0 of an RG16 UNORM texture, DOWNSAMPLE makes the next mipmap from 2x2: r the average (how much of the
++// footprint is covered, for roofs and decks), g the maximum (walls and posts do not thin out). The maximum is dilated by
++// a texel at every level (3x3 in COPY, the 2x2 block plus its ring in DOWNSAMPLE): a wall one texel thin otherwise
++// lost half its height to the bilinear filter between it and the empty texels next to it. The sky occlusion samples
++// far rings from the coarse mipmaps.
++
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++layout(push_constant, std430) uniform Params {
++	ivec2 size; // Of the destination.
++	ivec2 pad;
++}
++params;
++
++#ifdef MODE_COPY
++layout(set = 0, binding = 0) uniform sampler2D source_depth;
++#else
++layout(rg16, set = 0, binding = 0) uniform restrict readonly image2D source_height;
++#endif
++layout(rg16, set = 0, binding = 1) uniform restrict writeonly image2D dest_height;
++
++void main() {
++	ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
++	if (any(greaterThanEqual(pos, params.size))) {
++		return;
++	}
++#ifdef MODE_COPY
++	ivec2 src_size = textureSize(source_depth, 0);
++	float d = clamp(texelFetch(source_depth, pos, 0).r, 0.0, 1.0);
++	float m = d;
++	for (int y = -1; y <= 1; y++) {
++		for (int x = -1; x <= 1; x++) {
++			m = max(m, texelFetch(source_depth, clamp(pos + ivec2(x, y), ivec2(0), src_size - 1), 0).r);
++		}
++	}
++	vec2 h = vec2(d, clamp(m, 0.0, 1.0));
++#else
++	ivec2 src_size = imageSize(source_height);
++	ivec2 p = pos * 2;
++	ivec2 q = min(p + 1, src_size - 1);
++	float avg = 0.25 * (imageLoad(source_height, p).r + imageLoad(source_height, ivec2(q.x, p.y)).r + imageLoad(source_height, ivec2(p.x, q.y)).r + imageLoad(source_height, q).r);
++	float m = 0.0;
++	for (int y = -1; y <= 2; y++) {
++		for (int x = -1; x <= 2; x++) {
++			m = max(m, imageLoad(source_height, clamp(p + ivec2(x, y), ivec2(0), src_size - 1)).g);
++		}
++	}
++	vec2 h = vec2(avg, m);
++#endif
++	imageStore(dest_height, pos, vec4(h, 0.0, 0.0));
++}
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index 9473fe792..65e67bf4e 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -2073,6 +2073,21 @@ void fragment_shader(in SceneData scene_data) {
+ #endif // !USE_LIGHTMAP
+ 
+ #ifndef USE_LIGHTMAP
++	// Mariner G1a: sky occlusion from the overhead map (Environment.overhead_map_*): the sky / color ambient light and
++	// the sky reflection, under roofs, decks, bridges and between walls (CryEngine HeightMapAO). Not where GI applies
++	// (SDFGI, VoxelGI, GI buffers, DDGI: they see the occluders themselves); reflection probes come after and replace
++	// the sky reflection where they apply.
++	if (OVERHEAD_MAP.params.w > 0.5 && !bool((ddgi_block.volumes[DDGI_VOLUME_WORLD].grid_min.w | ddgi_block.volumes[DDGI_VOLUME_LOCAL].grid_min.w) & DDGI_FLAG_ACTIVE) && !bool(instances.data[instance_index].flags & (INSTANCE_FLAGS_USE_SDFGI | INSTANCE_FLAGS_USE_VOXEL_GI | INSTANCE_FLAGS_USE_GI_BUFFERS))) {
++		vec3 overhead_world = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
++		vec3 overhead_normal = normalize(mat3(inv_view_matrix) * normal);
++		float sky_visibility = overhead_map_sky_visibility(overhead_world, overhead_normal);
++		ambient_light *= sky_visibility;
++		indirect_specular_light *= sky_visibility;
++#ifdef LIGHT_CLEARCOAT_USED
++		cc_specular_light *= sky_visibility;
++#endif
++	}
++
+ 	// Mariner E12: DDGI probes replace the sky / color ambient light (not SDFGI or VoxelGI where those apply). The
+ 	// probes have no specular part: the sky reflection is darkened where the probes' sky channel sees less light than
+ 	// the sky gives (interiors, under the deck; lamps inside do not bring the sky reflection back). DG3: the sky and
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+index 6106992a9..95696d199 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+@@ -506,6 +506,16 @@ layout(set = 1, binding = 49) uniform texture2D translucent_shadow_distance; //
+ layout(set = 1, binding = 50) uniform texture2D restir_diffuse; // Mariner E20: demodulated diffuse light of the ReSTIR lights.
+ layout(set = 1, binding = 51) uniform texture2D restir_specular; // Mariner E20: specular without Fresnel (rgb), Fresnel weight (a).
+ layout(set = 1, binding = 52) uniform texture2D restir_shadow_mask; // Mariner E20b: ray traced shadows of directional lights (r, g).
++// Mariner G1a: the overhead map (inactive: OverheadMapData.params.w = 0).
++#include "../overhead_map_data_inc.glsl"
++layout(set = 1, binding = 53, std140) uniform OverheadMapBlock {
++	OverheadMapData data;
++}
++overhead_map_block;
++layout(set = 1, binding = 54) uniform texture2D overhead_map_height_texture;
++#define OVERHEAD_MAP overhead_map_block.data
++#define OVERHEAD_HEIGHT overhead_map_height_texture
++#include "../overhead_map_inc.glsl"
+ #define DDGI_VOLUMES ddgi_block.volumes
+ #define DDGI_IRRADIANCE_0 ddgi_irradiance_world
+ #define DDGI_DISTANCE_0 ddgi_distance_world
+diff --git a/servers/rendering/renderer_rd/shaders/overhead_map_data_inc.glsl b/servers/rendering/renderer_rd/shaders/overhead_map_data_inc.glsl
+new file mode 100644
+index 000000000..b7b39a7f0
+--- /dev/null
++++ b/servers/rendering/renderer_rd/shaders/overhead_map_data_inc.glsl
+@@ -0,0 +1,8 @@
++// Mariner G1a: the uniform data of the overhead map (OverheadMap::UBO in effects/overhead_map.h, std140).
++
++struct OverheadMapData {
++	vec4 box_min; // xyz: the box's minimum (world), w: texel size (m).
++	vec4 box_size; // x: size (m), y: height (m), z: 1 / size, w: 1 / height.
++	vec4 params; // x: sky occlusion amount, y: radius (m), z: bias (m), w: active (1 / 0).
++	vec4 params2; // x: mipmap count.
++};
+diff --git a/servers/rendering/renderer_rd/shaders/overhead_map_inc.glsl b/servers/rendering/renderer_rd/shaders/overhead_map_inc.glsl
+new file mode 100644
+index 000000000..66c1305fb
+--- /dev/null
++++ b/servers/rendering/renderer_rd/shaders/overhead_map_inc.glsl
+@@ -0,0 +1,91 @@
++// Mariner G1a: the overhead map (Environment.overhead_map_*) - the scene from above around the camera as normalized
++// heights with averaged mipmaps (effects/overhead_map.cpp). Needs, before the include: OVERHEAD_MAP - the
++// OverheadMapData (overhead_map_data_inc.glsl), OVERHEAD_HEIGHT - the heights (texture2D), and
++// SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP.
++
++// Heights of the map (world, meters) at p_xz over a footprint of about 2^p_lod texels: x the average (the covered part of
++// the footprint), y the maximum.
++vec2 overhead_map_heights(vec2 p_xz, float p_lod) {
++	vec2 uv = (p_xz - OVERHEAD_MAP.box_min.xz) * OVERHEAD_MAP.box_size.z;
++	return OVERHEAD_MAP.box_min.y + textureLod(sampler2D(OVERHEAD_HEIGHT, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), uv, p_lod).rg * OVERHEAD_MAP.box_size.y;
++}
++
++bool overhead_map_inside(vec3 p_world) {
++	vec3 rel = p_world - OVERHEAD_MAP.box_min.xyz;
++	return OVERHEAD_MAP.params.w > 0.5 && all(greaterThanEqual(rel.xz, vec2(0.0))) && all(lessThan(rel.xz, vec2(OVERHEAD_MAP.box_size.x))) && rel.y >= 0.0 && rel.y < OVERHEAD_MAP.box_size.y;
++}
++
++// Sky visibility of a point, cosine weighted about the up axis (1 = the open sky; outside the map 1). The point is moved
++// off its surface along p_normal (world) by the bias plus 1.5 texels: walls do not sample the roof above their own edge.
++// Per direction (8), rings at radii from 2 texels to the radius (geometric, footprint a quarter of the radius). The map
++// is a height field, so whether the point itself is covered tells an overhang from a wall; both cases are computed and
++// blended by how much of a 4 texel footprint around the point the cover takes (a roof - all of it, the edge of a roof -
++// half, the top of a thin wall next to the point - little: no seams at edges and wall feet):
++// * open: walls from the ground up to the largest elevation of the maximum heights (the horizon);
++// * covered (under a roof, a deck, a bridge): the cover reaches as far as its average over the footprint is above half
++//   its height over the point (the edge interpolated between rings); the occluder spans from the elevation of its edge
++//   up to the zenith; walls beyond it as above, from the rings whose footprint is past the edge.
++// The sky is seen between the horizon and the edge: cos^2(horizon) - cos^2(edge) (cosine weighted, elevations).
++float overhead_map_sky_visibility(vec3 p_world, vec3 p_normal) {
++	float texel = OVERHEAD_MAP.box_min.w;
++	vec3 p = p_world + p_normal * (OVERHEAD_MAP.params.z + texel * 1.5);
++	if (!overhead_map_inside(p)) {
++		return 1.0;
++	}
++	const int DIRECTIONS = 8;
++	const int RINGS = 8;
++	float radius = max(OVERHEAD_MAP.params.y, texel * 4.0);
++	float r0 = texel * 2.0;
++	float ratio = pow(radius / r0, 1.0 / float(RINGS - 1));
++	float max_lod = OVERHEAD_MAP.params2.x - 1.0;
++	float receiver = p.y;
++
++	// The cover over the point: its height (the maximum) and the part of the footprint it takes (the average). A cover
++	// is higher than the bias over the point: the foot of a wall moves sideways off its surface at the ground's height,
++	// where the ground itself (a millimeter higher in the 16 bit map) would cover it as far as the radius.
++	float cover = overhead_map_heights(p.xz, 0.0).y - receiver;
++	float covered_part = cover > max(OVERHEAD_MAP.params.z, 0.05) ? clamp((overhead_map_heights(p.xz, min(2.0, max_lod)).x - receiver) / cover, 0.0, 1.0) : 0.0;
++	float covered = smoothstep(0.3, 0.7, covered_part);
++
++	float visible = 0.0;
++	for (int d = 0; d < DIRECTIONS; d++) {
++		float a = (float(d) + 0.5) * (6.28318530718 / float(DIRECTIONS));
++		vec2 dir = vec2(cos(a), sin(a));
++		float sin2_open = 0.0; // Horizon of the open case.
++		float sin2_horizon = 0.0; // Horizon past the edge of the cover.
++		float cos2_edge = 0.0;
++		float edge = 0.0;
++		bool in_cover = covered > 0.0;
++		float f_prev = 1.0; // Covered part at the point.
++		float r_prev = r0 / ratio;
++		float r = r0;
++		for (int k = 0; k < RINGS; k++) {
++			float lod = clamp(log2(max(r * 0.25 / texel, 1.0)), 0.0, max_lod);
++			vec2 h = overhead_map_heights(p.xz + dir * r, lod) - receiver;
++			float sin2 = h.y > 0.0 ? (h.y * h.y) / (h.y * h.y + r * r) : 0.0;
++			sin2_open = max(sin2_open, sin2);
++			if (in_cover) {
++				float f = h.x / cover;
++				if (f <= 0.5) {
++					// The edge where the cover drops to half, between the previous ring and this one (log radius).
++					float t = clamp((f_prev - 0.5) / max(f_prev - f, 1e-4), 0.0, 1.0);
++					edge = r_prev * pow(ratio, t);
++					cos2_edge = (edge * edge) / (edge * edge + cover * cover);
++					in_cover = false;
++				}
++				f_prev = f;
++			} else if (r * 0.75 - texel * 2.0 > edge) {
++				// Walls: not the cover itself, whose maximum (dilated over the footprint) reaches past its edge.
++				sin2_horizon = max(sin2_horizon, sin2);
++			}
++			r_prev = r;
++			r *= ratio;
++		}
++		float visible_open = 1.0 - sin2_open;
++		// Covered as far as the radius: no sky; else cos^2(horizon) - cos^2(edge), with cos^2 = 1 - sin^2.
++		float visible_covered = in_cover ? 0.0 : max((1.0 - sin2_horizon) - cos2_edge, 0.0);
++		visible += mix(visible_open, visible_covered, covered);
++	}
++	visible /= float(DIRECTIONS);
++	return mix(1.0, visible, OVERHEAD_MAP.params.x);
++}
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_data_rd.h b/servers/rendering/renderer_rd/storage_rd/render_data_rd.h
+index 71f42e5e0..d507ff21b 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_data_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_data_rd.h
+@@ -105,4 +105,5 @@ public:
+ 	bool restir_active = false; // Mariner E20: ReSTIR DI lights this frame's opaque pass (decided after the TLAS build).
+ 	/* Mariner E12 DG2: DDGI probe volume of the scenario (ship), nullptr for reflection probes. */
+ 	const RendererSceneRender::DDGIVolumeData *ddgi_volume = nullptr;
++	const RendererSceneRender::OverheadMapData *overhead_map = nullptr; // Mariner G1a.
+ };
+diff --git a/servers/rendering/renderer_scene_cull.cpp b/servers/rendering/renderer_scene_cull.cpp
+index f98de1879..c5c82a765 100644
+--- a/servers/rendering/renderer_scene_cull.cpp
++++ b/servers/rendering/renderer_scene_cull.cpp
+@@ -4199,11 +4199,41 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
+ 	scene_render->gpu_occlusion = gpu_occlusion.buffer ? &gpu_occlusion : nullptr; // Mariner E25b.
+ 	scene_render->raytracing_lights = cull.rt_enabled ? &scene_cull_result.rt_light_instances : nullptr;
+ 	scene_render->ddgi_volume = p_reflection_probe.is_null() ? &scenario->ddgi_volume : nullptr;
++	// Mariner G1a: the overhead map of the camera (not for reflection probes).
++	scene_render->overhead_map = nullptr;
++	if (p_reflection_probe.is_null() && p_render_buffers.is_valid() && scene_render->is_environment(p_environment)) {
++		overhead_map_data.settings = scene_render->environment_get_overhead_map(p_environment);
++		if (overhead_map_data.settings.enabled) {
++			RendererEnvironmentStorage::overhead_map_region(p_camera_data->main_transform.origin, overhead_map_data.settings.size, overhead_map_data.settings.height, overhead_map_data.settings.resolution, overhead_map_data.box_min, overhead_map_data.box_max);
++			overhead_map_data.instances.clear();
++			struct CullOverhead {
++				PagedArray<RenderGeometryInstance *> *result;
++				uint32_t mask;
++				_FORCE_INLINE_ bool operator()(void *p_data) {
++					Instance *instance = (Instance *)p_data;
++					if (instance->visible && (instance->layer_mask & mask) && ((1 << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK & ~(1 << RSE::INSTANCE_PARTICLES))) && instance->base_data) {
++						InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(instance->base_data);
++						if (geom->geometry_instance) {
++							result->push_back(geom->geometry_instance);
++						}
++					}
++					return false;
++				}
++			};
++			CullOverhead cull_overhead;
++			cull_overhead.result = &overhead_map_data.instances;
++			cull_overhead.mask = overhead_map_data.settings.cull_mask & p_visible_layers;
++			scenario->indexers[Scenario::INDEXER_GEOMETRY].aabb_query(AABB(overhead_map_data.box_min, overhead_map_data.box_max - overhead_map_data.box_min), cull_overhead);
++			scene_render->overhead_map = &overhead_map_data;
++		}
++	}
+ 	scene_render->render_scene(p_render_buffers, p_camera_data, prev_camera_data, scene_cull_result.geometry_instances, scene_cull_result.light_instances, scene_cull_result.reflections, scene_cull_result.voxel_gi_instances, scene_cull_result.decals, scene_cull_result.lightmaps, scene_cull_result.fog_volumes, p_environment, camera_attributes, p_compositor, p_shadow_atlas, occluders_tex, p_reflection_probe.is_valid() ? RID() : scenario->reflection_atlas, p_reflection_probe, p_reflection_probe_pass, p_screen_mesh_lod_threshold, render_shadow_data, max_shadows_used, render_sdfgi_data, cull.sdfgi.region_count, p_window_output_max_value, &sdfgi_update_data, r_render_info);
+ 	scene_render->raytracing_instances = nullptr;
+ 	scene_render->gpu_occlusion = nullptr;
+ 	scene_render->raytracing_lights = nullptr;
+ 	scene_render->ddgi_volume = nullptr;
++	scene_render->overhead_map = nullptr;
++	overhead_map_data.instances.clear();
+ 
+ 	if (p_viewport.is_valid()) {
+ 		RSG::viewport->viewport_set_prev_camera_data(p_viewport, p_camera_data);
+@@ -5284,6 +5314,7 @@ RendererSceneCull::RendererSceneCull() {
+ 	}
+ 
+ 	scene_cull_result.init(&rid_cull_page_pool, &geometry_instance_cull_page_pool, &instance_cull_page_pool);
++	overhead_map_data.instances.set_page_pool(&geometry_instance_cull_page_pool); // Mariner G1a.
+ 	scene_cull_result_threads.resize(WorkerThreadPool::get_singleton()->get_thread_count());
+ 	for (InstanceCullResult &thread : scene_cull_result_threads) {
+ 		thread.init(&rid_cull_page_pool, &geometry_instance_cull_page_pool, &instance_cull_page_pool);
+diff --git a/servers/rendering/renderer_scene_cull.h b/servers/rendering/renderer_scene_cull.h
+index 179d13e22..a15a1917d 100644
+--- a/servers/rendering/renderer_scene_cull.h
++++ b/servers/rendering/renderer_scene_cull.h
+@@ -946,6 +946,7 @@ public:
+ 
+ 	PagedArrayPool<Instance *> instance_cull_page_pool;
+ 	PagedArrayPool<RenderGeometryInstance *> geometry_instance_cull_page_pool;
++	RendererSceneRender::OverheadMapData overhead_map_data; // Mariner G1a.
+ 	PagedArrayPool<RID> rid_cull_page_pool;
+ 
+ 	PagedArray<Instance *> instance_cull_result;
+@@ -1578,6 +1579,7 @@ public:
+ 	PASS3(environment_set_ddgi_update, RID, int, bool)
+ 	PASS3(environment_set_ddgi_channels, RID, float, float)
+ 	PASS4(environment_set_ddgi_sea, RID, bool, float, const Color &)
++	PASS9(environment_set_overhead_map, RID, bool, float, float, int, uint32_t, float, float, float) // Mariner G1a.
+ 	PASS4(environment_set_ssao_gtao, RID, bool, bool, float)
+ 	PASS13(environment_set_color_grading, RID, bool, float, float, const Color &, const Color &, const Color &, const Vector4 &, const Vector3 &, const Vector3 &, const Vector3 &, float, bool)
+ 	PASS5(environment_set_color_grading_night_vision, RID, float, const Color &, float, float)
+diff --git a/servers/rendering/renderer_scene_render.cpp b/servers/rendering/renderer_scene_render.cpp
+index 8fdd67f58..ae23fac02 100644
+--- a/servers/rendering/renderer_scene_render.cpp
++++ b/servers/rendering/renderer_scene_render.cpp
+@@ -801,6 +801,15 @@ void RendererSceneRender::environment_set_ddgi_sea(RID p_env, bool p_enable, flo
+ 	environment_storage.environment_set_ddgi_sea(p_env, p_enable, p_level, p_color);
+ }
+ 
++// Mariner G1a.
++void RendererSceneRender::environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias) {
++	environment_storage.environment_set_overhead_map(p_env, p_enable, p_size, p_height, p_resolution, p_cull_mask, p_sky_occlusion, p_sky_occlusion_radius, p_bias);
++}
++
++RendererEnvironmentStorage::OverheadMapSettings RendererSceneRender::environment_get_overhead_map(RID p_env) const {
++	return environment_storage.environment_get_overhead_map(p_env);
++}
++
+ bool RendererSceneRender::environment_get_ddgi_enabled(RID p_env) const {
+ 	return environment_storage.environment_get_ddgi_enabled(p_env);
+ }
+diff --git a/servers/rendering/renderer_scene_render.h b/servers/rendering/renderer_scene_render.h
+index 9fdabf9de..e624734b7 100644
+--- a/servers/rendering/renderer_scene_render.h
++++ b/servers/rendering/renderer_scene_render.h
+@@ -270,6 +270,8 @@ public:
+ 	bool environment_get_ddgi_enabled(RID p_env) const;
+ 	void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy);
+ 	void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color);
++	void environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias); // Mariner G1a.
++	RendererEnvironmentStorage::OverheadMapSettings environment_get_overhead_map(RID p_env) const;
+ 	void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness);
+ 	void environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise); // Mariner E20.
+ 	bool environment_get_ssao_gtao(RID p_env) const;
+@@ -407,6 +409,16 @@ public:
+ 		int probes_per_frame = 0;
+ 	};
+ 	const DDGIVolumeData *ddgi_volume = nullptr;
++
++	// Mariner G1a: the overhead map of this camera (Environment.overhead_map_*): its box and the geometry in it (the
++	// cull mask, all but particles), culled by RendererSceneCull for the next render_scene() call.
++	struct OverheadMapData {
++		RendererEnvironmentStorage::OverheadMapSettings settings;
++		Vector3 box_min;
++		Vector3 box_max;
++		PagedArray<RenderGeometryInstance *> instances;
++	};
++	const OverheadMapData *overhead_map = nullptr;
+ 	// Whether the renderer can build a raytracing scene (Forward+, ray query support, project setting on).
+ 	virtual bool raytracing_scene_is_supported() const { return false; }
+ 	virtual void set_time(double p_time, double p_step) = 0;
+diff --git a/servers/rendering/rendering_method.h b/servers/rendering/rendering_method.h
+index de72c7825..22bf71795 100644
+--- a/servers/rendering/rendering_method.h
++++ b/servers/rendering/rendering_method.h
+@@ -337,6 +337,7 @@ public:
+ 	virtual void environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation) = 0;
+ 	virtual void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy) = 0;
+ 	virtual void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) = 0;
++	virtual void environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias) = 0; // Mariner G1a.
+ 	virtual void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness = 0.5) = 0;
+ 	virtual void environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping) = 0; // Mariner F3.
+ 	virtual void environment_set_color_grading_night_vision(RID p_env, float p_amount, const Color &p_tint, float p_start, float p_end) = 0; // Mariner F3b.
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index ff1ddfdb2..f0b76b3bd 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -3177,6 +3177,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("environment_set_ddgi_update", "env", "probes_per_frame", "relocation"), &RenderingServer::environment_set_ddgi_update);
+ 	ClassDB::bind_method(D_METHOD("environment_set_ddgi_channels", "env", "sky_energy", "lights_energy"), &RenderingServer::environment_set_ddgi_channels);
+ 	ClassDB::bind_method(D_METHOD("environment_set_ddgi_sea", "env", "enable", "level", "color"), &RenderingServer::environment_set_ddgi_sea);
++	ClassDB::bind_method(D_METHOD("environment_set_overhead_map", "env", "enable", "size", "height", "resolution", "cull_mask", "sky_occlusion", "sky_occlusion_radius", "bias"), &RenderingServer::environment_set_overhead_map); // Mariner G1a.
+ 	ClassDB::bind_method(D_METHOD("environment_set_ssao_gtao", "env", "enable", "bent_normals", "thickness"), &RenderingServer::environment_set_ssao_gtao, DEFVAL(0.5));
+ 	ClassDB::bind_method(D_METHOD("environment_set_color_grading", "env", "enable", "temperature", "tint", "shadows", "midtones", "highlights", "tonal_ranges", "slope", "offset", "power", "saturation", "gamut_mapping"), &RenderingServer::environment_set_color_grading);
+ 	ClassDB::bind_method(D_METHOD("environment_set_color_grading_night_vision", "env", "amount", "tint", "start", "end"), &RenderingServer::environment_set_color_grading_night_vision);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 964768cc2..2b53cf2fc 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -701,6 +701,7 @@ public:
+ 	virtual void environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation) = 0;
+ 	virtual void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy) = 0;
+ 	virtual void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) = 0;
++	virtual void environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias) = 0; // Mariner G1a.
+ 	// Mariner E18: ground truth ambient occlusion with bent normals in place of the stock SSAO.
+ 	virtual void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness = 0.5) = 0;
+ 	virtual void environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping) = 0; // Mariner F3.
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 362738419..64875209f 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -912,6 +912,7 @@ public:
+ 	FUNC3(environment_set_ddgi_update, RID, int, bool)
+ 	FUNC3(environment_set_ddgi_channels, RID, float, float)
+ 	FUNC4(environment_set_ddgi_sea, RID, bool, float, const Color &)
++	FUNC9(environment_set_overhead_map, RID, bool, float, float, int, uint32_t, float, float, float) // Mariner G1a.
+ 	FUNC4(environment_set_ssao_gtao, RID, bool, bool, float)
+ 	FUNC13(environment_set_color_grading, RID, bool, float, float, const Color &, const Color &, const Color &, const Vector4 &, const Vector3 &, const Vector3 &, const Vector3 &, float, bool)
+ 	FUNC5(environment_set_color_grading_night_vision, RID, float, const Color &, float, float)
+diff --git a/servers/rendering/storage/environment_storage.cpp b/servers/rendering/storage/environment_storage.cpp
+index 0bd1ea1db..3c3650374 100644
+--- a/servers/rendering/storage/environment_storage.cpp
++++ b/servers/rendering/storage/environment_storage.cpp
+@@ -1302,3 +1302,34 @@ float RendererEnvironmentStorage::environment_get_ssao_gtao_thickness(RID p_env)
+ 	ERR_FAIL_NULL_V(env, 0.5);
+ 	return env->ssao_gtao_thickness;
+ }
++
++// Overhead map (Mariner G1a).
++
++void RendererEnvironmentStorage::overhead_map_region(const Vector3 &p_camera, float p_size, float p_height, int p_resolution, Vector3 &r_min, Vector3 &r_max) {
++	const float texel = p_size / float(MAX(p_resolution, 1));
++	const float cx = Math::round(p_camera.x / texel) * texel;
++	const float cz = Math::round(p_camera.z / texel) * texel;
++	const float top = Math::ceil(p_camera.y + p_height * 0.5f);
++	r_min = Vector3(cx - p_size * 0.5f, top - p_height, cz - p_size * 0.5f);
++	r_max = Vector3(cx + p_size * 0.5f, top, cz + p_size * 0.5f);
++}
++
++void RendererEnvironmentStorage::environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias) {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL(env);
++	OverheadMapSettings &o = env->overhead_map;
++	o.enabled = p_enable;
++	o.size = CLAMP(p_size, 16.0f, 8192.0f);
++	o.height = CLAMP(p_height, 4.0f, 4096.0f);
++	o.resolution = CLAMP(int(Math::next_power_of_2(uint32_t(MAX(p_resolution, 1)))), 128, 4096);
++	o.cull_mask = p_cull_mask;
++	o.sky_occlusion = CLAMP(p_sky_occlusion, 0.0f, 1.0f);
++	o.sky_occlusion_radius = CLAMP(p_sky_occlusion_radius, 0.5f, o.size * 0.5f);
++	o.bias = CLAMP(p_bias, 0.0f, 16.0f);
++}
++
++RendererEnvironmentStorage::OverheadMapSettings RendererEnvironmentStorage::environment_get_overhead_map(RID p_env) const {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL_V(env, OverheadMapSettings());
++	return env->overhead_map;
++}
+diff --git a/servers/rendering/storage/environment_storage.h b/servers/rendering/storage/environment_storage.h
+index 585e811ae..59976109a 100644
+--- a/servers/rendering/storage/environment_storage.h
++++ b/servers/rendering/storage/environment_storage.h
+@@ -107,6 +107,26 @@ private:
+ 	static RendererEnvironmentStorage *singleton;
+ 
+ 	// Environment
++public:
++	// Mariner G1a: the depth of the scene from above around the camera (Environment.overhead_map_*), for the sky
++	// occlusion of the ambient light and reflections (CryEngine HeightMapAO), rain and snow cover.
++	struct OverheadMapSettings {
++		bool enabled = false;
++		float size = 512.0; // Meters, square.
++		float height = 256.0; // Meters, from the bottom to the top of the box.
++		int resolution = 1024; // Texels per side.
++		uint32_t cull_mask = 0xFFFFF;
++		float sky_occlusion = 1.0;
++		float sky_occlusion_radius = 16.0; // Meters.
++		float bias = 0.3; // Meters.
++	};
++
++	// The box of the map for a camera: the center snapped to whole texels (no shimmering when the camera moves), half
++	// the height above and half below the camera, the top snapped to whole meters. Points above or below the box get
++	// no occlusion.
++	static void overhead_map_region(const Vector3 &p_camera, float p_size, float p_height, int p_resolution, Vector3 &r_min, Vector3 &r_max);
++
++private:
+ 	struct Environment {
+ 		// Note, we capture and store all environment parameters received from Godot here.
+ 		// Not all renderers support all effects and should just ignore the bits they don't support.
+@@ -262,6 +282,9 @@ private:
+ 		bool ddgi_sea = false;
+ 		float ddgi_sea_level = 0.0;
+ 		Color ddgi_sea_color = Color(0.02, 0.08, 0.1);
++
++		// Overhead map (Mariner G1a).
++		OverheadMapSettings overhead_map;
+ 	};
+ 
+ 	mutable RID_Owner<Environment, true> environment_owner;
+@@ -470,4 +493,8 @@ public:
+ 	bool environment_get_ddgi_sea(RID p_env) const;
+ 	float environment_get_ddgi_sea_level(RID p_env) const;
+ 	Color environment_get_ddgi_sea_color(RID p_env) const;
++
++	// Overhead map (Mariner G1a).
++	void environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias);
++	OverheadMapSettings environment_get_overhead_map(RID p_env) const;
+ };
+diff --git a/tests/mariner/test_mariner_g1.cpp b/tests/mariner/test_mariner_g1.cpp
+new file mode 100644
+index 000000000..e0da9e380
+--- /dev/null
++++ b/tests/mariner/test_mariner_g1.cpp
+@@ -0,0 +1,121 @@
++/**************************************************************************/
++/*  test_mariner_g1.cpp                                                   */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_g1)
++
++#include "core/object/class_db.h"
++#include "scene/resources/environment.h"
++#include "servers/rendering/renderer_rd/effects/overhead_map.h"
++#include "servers/rendering/rendering_server.h"
++#include "servers/rendering/storage/environment_storage.h"
++
++// Mariner engine patch G1a: the overhead map (Environment.overhead_map_*) - the depth of the scene from above around
++// the camera - and the sky occlusion of the ambient light and the sky reflection from it (Forward+; images on
++// lavapipe: engine/tests/g/overhead_map.gd).
++
++namespace TestMarinerG1 {
++
++TEST_CASE("[Mariner][G1a] Environment overhead map properties") {
++	Ref<Environment> env;
++	env.instantiate();
++	CHECK_FALSE(env->is_overhead_map_enabled());
++	CHECK(env->get_overhead_map_size() == doctest::Approx(512.0));
++	CHECK(env->get_overhead_map_height() == doctest::Approx(256.0));
++	CHECK(env->get_overhead_map_resolution() == 1024);
++	CHECK(env->get_overhead_map_cull_mask() == 0xFFFFFu);
++	CHECK(env->get_overhead_map_sky_occlusion() == doctest::Approx(1.0));
++	CHECK(env->get_overhead_map_sky_occlusion_radius() == doctest::Approx(16.0));
++	CHECK(env->get_overhead_map_bias() == doctest::Approx(0.3));
++
++	// Limits: the resolution a power of two in 128..4096, the size and height positive, the amount in 0..1.
++	env->set_overhead_map_resolution(1000);
++	CHECK(env->get_overhead_map_resolution() == 1024);
++	env->set_overhead_map_resolution(16);
++	CHECK(env->get_overhead_map_resolution() == 128);
++	env->set_overhead_map_resolution(100000);
++	CHECK(env->get_overhead_map_resolution() == 4096);
++	env->set_overhead_map_size(1.0);
++	CHECK(env->get_overhead_map_size() == doctest::Approx(16.0));
++	env->set_overhead_map_height(-5.0);
++	CHECK(env->get_overhead_map_height() == doctest::Approx(4.0));
++	env->set_overhead_map_sky_occlusion(2.0);
++	CHECK(env->get_overhead_map_sky_occlusion() == doctest::Approx(1.0));
++	env->set_overhead_map_bias(-1.0);
++	CHECK(env->get_overhead_map_bias() == doctest::Approx(0.0));
++
++	List<PropertyInfo> props;
++	ClassDB::get_property_list("Environment", &props);
++	int found = 0;
++	for (const PropertyInfo &pi : props) {
++		if (pi.name.begins_with("overhead_map_")) {
++			found++;
++		}
++	}
++	CHECK(found == 8);
++
++	MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_overhead_map");
++	REQUIRE(m != nullptr);
++	CHECK(m->get_argument_count() == 9);
++}
++
++TEST_CASE("[Mariner][G1a] Overhead map region follows the camera in whole texels") {
++	Vector3 mn, mx;
++	// 512 m, 1024 texels: 0.5 m texels; half the height above the camera, the top in whole meters.
++	RendererEnvironmentStorage::overhead_map_region(Vector3(10.3, 5.2, -7.7), 512.0, 256.0, 1024, mn, mx);
++	CHECK(mn.is_equal_approx(Vector3(10.5 - 256.0, 134.0 - 256.0, -7.5 - 256.0)));
++	CHECK(mx.is_equal_approx(Vector3(10.5 + 256.0, 134.0, -7.5 + 256.0)));
++	// Less than half a texel of camera motion: the same box (no shimmering).
++	Vector3 mn2, mx2;
++	RendererEnvironmentStorage::overhead_map_region(Vector3(10.45, 5.7, -7.6), 512.0, 256.0, 1024, mn2, mx2);
++	CHECK(mn2.is_equal_approx(mn));
++	CHECK(mx2.is_equal_approx(mx));
++	// The texel grid holds for any camera position.
++	RendererEnvironmentStorage::overhead_map_region(Vector3(-123.37, 0.0, 77.01), 512.0, 256.0, 1024, mn, mx);
++	CHECK(Math::is_zero_approx(Math::fposmod(mn.x, 0.5f)));
++	CHECK(Math::is_zero_approx(Math::fposmod(mn.z, 0.5f)));
++	CHECK((mx - mn).is_equal_approx(Vector3(512.0, 256.0, 512.0)));
++}
++
++TEST_CASE("[Mariner][G1a] Overhead map camera and uniform block") {
++	// The depth pass camera looks down from the top of the box, orthographic over the box.
++	Transform3D xform;
++	Projection proj;
++	RendererRD::OverheadMap::get_camera(Vector3(-10, -2, -20), Vector3(10, 6, 20), xform, proj);
++	CHECK(xform.origin.is_equal_approx(Vector3(0, 6, 0)));
++	CHECK((-xform.basis.get_column(Vector3::AXIS_Z)).is_equal_approx(Vector3(0, -1, 0)));
++	CHECK(proj.is_orthogonal());
++	CHECK(proj.get_z_far() == doctest::Approx(8.0));
++	// The block of the shader (overhead_map_data_inc.glsl: four vec4).
++	CHECK(sizeof(RendererRD::OverheadMap::UBO) == 64);
++}
++
++} // namespace TestMarinerG1
+-- 
+2.43.0
+

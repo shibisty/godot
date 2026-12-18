@@ -1,0 +1,437 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 20 Nov 2026 20:20:00 +0000
+Subject: [PATCH] Mariner AU1b: one parametric band (peaking EQ) on a voice
+
+Outdoors, porous ground takes a band of 125 Hz - 1 kHz out of a distant sound
+(ISO 9613-2, ground attenuation: up to 13-14 dB at 250-500 Hz over 300 m with
+source and receiver at 1.7 m). A voice of AU1 had a low-pass and its volume
+only, so the dip became a broadband cut.
+
+AudioStreamPlayer3D.peak_eq_hz / peak_eq_db / peak_eq_q: one peaking band
+(Audio EQ Cookbook) after the air filter and the free low-pass of the voice,
+once per voice on the source frames; 0 dB = off (default). Coefficients move to
+the new ones over a mix (linearly: the stability region of a biquad is convex).
+AudioAir::peak_coeffs / peak_db; AudioServer::set_playback_peak_eq.
+
+---
+diff --git a/doc/classes/AudioStreamPlayer3D.xml b/doc/classes/AudioStreamPlayer3D.xml
+index ba2607b..783ad01 100644
+--- a/doc/classes/AudioStreamPlayer3D.xml
++++ b/doc/classes/AudioStreamPlayer3D.xml
+@@ -105,6 +105,15 @@
+ 			Two speaker stereo arrangements implement the [url=https://webaudio.github.io/web-audio-api/#stereopanner-algorithm]WebAudio standard for StereoPannerNode Panning[/url] where the volume is cosine of half the azimuth angle to the ear.
+ 			For other speaker arrangements such as the 5.1 and 7.1 the SPCAP (Speaker-Placement Correction Amplitude) algorithm is implemented.
+ 		</member>
++		<member name="peak_eq_db" type="float" setter="set_peak_eq_db" getter="get_peak_eq_db" default="0.0">
++			Gain of a parametric band (peaking equalizer) on the sound at [member peak_eq_hz], for example a negative one for the dip a porous ground causes between about 125 Hz and 1 kHz. [code]0.0[/code] disables it.
++		</member>
++		<member name="peak_eq_hz" type="float" setter="set_peak_eq_hz" getter="get_peak_eq_hz" default="500.0">
++			Center frequency of the parametric band, see [member peak_eq_db].
++		</member>
++		<member name="peak_eq_q" type="float" setter="set_peak_eq_q" getter="get_peak_eq_q" default="1.0">
++			Quality factor of the parametric band: higher values make it narrower ([code]1.4[/code] is about one octave wide).
++		</member>
+ 		<member name="pitch_scale" type="float" setter="set_pitch_scale" getter="get_pitch_scale" default="1.0">
+ 			The pitch and the tempo of the audio, as a multiplier of the audio sample's sample rate.
+ 		</member>
+diff --git a/scene/3d/audio_stream_player_3d.cpp b/scene/3d/audio_stream_player_3d.cpp
+index 86036a8..f423f45 100644
+--- a/scene/3d/audio_stream_player_3d.cpp
++++ b/scene/3d/audio_stream_player_3d.cpp
+@@ -295,7 +295,7 @@ void AudioStreamPlayer3D::_notification(int p_what) {
+ 				if (propagation_delay && nearest_listener_distance > 0.0f) {
+ 					delay = nearest_listener_distance / AudioServer::get_singleton()->get_speed_of_sound();
+ 				}
+-				AudioServer::get_singleton()->start_playback_stream(setplayback, bus_map, setplay.get(), actual_pitch_scale, linear_attenuation, attenuation_filter_cutoff_hz, delay, air_cutoff_hz, lowpass_cutoff_hz);
++				AudioServer::get_singleton()->start_playback_stream(setplayback, bus_map, setplay.get(), actual_pitch_scale, linear_attenuation, attenuation_filter_cutoff_hz, delay, air_cutoff_hz, lowpass_cutoff_hz, peak_eq_hz, peak_eq_db, peak_eq_q);
+ 				setplayback.unref();
+ 				setplay.set(-1);
+ 			}
+@@ -563,6 +563,7 @@ Vector<AudioFrame> AudioStreamPlayer3D::_update_panning() {
+ 	for (Ref<AudioStreamPlayback> &playback : internal->stream_playbacks) {
+ 		AudioServer::get_singleton()->set_playback_highshelf_params(playback, linear_attenuation, attenuation_filter_cutoff_hz);
+ 		AudioServer::get_singleton()->set_playback_voice_filter(playback, air_cutoff_hz, lowpass_cutoff_hz);
++		AudioServer::get_singleton()->set_playback_peak_eq(playback, peak_eq_hz, peak_eq_db, peak_eq_q);
+ 	}
+ 
+ 	bus_volumes.clear();
+@@ -816,6 +817,33 @@ float AudioStreamPlayer3D::get_lowpass_cutoff_hz() const {
+ 	return lowpass_cutoff_hz;
+ }
+ 
++void AudioStreamPlayer3D::set_peak_eq_hz(float p_hz) {
++	peak_eq_hz = CLAMP(p_hz, 20.0f, 20000.0f);
++	force_update_panning = true;
++}
++
++float AudioStreamPlayer3D::get_peak_eq_hz() const {
++	return peak_eq_hz;
++}
++
++void AudioStreamPlayer3D::set_peak_eq_db(float p_db) {
++	peak_eq_db = CLAMP(p_db, -40.0f, 24.0f);
++	force_update_panning = true;
++}
++
++float AudioStreamPlayer3D::get_peak_eq_db() const {
++	return peak_eq_db;
++}
++
++void AudioStreamPlayer3D::set_peak_eq_q(float p_q) {
++	peak_eq_q = CLAMP(p_q, 0.1f, 16.0f);
++	force_update_panning = true;
++}
++
++float AudioStreamPlayer3D::get_peak_eq_q() const {
++	return peak_eq_q;
++}
++
+ void AudioStreamPlayer3D::set_attenuation_model(AttenuationModel p_model) {
+ 	ERR_FAIL_INDEX((int)p_model, 4);
+ 	attenuation_model = p_model;
+@@ -962,6 +990,12 @@ void AudioStreamPlayer3D::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("is_propagation_delay_enabled"), &AudioStreamPlayer3D::is_propagation_delay_enabled);
+ 	ClassDB::bind_method(D_METHOD("set_lowpass_cutoff_hz", "hz"), &AudioStreamPlayer3D::set_lowpass_cutoff_hz);
+ 	ClassDB::bind_method(D_METHOD("get_lowpass_cutoff_hz"), &AudioStreamPlayer3D::get_lowpass_cutoff_hz);
++	ClassDB::bind_method(D_METHOD("set_peak_eq_hz", "hz"), &AudioStreamPlayer3D::set_peak_eq_hz);
++	ClassDB::bind_method(D_METHOD("get_peak_eq_hz"), &AudioStreamPlayer3D::get_peak_eq_hz);
++	ClassDB::bind_method(D_METHOD("set_peak_eq_db", "db"), &AudioStreamPlayer3D::set_peak_eq_db);
++	ClassDB::bind_method(D_METHOD("get_peak_eq_db"), &AudioStreamPlayer3D::get_peak_eq_db);
++	ClassDB::bind_method(D_METHOD("set_peak_eq_q", "q"), &AudioStreamPlayer3D::set_peak_eq_q);
++	ClassDB::bind_method(D_METHOD("get_peak_eq_q"), &AudioStreamPlayer3D::get_peak_eq_q);
+ 
+ 	ClassDB::bind_method(D_METHOD("set_attenuation_model", "model"), &AudioStreamPlayer3D::set_attenuation_model);
+ 	ClassDB::bind_method(D_METHOD("get_attenuation_model"), &AudioStreamPlayer3D::get_attenuation_model);
+@@ -1011,6 +1045,9 @@ void AudioStreamPlayer3D::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "air_absorption", PROPERTY_HINT_RANGE, "0,4,0.01"), "set_air_absorption", "get_air_absorption");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "propagation_delay"), "set_propagation_delay", "is_propagation_delay_enabled");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lowpass_cutoff_hz", PROPERTY_HINT_RANGE, "0,20500,1,suffix:Hz"), "set_lowpass_cutoff_hz", "get_lowpass_cutoff_hz");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "peak_eq_hz", PROPERTY_HINT_RANGE, "20,20000,1,exp,suffix:Hz"), "set_peak_eq_hz", "get_peak_eq_hz");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "peak_eq_db", PROPERTY_HINT_RANGE, "-40,24,0.1,suffix:dB"), "set_peak_eq_db", "get_peak_eq_db");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "peak_eq_q", PROPERTY_HINT_RANGE, "0.1,16,0.01"), "set_peak_eq_q", "get_peak_eq_q");
+ 	ADD_GROUP("Doppler", "doppler_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "doppler_tracking", PROPERTY_HINT_ENUM, "Disabled,Idle,Physics"), "set_doppler_tracking", "get_doppler_tracking");
+ 
+diff --git a/scene/3d/audio_stream_player_3d.h b/scene/3d/audio_stream_player_3d.h
+index edd229e..ab85184 100644
+--- a/scene/3d/audio_stream_player_3d.h
++++ b/scene/3d/audio_stream_player_3d.h
+@@ -116,6 +116,10 @@ private:
+ 	float air_absorption = 0.0f; // Multiplies the distance for the air filter; 0 = off.
+ 	bool propagation_delay = false;
+ 	float lowpass_cutoff_hz = 0.0f; // Free low-pass (occlusion), 0 = off.
++	// Mariner AU1b: one parametric band (peaking EQ), 0 dB = off.
++	float peak_eq_hz = 500.0f;
++	float peak_eq_db = 0.0f;
++	float peak_eq_q = 1.0f;
+ 	float nearest_listener_distance = -1.0f; // From the last _update_panning(), -1 = no listener in range.
+ 	float air_cutoff_hz = 0.0f;
+ 	float _get_air_cutoff_hz() const;
+@@ -211,6 +215,12 @@ public:
+ 	bool is_propagation_delay_enabled() const;
+ 	void set_lowpass_cutoff_hz(float p_hz);
+ 	float get_lowpass_cutoff_hz() const;
++	void set_peak_eq_hz(float p_hz);
++	float get_peak_eq_hz() const;
++	void set_peak_eq_db(float p_db);
++	float get_peak_eq_db() const;
++	void set_peak_eq_q(float p_q);
++	float get_peak_eq_q() const;
+ 
+ 	void set_attenuation_model(AttenuationModel p_model);
+ 	AttenuationModel get_attenuation_model() const;
+diff --git a/servers/audio/audio_air.h b/servers/audio/audio_air.h
+index a86c160..b04d964 100644
+--- a/servers/audio/audio_air.h
++++ b/servers/audio/audio_air.h
+@@ -186,4 +186,45 @@ struct Table {
+ 	}
+ };
+ 
++// Mariner AU1b: one parametric band of a voice (peaking EQ, Audio EQ Cookbook, R. Bristow-Johnson): gain_db at f0,
++// width by Q; for a ground dip (ISO 9613-2: porous ground takes 125 Hz - 1 kHz away) the gain is negative.
++struct Peak {
++	float b0 = 1.0f;
++	float b1 = 0.0f;
++	float b2 = 0.0f;
++	float a1 = 0.0f;
++	float a2 = 0.0f;
++	bool is_identity() const { return b0 == 1.0f && b1 == 0.0f && b2 == 0.0f && a1 == 0.0f && a2 == 0.0f; }
++};
++
++// Coefficients normalized by a0; identity when the band is off (|gain| < 0.05 dB, f0 outside 20 Hz - 0.45 rate).
++inline Peak peak_coeffs(double p_f0, double p_gain_db, double p_q, double p_rate) {
++	Peak k;
++	if (!(p_f0 > 20.0) || p_f0 >= p_rate * 0.45 || (p_gain_db < 0.05 && p_gain_db > -0.05)) {
++		return k;
++	}
++	const double q = p_q > 0.1 ? p_q : 0.1;
++	const double A = std::pow(10.0, p_gain_db / 40.0);
++	const double w0 = 6.283185307179586 * p_f0 / p_rate;
++	const double alpha = std::sin(w0) / (2.0 * q);
++	const double c = std::cos(w0);
++	const double a0 = 1.0 + alpha / A;
++	k.b0 = float((1.0 + alpha * A) / a0);
++	k.b1 = float(-2.0 * c / a0);
++	k.b2 = float((1.0 - alpha * A) / a0);
++	k.a1 = float(-2.0 * c / a0);
++	k.a2 = float((1.0 - alpha / A) / a0);
++	return k;
++}
++
++// Gain of the band at a frequency, dB.
++inline double peak_db(const Peak &p_k, double p_f, double p_rate) {
++	const double w = 6.283185307179586 * p_f / p_rate;
++	// H(e^jw) = (b0 + b1 z^-1 + b2 z^-2) / (1 + a1 z^-1 + a2 z^-2)
++	const double c1 = std::cos(w), s1 = std::sin(w), c2 = std::cos(2.0 * w), s2 = std::sin(2.0 * w);
++	const double nr = p_k.b0 + p_k.b1 * c1 + p_k.b2 * c2, ni = -(p_k.b1 * s1 + p_k.b2 * s2);
++	const double dr = 1.0 + p_k.a1 * c1 + p_k.a2 * c2, di = -(p_k.a1 * s1 + p_k.a2 * s2);
++	return 10.0 * std::log10((nr * nr + ni * ni) / (dr * dr + di * di));
++}
++
+ } // namespace AudioAir
+diff --git a/servers/audio/audio_server.cpp b/servers/audio/audio_server.cpp
+index f73f1a0..90e62e4 100644
+--- a/servers/audio/audio_server.cpp
++++ b/servers/audio/audio_server.cpp
+@@ -701,7 +701,22 @@ void AudioServer::_mix_voice_filter(AudioStreamPlaybackListNode *p_playback, Aud
+ 
+ 	const bool air = air_to < 1.0f || air_from < 1.0f;
+ 	const bool lowpass = lowpass_to < 1.0f || lowpass_from < 1.0f;
+-	if (!air && !lowpass) {
++	// Mariner AU1b: the band moves to its new coefficients over the mix (linear in the coefficients: the stability
++	// region of (a1, a2) is a triangle, so a mix of two stable filters stays stable).
++	const AudioAir::Peak peak_from = p_playback->peak_coef;
++	const AudioAir::Peak peak_to = AudioAir::peak_coeffs(p_playback->peak_hz.get(), p_playback->peak_db.get(), p_playback->peak_q.get(), rate);
++	p_playback->peak_coef = peak_to;
++	const bool peak = !peak_from.is_identity() || !peak_to.is_identity();
++	if (peak && peak_from.is_identity()) {
++		for (int c = 0; c < 2; c++) {
++			const float x = c == 0 ? p_buf[0].left : p_buf[0].right;
++			p_playback->peak_state[c][0] = x; // x1, x2, y1, y2: a band at DC passes 1, so the history starts at the sample
++			p_playback->peak_state[c][1] = x;
++			p_playback->peak_state[c][2] = x;
++			p_playback->peak_state[c][3] = x;
++		}
++	}
++	if (!air && !lowpass && !peak) {
+ 		return;
+ 	}
+ 	// A filter switched on starts from the current sample, not from silence.
+@@ -743,6 +758,27 @@ void AudioServer::_mix_voice_filter(AudioStreamPlaybackListNode *p_playback, Aud
+ 				r = ls[1][s];
+ 			}
+ 		}
++		if (peak) {
++			const float b0 = peak_from.b0 + (peak_to.b0 - peak_from.b0) * t;
++			const float b1 = peak_from.b1 + (peak_to.b1 - peak_from.b1) * t;
++			const float b2 = peak_from.b2 + (peak_to.b2 - peak_from.b2) * t;
++			const float a1 = peak_from.a1 + (peak_to.a1 - peak_from.a1) * t;
++			const float a2 = peak_from.a2 + (peak_to.a2 - peak_from.a2) * t;
++			for (int c = 0; c < 2; c++) {
++				float *st = p_playback->peak_state[c];
++				const float x = c == 0 ? l : r;
++				const float y = b0 * x + b1 * st[0] + b2 * st[1] - a1 * st[2] - a2 * st[3];
++				st[1] = st[0];
++				st[0] = x;
++				st[3] = st[2];
++				st[2] = y;
++				if (c == 0) {
++					l = y;
++				} else {
++					r = y;
++				}
++			}
++		}
+ 		p_buf[i] = AudioFrame(l, r);
+ 	}
+ 	// Silence must not leave denormals in the states.
+@@ -757,6 +793,11 @@ void AudioServer::_mix_voice_filter(AudioStreamPlaybackListNode *p_playback, Aud
+ 				ls[c][s] = 0.0f;
+ 			}
+ 		}
++		for (int s = 0; s < 4; s++) {
++			if (Math::abs(p_playback->peak_state[c][s]) < 1e-15f) {
++				p_playback->peak_state[c][s] = 0.0f;
++			}
++		}
+ 	}
+ }
+ 
+@@ -1330,7 +1371,7 @@ void AudioServer::start_playback_stream(Ref<AudioStreamPlayback> p_playback, con
+ 	start_playback_stream(p_playback, map, p_start_time, p_pitch_scale);
+ }
+ 
+-void AudioServer::start_playback_stream(Ref<AudioStreamPlayback> p_playback, const HashMap<StringName, Vector<AudioFrame>> &p_bus_volumes, float p_start_time, float p_pitch_scale, float p_highshelf_gain, float p_attenuation_cutoff_hz, float p_start_delay, float p_air_cutoff_hz, float p_lowpass_cutoff_hz) {
++void AudioServer::start_playback_stream(Ref<AudioStreamPlayback> p_playback, const HashMap<StringName, Vector<AudioFrame>> &p_bus_volumes, float p_start_time, float p_pitch_scale, float p_highshelf_gain, float p_attenuation_cutoff_hz, float p_start_delay, float p_air_cutoff_hz, float p_lowpass_cutoff_hz, float p_peak_hz, float p_peak_db, float p_peak_q) {
+ 	ERR_FAIL_COND(p_playback.is_null());
+ 
+ 	AudioStreamPlaybackListNode *playback_node = new AudioStreamPlaybackListNode();
+@@ -1364,6 +1405,10 @@ void AudioServer::start_playback_stream(Ref<AudioStreamPlayback> p_playback, con
+ 	playback_node->lowpass_cutoff_hz.set(p_lowpass_cutoff_hz);
+ 	playback_node->air_coef = (float)AudioAir::stage_coefficient(p_air_cutoff_hz, get_mix_rate());
+ 	playback_node->lowpass_coef = (float)AudioAir::stage_coefficient(p_lowpass_cutoff_hz, get_mix_rate());
++	playback_node->peak_hz.set(p_peak_hz);
++	playback_node->peak_db.set(p_peak_db);
++	playback_node->peak_q.set(p_peak_q);
++	playback_node->peak_coef = AudioAir::peak_coeffs(p_peak_hz, p_peak_db, p_peak_q, get_mix_rate());
+ 	playback_node->start_delay_frames = p_start_delay > 0.0f ? (uint64_t)(double(MIN(p_start_delay, 30.0f)) * get_mix_rate()) : 0;
+ 
+ 	memset(playback_node->prev_bus_details->volume, 0, sizeof(playback_node->prev_bus_details->volume));
+@@ -1543,6 +1588,19 @@ void AudioServer::set_playback_voice_filter(Ref<AudioStreamPlayback> p_playback,
+ 	playback_node->lowpass_cutoff_hz.set(p_lowpass_cutoff_hz);
+ }
+ 
++void AudioServer::set_playback_peak_eq(Ref<AudioStreamPlayback> p_playback, float p_hz, float p_db, float p_q) {
++	ERR_FAIL_COND(p_playback.is_null());
++
++	AudioStreamPlaybackListNode *playback_node = _find_playback_list_node(p_playback);
++	if (!playback_node) {
++		return;
++	}
++
++	playback_node->peak_hz.set(p_hz);
++	playback_node->peak_db.set(p_db);
++	playback_node->peak_q.set(p_q);
++}
++
+ void AudioServer::_update_air_table(bool p_force) {
+ 	const float rate = get_mix_rate();
+ 	if (!(rate > 0.0f) || (!p_force && rate == air_table_mix_rate)) {
+diff --git a/servers/audio/audio_server.h b/servers/audio/audio_server.h
+index ceecd6b..d2f316c 100644
+--- a/servers/audio/audio_server.h
++++ b/servers/audio/audio_server.h
+@@ -305,6 +305,13 @@ private:
+ 		float lowpass_coef = 1.0f;
+ 		float air_state[2][AudioAir::AIR_STAGES] = {};
+ 		float lowpass_state[2][AudioAir::LOWPASS_STAGES] = {};
++		// Mariner AU1b: one parametric band (peaking EQ): f0, gain (dB), Q set on the main thread; coefficients of the
++		// last mix and the biquad state (x1, x2, y1, y2 per channel) on the audio thread.
++		SafeNumeric<float> peak_hz;
++		SafeNumeric<float> peak_db;
++		SafeNumeric<float> peak_q;
++		AudioAir::Peak peak_coef;
++		float peak_state[2][4] = {};
+ 		// Frames of silence before the stream starts (propagation delay); audio thread after the node is inserted.
+ 		uint64_t start_delay_frames = 0;
+ 		// Updating this ref after the list node is created breaks consistency guarantees, don't do it!
+@@ -452,7 +459,7 @@ public:
+ 	// Convenience method.
+ 	void start_playback_stream(Ref<AudioStreamPlayback> p_playback, const StringName &p_bus, Vector<AudioFrame> p_volume_db_vector, float p_start_time = 0, float p_pitch_scale = 1);
+ 	// Expose all parameters.
+-	void start_playback_stream(Ref<AudioStreamPlayback> p_playback, const HashMap<StringName, Vector<AudioFrame>> &p_bus_volumes, float p_start_time = 0, float p_pitch_scale = 1, float p_highshelf_gain = 0, float p_attenuation_cutoff_hz = 0, float p_start_delay = 0, float p_air_cutoff_hz = 0, float p_lowpass_cutoff_hz = 0);
++	void start_playback_stream(Ref<AudioStreamPlayback> p_playback, const HashMap<StringName, Vector<AudioFrame>> &p_bus_volumes, float p_start_time = 0, float p_pitch_scale = 1, float p_highshelf_gain = 0, float p_attenuation_cutoff_hz = 0, float p_start_delay = 0, float p_air_cutoff_hz = 0, float p_lowpass_cutoff_hz = 0, float p_peak_hz = 0, float p_peak_db = 0, float p_peak_q = 1);
+ 	void stop_playback_stream(Ref<AudioStreamPlayback> p_playback);
+ 
+ 	void set_playback_bus_exclusive(Ref<AudioStreamPlayback> p_playback, const StringName &p_bus, Vector<AudioFrame> p_volumes);
+@@ -463,6 +470,8 @@ public:
+ 	void set_playback_highshelf_params(Ref<AudioStreamPlayback> p_playback, float p_gain, float p_attenuation_cutoff_hz);
+ 	// Mariner AU1: low-pass of a voice - the air filter (cutoff from get_air_cutoff_hz) and a free one (occlusion); 0 = off.
+ 	void set_playback_voice_filter(Ref<AudioStreamPlayback> p_playback, float p_air_cutoff_hz, float p_lowpass_cutoff_hz);
++	// Mariner AU1b: one parametric band of a voice (peaking EQ); p_db 0 = off.
++	void set_playback_peak_eq(Ref<AudioStreamPlayback> p_playback, float p_hz, float p_db, float p_q);
+ 
+ 	void set_air_conditions(float p_temperature_c, float p_humidity, float p_pressure_kpa = 101.325);
+ 	Vector3 get_air_conditions() const;
+diff --git a/tests/mariner/test_mariner_au1b.cpp b/tests/mariner/test_mariner_au1b.cpp
+new file mode 100644
+index 0000000..7d38149
+--- /dev/null
++++ b/tests/mariner/test_mariner_au1b.cpp
+@@ -0,0 +1,92 @@
++/**************************************************************************/
++/*  test_mariner_au1b.cpp                                                 */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_au1b)
++
++#include "core/object/class_db.h"
++#include "scene/3d/audio_stream_player_3d.h"
++#include "servers/audio/audio_air.h"
++
++// Mariner engine patch AU1b: one parametric band (peaking EQ) on a voice, AudioStreamPlayer3D.peak_eq_*. Used by
++// Terra (addons/terra_sound, TerraSoundPaths) for the ground dip of ISO 9613-2. Stand: Terra, shots.bat sound_path.
++
++namespace TestMarinerAU1b {
++
++TEST_CASE("[Mariner][AU1b] peaking EQ coefficients") {
++	const double rate = 48000.0;
++	const AudioAir::Peak k = AudioAir::peak_coeffs(500.0, -12.0, 1.4, rate);
++	CHECK_FALSE(k.is_identity());
++	CHECK(AudioAir::peak_db(k, 500.0, rate) == doctest::Approx(-12.0).epsilon(0.01));
++	CHECK(Math::abs(AudioAir::peak_db(k, 20.0, rate)) < 0.5);
++	CHECK(Math::abs(AudioAir::peak_db(k, 12000.0, rate)) < 0.5);
++	// Q 1.4 is about an octave: an octave away the dip is well under half of it.
++	CHECK(AudioAir::peak_db(k, 1000.0, rate) > -6.0);
++	CHECK(AudioAir::peak_db(k, 250.0, rate) > -6.0);
++	CHECK(AudioAir::peak_coeffs(500.0, 0.0, 1.4, rate).is_identity());
++	CHECK(AudioAir::peak_coeffs(0.0, -12.0, 1.4, rate).is_identity());
++}
++
++TEST_CASE("[Mariner][AU1b] biquad matches peak_db") {
++	const double rate = 48000.0;
++	const AudioAir::Peak k = AudioAir::peak_coeffs(800.0, -9.0, 2.0, rate);
++	for (double f : { 400.0, 800.0, 1600.0 }) {
++		float x1 = 0, x2 = 0, y1 = 0, y2 = 0;
++		double peak = 0.0;
++		for (int i = 0; i < 48000; i++) {
++			const float x = (float)std::sin(6.283185307179586 * f * i / rate);
++			const float y = k.b0 * x + k.b1 * x1 + k.b2 * x2 - k.a1 * y1 - k.a2 * y2;
++			x2 = x1;
++			x1 = x;
++			y2 = y1;
++			y1 = y;
++			if (i > 24000) {
++				peak = MAX(peak, (double)Math::abs(y));
++			}
++		}
++		CHECK(20.0 * std::log10(peak) == doctest::Approx(AudioAir::peak_db(k, f, rate)).epsilon(0.03));
++	}
++}
++
++TEST_CASE("[Mariner][AU1b] AudioStreamPlayer3D API") {
++	CHECK(ClassDB::has_method("AudioStreamPlayer3D", "set_peak_eq_db"));
++	AudioStreamPlayer3D *p = memnew(AudioStreamPlayer3D);
++	CHECK(p->get_peak_eq_db() == 0.0f);
++	CHECK(p->get_peak_eq_hz() == 500.0f);
++	CHECK(p->get_peak_eq_q() == 1.0f);
++	p->set_peak_eq_db(-80.0f);
++	CHECK(p->get_peak_eq_db() == -40.0f);
++	p->set_peak_eq_q(0.0f);
++	CHECK(p->get_peak_eq_q() == doctest::Approx(0.1f));
++	memdelete(p);
++}
++
++} // namespace TestMarinerAU1b
+-- 
+2.45.1

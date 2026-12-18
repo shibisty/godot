@@ -1,0 +1,827 @@
+From ee8d07821ac930a22a9d4cc53d5c9ae13af998b9 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 3 Nov 2026 19:09:00 +0000
+Subject: [PATCH] Mariner E12 DG3: DDGI sky and lights channels with instant
+ multipliers
+
+- Every probe keeps two irradiance channels, each with its own bounces: "sky" (light that came from the ambient
+  light / sky) and "lights" (sun, lamps, emissive materials). Rays carry both (16 bytes per ray: half rgb x 2 + signed
+  distance); a second irradiance atlas per grid (scene shader bindings 40-43 world, 44-47 ship; ray pass 19 / 20;
+  update pass 7); ddgi_sample_volume() / ddgi_apply() return both, the bounce light at hits stays per channel.
+- Environment.ddgi_sky_energy / ddgi_lights_energy (RenderingServer.environment_set_ddgi_channels()) weight the
+  channels in the scene shader (DDGIData.channels) at once, without waiting for the probes: lightning (sky x N),
+  clouds, ship lamps / bridge night mode. The sky multiplier also scales the sky reflection and the ambient light
+  where no grid applies.
+- Specular occlusion now uses the sky channel only: lamps inside a room no longer bring the sky reflection back.
+- Lavapipe (engine/tests/e12/channels.gd, linear light): indirect sky 0.0066 + lights 0.0668 = 0.0734 vs 0.0735 for
+  both; a sky x3 flash adds 0.0133 at once (2 x sky part: 0.0131); multipliers change nothing in the probes.
+- Tests: [Mariner][E12].
+---
+ doc/classes/Environment.xml                   |  6 ++++
+ doc/classes/RenderingServer.xml               |  9 +++++
+ scene/resources/environment.cpp               | 25 +++++++++++++
+ scene/resources/environment.h                 |  6 ++++
+ .../forward_clustered/render_ddgi.cpp         | 17 ++++++---
+ .../forward_clustered/render_ddgi.h           |  3 +-
+ .../render_forward_clustered.cpp              |  8 ++---
+ .../renderer_rd/shaders/ddgi_data_inc.glsl    |  5 +++
+ .../renderer_rd/shaders/ddgi_sample_inc.glsl  | 35 +++++++++++-------
+ .../scene_forward_clustered.glsl              | 17 +++++----
+ .../scene_forward_clustered_inc.glsl          | 10 ++++--
+ .../shaders/raytracing/ddgi_trace.glsl        | 28 ++++++++++-----
+ .../shaders/raytracing/ddgi_update.glsl       | 36 ++++++++++++-------
+ .../storage_rd/render_scene_buffers_rd.cpp    |  2 +-
+ .../storage_rd/render_scene_buffers_rd.h      |  3 +-
+ servers/rendering/renderer_scene_cull.h       |  1 +
+ servers/rendering/renderer_scene_render.cpp   |  4 +++
+ servers/rendering/renderer_scene_render.h     |  1 +
+ servers/rendering/rendering_method.h          |  1 +
+ servers/rendering/rendering_server.cpp        |  1 +
+ servers/rendering/rendering_server.h          |  1 +
+ servers/rendering/rendering_server_default.h  |  1 +
+ .../rendering/storage/environment_storage.cpp | 19 ++++++++++
+ .../rendering/storage/environment_storage.h   |  5 +++
+ tests/mariner/test_mariner_ddgi.cpp           | 13 +++++--
+ 25 files changed, 201 insertions(+), 56 deletions(-)
+
+diff --git a/doc/classes/Environment.xml b/doc/classes/Environment.xml
+index d5ff1d2f8..df1285701 100644
+--- a/doc/classes/Environment.xml
++++ b/doc/classes/Environment.xml
+@@ -95,6 +95,9 @@
+ 		<member name="ddgi_hysteresis" type="float" setter="set_ddgi_hysteresis" getter="get_ddgi_hysteresis" default="0.97">
+ 			How much of the probe values of the previous frames is kept each frame. Higher values give less noise and slower reaction to lighting changes (large changes react faster automatically). New probes (when the grid moves with the camera) converge quickly regardless.
+ 		</member>
++		<member name="ddgi_lights_energy" type="float" setter="set_ddgi_lights_energy" getter="get_ddgi_lights_energy" default="1.0">
++			Multiplier of the DDGI lights channel: light from the sun, lamps and emissive materials, with its bounces. Acts at once, like [member ddgi_sky_energy] (ship lamps dimmed, bridge night mode). Mariner engine patch E12.
++		</member>
+ 		<member name="ddgi_probe_count" type="Vector3i" setter="set_ddgi_probe_count" getter="get_ddgi_probe_count" default="Vector3i(24, 8, 24)">
+ 			Number of probes along each axis. The grid covers [code]ddgi_probe_count * ddgi_probe_spacing[/code] meters around the camera and fades to the ambient light over its outermost cell. Limited to 64 x 32 x 64, at most 896 probes in [code]x * y[/code] and 16384 probes in total.
+ 		</member>
+@@ -110,6 +113,9 @@
+ 		<member name="ddgi_relocation" type="bool" setter="set_ddgi_relocation" getter="is_ddgi_relocation_enabled" default="true">
+ 			If [code]true[/code], probes move out of geometry: a probe inside a mesh moves through its closest back face, a probe very close to a surface (for example exactly in the plane of a wall or deck) moves away from it, by at most 0.45 probe spacings. Reduces light leaking and stripes along walls; turn off to see the raw grid.
+ 		</member>
++		<member name="ddgi_sky_energy" type="float" setter="set_ddgi_sky_energy" getter="get_ddgi_sky_energy" default="1.0">
++			Multiplier of the DDGI sky channel: light that came from the ambient light / sky, with its bounces (and the sky reflection and the ambient light where no probe grid applies). Acts at once, the probes do not need to converge again: for a lightning flash or quick cloud changes set it every frame. Mariner engine patch E12.
++		</member>
+ 		<member name="ddgi_specular_occlusion" type="float" setter="set_ddgi_specular_occlusion" getter="get_ddgi_specular_occlusion" default="1.0">
+ 			How much the sky reflections are darkened where the probes receive less light than the environment's ambient light gives (indoors, under decks). [code]0.0[/code] keeps the reflections unchanged.
+ 		</member>
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index 5363d6162..7378b8df4 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -1392,6 +1392,15 @@
+ 				Sets the dynamic diffuse global illumination probes (DDGI) of the environment, see [member Environment.ddgi_enabled], [member Environment.ddgi_probe_count], [member Environment.ddgi_probe_spacing], [member Environment.ddgi_rays_per_probe], [member Environment.ddgi_hysteresis], [member Environment.ddgi_energy], [member Environment.ddgi_bias] and [member Environment.ddgi_specular_occlusion].
+ 			</description>
+ 		</method>
++		<method name="environment_set_ddgi_channels">
++			<return type="void" />
++			<param index="0" name="env" type="RID" />
++			<param index="1" name="sky_energy" type="float" />
++			<param index="2" name="lights_energy" type="float" />
++			<description>
++				Sets the multipliers of the DDGI sky and lights channels, see [member Environment.ddgi_sky_energy] and [member Environment.ddgi_lights_energy].
++			</description>
++		</method>
+ 		<method name="environment_set_ddgi_update">
+ 			<return type="void" />
+ 			<param index="0" name="env" type="RID" />
+diff --git a/scene/resources/environment.cpp b/scene/resources/environment.cpp
+index 169e7d9f6..c01040693 100644
+--- a/scene/resources/environment.cpp
++++ b/scene/resources/environment.cpp
+@@ -1275,9 +1275,28 @@ bool Environment::is_ddgi_relocation_enabled() const {
+ 	return ddgi_relocation;
+ }
+ 
++void Environment::set_ddgi_sky_energy(float p_energy) {
++	ddgi_sky_energy = MAX(p_energy, 0.0f);
++	_update_ddgi();
++}
++
++float Environment::get_ddgi_sky_energy() const {
++	return ddgi_sky_energy;
++}
++
++void Environment::set_ddgi_lights_energy(float p_energy) {
++	ddgi_lights_energy = MAX(p_energy, 0.0f);
++	_update_ddgi();
++}
++
++float Environment::get_ddgi_lights_energy() const {
++	return ddgi_lights_energy;
++}
++
+ void Environment::_update_ddgi() {
+ 	RS::get_singleton()->environment_set_ddgi(environment, ddgi_enabled, ddgi_probe_count, ddgi_probe_spacing, ddgi_rays_per_probe, ddgi_hysteresis, ddgi_energy, ddgi_bias, ddgi_specular_occlusion);
+ 	RS::get_singleton()->environment_set_ddgi_update(environment, ddgi_probes_per_frame, ddgi_relocation);
++	RS::get_singleton()->environment_set_ddgi_channels(environment, ddgi_sky_energy, ddgi_lights_energy);
+ }
+ 
+ // Private methods, constructor and destructor
+@@ -1824,6 +1843,10 @@ void Environment::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_ddgi_probes_per_frame"), &Environment::get_ddgi_probes_per_frame);
+ 	ClassDB::bind_method(D_METHOD("set_ddgi_relocation", "enabled"), &Environment::set_ddgi_relocation);
+ 	ClassDB::bind_method(D_METHOD("is_ddgi_relocation_enabled"), &Environment::is_ddgi_relocation_enabled);
++	ClassDB::bind_method(D_METHOD("set_ddgi_sky_energy", "energy"), &Environment::set_ddgi_sky_energy);
++	ClassDB::bind_method(D_METHOD("get_ddgi_sky_energy"), &Environment::get_ddgi_sky_energy);
++	ClassDB::bind_method(D_METHOD("set_ddgi_lights_energy", "energy"), &Environment::set_ddgi_lights_energy);
++	ClassDB::bind_method(D_METHOD("get_ddgi_lights_energy"), &Environment::get_ddgi_lights_energy);
+ 
+ 	ADD_GROUP("DDGI", "ddgi_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ddgi_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_ddgi_enabled", "is_ddgi_enabled");
+@@ -1836,6 +1859,8 @@ void Environment::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_specular_occlusion", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_ddgi_specular_occlusion", "get_ddgi_specular_occlusion");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "ddgi_probes_per_frame", PROPERTY_HINT_RANGE, "0,16384,1,or_greater"), "set_ddgi_probes_per_frame", "get_ddgi_probes_per_frame");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ddgi_relocation"), "set_ddgi_relocation", "is_ddgi_relocation_enabled");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_sky_energy", PROPERTY_HINT_RANGE, "0,16,0.01,or_greater"), "set_ddgi_sky_energy", "get_ddgi_sky_energy");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ddgi_lights_energy", PROPERTY_HINT_RANGE, "0,16,0.01,or_greater"), "set_ddgi_lights_energy", "get_ddgi_lights_energy");
+ 
+ 	// Constants
+ 
+diff --git a/scene/resources/environment.h b/scene/resources/environment.h
+index b36ad5011..f18141c1d 100644
+--- a/scene/resources/environment.h
++++ b/scene/resources/environment.h
+@@ -275,6 +275,8 @@ private:
+ 	float ddgi_specular_occlusion = 1.0;
+ 	int ddgi_probes_per_frame = 0;
+ 	bool ddgi_relocation = true;
++	float ddgi_sky_energy = 1.0;
++	float ddgi_lights_energy = 1.0;
+ 	void _update_ddgi();
+ 
+ protected:
+@@ -541,6 +543,10 @@ public:
+ 	int get_ddgi_probes_per_frame() const;
+ 	void set_ddgi_relocation(bool p_enabled);
+ 	bool is_ddgi_relocation_enabled() const;
++	void set_ddgi_sky_energy(float p_energy);
++	float get_ddgi_sky_energy() const;
++	void set_ddgi_lights_energy(float p_energy);
++	float get_ddgi_lights_energy() const;
+ 
+ 	Environment();
+ 	~Environment();
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
+index 7335854e7..2ac86484f 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.cpp
+@@ -193,6 +193,7 @@ RID RenderDDGI::get_inactive_params_buffer() {
+ 		for (DDGI_Params &v : params.volumes) {
+ 			v.probe_count[0] = v.probe_count[1] = v.probe_count[2] = 2;
+ 			v.spacing[0] = v.spacing[1] = v.spacing[2] = 1.0f;
++			v.channels[0] = v.channels[1] = 1.0f;
+ 		}
+ 		Vector<uint8_t> data;
+ 		data.resize(sizeof(DDGI_ParamsBlock));
+@@ -222,8 +223,11 @@ void RenderDDGI::_ensure_volume_resources(RenderSceneBuffersRD *p_rb, uint32_t p
+ 	tf.height = irradiance_size.height;
+ 	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+ 	v.irradiance = rd->texture_create(tf, RD::TextureView());
+-	rd->set_resource_name(v.irradiance, prefix + "irradiance");
++	rd->set_resource_name(v.irradiance, prefix + "irradiance (sky)");
+ 	rd->texture_clear(v.irradiance, Color(0, 0, 0, 0), 0, 1, 0, 1);
++	v.irradiance_lights = rd->texture_create(tf, RD::TextureView());
++	rd->set_resource_name(v.irradiance_lights, prefix + "irradiance (lights)");
++	rd->texture_clear(v.irradiance_lights, Color(0, 0, 0, 0), 0, 1, 0, 1);
+ 	const Size2i distance_size = distance_atlas_size(count);
+ 	tf.width = distance_size.width;
+ 	tf.height = distance_size.height;
+@@ -238,7 +242,7 @@ void RenderDDGI::_ensure_volume_resources(RenderSceneBuffersRD *p_rb, uint32_t p
+ 	rd->set_resource_name(v.probe_data, prefix + "probe offsets");
+ 	rd->texture_clear(v.probe_data, Color(0, 0, 0, 0), 0, 1, 0, 1);
+ 
+-	v.rays = rd->storage_buffer_create(probes * uint32_t(p_setup.rays) * 8u);
++	v.rays = rd->storage_buffer_create(probes * uint32_t(p_setup.rays) * 16u);
+ 	rd->set_resource_name(v.rays, prefix + "rays");
+ 	Vector<uint8_t> zeros;
+ 	zeros.resize(probes * 32u);
+@@ -316,6 +320,8 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
+ 		DDGI_Params &params = block.volumes[vi];
+ 		params.probe_count[0] = params.probe_count[1] = params.probe_count[2] = 2;
+ 		params.spacing[0] = params.spacing[1] = params.spacing[2] = 1.0f;
++		params.channels[0] = env_storage->environment_get_ddgi_sky_energy(env);
++		params.channels[1] = env_storage->environment_get_ddgi_lights_energy(env);
+ 		if (!setup.enabled) {
+ 			if (rb->ddgi.volumes[vi].irradiance.is_valid()) {
+ 				rb->free_ddgi_volume(vi);
+@@ -428,7 +434,9 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
+ 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, v.slot_list),
+ 				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 16, tex(1, l.irradiance)),
+ 				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 17, tex(1, l.distance)),
+-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 18, tex(1, l.probe_data)));
++				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 18, tex(1, l.probe_data)),
++				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 19, tex(0, w.irradiance_lights)),
++				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 20, tex(1, l.irradiance_lights)));
+ 		RID update_set = cache->get_cache(update_shader_rd, 0,
+ 				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, dd.params_buffer),
+ 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, v.rays),
+@@ -436,7 +444,8 @@ bool RenderDDGI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_re
+ 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, v.irradiance),
+ 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, v.distance),
+ 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, v.probe_data),
+-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, v.slot_list));
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, v.slot_list),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, v.irradiance_lights));
+ 		if (trace_set0.is_null() || trace_set1.is_null() || update_set.is_null()) {
+ 			RD::get_singleton()->draw_command_end_label();
+ 			ERR_FAIL_V_MSG(false, "DDGI: could not create the uniform sets.");
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h
+index 1eaff0100..fce3e2c3a 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_ddgi.h
+@@ -61,8 +61,9 @@ struct DDGI_Params {
+ 	float ray_rotation[16]; // Column major.
+ 	float grid_to_world[16]; // Column major, rigid: grid space (cell * spacing) -> world.
+ 	float world_to_grid[16];
++	float channels[4]; // Multiplier of the sky channel, of the lights channel (DG3), unused, unused.
+ };
+-static_assert(sizeof(DDGI_Params) == 272, "DDGI_Params must be 272 bytes for std140");
++static_assert(sizeof(DDGI_Params) == 288, "DDGI_Params must be 288 bytes for std140");
+ 
+ // The parameter block of the scene shader and the passes: the world grid, then the local (ship) grid.
+ struct DDGI_ParamsBlock {
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 2006f6588..b1124a2a1 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -4277,15 +4277,15 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
+ 		u.uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
+ 		u.append_id(use_ddgi ? rb->ddgi.params_buffer : ddgi->get_inactive_params_buffer());
+ 		uniforms.push_back(u);
+-		// Bindings 40-42: world grid, 43-45: local grid (DDGIVolume3D); black when not updated this frame.
++		// Bindings 40-43: world grid, 44-47: local grid (DDGIVolume3D); black when not updated this frame.
+ 		const RID black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+ 		for (uint32_t vi = 0; vi < RenderSceneBuffersRD::DDGI_VOLUME_MAX; vi++) {
+ 			const bool on = use_ddgi && rb->ddgi.volumes[vi].active;
+ 			const RenderSceneBuffersRD::DDGIVolume *v = on ? &rb->ddgi.volumes[vi] : nullptr;
+-			const RID textures[3] = { v ? v->irradiance : black, v ? v->distance : black, v ? v->probe_data : black };
+-			for (uint32_t t = 0; t < 3; t++) {
++			const RID textures[4] = { v ? v->irradiance : black, v ? v->distance : black, v ? v->probe_data : black, v ? v->irradiance_lights : black };
++			for (uint32_t t = 0; t < 4; t++) {
+ 				RD::Uniform tu;
+-				tu.binding = 40 + vi * 3 + t;
++				tu.binding = 40 + vi * 4 + t;
+ 				tu.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+ 				tu.append_id(textures[t]);
+ 				uniforms.push_back(tu);
+diff --git a/servers/rendering/renderer_rd/shaders/ddgi_data_inc.glsl b/servers/rendering/renderer_rd/shaders/ddgi_data_inc.glsl
+index 5c32929f5..38b951d72 100644
+--- a/servers/rendering/renderer_rd/shaders/ddgi_data_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/ddgi_data_inc.glsl
+@@ -23,8 +23,13 @@ struct DDGIData {
+ 	mat4 ray_rotation; // Random rotation of the ray directions of this frame.
+ 	mat4 grid_to_world;
+ 	mat4 world_to_grid;
++	vec4 channels; // x: multiplier of the sky channel, y: of the lights channel (DG3); zw: unused.
+ };
+ 
++// DG3: two irradiance channels per probe, each with its own bounces: "sky" (light that came from the ambient light /
++// sky) and "lights" (sun, lamps, emissive materials). The scene shader weights them with channels.xy at once, without
++// waiting for the probes (lightning, clouds, ship lamps).
++
+ #define DDGI_VOLUME_WORLD 0
+ #define DDGI_VOLUME_LOCAL 1
+ #define DDGI_VOLUME_COUNT 2
+diff --git a/servers/rendering/renderer_rd/shaders/ddgi_sample_inc.glsl b/servers/rendering/renderer_rd/shaders/ddgi_sample_inc.glsl
+index 4351e8e4d..4f30c2446 100644
+--- a/servers/rendering/renderer_rd/shaders/ddgi_sample_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/ddgi_sample_inc.glsl
+@@ -1,13 +1,14 @@
+ // Mariner E12: sampling the DDGI probes (see ddgi_data_inc.glsl). ddgi_sample_volume() samples one grid; the including
+ // shader declares the parameter block (DDGIData volumes[DDGI_VOLUME_COUNT]) and the atlases of both grids and defines
+-// DDGI_VOLUMES, DDGI_IRRADIANCE_0 / _1, DDGI_DISTANCE_0 / _1, DDGI_PROBE_DATA_0 / _1 (texture2D) and DDGI_SAMPLER
+-// (linear, clamp) before including this file, for ddgi_apply().
++// DDGI_VOLUMES, DDGI_IRRADIANCE_0 / _1 (sky channel), DDGI_IRRADIANCE_LIGHTS_0 / _1, DDGI_DISTANCE_0 / _1,
++// DDGI_PROBE_DATA_0 / _1 (texture2D) and DDGI_SAMPLER (linear, clamp) before including this file, for ddgi_apply().
+ 
+-// Irradiance (rgb, as ambient light, with the energy applied) and coverage (a: 0 outside the grid, or no probe data)
+-// at a world point. r_inside: how far the point is inside the grid (0 outside, 1 more than a cell inside), with or
+-// without probe data.
+-vec4 ddgi_sample_volume(DDGIData d, texture2D irradiance_tex, texture2D distance_tex, texture2D probe_tex, sampler smp, vec3 p_world, vec3 n_world, vec3 to_eye_world, out float r_inside) {
++// Irradiance of the sky channel (rgb, as ambient light, with the energy applied) and coverage (a: 0 outside the grid,
++// or no probe data) at a world point; r_lights: irradiance of the lights channel. r_inside: how far the point is inside
++// the grid (0 outside, 1 more than a cell inside), with or without probe data.
++vec4 ddgi_sample_volume(DDGIData d, texture2D irradiance_tex, texture2D irradiance_lights_tex, texture2D distance_tex, texture2D probe_tex, sampler smp, vec3 p_world, vec3 n_world, vec3 to_eye_world, out float r_inside, out vec3 r_lights) {
+ 	r_inside = 0.0;
++	r_lights = vec3(0.0);
+ 	if ((d.grid_min.w & DDGI_FLAG_ACTIVE) == 0) {
+ 		return vec4(0.0);
+ 	}
+@@ -32,6 +33,7 @@ vec4 ddgi_sample_volume(DDGIData d, texture2D irradiance_tex, texture2D distance
+ 	vec2 irradiance_uv_n = vec3_to_oct(n); // [0, 1]
+ 
+ 	vec3 sum = vec3(0.0);
++	vec3 sum_lights = vec3(0.0);
+ 	float weight_sum = 0.0;
+ 	for (int i = 0; i < 8; i++) {
+ 		ivec3 offset = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+@@ -68,30 +70,39 @@ vec4 ddgi_sample_volume(DDGIData d, texture2D irradiance_tex, texture2D distance
+ 		vec2 px = vec2(ddgi_tile_origin(slot, count, DDGI_IRRADIANCE_TEXELS) + 1) + irradiance_uv_n * float(DDGI_IRRADIANCE_TEXELS);
+ 		vec4 irradiance = textureLod(sampler2D(irradiance_tex, smp), px * d.atlas_inv_size.xy, 0.0);
+ 		weight *= irradiance.a; // Inactive probes (inside geometry) and probes without data yet.
++		if (weight <= 0.0) {
++			continue;
++		}
++		vec3 irradiance_lights = textureLod(sampler2D(irradiance_lights_tex, smp), px * d.atlas_inv_size.xy, 0.0).rgb;
+ 
+ 		sum += irradiance.rgb * weight;
++		sum_lights += irradiance_lights * weight;
+ 		weight_sum += weight;
+ 	}
+ 	if (weight_sum < 1e-5) {
+ 		return vec4(0.0);
+ 	}
++	r_lights = sum_lights / weight_sum * d.spacing.w;
+ 	return vec4(sum / weight_sum * d.spacing.w, coverage);
+ }
+ 
+-// The ambient light with the DDGI grids applied: the world grid over the ambient light, the local (ship) grid over
+-// that. p_dark_start: inside a grid its probes count also before they have data (the ray pass: the light builds up
++// The ambient light with the DDGI grids applied, per channel: the world grid over the ambient light, the local (ship)
++// grid over that. Returns the sky channel (the ambient light where no grid applies), r_lights the lights channel (0
++// there). p_dark_start: inside a grid its probes count also before they have data (the ray pass: the light builds up
+ // bounce by bounce instead of starting at the sky light), else only where they have data (the scene shader).
+ // r_amount: how much of the result comes from the probes (0..1).
+-vec3 ddgi_apply(vec3 ambient, vec3 p, vec3 n, vec3 to_eye, bool p_dark_start, out float r_amount) {
+-	r_amount = 0.0;
++vec3 ddgi_apply(vec3 ambient, vec3 p, vec3 n, vec3 to_eye, bool p_dark_start, out float r_amount, out vec3 r_lights) {
+ 	float inside;
+-	vec4 gi = ddgi_sample_volume(DDGI_VOLUMES[DDGI_VOLUME_WORLD], DDGI_IRRADIANCE_0, DDGI_DISTANCE_0, DDGI_PROBE_DATA_0, DDGI_SAMPLER, p, n, to_eye, inside);
++	vec3 lights;
++	vec4 gi = ddgi_sample_volume(DDGI_VOLUMES[DDGI_VOLUME_WORLD], DDGI_IRRADIANCE_0, DDGI_IRRADIANCE_LIGHTS_0, DDGI_DISTANCE_0, DDGI_PROBE_DATA_0, DDGI_SAMPLER, p, n, to_eye, inside, lights);
+ 	float a = p_dark_start ? inside : gi.a;
+ 	vec3 result = mix(ambient, gi.rgb, a);
++	r_lights = lights * a;
+ 	r_amount = a;
+-	gi = ddgi_sample_volume(DDGI_VOLUMES[DDGI_VOLUME_LOCAL], DDGI_IRRADIANCE_1, DDGI_DISTANCE_1, DDGI_PROBE_DATA_1, DDGI_SAMPLER, p, n, to_eye, inside);
++	gi = ddgi_sample_volume(DDGI_VOLUMES[DDGI_VOLUME_LOCAL], DDGI_IRRADIANCE_1, DDGI_IRRADIANCE_LIGHTS_1, DDGI_DISTANCE_1, DDGI_PROBE_DATA_1, DDGI_SAMPLER, p, n, to_eye, inside, lights);
+ 	a = p_dark_start ? inside : gi.a;
+ 	result = mix(result, gi.rgb, a);
++	r_lights = mix(r_lights, lights, a);
+ 	r_amount = max(r_amount, a);
+ 	return result;
+ }
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index ac84b1e45..968ecd819 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -2029,22 +2029,27 @@ void fragment_shader(in SceneData scene_data) {
+ 
+ #ifndef USE_LIGHTMAP
+ 	// Mariner E12: DDGI probes replace the sky / color ambient light (not SDFGI or VoxelGI where those apply). The
+-	// probes have no specular part: the sky reflection is darkened where the probes see less light than the sky gives
+-	// (interiors, under the deck).
++	// probes have no specular part: the sky reflection is darkened where the probes' sky channel sees less light than
++	// the sky gives (interiors, under the deck; lamps inside do not bring the sky reflection back). DG3: the sky and
++	// lights channels are weighted with their multipliers at once (weather, lightning, ship lamps); the sky multiplier
++	// also scales the sky reflection and the ambient light where no grid applies.
+ 	if (bool((ddgi_block.volumes[DDGI_VOLUME_WORLD].grid_min.w | ddgi_block.volumes[DDGI_VOLUME_LOCAL].grid_min.w) & DDGI_FLAG_ACTIVE) && !bool(instances.data[instance_index].flags & (INSTANCE_FLAGS_USE_SDFGI | INSTANCE_FLAGS_USE_VOXEL_GI | INSTANCE_FLAGS_USE_GI_BUFFERS))) {
+ 		vec3 ddgi_world_pos = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
+ 		vec3 ddgi_world_normal = normalize(mat3(inv_view_matrix) * indirect_normal);
+ 		vec3 ddgi_world_view = normalize(mat3(inv_view_matrix) * view);
+ 		float ddgi_amount;
+-		vec3 ddgi_ambient = ddgi_apply(ambient_light, ddgi_world_pos, ddgi_world_normal, ddgi_world_view, false, ddgi_amount);
++		vec3 ddgi_lights;
++		vec3 ddgi_sky = ddgi_apply(ambient_light, ddgi_world_pos, ddgi_world_normal, ddgi_world_view, false, ddgi_amount, ddgi_lights);
++		vec2 ddgi_channels = ddgi_block.volumes[DDGI_VOLUME_WORLD].channels.xy;
+ 		if (ddgi_amount > 0.0) {
+ 			const vec3 lum_weights = vec3(0.2126, 0.7152, 0.0722);
+ 			float ambient_lum = dot(ambient_light, lum_weights);
+-			float ddgi_lum = dot(ddgi_ambient, lum_weights);
+-			float specular_occlusion = clamp(ddgi_lum / max(ambient_lum, 1e-4), 0.0, 1.0);
++			float sky_lum = dot(ddgi_sky, lum_weights);
++			float specular_occlusion = clamp(sky_lum / max(ambient_lum, 1e-4), 0.0, 1.0);
+ 			indirect_specular_light *= mix(1.0, specular_occlusion, ddgi_block.volumes[DDGI_VOLUME_WORLD].misc.x * ddgi_amount);
+-			ambient_light = ddgi_ambient;
+ 		}
++		indirect_specular_light *= ddgi_channels.x;
++		ambient_light = ddgi_sky * ddgi_channels.x + ddgi_lights * ddgi_channels.y;
+ 	}
+ #endif // !USE_LIGHTMAP
+ 
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+index d448ebf9f..ee5c99738 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+@@ -492,9 +492,11 @@ ddgi_block;
+ layout(set = 1, binding = 40) uniform texture2D ddgi_irradiance_world;
+ layout(set = 1, binding = 41) uniform texture2D ddgi_distance_world;
+ layout(set = 1, binding = 42) uniform texture2D ddgi_probe_data_world;
+-layout(set = 1, binding = 43) uniform texture2D ddgi_irradiance_local;
+-layout(set = 1, binding = 44) uniform texture2D ddgi_distance_local;
+-layout(set = 1, binding = 45) uniform texture2D ddgi_probe_data_local;
++layout(set = 1, binding = 43) uniform texture2D ddgi_irradiance_lights_world;
++layout(set = 1, binding = 44) uniform texture2D ddgi_irradiance_local;
++layout(set = 1, binding = 45) uniform texture2D ddgi_distance_local;
++layout(set = 1, binding = 46) uniform texture2D ddgi_probe_data_local;
++layout(set = 1, binding = 47) uniform texture2D ddgi_irradiance_lights_local;
+ #define DDGI_VOLUMES ddgi_block.volumes
+ #define DDGI_IRRADIANCE_0 ddgi_irradiance_world
+ #define DDGI_DISTANCE_0 ddgi_distance_world
+@@ -502,6 +504,8 @@ layout(set = 1, binding = 45) uniform texture2D ddgi_probe_data_local;
+ #define DDGI_IRRADIANCE_1 ddgi_irradiance_local
+ #define DDGI_DISTANCE_1 ddgi_distance_local
+ #define DDGI_PROBE_DATA_1 ddgi_probe_data_local
++#define DDGI_IRRADIANCE_LIGHTS_0 ddgi_irradiance_lights_world
++#define DDGI_IRRADIANCE_LIGHTS_1 ddgi_irradiance_lights_local
+ #define DDGI_SAMPLER SAMPLER_LINEAR_CLAMP
+ #include "../ddgi_sample_inc.glsl"
+ 
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl
+index bc18e6cb6..d2a664b31 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl
+@@ -54,7 +54,7 @@ layout(set = 0, binding = 8) uniform sampler material_sampler; // Linear, mipmap
+ layout(set = 0, binding = 9) uniform sampler material_sampler_nearest;
+ 
+ layout(set = 0, binding = 10, std430) restrict writeonly buffer RayBuffer {
+-	uvec2 rays[]; // packHalf2x16(radiance.rg), packHalf2x16(radiance.b, signed distance).
++	uvec4 rays[]; // packHalf2x16: sky radiance rg, (sky b, signed distance), lights radiance rg, (lights b, 0).
+ }
+ ray_buffer;
+ 
+@@ -65,6 +65,8 @@ layout(set = 0, binding = 13) uniform texture2D ddgi_probe_data_world;
+ layout(set = 0, binding = 16) uniform texture2D ddgi_irradiance_local;
+ layout(set = 0, binding = 17) uniform texture2D ddgi_distance_local;
+ layout(set = 0, binding = 18) uniform texture2D ddgi_probe_data_local;
++layout(set = 0, binding = 19) uniform texture2D ddgi_irradiance_lights_world;
++layout(set = 0, binding = 20) uniform texture2D ddgi_irradiance_lights_local;
+ 
+ layout(set = 0, binding = 14, std430) restrict readonly buffer ProbeStateBuffer {
+ 	DDGIProbeState probe_state[];
+@@ -100,6 +102,8 @@ params;
+ #define DDGI_IRRADIANCE_1 ddgi_irradiance_local
+ #define DDGI_DISTANCE_1 ddgi_distance_local
+ #define DDGI_PROBE_DATA_1 ddgi_probe_data_local
++#define DDGI_IRRADIANCE_LIGHTS_0 ddgi_irradiance_lights_world
++#define DDGI_IRRADIANCE_LIGHTS_1 ddgi_irradiance_lights_local
+ #define DDGI_SAMPLER linear_clamp_sampler
+ #include "../ddgi_sample_inc.glsl"
+ 
+@@ -322,7 +326,8 @@ void main() {
+ 	vec3 origin = (d.grid_to_world * vec4((vec3(cell) + offset) * d.spacing.xyz, 1.0)).xyz;
+ 	vec3 dir = normalize(mat3(d.grid_to_world) * (mat3(d.ray_rotation) * ddgi_ray_direction(ray_index, ray_count)));
+ 
+-	vec3 radiance;
++	vec3 radiance; // Sky channel.
++	vec3 radiance_lights = vec3(0.0); // Lights channel.
+ 	float dist;
+ 	pt_transmission_seed = pcg_hash(slot_index * 7919u + ray_index * 104729u + floatBitsToUint(d.ray_rotation[0][0]));
+ 	RayHit r = trace_closest_two_sided(origin, dir, params.ray_length);
+@@ -345,7 +350,8 @@ void main() {
+ 			vec3 sigma_s = max(vec3(mat.uv1_scale, mat.uv1_offset.x), vec3(0.0));
+ 			vec3 sigma_t = max(mat.emission_color, vec3(0.0)) + sigma_s;
+ 			vec3 body = sigma_s / max(sigma_t, vec3(1e-4)) * 0.25; // Single scattering albedo of the medium, rough.
+-			radiance = ambient_radiance(reflect(dir, n), 0.2) * fresnel + (1.0 - fresnel) * body * (direct_diffuse(h.hit_pos, vec3(0.0, 1.0, 0.0)) + ambient_radiance(vec3(0.0, 1.0, 0.0), 1.0));
++			radiance = ambient_radiance(reflect(dir, n), 0.2) * fresnel + (1.0 - fresnel) * body * ambient_radiance(vec3(0.0, 1.0, 0.0), 1.0);
++			radiance_lights = (1.0 - fresnel) * body * direct_diffuse(h.hit_pos, vec3(0.0, 1.0, 0.0));
+ 			dist = r.t;
+ 		} else {
+ 			vec2 uv = h.uv * mat.uv1_scale + mat.uv1_offset;
+@@ -369,24 +375,28 @@ void main() {
+ 			vec3 diffuse_albedo = albedo * (1.0 - clamp(metallic, 0.0, 1.0));
+ 			vec3 n = h.shading_normal;
+ 
+-			radiance = emissive;
++			radiance = vec3(0.0);
++			radiance_lights = emissive;
+ 			if ((mat.flags & MAT_FLAG_UNSHADED) != 0u) {
+-				radiance = albedo;
++				radiance_lights = albedo;
+ 			} else {
+ 				vec3 light = direct_diffuse(h.hit_pos, n);
+ 				vec3 indirect = ambient_radiance(n, 1.0);
++				vec3 indirect_lights = vec3(0.0);
+ 				if ((params.flags & DDGI_TRACE_FLAG_MULTI_BOUNCE) != 0u) {
+ 					// Inside the grid the probes give the bounce light, also while they have none yet (they start dark
+ 					// and gather the light bounce by bounce, instead of starting at the sky light and taking many
+-					// frames to lose it indoors); outside it, the sky / ambient light.
++					// frames to lose it indoors); outside it, the sky / ambient light. Each channel bounces in itself.
+ 					float amount;
+-					indirect = ddgi_apply(indirect, h.hit_pos, n, -dir, true, amount);
++					indirect = ddgi_apply(indirect, h.hit_pos, n, -dir, true, amount, indirect_lights);
+ 				}
+-				radiance += diffuse_albedo * (light + indirect);
++				radiance = diffuse_albedo * indirect;
++				radiance_lights += diffuse_albedo * (light + indirect_lights);
+ 			}
+ 			dist = r.t;
+ 		}
+ 	}
+ 	radiance = clamp(radiance, vec3(0.0), vec3(65000.0));
+-	ray_buffer.rays[slot_index * ray_count + ray_index] = uvec2(packHalf2x16(radiance.rg), packHalf2x16(vec2(radiance.b, clamp(dist, -65000.0, 65000.0))));
++	radiance_lights = clamp(radiance_lights, vec3(0.0), vec3(65000.0));
++	ray_buffer.rays[slot_index * ray_count + ray_index] = uvec4(packHalf2x16(radiance.rg), packHalf2x16(vec2(radiance.b, clamp(dist, -65000.0, 65000.0))), packHalf2x16(radiance_lights.rg), packHalf2x16(vec2(radiance_lights.b, 0.0)));
+ }
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_update.glsl b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_update.glsl
+index 61350b75a..b64c1c258 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_update.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_update.glsl
+@@ -37,7 +37,7 @@ layout(push_constant, std430) uniform Params {
+ params;
+ 
+ layout(set = 0, binding = 1, std430) restrict readonly buffer RayBuffer {
+-	uvec2 rays[];
++	uvec4 rays[]; // Sky rgb + signed distance, lights rgb (half floats, ddgi_trace.glsl).
+ }
+ ray_buffer;
+ 
+@@ -49,6 +49,7 @@ probe_buffer;
+ layout(set = 0, binding = 3, rgba16f) uniform restrict image2D irradiance_image;
+ layout(set = 0, binding = 4, rg16f) uniform restrict image2D distance_image;
+ layout(set = 0, binding = 5, rgba16f) uniform restrict writeonly image2D probe_data_image;
++layout(set = 0, binding = 7, rgba16f) uniform restrict image2D irradiance_lights_image; // DG3: lights channel.
+ 
+ layout(set = 0, binding = 6, std430) restrict readonly buffer SlotList {
+ 	uint slots[]; // Probe slots updated this frame (one work group each).
+@@ -56,7 +57,8 @@ layout(set = 0, binding = 6, std430) restrict readonly buffer SlotList {
+ slot_list;
+ 
+ shared vec3 s_dir[DDGI_MAX_RAYS];
+-shared vec4 s_ray[DDGI_MAX_RAYS]; // rgb radiance, a signed distance.
++shared vec4 s_ray[DDGI_MAX_RAYS]; // rgb sky radiance, a signed distance.
++shared vec3 s_ray_lights[DDGI_MAX_RAYS]; // Lights radiance.
+ shared uint s_backfaces;
+ shared int s_age;
+ shared vec3 s_offset; // Offset the rays of this frame were traced from (in spacings).
+@@ -78,6 +80,16 @@ ivec2 ddgi_border_source(ivec2 t, int texels) {
+ 	return i;
+ }
+ 
++// Blend of a new irradiance into the old one; large changes (a light switched, a door opened) blend in faster.
++vec3 ddgi_blend_irradiance(vec3 value, vec3 old, float h) {
++	vec3 delta = abs(value - old);
++	float rel = max(delta.r, max(delta.g, delta.b)) / max(max(old.r, max(old.g, old.b)), 0.05);
++	if (rel > 0.8) {
++		h = max(0.0, h - 0.15);
++	}
++	return mix(value, old, h);
++}
++
+ vec3 ddgi_texel_direction(ivec2 interior, int texels) {
+ 	vec2 oct = (vec2(interior) + 0.5) / float(texels) * 2.0 - 1.0;
+ 	return oct_to_vec3(oct);
+@@ -102,10 +114,11 @@ void main() {
+ 	barrier();
+ 
+ 	for (uint i = local_index; i < ray_count; i += uint(DDGI_TILE * DDGI_TILE)) {
+-		uvec2 packed = ray_buffer.rays[slot_index * uint(d.probe_count.w) + i];
++		uvec4 packed = ray_buffer.rays[slot_index * uint(d.probe_count.w) + i];
+ 		vec2 rg = unpackHalf2x16(packed.x);
+ 		vec2 bd = unpackHalf2x16(packed.y);
+ 		s_ray[i] = vec4(rg, bd.x, bd.y);
++		s_ray_lights[i] = vec3(unpackHalf2x16(packed.z), unpackHalf2x16(packed.w).x);
+ 		s_dir[i] = normalize(mat3(d.ray_rotation) * ddgi_ray_direction(i, uint(d.probe_count.w)));
+ 		if (bd.y < 0.0) {
+ 			atomicAdd(s_backfaces, 1u);
+@@ -149,6 +162,7 @@ void main() {
+ 		ivec2 interior = ddgi_border_source(t, DDGI_IRRADIANCE_TEXELS);
+ 		vec3 dir = ddgi_texel_direction(interior, DDGI_IRRADIANCE_TEXELS);
+ 		vec3 sum = vec3(0.0);
++		vec3 sum_lights = vec3(0.0);
+ 		float weight_sum = 0.0;
+ 		for (uint i = 0u; i < ray_count; i++) {
+ 			float w = max(0.0, dot(dir, s_dir[i]));
+@@ -156,22 +170,18 @@ void main() {
+ 				continue; // Back faces carry no light.
+ 			}
+ 			sum += s_ray[i].rgb * w;
++			sum_lights += s_ray_lights[i] * w;
+ 			weight_sum += w;
+ 		}
+ 		ivec2 px = ddgi_tile_origin(slot, count, DDGI_IRRADIANCE_TEXELS) + t;
+ 		vec3 value = weight_sum > 1e-6 ? sum / weight_sum : vec3(0.0);
+-		float h = hysteresis;
+-		if (h > 0.0) {
+-			vec4 old = imageLoad(irradiance_image, px);
+-			// Large changes (a light switched, a door opened) blend in faster.
+-			vec3 delta = abs(value - old.rgb);
+-			float rel = max(delta.r, max(delta.g, delta.b)) / max(max(old.r, max(old.g, old.b)), 0.05);
+-			if (rel > 0.8) {
+-				h = max(0.0, h - 0.15);
+-			}
+-			value = mix(value, old.rgb, h);
++		vec3 value_lights = weight_sum > 1e-6 ? sum_lights / weight_sum : vec3(0.0);
++		if (hysteresis > 0.0) {
++			value = ddgi_blend_irradiance(value, imageLoad(irradiance_image, px).rgb, hysteresis);
++			value_lights = ddgi_blend_irradiance(value_lights, imageLoad(irradiance_lights_image, px).rgb, hysteresis);
+ 		}
+ 		imageStore(irradiance_image, px, vec4(value, probe_active ? 1.0 : 0.0));
++		imageStore(irradiance_lights_image, px, vec4(value_lights, 1.0));
+ 	}
+ 
+ 	barrier();
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+index 593e7a3d4..61fdc50f9 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+@@ -162,7 +162,7 @@ void RenderSceneBuffersRD::free_ddgi_volume(uint32_t p_volume) {
+ 	ERR_FAIL_UNSIGNED_INDEX(p_volume, uint32_t(DDGI_VOLUME_MAX));
+ 	DDGIVolume &v = ddgi.volumes[p_volume];
+ 	RD *rd = RD::get_singleton();
+-	RID *rids[] = { &v.irradiance, &v.distance, &v.rays, &v.probe_state, &v.probe_data, &v.slot_list };
++	RID *rids[] = { &v.irradiance, &v.irradiance_lights, &v.distance, &v.rays, &v.probe_state, &v.probe_data, &v.slot_list };
+ 	for (RID *r : rids) {
+ 		if (r->is_valid()) {
+ 			rd->free_rid(*r);
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+index 10ff61958..b081bf217 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+@@ -562,7 +562,8 @@ public:
+ 	};
+ 
+ 	struct DDGIVolume {
+-		RID irradiance; // RGBA16F atlas: 8x8 octahedral irradiance (+1 texel border) per probe, a = probe active.
++		RID irradiance; // RGBA16F atlas: 8x8 octahedral irradiance (+1 texel border) per probe, a = probe active. Sky channel.
++		RID irradiance_lights; // The same for the lights channel (sun, lamps, emission; DG3).
+ 		RID distance; // RG16F atlas: 16x16 octahedral mean distance and mean squared distance (+1 texel border).
+ 		RID rays; // Storage buffer: radiance (half rgb) and signed hit distance (half) per ray.
+ 		RID probe_state; // Storage buffer per probe slot: ivec4 (cell, frames since reset), vec4 (offset).
+diff --git a/servers/rendering/renderer_scene_cull.h b/servers/rendering/renderer_scene_cull.h
+index bbbea5e80..017ff8336 100644
+--- a/servers/rendering/renderer_scene_cull.h
++++ b/servers/rendering/renderer_scene_cull.h
+@@ -1475,6 +1475,7 @@ public:
+ 	PASS4(environment_set_pathtracing_accumulation, RID, bool, int, float)
+ 	PASS9(environment_set_ddgi, RID, bool, const Vector3i &, float, int, float, float, float, float)
+ 	PASS3(environment_set_ddgi_update, RID, int, bool)
++	PASS3(environment_set_ddgi_channels, RID, float, float)
+ 	PASS1RC(bool, environment_get_pathtracing_enabled, RID)
+ 	PASS0RC(bool, pathtracing_is_supported)
+ 
+diff --git a/servers/rendering/renderer_scene_render.cpp b/servers/rendering/renderer_scene_render.cpp
+index 35ca13cf8..7c8b88901 100644
+--- a/servers/rendering/renderer_scene_render.cpp
++++ b/servers/rendering/renderer_scene_render.cpp
+@@ -753,6 +753,10 @@ void RendererSceneRender::environment_set_ddgi_update(RID p_env, int p_probes_pe
+ 	environment_storage.environment_set_ddgi_update(p_env, p_probes_per_frame, p_relocation);
+ }
+ 
++void RendererSceneRender::environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy) {
++	environment_storage.environment_set_ddgi_channels(p_env, p_sky_energy, p_lights_energy);
++}
++
+ bool RendererSceneRender::environment_get_ddgi_enabled(RID p_env) const {
+ 	return environment_storage.environment_get_ddgi_enabled(p_env);
+ }
+diff --git a/servers/rendering/renderer_scene_render.h b/servers/rendering/renderer_scene_render.h
+index 3333a3e88..8f14f7bc6 100644
+--- a/servers/rendering/renderer_scene_render.h
++++ b/servers/rendering/renderer_scene_render.h
+@@ -267,6 +267,7 @@ public:
+ 	void environment_set_pathtracing_accumulation(RID p_env, bool p_accumulate, int p_max_samples, float p_firefly_clamp);
+ 	void environment_set_ddgi(RID p_env, bool p_enable, const Vector3i &p_probe_count, float p_probe_spacing, int p_rays_per_probe, float p_hysteresis, float p_energy, float p_bias, float p_specular_occlusion);
+ 	bool environment_get_ddgi_enabled(RID p_env) const;
++	void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy);
+ 	void environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation);
+ 	bool environment_get_pathtracing_enabled(RID p_env) const;
+ 	int environment_get_pathtracing_debug_mode(RID p_env) const;
+diff --git a/servers/rendering/rendering_method.h b/servers/rendering/rendering_method.h
+index f46bd364b..e25573340 100644
+--- a/servers/rendering/rendering_method.h
++++ b/servers/rendering/rendering_method.h
+@@ -330,6 +330,7 @@ public:
+ 	virtual void environment_set_pathtracing_accumulation(RID p_env, bool p_accumulate, int p_max_samples, float p_firefly_clamp) = 0;
+ 	virtual void environment_set_ddgi(RID p_env, bool p_enable, const Vector3i &p_probe_count, float p_probe_spacing, int p_rays_per_probe, float p_hysteresis, float p_energy, float p_bias, float p_specular_occlusion) = 0;
+ 	virtual void environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation) = 0;
++	virtual void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy) = 0;
+ 	virtual bool environment_get_pathtracing_enabled(RID p_env) const = 0;
+ 	virtual bool pathtracing_is_supported() const = 0;
+ 
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index c917ed52f..f66ec0a6d 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -3098,6 +3098,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("environment_set_pathtracing_accumulation", "env", "accumulate", "max_samples", "firefly_clamp"), &RenderingServer::environment_set_pathtracing_accumulation);
+ 	ClassDB::bind_method(D_METHOD("environment_set_ddgi", "env", "enable", "probe_count", "probe_spacing", "rays_per_probe", "hysteresis", "energy", "bias", "specular_occlusion"), &RenderingServer::environment_set_ddgi);
+ 	ClassDB::bind_method(D_METHOD("environment_set_ddgi_update", "env", "probes_per_frame", "relocation"), &RenderingServer::environment_set_ddgi_update);
++	ClassDB::bind_method(D_METHOD("environment_set_ddgi_channels", "env", "sky_energy", "lights_energy"), &RenderingServer::environment_set_ddgi_channels);
+ 	ClassDB::bind_method(D_METHOD("pathtracing_is_supported"), &RenderingServer::pathtracing_is_supported);
+ 	ClassDB::bind_method(D_METHOD("directional_shadow_cache_set_enabled", "enabled"), &RenderingServer::directional_shadow_cache_set_enabled);
+ 	ClassDB::bind_method(D_METHOD("directional_shadow_cache_get_stats"), &RenderingServer::directional_shadow_cache_get_stats);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 453bad62f..42a205156 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -679,6 +679,7 @@ public:
+ 	virtual void environment_set_pathtracing_accumulation(RID p_env, bool p_accumulate, int p_max_samples, float p_firefly_clamp) = 0;
+ 	virtual void environment_set_ddgi(RID p_env, bool p_enable, const Vector3i &p_probe_count, float p_probe_spacing, int p_rays_per_probe, float p_hysteresis, float p_energy, float p_bias, float p_specular_occlusion) = 0;
+ 	virtual void environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation) = 0;
++	virtual void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy) = 0;
+ 
+ 	virtual void environment_set_ssr(RID p_env, bool p_enable, int p_max_steps, float p_fade_in, float p_fade_out, float p_depth_tolerance) = 0;
+ 
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 12e2543e6..57a3e60a1 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -883,6 +883,7 @@ public:
+ 	FUNC4(environment_set_pathtracing_accumulation, RID, bool, int, float)
+ 	FUNC9(environment_set_ddgi, RID, bool, const Vector3i &, float, int, float, float, float, float)
+ 	FUNC3(environment_set_ddgi_update, RID, int, bool)
++	FUNC3(environment_set_ddgi_channels, RID, float, float)
+ 	FUNC0RC(bool, pathtracing_is_supported)
+ 	FUNC1(directional_shadow_cache_set_enabled, bool)
+ 	FUNC0RC(Dictionary, directional_shadow_cache_get_stats)
+diff --git a/servers/rendering/storage/environment_storage.cpp b/servers/rendering/storage/environment_storage.cpp
+index 0ac42faf7..86839eb35 100644
+--- a/servers/rendering/storage/environment_storage.cpp
++++ b/servers/rendering/storage/environment_storage.cpp
+@@ -1113,3 +1113,22 @@ bool RendererEnvironmentStorage::environment_get_ddgi_relocation(RID p_env) cons
+ 	ERR_FAIL_NULL_V(env, true);
+ 	return env->ddgi_relocation;
+ }
++
++void RendererEnvironmentStorage::environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy) {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL(env);
++	env->ddgi_sky_energy = MAX(p_sky_energy, 0.0f);
++	env->ddgi_lights_energy = MAX(p_lights_energy, 0.0f);
++}
++
++float RendererEnvironmentStorage::environment_get_ddgi_sky_energy(RID p_env) const {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL_V(env, 1.0);
++	return env->ddgi_sky_energy;
++}
++
++float RendererEnvironmentStorage::environment_get_ddgi_lights_energy(RID p_env) const {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL_V(env, 1.0);
++	return env->ddgi_lights_energy;
++}
+diff --git a/servers/rendering/storage/environment_storage.h b/servers/rendering/storage/environment_storage.h
+index 855e99f9c..f8047533c 100644
+--- a/servers/rendering/storage/environment_storage.h
++++ b/servers/rendering/storage/environment_storage.h
+@@ -201,6 +201,8 @@ private:
+ 		float ddgi_specular_occlusion = 1.0;
+ 		int ddgi_probes_per_frame = 0; // 0: all.
+ 		bool ddgi_relocation = true;
++		float ddgi_sky_energy = 1.0;
++		float ddgi_lights_energy = 1.0;
+ 	};
+ 
+ 	mutable RID_Owner<Environment, true> environment_owner;
+@@ -383,4 +385,7 @@ public:
+ 	void environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation);
+ 	int environment_get_ddgi_probes_per_frame(RID p_env) const;
+ 	bool environment_get_ddgi_relocation(RID p_env) const;
++	void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy);
++	float environment_get_ddgi_sky_energy(RID p_env) const;
++	float environment_get_ddgi_lights_energy(RID p_env) const;
+ };
+diff --git a/tests/mariner/test_mariner_ddgi.cpp b/tests/mariner/test_mariner_ddgi.cpp
+index 81ccdc59e..954350c20 100644
+--- a/tests/mariner/test_mariner_ddgi.cpp
++++ b/tests/mariner/test_mariner_ddgi.cpp
+@@ -69,6 +69,8 @@ TEST_CASE("[Mariner][E12] Environment DDGI properties") {
+ 		{ "ddgi_specular_occlusion", Variant::FLOAT, 1.0 },
+ 		{ "ddgi_probes_per_frame", Variant::INT, 0 },
+ 		{ "ddgi_relocation", Variant::BOOL, true },
++		{ "ddgi_sky_energy", Variant::FLOAT, 1.0 },
++		{ "ddgi_lights_energy", Variant::FLOAT, 1.0 },
+ 	};
+ 	for (const Prop &p : props) {
+ 		PropertyInfo pi;
+@@ -91,6 +93,9 @@ TEST_CASE("[Mariner][E12] Environment DDGI properties") {
+ 	m = ClassDB::get_method("RenderingServer", "environment_set_ddgi_update");
+ 	REQUIRE(m != nullptr);
+ 	CHECK(m->get_argument_count() == 3);
++	m = ClassDB::get_method("RenderingServer", "environment_set_ddgi_channels");
++	REQUIRE(m != nullptr);
++	CHECK(m->get_argument_count() == 3);
+ }
+ 
+ TEST_CASE("[Mariner][E12] Environment DDGI setters clamp and reach the environment storage") {
+@@ -125,6 +130,10 @@ TEST_CASE("[Mariner][E12] Environment DDGI setters clamp and reach the environme
+ 	env->set_ddgi_relocation(false);
+ 	CHECK(storage->environment_get_ddgi_probes_per_frame(rid) == 500);
+ 	CHECK_FALSE(storage->environment_get_ddgi_relocation(rid));
++	env->set_ddgi_sky_energy(4.0);
++	env->set_ddgi_lights_energy(-1.0);
++	CHECK(storage->environment_get_ddgi_sky_energy(rid) == doctest::Approx(4.0));
++	CHECK(storage->environment_get_ddgi_lights_energy(rid) == 0.0);
+ 	env->set_ddgi_probes_per_frame(-3);
+ 	CHECK(env->get_ddgi_probes_per_frame() == 0);
+ 
+@@ -183,8 +192,8 @@ TEST_CASE("[Mariner][E12] Atlas layout and ray rotations") {
+ 		CHECK(b.is_equal_approx(RenderDDGI::ray_rotation(frame)));
+ 		CHECK_FALSE(b.is_equal_approx(RenderDDGI::ray_rotation(frame + 1)));
+ 	}
+-	CHECK(sizeof(DDGI_Params) == 272);
+-	CHECK(sizeof(DDGI_ParamsBlock) == 544);
++	CHECK(sizeof(DDGI_Params) == 288);
++	CHECK(sizeof(DDGI_ParamsBlock) == 576);
+ }
+ 
+ TEST_CASE("[Mariner][E12] Probe slots to update: new cells first, then round robin") {
+-- 
+2.43.0
+

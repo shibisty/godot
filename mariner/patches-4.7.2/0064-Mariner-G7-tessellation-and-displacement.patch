@@ -1,0 +1,1882 @@
+From 65ce3847264d462bf9fd2e1080573db63fe97d26 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 11 Nov 2026 21:10:21 +0000
+Subject: [PATCH] Mariner G7: tessellation and displacement
+
+True displacement for every renderer and graphics API (Forward+, Mobile,
+Compatibility; Vulkan, D3D12, Metal, OpenGL) without hardware tessellation
+shaders: the mesh is tessellated once, the vertex shader displaces it, the LODs
+coarsen it with the distance (CryEngine's displacement mapping, X-Ray's
+detail; not their code).
+
+* BaseMaterial3D.displacement_enabled / _texture / _scale (meters) /
+  _midlevel / _texture_lod: the vertices move along their normals by the height
+  map (red, the UV after uv1_scale/offset), read in the vertex shader. Not with
+  the billboards or the triplanar mapping.
+* BaseMaterial3D.displacement_normal (default on): the displaced surface's
+  normal per pixel - the surface gradient of the height (Mikkelsen) over the
+  undisplaced surface, in object space, its slope over a texel or the pixel's
+  footprint; the relief shades at the texture's resolution, on a coarse mesh
+  too. The back faces of double-sided materials see it turned.
+* MeshTessellator (RefCounted): tessellate(mesh, material_override) splits the
+  triangle surfaces until no edge is longer than target_edge_length - the
+  longest edges first, each at its middle with both triangles beside it: no
+  T-junctions, no cracks along UV seams. The new vertices take every attribute
+  from their place in the original triangle (UV, UV2, normals, tangents,
+  colors, custom channels, bone weights, blend shapes); triangles of no area are
+  dropped; max_triangles stops it. phong_enabled / phong_shape: Phong
+  tessellation (Boubekeur, Alexa) - hard edges stay straight, flat faces flat.
+  generate_lods: the LODs simplified on the shape the material's displacement
+  gives the mesh (get_displaced_vertices(), static, reads it on the CPU), the
+  vertices kept; a displaced mesh gets a custom AABB holding the displacement.
+* Editor: MeshInstance3D > Mesh > Tessellate Mesh... (edge length, Phong,
+  LODs; undoable), with the node's material override.
+
+engine/tests/g/displacement.gd (all three renderers): a 4 m plane tessellated
+to 5 cm, a 1 m bump in its height map - edge-on, no relief without the
+displacement and the bump's silhouette with it; lit from the side, the slope
+toward the light brighter (0.185 / 0.000), the same on a two-triangle plane
+(0.203 / 0.000), alike without displacement_normal (0.106 / 0.098); at
+mesh_lod_threshold 40 the LODs made on the displaced shape keep the bump, the
+flat plane's lose it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/BaseMaterial3D.xml                |  29 +-
+ doc/classes/MeshTessellator.xml               |  52 ++
+ .../3d/mesh_instance_3d_editor_plugin.cpp     |  70 ++
+ .../scene/3d/mesh_instance_3d_editor_plugin.h |   9 +
+ scene/register_scene_types.cpp                |   2 +
+ scene/resources/3d/SCsub                      |   1 +
+ scene/resources/3d/mesh_tessellator.cpp       | 741 ++++++++++++++++++
+ scene/resources/3d/mesh_tessellator.h         |  73 ++
+ scene/resources/material.cpp                  | 118 +++
+ scene/resources/material.h                    |  20 +
+ tests/mariner/test_mariner_g7.cpp             | 398 ++++++++++
+ 11 files changed, 1511 insertions(+), 2 deletions(-)
+ create mode 100644 doc/classes/MeshTessellator.xml
+ create mode 100644 scene/resources/3d/mesh_tessellator.cpp
+ create mode 100644 scene/resources/3d/mesh_tessellator.h
+ create mode 100644 tests/mariner/test_mariner_g7.cpp
+
+diff --git a/doc/classes/BaseMaterial3D.xml b/doc/classes/BaseMaterial3D.xml
+index 1247d8fbd..5d7cd89e7 100644
+--- a/doc/classes/BaseMaterial3D.xml
++++ b/doc/classes/BaseMaterial3D.xml
+@@ -208,6 +208,25 @@
+ 		<member name="disable_specular_occlusion" type="bool" setter="set_flag" getter="get_flag" default="false">
+ 			If [code]true[/code], disables specular occlusion even if [member ProjectSettings.rendering/reflections/specular_occlusion/enabled] is [code]false[/code].
+ 		</member>
++		<member name="displacement_enabled" type="bool" setter="set_feature" getter="get_feature" default="false">
++			If [code]true[/code], the vertices move along their normals by the height in [member displacement_texture] (true displacement, in the vertex shader). The mesh needs vertices dense enough for the relief: tessellate it with [MeshTessellator], which also makes its LODs on the displaced shape. Not with the billboard modes or [member uv1_triplanar].
++			[b]Note:[/b] The vertices leave the mesh's bounding box: set [member ArrayMesh.custom_aabb] ([MeshTessellator] does) or [member GeometryInstance3D.extra_cull_margin] to keep the surface from being culled.
++		</member>
++		<member name="displacement_midlevel" type="float" setter="set_displacement_midlevel" getter="get_displacement_midlevel" default="0.0">
++			The height (0 to 1) that stays in place: below it the surface sinks, above it rises.
++		</member>
++		<member name="displacement_normal" type="bool" setter="set_displacement_normal" getter="is_displacement_normal_enabled" default="true">
++			If [code]true[/code], the normal of the displaced surface is built per pixel from the height map's slope (the surface gradient), so the relief is shaded at the texture's resolution, finer than the vertices - on a coarse mesh too. If [code]false[/code], the mesh's normals are kept.
++		</member>
++		<member name="displacement_scale" type="float" setter="set_displacement_scale" getter="get_displacement_scale" default="0.1">
++			The displacement of height 1 above [member displacement_midlevel], in the mesh's units (meters). Negative values push the surface in.
++		</member>
++		<member name="displacement_texture" type="Texture2D" setter="set_texture" getter="get_texture">
++			The height map of the displacement (red channel, linear; white is high). Read with the UV after [member uv1_scale] and [member uv1_offset].
++		</member>
++		<member name="displacement_texture_lod" type="float" setter="set_displacement_texture_lod" getter="get_displacement_texture_lod" default="0.0">
++			The mipmap level the vertex shader reads [member displacement_texture] at (the vertex shader has no screen derivatives): raise it when the vertices are sparser than the texels, to keep the displacement from aliasing.
++		</member>
+ 		<member name="distance_fade_max_distance" type="float" setter="set_distance_fade_max_distance" getter="get_distance_fade_max_distance" default="10.0">
+ 			Distance at which the object appears fully opaque.
+ 			[b]Note:[/b] If [member distance_fade_max_distance] is less than [member distance_fade_min_distance], the behavior will be reversed. The object will start to fade away at [member distance_fade_max_distance] and will fully disappear once it reaches [member distance_fade_min_distance].
+@@ -651,6 +670,9 @@
+ 		<constant name="TEXTURE_PLANAR_REFLECTION" value="23" enum="TextureParam">
+ 			Texture of the planar reflection. Used by [member planar_reflection_texture].
+ 		</constant>
++		<constant name="TEXTURE_DISPLACEMENT" value="24" enum="TextureParam">
++			Texture specifying the height of the displacement. Used by [member displacement_texture].
++		</constant>
+ 		<constant name="TEXTURE_RIM" value="5" enum="TextureParam">
+ 			Texture specifying per-pixel rim value.
+ 		</constant>
+@@ -690,7 +712,7 @@
+ 		<constant name="TEXTURE_ORM" value="17" enum="TextureParam">
+ 			Texture holding ambient occlusion, roughness, and metallic.
+ 		</constant>
+-		<constant name="TEXTURE_MAX" value="24" enum="TextureParam">
++		<constant name="TEXTURE_MAX" value="25" enum="TextureParam">
+ 			Represents the size of the [enum TextureParam] enum.
+ 		</constant>
+ 		<constant name="TEXTURE_FILTER_NEAREST" value="0" enum="TextureFilter">
+@@ -804,7 +826,10 @@
+ 		<constant name="FEATURE_PLANAR_REFLECTION" value="17" enum="Feature">
+ 			Constant for setting [member planar_reflection_enabled].
+ 		</constant>
+-		<constant name="FEATURE_MAX" value="18" enum="Feature">
++		<constant name="FEATURE_DISPLACEMENT" value="18" enum="Feature">
++			Constant for setting [member displacement_enabled].
++		</constant>
++		<constant name="FEATURE_MAX" value="19" enum="Feature">
+ 			Represents the size of the [enum Feature] enum.
+ 		</constant>
+ 		<constant name="METAL_ALUMINUM" value="0" enum="Metal">
+diff --git a/doc/classes/MeshTessellator.xml b/doc/classes/MeshTessellator.xml
+new file mode 100644
+index 000000000..cd18d797a
+--- /dev/null
++++ b/doc/classes/MeshTessellator.xml
+@@ -0,0 +1,52 @@
++<?xml version="1.0" encoding="UTF-8" ?>
++<class name="MeshTessellator" inherits="RefCounted" api_type="core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../class.xsd">
++	<brief_description>
++		Splits a mesh's triangles to a target edge length, for displacement (Mariner G7).
++	</brief_description>
++	<description>
++		Tessellation as a mesh operation, for all renderers and graphics APIs: [method tessellate] splits the triangles until no edge is longer than [member target_edge_length], optionally rounding them out by Phong tessellation, and builds the LODs on the shape the material's displacement ([member BaseMaterial3D.displacement_enabled]) gives the mesh - the GPU's LOD selection then coarsens the mesh with the distance without flattening the relief. In the editor: [b]Mesh > Tessellate Mesh...[/b] on a [MeshInstance3D].
++		[codeblock]
++		var tessellator = MeshTessellator.new()
++		tessellator.target_edge_length = 0.05
++		$Deck.mesh = tessellator.tessellate($Deck.mesh, $Deck.material_override)
++		[/codeblock]
++	</description>
++	<tutorials>
++	</tutorials>
++	<methods>
++		<method name="get_displaced_vertices" qualifiers="static">
++			<return type="PackedVector3Array" />
++			<param index="0" name="arrays" type="Array" />
++			<param index="1" name="material" type="Material" />
++			<description>
++				Returns the positions of a surface's vertices ([param arrays] as from [method Mesh.surface_get_arrays]) moved as the displacement of [param material] moves them (a [BaseMaterial3D] with [member BaseMaterial3D.displacement_enabled]), read on the CPU from the first mipmap of its texture. Without a displacement, returns them as they are.
++			</description>
++		</method>
++		<method name="tessellate" qualifiers="const">
++			<return type="ArrayMesh" />
++			<param index="0" name="mesh" type="Mesh" />
++			<param index="1" name="material_override" type="Material" default="null" />
++			<description>
++				Returns a copy of [param mesh] with its triangle surfaces split until no edge is longer than [member target_edge_length]. Each split cuts an edge at its middle and both triangles beside it, the longest edges first: no T-junctions, no cracks, also along UV seams. The new vertices take every attribute from their place in the original triangle (UVs, normals, tangents, colors, custom channels, bone weights, blend shapes); the materials and names stay. Triangles of no area are left out; other primitives are copied.
++				The LODs are made on the shape the surface's material (or [param material_override], for all surfaces) gives the mesh with its displacement: the simplifier keeps the vertices where the relief is, as in the material's vertex shader. A displaced mesh also gets a [member ArrayMesh.custom_aabb] that holds the displacement's reach.
++			</description>
++		</method>
++	</methods>
++	<members>
++		<member name="generate_lods" type="bool" setter="set_generate_lods" getter="is_generating_lods" default="true">
++			If [code]true[/code], the result has LODs (simplified index buffers) made on the displaced shape. Without them, a tessellated mesh draws all its triangles at every distance.
++		</member>
++		<member name="max_triangles" type="int" setter="set_max_triangles" getter="get_max_triangles" default="2000000">
++			The most triangles the result may have (all surfaces together). The splitting stops there with a warning, and the surface may then have cracks along its UV seams.
++		</member>
++		<member name="phong_enabled" type="bool" setter="set_phong_enabled" getter="is_phong_enabled" default="false">
++			If [code]true[/code], the new vertices are lifted onto a smooth surface by Phong tessellation (Boubekeur and Alexa, 2008): projected onto the tangent planes of the original triangle's corners. Coarse, smooth-shaded meshes round out (a low-poly sphere becomes round); hard edges (where the normals are split) stay straight, flat faces flat.
++		</member>
++		<member name="phong_shape" type="float" setter="set_phong_shape" getter="get_phong_shape" default="0.75">
++			How far Phong tessellation lifts the new vertices, from [code]0[/code] (flat, the original triangles) to [code]1[/code] (fully onto the projections, which bulges past a sphere on coarse meshes). [code]0.75[/code] is the paper's choice.
++		</member>
++		<member name="target_edge_length" type="float" setter="set_target_edge_length" getter="get_target_edge_length" default="0.25">
++			The longest an edge of the result may be, in the mesh's units (meters). For a displacement, about the height map's texel size on the surface, or the detail the silhouette needs.
++		</member>
++	</members>
++</class>
+diff --git a/editor/scene/3d/mesh_instance_3d_editor_plugin.cpp b/editor/scene/3d/mesh_instance_3d_editor_plugin.cpp
+index ab5e649fc..a1600911c 100644
+--- a/editor/scene/3d/mesh_instance_3d_editor_plugin.cpp
++++ b/editor/scene/3d/mesh_instance_3d_editor_plugin.cpp
+@@ -43,6 +43,7 @@
+ #include "scene/3d/physics/static_body_3d.h"
+ #include "scene/gui/aspect_ratio_container.h"
+ #include "scene/gui/box_container.h"
++#include "scene/gui/check_box.h"
+ #include "scene/gui/dialogs.h"
+ #include "scene/gui/menu_button.h"
+ #include "scene/gui/spin_box.h"
+@@ -52,6 +53,7 @@
+ #include "scene/resources/3d/concave_polygon_shape_3d.h"
+ #include "scene/resources/3d/convex_polygon_shape_3d.h"
+ #include "scene/resources/3d/cylinder_shape_3d.h"
++#include "scene/resources/3d/mesh_tessellator.h"
+ #include "scene/resources/3d/primitive_meshes.h"
+ #include "scene/resources/3d/sphere_shape_3d.h"
+ 
+@@ -445,6 +447,9 @@ void MeshInstance3DEditor::_menu_option(int p_option) {
+ 		case MENU_OPTION_CREATE_OUTLINE_MESH: {
+ 			outline_dialog->popup_centered(Vector2(200, 90));
+ 		} break;
++		case MENU_OPTION_TESSELLATE: {
++			tessellate_dialog->popup_centered(Vector2(260, 150));
++		} break;
+ 		case MENU_OPTION_CREATE_DEBUG_TANGENTS: {
+ 			EditorUndoRedoManager *ur = EditorUndoRedoManager::get_singleton();
+ 			ur->create_action(TTR("Create Debug Tangents"));
+@@ -736,6 +741,39 @@ void MeshInstance3DEditor::_create_navigation_mesh() {
+ 	ur->commit_action();
+ }
+ 
++void MeshInstance3DEditor::_tessellate_mesh() {
++	Ref<Mesh> mesh = node->get_mesh();
++	if (mesh.is_null() || mesh->get_surface_count() == 0) {
++		err_dialog->set_text(TTR("MeshInstance3D lacks a Mesh."));
++		err_dialog->popup_centered();
++		return;
++	}
++
++	Ref<MeshTessellator> tessellator;
++	tessellator.instantiate();
++	tessellator->set_target_edge_length(tessellate_edge_length->get_value());
++	tessellator->set_phong_enabled(tessellate_phong->is_pressed());
++	tessellator->set_phong_shape(tessellate_phong_shape->get_value());
++	tessellator->set_generate_lods(tessellate_lods->is_pressed());
++	// The LODs follow the displacement of the material the node draws the mesh with.
++	Ref<Material> material = node->get_material_override();
++	if (material.is_null() && mesh->get_surface_count() == 1) {
++		material = node->get_surface_override_material(0);
++	}
++	Ref<ArrayMesh> tessellated = tessellator->tessellate(mesh, material);
++	if (tessellated.is_null()) {
++		err_dialog->set_text(TTR("Could not tessellate the mesh."));
++		err_dialog->popup_centered();
++		return;
++	}
++
++	EditorUndoRedoManager *ur = EditorUndoRedoManager::get_singleton();
++	ur->create_action(TTR("Tessellate Mesh"));
++	ur->add_do_method(node, "set_mesh", tessellated);
++	ur->add_undo_method(node, "set_mesh", mesh);
++	ur->commit_action();
++}
++
+ void MeshInstance3DEditor::_create_outline_mesh() {
+ 	Ref<Mesh> mesh = node->get_mesh();
+ 	if (mesh.is_null()) {
+@@ -808,6 +846,8 @@ MeshInstance3DEditor::MeshInstance3DEditor() {
+ 	options->get_popup()->add_item(TTR("Create Outline Mesh..."), MENU_OPTION_CREATE_OUTLINE_MESH);
+ 	options->get_popup()->set_item_tooltip(options->get_popup()->get_item_count() - 1, TTR("Creates a static outline mesh. The outline mesh will have its normals flipped automatically.\nThis can be used instead of the StandardMaterial Grow property when using that property isn't possible."));
+ 	options->get_popup()->add_item(TTR("Create Debug Tangents"), MENU_OPTION_CREATE_DEBUG_TANGENTS);
++	options->get_popup()->add_item(TTR("Tessellate Mesh..."), MENU_OPTION_TESSELLATE);
++	options->get_popup()->set_item_tooltip(options->get_popup()->get_item_count() - 1, TTR("Splits the triangles until no edge is longer than the given length, for the material's displacement.\nThe LODs are made on the displaced shape."));
+ 	options->get_popup()->add_separator();
+ 	options->get_popup()->add_item(TTR("View UV1"), MENU_OPTION_DEBUG_UV1);
+ 	options->get_popup()->add_item(TTR("View UV2"), MENU_OPTION_DEBUG_UV2);
+@@ -834,6 +874,36 @@ MeshInstance3DEditor::MeshInstance3DEditor() {
+ 	add_child(outline_dialog);
+ 	outline_dialog->connect(SceneStringName(confirmed), callable_mp(this, &MeshInstance3DEditor::_create_outline_mesh));
+ 
++	tessellate_dialog = memnew(ConfirmationDialog);
++	tessellate_dialog->set_title(TTR("Tessellate Mesh"));
++	tessellate_dialog->set_ok_button_text(TTR("Tessellate"));
++	VBoxContainer *tessellate_vbc = memnew(VBoxContainer);
++	tessellate_dialog->add_child(tessellate_vbc);
++	tessellate_edge_length = memnew(SpinBox);
++	tessellate_edge_length->set_accessibility_name(TTRC("Target Edge Length:"));
++	tessellate_edge_length->set_min(0.001);
++	tessellate_edge_length->set_max(1000);
++	tessellate_edge_length->set_step(0.001);
++	tessellate_edge_length->set_value(0.25);
++	tessellate_edge_length->set_suffix("m");
++	tessellate_vbc->add_margin_child(TTR("Target Edge Length:"), tessellate_edge_length);
++	tessellate_phong = memnew(CheckBox);
++	tessellate_phong->set_text(TTR("Phong Smoothing"));
++	tessellate_vbc->add_child(tessellate_phong);
++	tessellate_phong_shape = memnew(SpinBox);
++	tessellate_phong_shape->set_accessibility_name(TTRC("Phong Shape:"));
++	tessellate_phong_shape->set_min(0.0);
++	tessellate_phong_shape->set_max(1.0);
++	tessellate_phong_shape->set_step(0.01);
++	tessellate_phong_shape->set_value(0.75);
++	tessellate_vbc->add_margin_child(TTR("Phong Shape:"), tessellate_phong_shape);
++	tessellate_lods = memnew(CheckBox);
++	tessellate_lods->set_text(TTR("Generate LODs"));
++	tessellate_lods->set_pressed(true);
++	tessellate_vbc->add_child(tessellate_lods);
++	add_child(tessellate_dialog);
++	tessellate_dialog->connect(SceneStringName(confirmed), callable_mp(this, &MeshInstance3DEditor::_tessellate_mesh));
++
+ 	shape_dialog = memnew(ConfirmationDialog);
+ 	shape_dialog->set_title(TTR("Create Collision Shape"));
+ 	shape_dialog->set_ok_button_text(TTR("Create"));
+diff --git a/editor/scene/3d/mesh_instance_3d_editor_plugin.h b/editor/scene/3d/mesh_instance_3d_editor_plugin.h
+index b5d81e413..952aedc1a 100644
+--- a/editor/scene/3d/mesh_instance_3d_editor_plugin.h
++++ b/editor/scene/3d/mesh_instance_3d_editor_plugin.h
+@@ -39,6 +39,7 @@ class AspectRatioContainer;
+ class ConfirmationDialog;
+ class MenuButton;
+ class SpinBox;
++class CheckBox;
+ 
+ class MeshInstance3DEditor : public Control {
+ 	GDCLASS(MeshInstance3DEditor, Control);
+@@ -51,6 +52,7 @@ class MeshInstance3DEditor : public Control {
+ 		MENU_OPTION_CREATE_UV2,
+ 		MENU_OPTION_DEBUG_UV1,
+ 		MENU_OPTION_DEBUG_UV2,
++		MENU_OPTION_TESSELLATE, // Mariner G7.
+ 	};
+ 
+ 	enum ShapePlacement {
+@@ -100,6 +102,12 @@ class MeshInstance3DEditor : public Control {
+ 
+ 	ConfirmationDialog *navigation_mesh_dialog = nullptr;
+ 
++	ConfirmationDialog *tessellate_dialog = nullptr; // Mariner G7.
++	SpinBox *tessellate_edge_length = nullptr;
++	CheckBox *tessellate_phong = nullptr;
++	SpinBox *tessellate_phong_shape = nullptr;
++	CheckBox *tessellate_lods = nullptr;
++
+ 	void _shape_dialog_about_to_popup();
+ 	void _shape_type_selected(int p_option);
+ 	void _create_collision_shape();
+@@ -107,6 +115,7 @@ class MeshInstance3DEditor : public Control {
+ 	void _menu_option(int p_option);
+ 	void _create_outline_mesh();
+ 	void _create_navigation_mesh();
++	void _tessellate_mesh();
+ 
+ 	void _create_uv_lines(int p_layer);
+ 	friend class MeshInstance3DEditorPlugin;
+diff --git a/scene/register_scene_types.cpp b/scene/register_scene_types.cpp
+index f36f39445..ce068f3aa 100644
+--- a/scene/register_scene_types.cpp
++++ b/scene/register_scene_types.cpp
+@@ -282,6 +282,7 @@
+ #include "scene/resources/3d/joint_limitation_3d.h"
+ #include "scene/resources/3d/joint_limitation_cone_3d.h"
+ #include "scene/resources/3d/mesh_library.h"
++#include "scene/resources/3d/mesh_tessellator.h" // Mariner G7.
+ #include "scene/resources/3d/navigation_mesh_source_geometry_data_3d.h"
+ #include "scene/resources/3d/primitive_meshes.h"
+ #include "scene/resources/3d/sky_material.h"
+@@ -659,6 +660,7 @@ void register_scene_types() {
+ 	GDREGISTER_CLASS(ReflectionProbe);
+ 	GDREGISTER_CLASS(Decal);
+ 	GDREGISTER_CLASS(BoxImpostorBaker); // Mariner G5b.
++	GDREGISTER_CLASS(MeshTessellator); // Mariner G7.
+ 	GDREGISTER_CLASS(PlanarReflection3D); // Mariner G6.
+ 	GDREGISTER_CLASS(VoxelGI);
+ 	GDREGISTER_CLASS(VoxelGIData);
+diff --git a/scene/resources/3d/SCsub b/scene/resources/3d/SCsub
+index 65704e93e..358452963 100644
+--- a/scene/resources/3d/SCsub
++++ b/scene/resources/3d/SCsub
+@@ -8,6 +8,7 @@ env.add_source_files(env.scene_sources, "importer_mesh.cpp")
+ env.add_source_files(env.scene_sources, "joint_limitation_3d.cpp")
+ env.add_source_files(env.scene_sources, "joint_limitation_cone_3d.cpp")
+ env.add_source_files(env.scene_sources, "mesh_library.cpp")
++env.add_source_files(env.scene_sources, "mesh_tessellator.cpp")  # Mariner G7.
+ env.add_source_files(env.scene_sources, "primitive_meshes.cpp")
+ env.add_source_files(env.scene_sources, "skin.cpp")
+ env.add_source_files(env.scene_sources, "sky_material.cpp")
+diff --git a/scene/resources/3d/mesh_tessellator.cpp b/scene/resources/3d/mesh_tessellator.cpp
+new file mode 100644
+index 000000000..5473c118e
+--- /dev/null
++++ b/scene/resources/3d/mesh_tessellator.cpp
+@@ -0,0 +1,741 @@
++/**************************************************************************/
++/*  mesh_tessellator.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "mesh_tessellator.h"
++
++#include "core/io/image.h"
++#include "core/object/class_db.h"
++#include "core/templates/hash_map.h"
++#include "core/templates/local_vector.h"
++#include "scene/resources/3d/importer_mesh.h"
++#include "scene/resources/material.h"
++#include "scene/resources/texture.h"
++#include "servers/rendering/rendering_server_enums.h"
++
++namespace {
++
++// The material's displacement, read on the CPU as the vertex shader reads it (the first mipmap, bilinear).
++struct DisplacementSampler {
++	LocalVector<float> heights;
++	int width = 0;
++	int height = 0;
++	bool repeat = true;
++	Vector2 uv_scale = Vector2(1, 1);
++	Vector2 uv_offset;
++	float scale = 0.0;
++	float midlevel = 0.0;
++
++	bool setup(const Ref<Material> &p_material) {
++		Ref<BaseMaterial3D> mat = p_material;
++		if (mat.is_null() || !mat->get_feature(BaseMaterial3D::FEATURE_DISPLACEMENT)) {
++			return false;
++		}
++		if (mat->get_billboard_mode() != BaseMaterial3D::BILLBOARD_DISABLED || mat->get_flag(BaseMaterial3D::FLAG_UV1_USE_TRIPLANAR)) {
++			return false; // The material does not displace then.
++		}
++		Ref<Texture2D> tex = mat->get_texture(BaseMaterial3D::TEXTURE_DISPLACEMENT);
++		if (tex.is_null()) {
++			return false;
++		}
++		Ref<Image> img = tex->get_image();
++		if (img.is_null() || img->is_empty()) {
++			return false;
++		}
++		if (img->is_compressed()) {
++			img = img->duplicate();
++			ERR_FAIL_COND_V_MSG(img->decompress() != OK, false, "MeshTessellator: Cannot decompress the displacement texture.");
++		}
++		width = img->get_width();
++		height = img->get_height();
++		heights.resize(width * height);
++		for (int y = 0; y < height; y++) {
++			for (int x = 0; x < width; x++) {
++				heights[y * width + x] = img->get_pixel(x, y).r;
++			}
++		}
++		repeat = mat->get_flag(BaseMaterial3D::FLAG_USE_TEXTURE_REPEAT);
++		const Vector3 s = mat->get_uv1_scale();
++		const Vector3 o = mat->get_uv1_offset();
++		uv_scale = Vector2(s.x, s.y);
++		uv_offset = Vector2(o.x, o.y);
++		scale = mat->get_displacement_scale();
++		midlevel = mat->get_displacement_midlevel();
++		return true;
++	}
++
++	float texel(int p_x, int p_y) const {
++		if (repeat) {
++			p_x = Math::posmod(p_x, width);
++			p_y = Math::posmod(p_y, height);
++		} else {
++			p_x = CLAMP(p_x, 0, width - 1);
++			p_y = CLAMP(p_y, 0, height - 1);
++		}
++		return heights[p_y * width + p_x];
++	}
++
++	// The offset along the normal at a mesh UV.
++	float offset(const Vector2 &p_uv) const {
++		const Vector2 uv = p_uv * uv_scale + uv_offset;
++		const float fx = uv.x * width - 0.5f;
++		const float fy = uv.y * height - 0.5f;
++		const int x = (int)Math::floor(fx);
++		const int y = (int)Math::floor(fy);
++		const float tx = fx - x;
++		const float ty = fy - y;
++		const float top = Math::lerp(texel(x, y), texel(x + 1, y), tx);
++		const float bottom = Math::lerp(texel(x, y + 1), texel(x + 1, y + 1), tx);
++		return (Math::lerp(top, bottom, ty) - midlevel) * scale;
++	}
++
++	// How far the surface can move from the mesh.
++	float reach() const {
++		return MAX(Math::abs(scale * (1.0f - midlevel)), Math::abs(scale * midlevel));
++	}
++};
++
++struct Triangle {
++	uint32_t v[3];
++	Vector3 bary[3]; // The corners in the original triangle.
++	uint32_t original;
++};
++
++struct EdgeCandidate {
++	float length;
++	uint64_t key;
++	bool operator<(const EdgeCandidate &p_other) const { return length > p_other.length; } // The longest first.
++};
++
++_FORCE_INLINE_ uint64_t edge_key(uint32_t p_a, uint32_t p_b) {
++	return p_a < p_b ? ((uint64_t)p_a << 32) | p_b : ((uint64_t)p_b << 32) | p_a;
++}
++
++// A surface split until no edge is longer than the target.
++class SurfaceTessellation {
++	const PackedVector3Array &positions;
++	const PackedVector3Array &normals;
++	const PackedInt32Array &indices;
++	const bool phong;
++	const float phong_shape;
++	LocalVector<float> smooth; // 0 for the vertices on a hard edge: Phong tessellation keeps those edges straight.
++
++	HashMap<uint64_t, LocalVector<uint32_t>> edge_triangles;
++
++	void _edge_add(uint32_t p_a, uint32_t p_b, uint32_t p_triangle) {
++		edge_triangles[edge_key(p_a, p_b)].push_back(p_triangle);
++	}
++
++	void _edge_replace(uint32_t p_a, uint32_t p_b, uint32_t p_from, uint32_t p_to) {
++		HashMap<uint64_t, LocalVector<uint32_t>>::Iterator E = edge_triangles.find(edge_key(p_a, p_b));
++		ERR_FAIL_COND(!E);
++		for (uint32_t &t : E->value) {
++			if (t == p_from) {
++				t = p_to;
++				return;
++			}
++		}
++	}
++
++	void _split(uint64_t p_key) {
++		HashMap<uint64_t, LocalVector<uint32_t>>::Iterator E = edge_triangles.find(p_key);
++		if (!E) {
++			return;
++		}
++		LocalVector<uint32_t> around;
++		around = E->value;
++		edge_triangles.remove(E);
++		const uint32_t a = uint32_t(p_key >> 32);
++		const uint32_t b = uint32_t(p_key & 0xFFFFFFFF);
++
++		uint32_t m = UINT32_MAX;
++		for (uint32_t t : around) {
++			Triangle tri = triangles[t];
++			int ia = -1;
++			int ib = -1;
++			for (int k = 0; k < 3; k++) {
++				if (tri.v[k] == a) {
++					ia = k;
++				} else if (tri.v[k] == b) {
++					ib = k;
++				}
++			}
++			ERR_CONTINUE(ia < 0 || ib < 0);
++			const int ic = 3 - ia - ib;
++			const uint32_t c = tri.v[ic];
++			const Vector3 bm = (tri.bary[ia] + tri.bary[ib]) * 0.5f;
++			if (m == UINT32_MAX) {
++				m = vertex_positions.size();
++				vertex_original.push_back(tri.original);
++				vertex_bary.push_back(bm);
++				vertex_positions.push_back(point(tri.original, bm));
++			}
++			// (a, b, c) -> (a, m, c) and (m, b, c), in the same winding.
++			Triangle second = tri;
++			second.v[ia] = m;
++			second.bary[ia] = bm;
++			tri.v[ib] = m;
++			tri.bary[ib] = bm;
++			const uint32_t t2 = triangles.size();
++			triangles[t] = tri;
++			triangles.push_back(second);
++
++			_edge_add(a, m, t);
++			_edge_add(m, b, t2);
++			_edge_add(m, c, t);
++			_edge_add(m, c, t2);
++			_edge_replace(b, c, t, t2);
++		}
++	}
++
++public:
++	LocalVector<Triangle> triangles;
++	LocalVector<Vector3> vertex_positions; // All the vertices: the original ones, then the new.
++	LocalVector<uint32_t> vertex_original; // The new vertices' original triangle...
++	LocalVector<Vector3> vertex_bary; // ...and their place in it.
++	uint32_t original_vertex_count = 0;
++	bool truncated = false;
++
++	Vector3 point(uint32_t p_original, const Vector3 &p_bary) const {
++		const int i0 = indices[p_original * 3 + 0];
++		const int i1 = indices[p_original * 3 + 1];
++		const int i2 = indices[p_original * 3 + 2];
++		const Vector3 p = positions[i0] * p_bary.x + positions[i1] * p_bary.y + positions[i2] * p_bary.z;
++		if (!phong) {
++			return p;
++		}
++		// Phong tessellation (Boubekeur, Alexa 2008): the point projected on the tangent planes of the corners.
++		const Vector3 n0 = normals[i0].normalized();
++		const Vector3 n1 = normals[i1].normalized();
++		const Vector3 n2 = normals[i2].normalized();
++		const Vector3 q = (p - n0 * (p - positions[i0]).dot(n0)) * p_bary.x + (p - n1 * (p - positions[i1]).dot(n1)) * p_bary.y + (p - n2 * (p - positions[i2]).dot(n2)) * p_bary.z;
++		// Only the edge's own corners weigh on a point of an edge, so its neighbors agree on it.
++		const float shape = phong_shape * (smooth[i0] * p_bary.x + smooth[i1] * p_bary.y + smooth[i2] * p_bary.z);
++		return p.lerp(q, shape);
++	}
++
++	SurfaceTessellation(const PackedVector3Array &p_positions, const PackedVector3Array &p_normals, const PackedInt32Array &p_indices, bool p_phong, float p_phong_shape) :
++			positions(p_positions), normals(p_normals), indices(p_indices), phong(p_phong && p_normals.size() == p_positions.size()), phong_shape(p_phong_shape) {
++		original_vertex_count = positions.size();
++		vertex_positions.resize(original_vertex_count);
++		for (uint32_t i = 0; i < original_vertex_count; i++) {
++			vertex_positions[i] = positions[i];
++		}
++
++		if (phong) {
++			// A hard edge: two triangles meet at it with different normals (split vertices in the same places).
++			smooth.resize(original_vertex_count);
++			HashMap<Vector3, uint32_t> welded;
++			LocalVector<uint32_t> place;
++			place.resize(original_vertex_count);
++			for (uint32_t i = 0; i < original_vertex_count; i++) {
++				HashMap<Vector3, uint32_t>::Iterator E = welded.find(positions[i]);
++				if (E) {
++					place[i] = E->value;
++				} else {
++					place[i] = welded.size();
++					welded.insert(positions[i], place[i]);
++				}
++			}
++			LocalVector<bool> hard;
++			hard.resize(welded.size());
++			for (uint32_t i = 0; i < hard.size(); i++) {
++				hard[i] = false;
++			}
++			HashMap<uint64_t, Pair<Vector3, Vector3>> edge_normals; // At the lower and the higher place.
++			for (int t = 0; t + 2 < indices.size(); t += 3) {
++				for (int k = 0; k < 3; k++) {
++					int i = indices[t + k];
++					int j = indices[t + (k + 1) % 3];
++					if (place[i] > place[j]) {
++						SWAP(i, j);
++					}
++					if (place[i] == place[j]) {
++						continue;
++					}
++					const uint64_t key = edge_key(place[i], place[j]);
++					const Vector3 ni = normals[i].normalized();
++					const Vector3 nj = normals[j].normalized();
++					HashMap<uint64_t, Pair<Vector3, Vector3>>::Iterator E = edge_normals.find(key);
++					if (!E) {
++						edge_normals.insert(key, Pair<Vector3, Vector3>(ni, nj));
++					} else if (E->value.first.dot(ni) < 0.9999f || E->value.second.dot(nj) < 0.9999f) {
++						hard[place[i]] = true;
++						hard[place[j]] = true;
++					}
++				}
++			}
++			for (uint32_t i = 0; i < original_vertex_count; i++) {
++				smooth[i] = hard[place[i]] ? 0.0f : 1.0f;
++			}
++		}
++
++		// Triangles of no area (two corners in one place, like the fans at a UV sphere's poles) are left out: split, they
++		// would only pile up.
++		const uint32_t count = indices.size() / 3;
++		triangles.reserve(count);
++		for (uint32_t t = 0; t < count; t++) {
++			Triangle tri;
++			tri.original = t;
++			for (int k = 0; k < 3; k++) {
++				tri.v[k] = indices[t * 3 + k];
++				tri.bary[k] = Vector3();
++				tri.bary[k][k] = 1.0f;
++			}
++			if (positions[tri.v[0]] == positions[tri.v[1]] || positions[tri.v[1]] == positions[tri.v[2]] || positions[tri.v[2]] == positions[tri.v[0]]) {
++				continue;
++			}
++			const uint32_t id = triangles.size();
++			triangles.push_back(tri);
++			for (int k = 0; k < 3; k++) {
++				_edge_add(tri.v[k], tri.v[(k + 1) % 3], id);
++			}
++		}
++	}
++
++	void run(float p_target, int p_max_triangles) {
++		while (true) {
++			LocalVector<EdgeCandidate> candidates;
++			for (const KeyValue<uint64_t, LocalVector<uint32_t>> &E : edge_triangles) {
++				const float length = vertex_positions[uint32_t(E.key >> 32)].distance_to(vertex_positions[uint32_t(E.key & 0xFFFFFFFF)]);
++				if (length > p_target) {
++					candidates.push_back({ length, E.key });
++				}
++			}
++			if (candidates.is_empty()) {
++				return;
++			}
++			candidates.sort();
++			for (const EdgeCandidate &c : candidates) {
++				if ((int64_t)triangles.size() + 2 > p_max_triangles) {
++					truncated = true;
++					return;
++				}
++				_split(c.key);
++			}
++		}
++	}
++};
++
++// A vertex attribute of the new vertices, from the corners of their original triangle.
++template <typename T>
++Vector<T> interpolate_attribute(const Vector<T> &p_values, const SurfaceTessellation &p_tess, const PackedInt32Array &p_indices) {
++	if (p_values.size() != (int)p_tess.original_vertex_count) {
++		return Vector<T>();
++	}
++	Vector<T> result = p_values;
++	const uint32_t total = p_tess.vertex_positions.size();
++	result.resize(total);
++	T *w = result.ptrw();
++	for (uint32_t i = p_tess.original_vertex_count; i < total; i++) {
++		const uint32_t j = i - p_tess.original_vertex_count;
++		const uint32_t o = p_tess.vertex_original[j];
++		const Vector3 &b = p_tess.vertex_bary[j];
++		w[i] = p_values[p_indices[o * 3 + 0]] * b.x + p_values[p_indices[o * 3 + 1]] * b.y + p_values[p_indices[o * 3 + 2]] * b.z;
++	}
++	return result;
++}
++
++// A packed attribute of p_width numbers per vertex: linear for floats, the nearest corner's for bytes.
++template <typename T>
++Vector<T> interpolate_packed(const Vector<T> &p_values, int p_width, bool p_linear, const SurfaceTessellation &p_tess, const PackedInt32Array &p_indices) {
++	if (p_width <= 0 || p_values.size() != (int)p_tess.original_vertex_count * p_width) {
++		return Vector<T>();
++	}
++	Vector<T> result = p_values;
++	const uint32_t total = p_tess.vertex_positions.size();
++	result.resize(total * p_width);
++	T *w = result.ptrw();
++	const T *r = p_values.ptr();
++	for (uint32_t i = p_tess.original_vertex_count; i < total; i++) {
++		const uint32_t j = i - p_tess.original_vertex_count;
++		const uint32_t o = p_tess.vertex_original[j];
++		const Vector3 &b = p_tess.vertex_bary[j];
++		const int c0 = p_indices[o * 3 + 0];
++		const int c1 = p_indices[o * 3 + 1];
++		const int c2 = p_indices[o * 3 + 2];
++		if (p_linear) {
++			for (int k = 0; k < p_width; k++) {
++				w[i * p_width + k] = T(r[c0 * p_width + k] * b.x + r[c1 * p_width + k] * b.y + r[c2 * p_width + k] * b.z);
++			}
++		} else {
++			const int c = b.x >= b.y && b.x >= b.z ? c0 : (b.y >= b.z ? c1 : c2);
++			for (int k = 0; k < p_width; k++) {
++				w[i * p_width + k] = r[c * p_width + k];
++			}
++		}
++	}
++	return result;
++}
++
++Vector<int> surface_indices(const Array &p_arrays) {
++	PackedInt32Array indices = p_arrays[Mesh::ARRAY_INDEX];
++	if (indices.is_empty()) {
++		const int count = PackedVector3Array(p_arrays[Mesh::ARRAY_VERTEX]).size();
++		indices.resize(count - count % 3);
++		int *w = indices.ptrw();
++		for (int i = 0; i < indices.size(); i++) {
++			w[i] = i;
++		}
++	}
++	return indices;
++}
++
++} // namespace
++
++PackedVector3Array MeshTessellator::get_displaced_vertices(const Array &p_arrays, const Ref<Material> &p_material) {
++	ERR_FAIL_COND_V(p_arrays.size() != Mesh::ARRAY_MAX, PackedVector3Array());
++	PackedVector3Array positions = p_arrays[Mesh::ARRAY_VERTEX];
++	const PackedVector3Array normals = p_arrays[Mesh::ARRAY_NORMAL];
++	const PackedVector2Array uvs = p_arrays[Mesh::ARRAY_TEX_UV];
++	DisplacementSampler sampler;
++	if (normals.size() != positions.size() || uvs.size() != positions.size() || !sampler.setup(p_material)) {
++		return positions;
++	}
++	Vector3 *w = positions.ptrw();
++	for (int i = 0; i < positions.size(); i++) {
++		w[i] += normals[i].normalized() * sampler.offset(uvs[i]);
++	}
++	return positions;
++}
++
++Ref<ArrayMesh> MeshTessellator::tessellate(const Ref<Mesh> &p_mesh, const Ref<Material> &p_material_override) const {
++	ERR_FAIL_COND_V(p_mesh.is_null(), Ref<ArrayMesh>());
++	ERR_FAIL_COND_V_MSG(target_edge_length <= 0.0f, Ref<ArrayMesh>(), "MeshTessellator: The target edge length must be positive.");
++
++	Ref<ArrayMesh> result;
++	result.instantiate();
++	Ref<ArrayMesh> source_array_mesh = p_mesh;
++	for (int i = 0; i < p_mesh->get_blend_shape_count(); i++) {
++		result->add_blend_shape(p_mesh->get_blend_shape_name(i));
++	}
++	if (source_array_mesh.is_valid()) {
++		result->set_blend_shape_mode(source_array_mesh->get_blend_shape_mode());
++	}
++
++	float reach = 0.0f;
++	bool displaced = false;
++	int64_t budget = max_triangles;
++
++	for (int s = 0; s < p_mesh->get_surface_count(); s++) {
++		const Array arrays = p_mesh->surface_get_arrays(s);
++		const TypedArray<Array> blend_shapes = p_mesh->surface_get_blend_shape_arrays(s);
++		const Mesh::PrimitiveType primitive = p_mesh->surface_get_primitive_type(s);
++		const uint64_t format = p_mesh->surface_get_format(s);
++		uint64_t flags = format & Mesh::ARRAY_FLAG_USE_8_BONE_WEIGHTS;
++		for (int c = 0; c < RSE::ARRAY_CUSTOM_COUNT; c++) {
++			flags |= format & ((uint64_t)Mesh::ARRAY_FORMAT_CUSTOM_MASK << (Mesh::ARRAY_FORMAT_CUSTOM_BASE + c * Mesh::ARRAY_FORMAT_CUSTOM_BITS));
++		}
++		const Ref<Material> surface_material = p_mesh->surface_get_material(s);
++		const String surface_name = source_array_mesh.is_valid() ? source_array_mesh->surface_get_name(s) : String();
++
++		if (primitive != Mesh::PRIMITIVE_TRIANGLES) {
++			result->add_surface_from_arrays(primitive, arrays, blend_shapes, Dictionary(), flags);
++			result->surface_set_material(result->get_surface_count() - 1, surface_material);
++			result->surface_set_name(result->get_surface_count() - 1, surface_name);
++			continue;
++		}
++
++		const PackedVector3Array positions = arrays[Mesh::ARRAY_VERTEX];
++		const PackedVector3Array normals = arrays[Mesh::ARRAY_NORMAL];
++		const PackedInt32Array indices = surface_indices(arrays);
++
++		SurfaceTessellation tess(positions, normals, indices, phong_enabled, phong_shape);
++		tess.run(target_edge_length, MAX<int64_t>(budget, indices.size() / 3));
++		budget -= tess.triangles.size();
++		if (tess.truncated) {
++			WARN_PRINT(vformat("MeshTessellator: Surface %d reached the triangle limit (%d) before the target edge length.", s, max_triangles));
++		}
++
++		Array out;
++		out.resize(Mesh::ARRAY_MAX);
++		PackedVector3Array out_positions;
++		out_positions.resize(tess.vertex_positions.size());
++		for (uint32_t i = 0; i < tess.vertex_positions.size(); i++) {
++			out_positions.write[i] = tess.vertex_positions[i];
++		}
++		out[Mesh::ARRAY_VERTEX] = out_positions;
++
++		PackedVector3Array out_normals = interpolate_attribute(normals, tess, indices);
++		for (int i = tess.original_vertex_count; i < out_normals.size(); i++) {
++			out_normals.write[i] = out_normals[i].normalized();
++		}
++		if (!out_normals.is_empty()) {
++			out[Mesh::ARRAY_NORMAL] = out_normals;
++		}
++
++		const PackedFloat32Array tangents = arrays[Mesh::ARRAY_TANGENT];
++		PackedFloat32Array out_tangents = interpolate_packed(tangents, 4, true, tess, indices);
++		if (!out_tangents.is_empty()) {
++			const PackedFloat32Array nearest = interpolate_packed(tangents, 4, false, tess, indices);
++			float *w = out_tangents.ptrw();
++			for (int i = tess.original_vertex_count; i < out_tangents.size() / 4; i++) {
++				const Vector3 t = Vector3(w[i * 4 + 0], w[i * 4 + 1], w[i * 4 + 2]).normalized();
++				w[i * 4 + 0] = t.x;
++				w[i * 4 + 1] = t.y;
++				w[i * 4 + 2] = t.z;
++				w[i * 4 + 3] = nearest[i * 4 + 3] < 0.0f ? -1.0f : 1.0f;
++			}
++			out[Mesh::ARRAY_TANGENT] = out_tangents;
++		}
++
++		const PackedColorArray colors = interpolate_attribute(PackedColorArray(arrays[Mesh::ARRAY_COLOR]), tess, indices);
++		if (!colors.is_empty()) {
++			out[Mesh::ARRAY_COLOR] = colors;
++		}
++		const PackedVector2Array uvs = interpolate_attribute(PackedVector2Array(arrays[Mesh::ARRAY_TEX_UV]), tess, indices);
++		if (!uvs.is_empty()) {
++			out[Mesh::ARRAY_TEX_UV] = uvs;
++		}
++		const PackedVector2Array uv2s = interpolate_attribute(PackedVector2Array(arrays[Mesh::ARRAY_TEX_UV2]), tess, indices);
++		if (!uv2s.is_empty()) {
++			out[Mesh::ARRAY_TEX_UV2] = uv2s;
++		}
++
++		for (int c = 0; c < RSE::ARRAY_CUSTOM_COUNT; c++) {
++			const int custom_format = (format >> (Mesh::ARRAY_FORMAT_CUSTOM_BASE + c * Mesh::ARRAY_FORMAT_CUSTOM_BITS)) & Mesh::ARRAY_FORMAT_CUSTOM_MASK;
++			const Variant custom = arrays[Mesh::ARRAY_CUSTOM0 + c];
++			if (custom.get_type() == Variant::PACKED_FLOAT32_ARRAY) {
++				const int width = custom_format - Mesh::ARRAY_CUSTOM_R_FLOAT + 1;
++				out[Mesh::ARRAY_CUSTOM0 + c] = interpolate_packed(PackedFloat32Array(custom), width, true, tess, indices);
++			} else if (custom.get_type() == Variant::PACKED_BYTE_ARRAY) {
++				const int width = custom_format == Mesh::ARRAY_CUSTOM_RGBA_HALF ? 8 : 4;
++				out[Mesh::ARRAY_CUSTOM0 + c] = interpolate_packed(PackedByteArray(custom), width, false, tess, indices);
++			}
++		}
++
++		const PackedInt32Array bones = arrays[Mesh::ARRAY_BONES];
++		const PackedFloat32Array weights = arrays[Mesh::ARRAY_WEIGHTS];
++		const int influences = (format & Mesh::ARRAY_FLAG_USE_8_BONE_WEIGHTS) ? 8 : 4;
++		if (bones.size() == positions.size() * influences && weights.size() == bones.size()) {
++			// The corners' influences weighed by the place, the strongest kept.
++			const uint32_t total = tess.vertex_positions.size();
++			PackedInt32Array out_bones = bones;
++			PackedFloat32Array out_weights = weights;
++			out_bones.resize(total * influences);
++			out_weights.resize(total * influences);
++			for (uint32_t i = tess.original_vertex_count; i < total; i++) {
++				const uint32_t j = i - tess.original_vertex_count;
++				const uint32_t o = tess.vertex_original[j];
++				LocalVector<Pair<float, int>> sum;
++				for (int k = 0; k < 3; k++) {
++					const int corner = indices[o * 3 + k];
++					for (int n = 0; n < influences; n++) {
++						const float wgt = weights[corner * influences + n] * tess.vertex_bary[j][k];
++						if (wgt <= 0.0f) {
++							continue;
++						}
++						const int bone = bones[corner * influences + n];
++						bool found = false;
++						for (Pair<float, int> &e : sum) {
++							if (e.second == bone) {
++								e.first += wgt;
++								found = true;
++								break;
++							}
++						}
++						if (!found) {
++							sum.push_back(Pair<float, int>(wgt, bone));
++						}
++					}
++				}
++				sum.sort_custom<PairSort<float, int>>();
++				float total_weight = 0.0f;
++				for (int n = 0; n < influences && n < (int)sum.size(); n++) {
++					total_weight += sum[sum.size() - 1 - n].first;
++				}
++				for (int n = 0; n < influences; n++) {
++					const bool used = n < (int)sum.size() && total_weight > 0.0f;
++					out_bones.write[i * influences + n] = used ? sum[sum.size() - 1 - n].second : 0;
++					out_weights.write[i * influences + n] = used ? sum[sum.size() - 1 - n].first / total_weight : 0.0f;
++				}
++			}
++			out[Mesh::ARRAY_BONES] = out_bones;
++			out[Mesh::ARRAY_WEIGHTS] = out_weights;
++		}
++
++		PackedInt32Array out_indices;
++		out_indices.resize(tess.triangles.size() * 3);
++		for (uint32_t t = 0; t < tess.triangles.size(); t++) {
++			for (int k = 0; k < 3; k++) {
++				out_indices.write[t * 3 + k] = tess.triangles[t].v[k];
++			}
++		}
++		out[Mesh::ARRAY_INDEX] = out_indices;
++
++		// The blend shapes move the new vertices as their corners move them.
++		TypedArray<Array> out_blend_shapes;
++		for (int b = 0; b < blend_shapes.size(); b++) {
++			const Array shape = blend_shapes[b];
++			Array out_shape;
++			out_shape.resize(Mesh::ARRAY_MAX);
++			const PackedVector3Array shape_positions = shape[Mesh::ARRAY_VERTEX];
++			if (shape_positions.size() == positions.size()) {
++				PackedVector3Array deltas;
++				deltas.resize(positions.size());
++				for (int i = 0; i < positions.size(); i++) {
++					deltas.write[i] = shape_positions[i] - positions[i];
++				}
++				deltas = interpolate_attribute(deltas, tess, indices);
++				for (int i = 0; i < deltas.size(); i++) {
++					deltas.write[i] += out_positions[i];
++				}
++				out_shape[Mesh::ARRAY_VERTEX] = deltas;
++			}
++			PackedVector3Array shape_normals = interpolate_attribute(PackedVector3Array(shape[Mesh::ARRAY_NORMAL]), tess, indices);
++			for (int i = tess.original_vertex_count; i < shape_normals.size(); i++) {
++				shape_normals.write[i] = shape_normals[i].normalized();
++			}
++			if (!shape_normals.is_empty()) {
++				out_shape[Mesh::ARRAY_NORMAL] = shape_normals;
++			}
++			const PackedFloat32Array shape_tangents = interpolate_packed(PackedFloat32Array(shape[Mesh::ARRAY_TANGENT]), 4, true, tess, indices);
++			if (!shape_tangents.is_empty()) {
++				out_shape[Mesh::ARRAY_TANGENT] = shape_tangents;
++			}
++			out_blend_shapes.push_back(out_shape);
++		}
++
++		// The LODs are simplified on the shape the material gives the surface: the indices only, the vertices stay.
++		const Ref<Material> material = p_material_override.is_valid() ? p_material_override : surface_material;
++		DisplacementSampler sampler;
++		const bool surface_displaced = sampler.setup(material) && !out_normals.is_empty() && !uvs.is_empty();
++		if (surface_displaced) {
++			displaced = true;
++			reach = MAX(reach, sampler.reach());
++		}
++		Dictionary lods;
++		if (generate_lods) {
++			PackedVector3Array shape_positions = out_positions;
++			if (surface_displaced) {
++				shape_positions = get_displaced_vertices(out, material);
++			}
++			// The normals of the shape, for the simplifier's attribute error.
++			PackedVector3Array shape_normals;
++			shape_normals.resize(shape_positions.size());
++			Vector3 *nw = shape_normals.ptrw();
++			for (int i = 0; i < out_indices.size(); i += 3) {
++				const Vector3 &p0 = shape_positions[out_indices[i]];
++				const Vector3 n = (shape_positions[out_indices[i + 2]] - p0).cross(shape_positions[out_indices[i + 1]] - p0); // Godot's clockwise front.
++				for (int k = 0; k < 3; k++) {
++					nw[out_indices[i + k]] += n;
++				}
++			}
++			for (int i = 0; i < shape_normals.size(); i++) {
++				nw[i] = nw[i].normalized();
++			}
++			Array shape;
++			shape.resize(Mesh::ARRAY_MAX);
++			shape[Mesh::ARRAY_VERTEX] = shape_positions;
++			shape[Mesh::ARRAY_NORMAL] = shape_normals;
++			if (!uvs.is_empty()) {
++				shape[Mesh::ARRAY_TEX_UV] = uvs;
++			}
++			shape[Mesh::ARRAY_INDEX] = out_indices;
++			Ref<ImporterMesh> simplifier;
++			simplifier.instantiate();
++			simplifier->add_surface(Mesh::PRIMITIVE_TRIANGLES, shape);
++			simplifier->generate_lods(60.0f, Array());
++			for (int l = 0; l < simplifier->get_surface_lod_count(0); l++) {
++				lods[simplifier->get_surface_lod_size(0, l)] = simplifier->get_surface_lod_indices(0, l);
++			}
++		}
++
++		result->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, out, out_blend_shapes, lods, flags);
++		result->surface_set_material(result->get_surface_count() - 1, surface_material);
++		result->surface_set_name(result->get_surface_count() - 1, surface_name);
++	}
++
++	if (displaced) {
++		// The vertex shader moves the surface out of the mesh's box: the culling box takes the displacement's reach.
++		result->set_custom_aabb(result->get_aabb().grow(reach));
++	}
++	return result;
++}
++
++void MeshTessellator::set_target_edge_length(float p_length) {
++	target_edge_length = MAX(p_length, 0.0001f);
++}
++
++float MeshTessellator::get_target_edge_length() const {
++	return target_edge_length;
++}
++
++void MeshTessellator::set_phong_enabled(bool p_enable) {
++	phong_enabled = p_enable;
++}
++
++bool MeshTessellator::is_phong_enabled() const {
++	return phong_enabled;
++}
++
++void MeshTessellator::set_phong_shape(float p_shape) {
++	phong_shape = CLAMP(p_shape, 0.0f, 1.0f);
++}
++
++float MeshTessellator::get_phong_shape() const {
++	return phong_shape;
++}
++
++void MeshTessellator::set_generate_lods(bool p_enable) {
++	generate_lods = p_enable;
++}
++
++bool MeshTessellator::is_generating_lods() const {
++	return generate_lods;
++}
++
++void MeshTessellator::set_max_triangles(int p_count) {
++	max_triangles = MAX(p_count, 1);
++}
++
++int MeshTessellator::get_max_triangles() const {
++	return max_triangles;
++}
++
++void MeshTessellator::_bind_methods() {
++	ClassDB::bind_method(D_METHOD("set_target_edge_length", "length"), &MeshTessellator::set_target_edge_length);
++	ClassDB::bind_method(D_METHOD("get_target_edge_length"), &MeshTessellator::get_target_edge_length);
++	ClassDB::bind_method(D_METHOD("set_phong_enabled", "enable"), &MeshTessellator::set_phong_enabled);
++	ClassDB::bind_method(D_METHOD("is_phong_enabled"), &MeshTessellator::is_phong_enabled);
++	ClassDB::bind_method(D_METHOD("set_phong_shape", "shape"), &MeshTessellator::set_phong_shape);
++	ClassDB::bind_method(D_METHOD("get_phong_shape"), &MeshTessellator::get_phong_shape);
++	ClassDB::bind_method(D_METHOD("set_generate_lods", "enable"), &MeshTessellator::set_generate_lods);
++	ClassDB::bind_method(D_METHOD("is_generating_lods"), &MeshTessellator::is_generating_lods);
++	ClassDB::bind_method(D_METHOD("set_max_triangles", "count"), &MeshTessellator::set_max_triangles);
++	ClassDB::bind_method(D_METHOD("get_max_triangles"), &MeshTessellator::get_max_triangles);
++	ClassDB::bind_method(D_METHOD("tessellate", "mesh", "material_override"), &MeshTessellator::tessellate, DEFVAL(Ref<Material>()));
++	ClassDB::bind_static_method("MeshTessellator", D_METHOD("get_displaced_vertices", "arrays", "material"), &MeshTessellator::get_displaced_vertices);
++
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "target_edge_length", PROPERTY_HINT_RANGE, "0.001,10,0.001,or_greater,suffix:m"), "set_target_edge_length", "get_target_edge_length");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "phong_enabled"), "set_phong_enabled", "is_phong_enabled");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "phong_shape", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_phong_shape", "get_phong_shape");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "generate_lods"), "set_generate_lods", "is_generating_lods");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "max_triangles", PROPERTY_HINT_RANGE, "1,100000000,1,or_greater"), "set_max_triangles", "get_max_triangles");
++}
+diff --git a/scene/resources/3d/mesh_tessellator.h b/scene/resources/3d/mesh_tessellator.h
+new file mode 100644
+index 000000000..fbab5fbd2
+--- /dev/null
++++ b/scene/resources/3d/mesh_tessellator.h
+@@ -0,0 +1,73 @@
++/**************************************************************************/
++/*  mesh_tessellator.h                                                    */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "core/object/ref_counted.h"
++#include "scene/resources/mesh.h"
++
++class Material;
++
++// Mariner G7: tessellation as a mesh operation. The triangles are split (longest edge first, without T-junctions)
++// until no edge is longer than the target, the new points optionally lifted by Phong tessellation; the LODs are
++// simplified on the shape the material's displacement gives the mesh, so the GPU's LOD selection keeps the relief.
++class MeshTessellator : public RefCounted {
++	GDCLASS(MeshTessellator, RefCounted);
++
++	float target_edge_length = 0.25;
++	bool phong_enabled = false;
++	float phong_shape = 0.75;
++	bool generate_lods = true;
++	int max_triangles = 2000000;
++
++protected:
++	static void _bind_methods();
++
++public:
++	void set_target_edge_length(float p_length);
++	float get_target_edge_length() const;
++
++	void set_phong_enabled(bool p_enable);
++	bool is_phong_enabled() const;
++
++	void set_phong_shape(float p_shape);
++	float get_phong_shape() const;
++
++	void set_generate_lods(bool p_enable);
++	bool is_generating_lods() const;
++
++	void set_max_triangles(int p_count);
++	int get_max_triangles() const;
++
++	Ref<ArrayMesh> tessellate(const Ref<Mesh> &p_mesh, const Ref<Material> &p_material_override = Ref<Material>()) const;
++
++	// The positions of a surface's vertices as the material's displacement moves them (none: as they are).
++	static PackedVector3Array get_displaced_vertices(const Array &p_arrays, const Ref<Material> &p_material);
++};
+diff --git a/scene/resources/material.cpp b/scene/resources/material.cpp
+index c21fecf87..0fcd301d2 100644
+--- a/scene/resources/material.cpp
++++ b/scene/resources/material.cpp
+@@ -599,6 +599,9 @@ void BaseMaterial3D::init_shaders() {
+ 	shader_names->impostor_faces = "impostor_faces"; // Mariner G5c.
+ 	shader_names->planar_reflection_amount = "planar_reflection_amount"; // Mariner G6.
+ 	shader_names->planar_reflection_distortion = "planar_reflection_distortion";
++	shader_names->displacement_scale = "displacement_scale"; // Mariner G7.
++	shader_names->displacement_midlevel = "displacement_midlevel";
++	shader_names->displacement_texture_lod = "displacement_texture_lod";
+ 	shader_names->interior_rooms = "interior_rooms"; // Mariner G5a.
+ 	shader_names->interior_room_size = "interior_room_size";
+ 	shader_names->interior_atlas_size = "interior_atlas_size";
+@@ -649,6 +652,7 @@ void BaseMaterial3D::init_shaders() {
+ 	shader_names->texture_names[TEXTURE_INTERIOR] = "texture_interior"; // Mariner G5a.
+ 	shader_names->texture_names[TEXTURE_INTERIOR_MASK] = "texture_interior_mask";
+ 	shader_names->texture_names[TEXTURE_PLANAR_REFLECTION] = "texture_planar_reflection"; // Mariner G6.
++	shader_names->texture_names[TEXTURE_DISPLACEMENT] = "texture_displacement"; // Mariner G7.
+ 	shader_names->texture_names[TEXTURE_RIM] = "texture_rim";
+ 	shader_names->texture_names[TEXTURE_CLEARCOAT] = "texture_clearcoat";
+ 	shader_names->texture_names[TEXTURE_FLOWMAP] = "texture_flowmap";
+@@ -761,6 +765,10 @@ void BaseMaterial3D::_update_shader() {
+ 	// Mariner G5c: the box impostor's visual hull (the faces' data set by BoxImpostorBaker).
+ 	const bool impostor_hull = features[FEATURE_HEIGHT_MAPPING] && !flags[FLAG_UV1_USE_TRIPLANAR] && deep_parallax && heightmap_impostor && heightmap_impostor_faces.size() >= IMPOSTOR_FACE_DATA_SIZE;
+ 
++	// Mariner G7: the vertices move along their normals by the displacement map (not with the billboards, which replace
++	// the model-view matrix, nor with the triplanar mapping, which has no UV for the vertex).
++	const bool displacement = features[FEATURE_DISPLACEMENT] && billboard_mode == BILLBOARD_DISABLED && !flags[FLAG_UV1_USE_TRIPLANAR];
++
+ 	// Mariner G5a: the interior atlas is sampled by room, never repeated.
+ 	const String texfilter_interior_str = texfilter_str + ", repeat_disable";
+ 
+@@ -1145,6 +1153,18 @@ uniform float planar_reflection_amount : hint_range(0.0, 1.0, 0.01);
+ uniform float planar_reflection_distortion : hint_range(0.0, 0.2, 0.001);
+ )";
+ 	}
++	if (displacement) {
++		// Mariner G7: read in the vertex shader at a fixed mipmap (no screen derivatives there).
++		code += vformat(R"(
++uniform sampler2D texture_displacement : hint_default_black, filter_linear_mipmap, %s;
++uniform float displacement_scale;
++uniform float displacement_midlevel : hint_range(0.0, 1.0, 0.01);
++uniform float displacement_texture_lod : hint_range(0.0, 12.0, 0.1);
++varying vec3 displacement_obj;
++varying vec3 displacement_obj_normal;
++)",
++				flags[FLAG_USE_TEXTURE_REPEAT] ? "repeat_enable" : "repeat_disable");
++	}
+ 	if (features[FEATURE_INTERIOR]) {
+ 		code += vformat(R"(
+ uniform sampler2D texture_interior : source_color, hint_default_black, %s;
+@@ -1543,6 +1563,16 @@ void vertex() {)";
+ )";
+ 	}
+ 
++	if (displacement) {
++		// Mariner G7: the undisplaced point and normal go to the fragment shader, which builds the relief's normal.
++		code += R"(
++	// Displacement: Enabled
++	displacement_obj = VERTEX;
++	displacement_obj_normal = NORMAL;
++	VERTEX += normalize(NORMAL) * ((textureLod(texture_displacement, UV, displacement_texture_lod).r - displacement_midlevel) * displacement_scale);
++)";
++	}
++
+ 	if (grow_enabled) {
+ 		code += R"(
+ 	// Grow: Enabled
+@@ -1655,6 +1685,37 @@ void fragment() {)";
+ )";
+ 	}
+ 
++	if (displacement && displacement_normal) {
++		// Mariner G7: the normal of the displaced surface, per pixel - the surface gradient of the height (Mikkelsen,
++		// "Bump Mapping Unparametrized Surfaces on the GPU") on the undisplaced surface, in object space. The height's
++		// slope is read over a texel or the pixel's footprint, whichever is larger; a coarse mesh still shades its relief.
++		code += R"(
++	// Displacement Normal: Enabled
++	{
++		vec3 disp_n = normalize(displacement_obj_normal);
++		vec3 disp_dp1 = dFdx(displacement_obj);
++		vec3 disp_dp2 = dFdy(displacement_obj);
++		vec2 disp_duv1 = dFdx(base_uv);
++		vec2 disp_duv2 = dFdy(base_uv);
++		vec3 disp_r1 = cross(disp_dp2, disp_n);
++		vec3 disp_r2 = cross(disp_n, disp_dp1);
++		float disp_det = dot(disp_dp1, disp_r1);
++		vec2 disp_step = max(1.0 / vec2(textureSize(texture_displacement, 0)), max(abs(disp_duv1), abs(disp_duv2)));
++		vec2 disp_slope = vec2(
++				texture(texture_displacement, base_uv + vec2(disp_step.x, 0.0)).r - texture(texture_displacement, base_uv - vec2(disp_step.x, 0.0)).r,
++				texture(texture_displacement, base_uv + vec2(0.0, disp_step.y)).r - texture(texture_displacement, base_uv - vec2(0.0, disp_step.y)).r) *
++				(displacement_scale * 0.5) / disp_step;
++		if (abs(disp_det) > 1e-24) {
++			// The gradients of U and V on the surface, times the height's slope along them.
++			vec3 disp_grad = (disp_slope.x * (disp_duv1.x * disp_r1 + disp_duv2.x * disp_r2) + disp_slope.y * (disp_duv1.y * disp_r1 + disp_duv2.y * disp_r2)) / disp_det;
++			vec3 disp_view_n = normalize(mat3(VIEW_MATRIX) * (MODEL_NORMAL_MATRIX * normalize(disp_n - disp_grad)));
++			// The side the renderer shades (the back faces of a double-sided material see the normal turned).
++			NORMAL = dot(disp_view_n, NORMAL) < 0.0 ? -disp_view_n : disp_view_n;
++		}
++	}
++)";
++	}
++
+ 	if (features[FEATURE_HEIGHT_MAPPING] && flags[FLAG_UV1_USE_TRIPLANAR]) {
+ 		// Display both resource name and albedo texture name.
+ 		// Materials are often built-in to scenes, so displaying the resource name alone may not be meaningful.
+@@ -3599,6 +3660,42 @@ bool BaseMaterial3D::is_refraction_physical() const {
+ 	return refraction_physical;
+ }
+ 
++void BaseMaterial3D::set_displacement_scale(float p_value) {
++	displacement_scale = p_value;
++	_material_set_param(shader_names->displacement_scale, displacement_scale);
++}
++
++float BaseMaterial3D::get_displacement_scale() const {
++	return displacement_scale;
++}
++
++void BaseMaterial3D::set_displacement_midlevel(float p_value) {
++	displacement_midlevel = CLAMP(p_value, 0.0f, 1.0f);
++	_material_set_param(shader_names->displacement_midlevel, displacement_midlevel);
++}
++
++float BaseMaterial3D::get_displacement_midlevel() const {
++	return displacement_midlevel;
++}
++
++void BaseMaterial3D::set_displacement_texture_lod(float p_value) {
++	displacement_texture_lod = MAX(p_value, 0.0f);
++	_material_set_param(shader_names->displacement_texture_lod, displacement_texture_lod);
++}
++
++float BaseMaterial3D::get_displacement_texture_lod() const {
++	return displacement_texture_lod;
++}
++
++void BaseMaterial3D::set_displacement_normal(bool p_enable) {
++	displacement_normal = p_enable;
++	_queue_shader_change();
++}
++
++bool BaseMaterial3D::is_displacement_normal_enabled() const {
++	return displacement_normal;
++}
++
+ void BaseMaterial3D::set_detail_normal_rnm(bool p_enable) {
+ 	detail_normal_rnm = p_enable;
+ 	_queue_shader_change();
+@@ -4386,6 +4483,14 @@ void BaseMaterial3D::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_planar_reflection_amount"), &BaseMaterial3D::get_planar_reflection_amount);
+ 	ClassDB::bind_method(D_METHOD("set_planar_reflection_distortion", "value"), &BaseMaterial3D::set_planar_reflection_distortion);
+ 	ClassDB::bind_method(D_METHOD("get_planar_reflection_distortion"), &BaseMaterial3D::get_planar_reflection_distortion);
++	ClassDB::bind_method(D_METHOD("set_displacement_scale", "value"), &BaseMaterial3D::set_displacement_scale); // Mariner G7.
++	ClassDB::bind_method(D_METHOD("get_displacement_scale"), &BaseMaterial3D::get_displacement_scale);
++	ClassDB::bind_method(D_METHOD("set_displacement_midlevel", "value"), &BaseMaterial3D::set_displacement_midlevel);
++	ClassDB::bind_method(D_METHOD("get_displacement_midlevel"), &BaseMaterial3D::get_displacement_midlevel);
++	ClassDB::bind_method(D_METHOD("set_displacement_texture_lod", "value"), &BaseMaterial3D::set_displacement_texture_lod);
++	ClassDB::bind_method(D_METHOD("get_displacement_texture_lod"), &BaseMaterial3D::get_displacement_texture_lod);
++	ClassDB::bind_method(D_METHOD("set_displacement_normal", "enable"), &BaseMaterial3D::set_displacement_normal);
++	ClassDB::bind_method(D_METHOD("is_displacement_normal_enabled"), &BaseMaterial3D::is_displacement_normal_enabled);
+ 	ClassDB::bind_method(D_METHOD("set_heightmap_deep_parallax", "enable"), &BaseMaterial3D::set_heightmap_deep_parallax);
+ 	ClassDB::bind_method(D_METHOD("is_heightmap_deep_parallax_enabled"), &BaseMaterial3D::is_heightmap_deep_parallax_enabled);
+ 
+@@ -4580,6 +4685,14 @@ void BaseMaterial3D::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "planar_reflection_amount", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_planar_reflection_amount", "get_planar_reflection_amount");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "planar_reflection_distortion", PROPERTY_HINT_RANGE, "0,0.2,0.001"), "set_planar_reflection_distortion", "get_planar_reflection_distortion");
+ 
++	ADD_GROUP("Displacement", "displacement_"); // Mariner G7.
++	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "displacement_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_DISPLACEMENT);
++	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "displacement_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_DISPLACEMENT);
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "displacement_scale", PROPERTY_HINT_RANGE, "-1,1,0.001,or_less,or_greater,suffix:m"), "set_displacement_scale", "get_displacement_scale");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "displacement_midlevel", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_displacement_midlevel", "get_displacement_midlevel");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "displacement_texture_lod", PROPERTY_HINT_RANGE, "0,12,0.1"), "set_displacement_texture_lod", "get_displacement_texture_lod");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "displacement_normal"), "set_displacement_normal", "is_displacement_normal_enabled");
++
+ 	ADD_GROUP("Sheen", "sheen_");
+ 	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "sheen_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_SHEEN);
+ 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "sheen_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_sheen_color", "get_sheen_color");
+@@ -4740,6 +4853,7 @@ void BaseMaterial3D::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(TEXTURE_INTERIOR); // Mariner G5a.
+ 	BIND_ENUM_CONSTANT(TEXTURE_INTERIOR_MASK);
+ 	BIND_ENUM_CONSTANT(TEXTURE_PLANAR_REFLECTION); // Mariner G6.
++	BIND_ENUM_CONSTANT(TEXTURE_DISPLACEMENT); // Mariner G7.
+ 	BIND_ENUM_CONSTANT(TEXTURE_RIM);
+ 	BIND_ENUM_CONSTANT(TEXTURE_CLEARCOAT);
+ 	BIND_ENUM_CONSTANT(TEXTURE_FLOWMAP);
+@@ -4796,6 +4910,7 @@ void BaseMaterial3D::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(FEATURE_WETNESS); // Mariner G4.
+ 	BIND_ENUM_CONSTANT(FEATURE_INTERIOR); // Mariner G5a.
+ 	BIND_ENUM_CONSTANT(FEATURE_PLANAR_REFLECTION); // Mariner G6.
++	BIND_ENUM_CONSTANT(FEATURE_DISPLACEMENT); // Mariner G7.
+ 	BIND_ENUM_CONSTANT(FEATURE_MAX);
+ 
+ 	BIND_ENUM_CONSTANT(METAL_ALUMINUM);
+@@ -4944,6 +5059,9 @@ BaseMaterial3D::BaseMaterial3D(bool p_orm) :
+ 	set_interior_light_color(Color(1.0, 0.8, 0.55));
+ 	set_planar_reflection_amount(1.0); // Mariner G6.
+ 	set_planar_reflection_distortion(0.03);
++	set_displacement_scale(0.1); // Mariner G7.
++	set_displacement_midlevel(0.0);
++	set_displacement_texture_lod(0.0);
+ 	set_sheen_color(Color(1, 1, 1));
+ 	set_sheen_roughness(0.5);
+ 	set_iridescence(1.0);
+diff --git a/scene/resources/material.h b/scene/resources/material.h
+index 2aba38481..0b8ae0eca 100644
+--- a/scene/resources/material.h
++++ b/scene/resources/material.h
+@@ -169,6 +169,7 @@ public:
+ 		TEXTURE_INTERIOR, // Mariner G5a.
+ 		TEXTURE_INTERIOR_MASK,
+ 		TEXTURE_PLANAR_REFLECTION, // Mariner G6.
++		TEXTURE_DISPLACEMENT, // Mariner G7.
+ 		TEXTURE_MAX
+ 	};
+ 
+@@ -248,6 +249,7 @@ public:
+ 		FEATURE_WETNESS, // Mariner G4.
+ 		FEATURE_INTERIOR, // Mariner G5a.
+ 		FEATURE_PLANAR_REFLECTION, // Mariner G6.
++		FEATURE_DISPLACEMENT, // Mariner G7.
+ 		FEATURE_MAX
+ 	};
+ 
+@@ -419,6 +421,7 @@ private:
+ 		uint64_t heightmap_impostor : 1; // Mariner G5b.
+ 		uint64_t heightmap_impostor_hull : 1; // Mariner G5c.
+ 		uint64_t refraction_physical : 1; // Mariner F6.
++		uint64_t displacement_normal : 1; // Mariner G7.
+ 		uint64_t detail_normal_rnm : 1; // Mariner M4.
+ 
+ 		// flag bitfield
+@@ -479,6 +482,7 @@ private:
+ 		mk.heightmap_impostor = heightmap_impostor;
+ 		mk.heightmap_impostor_hull = heightmap_impostor_faces.size() >= IMPOSTOR_FACE_DATA_SIZE;
+ 		mk.refraction_physical = refraction_physical;
++		mk.displacement_normal = displacement_normal;
+ 		mk.detail_normal_rnm = detail_normal_rnm;
+ 
+ 		mk.stencil_mode = stencil_mode;
+@@ -542,6 +546,9 @@ private:
+ 		StringName impostor_faces; // Mariner G5c.
+ 		StringName planar_reflection_amount; // Mariner G6.
+ 		StringName planar_reflection_distortion;
++		StringName displacement_scale; // Mariner G7.
++		StringName displacement_midlevel;
++		StringName displacement_texture_lod;
+ 		StringName interior_rooms; // Mariner G5a.
+ 		StringName interior_room_size;
+ 		StringName interior_atlas_size;
+@@ -660,6 +667,10 @@ private:
+ 	PackedVector4Array heightmap_impostor_faces; // Mariner G5c.
+ 	float planar_reflection_amount = 1.0; // Mariner G6.
+ 	float planar_reflection_distortion = 0.03;
++	float displacement_scale = 0.1; // Mariner G7.
++	float displacement_midlevel = 0.0;
++	float displacement_texture_lod = 0.0;
++	bool displacement_normal = true;
+ 	// Mariner M6, F5, F6, M4.
+ 	Color sheen_color = Color(1, 1, 1);
+ 	float sheen_roughness = 0.5;
+@@ -874,6 +885,15 @@ public:
+ 	void set_planar_reflection_distortion(float p_value);
+ 	float get_planar_reflection_distortion() const;
+ 
++	void set_displacement_scale(float p_value); // Mariner G7.
++	float get_displacement_scale() const;
++	void set_displacement_midlevel(float p_value);
++	float get_displacement_midlevel() const;
++	void set_displacement_texture_lod(float p_value);
++	float get_displacement_texture_lod() const;
++	void set_displacement_normal(bool p_enable);
++	bool is_displacement_normal_enabled() const;
++
+ 	void set_subsurface_scattering_strength(float p_subsurface_scattering_strength);
+ 	float get_subsurface_scattering_strength() const;
+ 
+diff --git a/tests/mariner/test_mariner_g7.cpp b/tests/mariner/test_mariner_g7.cpp
+new file mode 100644
+index 000000000..b96ccb1db
+--- /dev/null
++++ b/tests/mariner/test_mariner_g7.cpp
+@@ -0,0 +1,398 @@
++/**************************************************************************/
++/*  test_mariner_g7.cpp                                                   */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_g7)
++
++#include "core/io/image.h"
++#include "core/object/class_db.h"
++#include "core/templates/hash_map.h"
++#include "scene/resources/3d/mesh_tessellator.h"
++#include "scene/resources/3d/primitive_meshes.h"
++#include "scene/resources/image_texture.h"
++#include "scene/resources/material.h"
++#include "servers/rendering/rendering_server.h"
++#include "servers/rendering/shader_language.h"
++#include "servers/rendering/shader_types.h"
++
++// Mariner engine patch G7: tessellation and displacement. BaseMaterial3D.displacement_* moves the vertices along their
++// normals by a height map and shades the relief per pixel; MeshTessellator splits a mesh to a target edge length (Phong
++// tessellation optional) and builds its LODs on the displaced shape. Images on lavapipe: engine/tests/g/displacement.gd.
++
++namespace TestMarinerG7 {
++
++static Error compile_spatial(const String &p_code, String *r_error) {
++	ShaderLanguage sl;
++	ShaderLanguage::ShaderCompileInfo info;
++	info.functions = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL);
++	info.render_modes = ShaderTypes::get_singleton()->get_modes(RSE::SHADER_SPATIAL);
++	info.stencil_modes = ShaderTypes::get_singleton()->get_stencil_modes(RSE::SHADER_SPATIAL);
++	info.shader_types = ShaderTypes::get_singleton()->get_types();
++	ERR_PRINT_OFF;
++	const Error err = sl.compile(p_code, info);
++	ERR_PRINT_ON;
++	*r_error = sl.get_error_text();
++	return err;
++}
++
++// A height map with a round bump of height 1 at its center.
++static Ref<ImageTexture> bump_texture(int p_size) {
++	Ref<Image> img = Image::create_empty(p_size, p_size, false, Image::FORMAT_RF);
++	for (int y = 0; y < p_size; y++) {
++		for (int x = 0; x < p_size; x++) {
++			const Vector2 d = (Vector2(x, y) + Vector2(0.5, 0.5)) / p_size - Vector2(0.5, 0.5);
++			img->set_pixel(x, y, Color(Math::exp(-d.length_squared() / (2.0 * 0.08 * 0.08)), 0, 0));
++		}
++	}
++	return ImageTexture::create_from_image(img);
++}
++
++struct EdgeHasher {
++	static uint32_t hash(const Pair<Vector3, Vector3> &p_edge) {
++		return hash_murmur3_one_32(HashMapHasherDefault::hash(p_edge.first), HashMapHasherDefault::hash(p_edge.second));
++	}
++};
++
++struct Edges {
++	HashMap<Pair<Vector3, Vector3>, int, EdgeHasher> count; // By the corners' positions.
++	int boundary = 0;
++	int non_manifold = 0;
++	float longest = 0.0;
++	double area = 0.0;
++};
++
++static Edges count_edges(const Array &p_arrays, const PackedInt32Array &p_indices) {
++	const PackedVector3Array v = p_arrays[Mesh::ARRAY_VERTEX];
++	Edges e;
++	for (int i = 0; i < p_indices.size(); i += 3) {
++		const Vector3 a = v[p_indices[i]];
++		const Vector3 b = v[p_indices[i + 1]];
++		const Vector3 c = v[p_indices[i + 2]];
++		e.area += 0.5 * (b - a).cross(c - a).length();
++		for (int k = 0; k < 3; k++) {
++			Vector3 p = v[p_indices[i + k]];
++			Vector3 q = v[p_indices[i + (k + 1) % 3]];
++			e.longest = MAX(e.longest, p.distance_to(q));
++			if (q < p) {
++				SWAP(p, q);
++			}
++			e.count[Pair<Vector3, Vector3>(p, q)]++;
++		}
++	}
++	for (const KeyValue<Pair<Vector3, Vector3>, int> &E : e.count) {
++		if (E.value == 1) {
++			e.boundary++;
++		} else if (E.value > 2) {
++			e.non_manifold++;
++		}
++	}
++	return e;
++}
++
++TEST_CASE("[Mariner][G7] BaseMaterial3D.displacement") {
++	Ref<StandardMaterial3D> material;
++	material.instantiate();
++	CHECK(material->get_displacement_scale() == doctest::Approx(0.1));
++	CHECK(material->get_displacement_midlevel() == doctest::Approx(0.0));
++	CHECK(material->is_displacement_normal_enabled());
++	BaseMaterial3D::flush_changes();
++	CHECK_FALSE(RS::get_singleton()->shader_get_code(material->get_shader_rid()).contains("texture_displacement"));
++
++	material->set_feature(BaseMaterial3D::FEATURE_DISPLACEMENT, true);
++	material->set_feature(BaseMaterial3D::FEATURE_NORMAL_MAPPING, true);
++	BaseMaterial3D::flush_changes();
++	String code = RS::get_singleton()->shader_get_code(material->get_shader_rid());
++	CHECK(code.contains("uniform sampler2D texture_displacement"));
++	CHECK(code.contains("VERTEX += normalize(NORMAL) * ((textureLod(texture_displacement, UV, displacement_texture_lod).r - displacement_midlevel) * displacement_scale);"));
++	CHECK(code.contains("// Displacement Normal: Enabled"));
++	// The displacement uses the scaled UV (after uv1_scale), as the fragment shader's base_uv.
++	CHECK(code.find("UV = UV * uv1_scale.xy + uv1_offset.xy;") < code.find("VERTEX += normalize(NORMAL)"));
++	String error;
++	CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
++
++	material->set_displacement_normal(false);
++	BaseMaterial3D::flush_changes();
++	code = RS::get_singleton()->shader_get_code(material->get_shader_rid());
++	CHECK(code.contains("VERTEX += normalize(NORMAL)"));
++	CHECK_FALSE(code.contains("// Displacement Normal: Enabled"));
++	CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
++
++	// No UV for the vertex with the triplanar mapping, no model-view of its own with the billboards: no displacement.
++	material->set_flag(BaseMaterial3D::FLAG_UV1_USE_TRIPLANAR, true);
++	BaseMaterial3D::flush_changes();
++	CHECK_FALSE(RS::get_singleton()->shader_get_code(material->get_shader_rid()).contains("texture_displacement"));
++	material->set_flag(BaseMaterial3D::FLAG_UV1_USE_TRIPLANAR, false);
++	material->set_billboard_mode(BaseMaterial3D::BILLBOARD_ENABLED);
++	BaseMaterial3D::flush_changes();
++	CHECK_FALSE(RS::get_singleton()->shader_get_code(material->get_shader_rid()).contains("texture_displacement"));
++
++	material->set_displacement_midlevel(2.0);
++	CHECK(material->get_displacement_midlevel() == doctest::Approx(1.0));
++	CHECK(ClassDB::has_property("BaseMaterial3D", "displacement_texture"));
++}
++
++TEST_CASE("[Mariner][G7] MeshTessellator splits to the target edge length") {
++	Ref<PlaneMesh> plane;
++	plane.instantiate(); // 2 x 2 m, two triangles.
++	Ref<MeshTessellator> tess;
++	tess.instantiate();
++	tess->set_target_edge_length(0.1);
++	tess->set_generate_lods(false);
++	Ref<ArrayMesh> mesh = tess->tessellate(plane);
++	REQUIRE(mesh.is_valid());
++	REQUIRE(mesh->get_surface_count() == 1);
++	const Array arrays = mesh->surface_get_arrays(0);
++	const PackedInt32Array indices = arrays[Mesh::ARRAY_INDEX];
++	const Edges e = count_edges(arrays, indices);
++	CHECK(e.longest <= 0.1 + 1e-5);
++	CHECK(indices.size() / 3 > 2 * 400); // At least the area over the largest triangle of the target.
++	CHECK(e.area == doctest::Approx(4.0).epsilon(1e-4));
++	CHECK(e.non_manifold == 0);
++	// No T-junctions: the inner edges are each shared by two triangles; the border is split into pieces of the square's.
++	int border = 0;
++	for (const KeyValue<Pair<Vector3, Vector3>, int> &E : e.count) {
++		if (E.value == 1) {
++			const Vector3 &p = E.key.first;
++			const Vector3 &q = E.key.second;
++			const bool on_border = (Math::is_equal_approx(Math::abs(p.x), 1.0f) && Math::is_equal_approx(p.x, q.x)) || (Math::is_equal_approx(Math::abs(p.z), 1.0f) && Math::is_equal_approx(p.z, q.z));
++			border += on_border ? 1 : 0;
++		}
++	}
++	CHECK(border == e.boundary);
++	// The attributes follow the place: the plane's UV is its position, its normal up, its tangent along +X.
++	const PackedVector3Array v = arrays[Mesh::ARRAY_VERTEX];
++	const PackedVector3Array n = arrays[Mesh::ARRAY_NORMAL];
++	const PackedVector2Array uv = arrays[Mesh::ARRAY_TEX_UV];
++	const PackedFloat32Array t = arrays[Mesh::ARRAY_TANGENT];
++	int wrong = 0;
++	for (int i = 0; i < v.size(); i++) {
++		// (The mesh's vectors went through the attribute compression: a little off.)
++		wrong += uv[i].distance_to(Vector2(v[i].x * 0.5 + 0.5, v[i].z * 0.5 + 0.5)) < 1e-4 ? 0 : 1;
++		wrong += n[i].distance_to(Vector3(0, 1, 0)) < 1e-3 ? 0 : 1;
++		wrong += Vector3(t[i * 4], t[i * 4 + 1], t[i * 4 + 2]).distance_to(Vector3(1, 0, 0)) < 1e-3 && t[i * 4 + 3] == 1.0f ? 0 : 1;
++	}
++	CHECK(wrong == 0);
++	// The winding stays: every triangle faces up (Godot's front faces are clockwise).
++	int flipped = 0;
++	for (int i = 0; i < indices.size(); i += 3) {
++		const Vector3 face = (v[indices[i + 2]] - v[indices[i]]).cross(v[indices[i + 1]] - v[indices[i]]);
++		flipped += face.y > 0.0 ? 0 : 1;
++	}
++	CHECK(flipped == 0);
++
++	// The triangle limit stops the splitting.
++	tess->set_target_edge_length(0.001);
++	tess->set_max_triangles(1000);
++	ERR_PRINT_OFF;
++	mesh = tess->tessellate(plane);
++	ERR_PRINT_ON;
++	CHECK(PackedInt32Array(mesh->surface_get_arrays(0)[Mesh::ARRAY_INDEX]).size() / 3 <= 1000);
++}
++
++TEST_CASE("[Mariner][G7] MeshTessellator Phong tessellation") {
++	Ref<SphereMesh> sphere;
++	sphere.instantiate(); // Radius 0.5, coarse.
++	sphere->set_radial_segments(8);
++	sphere->set_rings(4);
++	Ref<MeshTessellator> tess;
++	tess.instantiate();
++	tess->set_target_edge_length(0.04);
++	tess->set_generate_lods(false);
++
++	double flat_error = 0.0;
++	double phong_error = 0.0;
++	for (int phong = 0; phong < 2; phong++) {
++		tess->set_phong_enabled(phong == 1);
++		tess->set_phong_shape(0.75);
++		Ref<ArrayMesh> mesh = tess->tessellate(sphere);
++		const Array arrays = mesh->surface_get_arrays(0);
++		const PackedInt32Array indices = arrays[Mesh::ARRAY_INDEX];
++		const PackedVector3Array v = arrays[Mesh::ARRAY_VERTEX];
++		double error = 0.0;
++		for (int i = 0; i < v.size(); i++) {
++			error += Math::abs(v[i].length() - 0.5);
++		}
++		(phong ? phong_error : flat_error) = error / v.size();
++		// Closed: the UV seam's two sides split alike (no cracks), with Phong as without.
++		const Edges e = count_edges(arrays, indices);
++		CHECK_MESSAGE(e.boundary == 0, "phong ", phong);
++		CHECK_MESSAGE(e.non_manifold == 0, "phong ", phong);
++	}
++	MESSAGE("mean distance to the sphere: flat ", flat_error, ", Phong ", phong_error);
++	CHECK(phong_error < flat_error * 0.5);
++
++	// Hard edges stay straight: a box's faces stay flat with Phong.
++	Ref<BoxMesh> box;
++	box.instantiate();
++	tess->set_phong_enabled(true);
++	tess->set_target_edge_length(0.1);
++	Ref<ArrayMesh> mesh = tess->tessellate(box);
++	const PackedVector3Array v = mesh->surface_get_arrays(0)[Mesh::ARRAY_VERTEX];
++	int off = 0;
++	for (int i = 0; i < v.size(); i++) {
++		const float m = MAX(Math::abs(v[i].x), MAX(Math::abs(v[i].y), Math::abs(v[i].z)));
++		off += Math::is_equal_approx(m, 0.5f) ? 0 : 1;
++	}
++	CHECK(off == 0);
++}
++
++TEST_CASE("[Mariner][G7] MeshTessellator LODs on the displaced shape") {
++	Ref<PlaneMesh> plane;
++	plane.instantiate();
++	Ref<StandardMaterial3D> material;
++	material.instantiate();
++	material->set_feature(BaseMaterial3D::FEATURE_DISPLACEMENT, true);
++	material->set_texture(BaseMaterial3D::TEXTURE_DISPLACEMENT, bump_texture(64));
++	material->set_displacement_scale(0.5);
++	material->set_displacement_midlevel(0.0);
++
++	Ref<MeshTessellator> tess;
++	tess.instantiate();
++	tess->set_target_edge_length(0.05);
++	Ref<ArrayMesh> flat = tess->tessellate(plane);
++	Ref<ArrayMesh> bumpy = tess->tessellate(plane, material);
++	REQUIRE(flat.is_valid());
++	REQUIRE(bumpy.is_valid());
++
++	// The material's displacement read on the CPU: the bump's top in the middle, nothing at the border.
++	const Array arrays = bumpy->surface_get_arrays(0);
++	const PackedVector3Array shape = MeshTessellator::get_displaced_vertices(arrays, material);
++	const PackedVector3Array v = arrays[Mesh::ARRAY_VERTEX];
++	float top = 0.0;
++	float border = 0.0;
++	for (int i = 0; i < v.size(); i++) {
++		CHECK(Math::is_equal_approx(shape[i].x, v[i].x));
++		if (Vector2(v[i].x, v[i].z).length() < 0.01) {
++			top = MAX(top, shape[i].y);
++		}
++		if (Math::abs(v[i].x) > 0.99) {
++			border = MAX(border, shape[i].y);
++		}
++	}
++	CHECK(top == doctest::Approx(0.5).epsilon(0.03));
++	CHECK(border < 0.001);
++
++	const Dictionary flat_lods = RS::get_singleton()->mesh_surface_get_lods(flat->get_rid(), 0);
++	const Dictionary bumpy_lods = RS::get_singleton()->mesh_surface_get_lods(bumpy->get_rid(), 0);
++	REQUIRE(flat_lods.size() > 0);
++	REQUIRE(bumpy_lods.size() > 0);
++	// The first LOD: the smallest error.
++	// The LODs keep their vertices on the bump: its share of the indices grows as they coarsen; the flat plane's LODs
++	// have no reason to.
++	const auto near_share = [&](const PackedInt32Array &p_indices) {
++		int near = 0;
++		for (int i = 0; i < p_indices.size(); i++) {
++			const Vector3 &p = v[p_indices[i]];
++			near += Vector2(p.x, p.z).length() < 0.3 ? 1 : 0;
++		}
++		return float(near) / MAX(1, p_indices.size());
++	};
++	const auto best_share = [&](const Dictionary &p_lods, const String &p_what) {
++		float best = 0.0;
++		Array keys = p_lods.keys();
++		keys.sort();
++		for (int i = 0; i < keys.size(); i++) {
++			const PackedInt32Array lod = p_lods[keys[i]];
++			MESSAGE(p_what, " LOD ", i, ": ", lod.size() / 3, " triangles, bump share ", near_share(lod));
++			best = MAX(best, near_share(lod));
++		}
++		return best;
++	};
++	const float full_share = near_share(arrays[Mesh::ARRAY_INDEX]);
++	const float bumpy_share = best_share(bumpy_lods, "displaced");
++	const float flat_share = best_share(flat_lods, "flat");
++	MESSAGE("bump share of the full mesh ", full_share);
++	CHECK(bumpy_share > full_share * 3.0);
++	CHECK(flat_share < full_share * 2.0);
++	// The culling box holds the displaced surface.
++	CHECK(bumpy->get_custom_aabb().get_end().y >= 0.5f - 1e-4f);
++	CHECK(flat->get_custom_aabb() == AABB());
++}
++
++TEST_CASE("[Mariner][G7] MeshTessellator keeps blend shapes, skins and materials") {
++	Array arrays;
++	arrays.resize(Mesh::ARRAY_MAX);
++	arrays[Mesh::ARRAY_VERTEX] = PackedVector3Array({ Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 0, 1) });
++	arrays[Mesh::ARRAY_NORMAL] = PackedVector3Array({ Vector3(0, 1, 0), Vector3(0, 1, 0), Vector3(0, 1, 0) });
++	arrays[Mesh::ARRAY_BONES] = PackedInt32Array({ 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0 });
++	arrays[Mesh::ARRAY_WEIGHTS] = PackedFloat32Array({ 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 });
++	Array shape;
++	shape.resize(Mesh::ARRAY_MAX);
++	shape[Mesh::ARRAY_VERTEX] = PackedVector3Array({ Vector3(0, 1, 0), Vector3(1, 0, 0), Vector3(0, 0, 1) });
++	shape[Mesh::ARRAY_NORMAL] = arrays[Mesh::ARRAY_NORMAL];
++	Ref<ArrayMesh> source;
++	source.instantiate();
++	source->add_blend_shape("lift");
++	source->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays, { shape });
++	Ref<StandardMaterial3D> material;
++	material.instantiate();
++	source->surface_set_material(0, material);
++	source->surface_set_name(0, "deck");
++
++	Ref<MeshTessellator> tess;
++	tess.instantiate();
++	tess->set_target_edge_length(0.3);
++	tess->set_generate_lods(false);
++	Ref<ArrayMesh> mesh = tess->tessellate(source);
++	REQUIRE(mesh.is_valid());
++	CHECK(mesh->get_blend_shape_count() == 1);
++	CHECK(mesh->surface_get_material(0) == material);
++	CHECK(mesh->surface_get_name(0) == "deck");
++	const Array out = mesh->surface_get_arrays(0);
++	const PackedVector3Array v = out[Mesh::ARRAY_VERTEX];
++	const PackedInt32Array bones = out[Mesh::ARRAY_BONES];
++	const PackedFloat32Array weights = out[Mesh::ARRAY_WEIGHTS];
++	const Array out_shape = mesh->surface_get_blend_shape_arrays(0)[0];
++	const PackedVector3Array sv = out_shape[Mesh::ARRAY_VERTEX];
++	REQUIRE(v.size() > 3);
++	REQUIRE(sv.size() == v.size());
++	REQUIRE(bones.size() == v.size() * 4);
++	int wrong = 0;
++	for (int i = 0; i < v.size(); i++) {
++		// The barycentric place of a vertex: (1 - x - z, x, z) - the lift moves it by the first corner's weight.
++		const float w0 = 1.0f - v[i].x - v[i].z;
++		wrong += Math::is_equal_approx(sv[i].y - v[i].y, w0, 1e-4f) ? 0 : 1;
++		float bone_weight[3] = { 0, 0, 0 };
++		float sum = 0.0;
++		for (int k = 0; k < 4; k++) {
++			if (weights[i * 4 + k] > 0.0f) {
++				bone_weight[bones[i * 4 + k]] += weights[i * 4 + k];
++			}
++			sum += weights[i * 4 + k];
++		}
++		wrong += Math::is_equal_approx(sum, 1.0f, 1e-4f) ? 0 : 1;
++		wrong += Math::is_equal_approx(bone_weight[1], v[i].x, 1e-3f) && Math::is_equal_approx(bone_weight[2], v[i].z, 1e-3f) ? 0 : 1;
++	}
++	CHECK(wrong == 0);
++	CHECK(ClassDB::class_exists("MeshTessellator"));
++}
++
++} // namespace TestMarinerG7
+-- 
+2.43.0
+

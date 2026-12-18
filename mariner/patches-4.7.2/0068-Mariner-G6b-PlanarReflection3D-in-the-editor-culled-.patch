@@ -1,0 +1,514 @@
+From cecbb07e00464f667fd50e662f05907eaa46ed1d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 12 Nov 2026 00:09:45 +0000
+Subject: [PATCH 68/69] Mariner G6b: PlanarReflection3D in the editor, culled
+ out of view
+
+The G6 tails.
+
+* A gizmo: the mirror's rectangle (size) with handles for its width and
+  depth (undoable), and its normal.
+* The reflection previewed in the editor with the camera of the last used 3D
+  viewport (set by the editor: PlanarReflection3D.editor_camera_func). The
+  preview changes only what is drawn (the surfaces' layer and texture through
+  the RenderingServer), not the nodes or their materials - the scene is saved
+  as it was.
+* is_in_view(camera): the mirror's rectangle partly in the camera's frustum. A
+  mirror out of view renders no reflection (its pass is saved).
+
+engine/tests/g/planar_reflection.gd, step 5: looking away from the mirror, no
+reflection rendered; back in view, rendered again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/PlanarReflection3D.xml            |   9 +-
+ .../planar_reflection_3d_gizmo_plugin.cpp     | 136 ++++++++++++++++++
+ .../planar_reflection_3d_gizmo_plugin.h       |  51 +++++++
+ editor/scene/3d/node_3d_editor_plugin.cpp     |   2 +
+ scene/3d/planar_reflection_3d.cpp             |  57 ++++++--
+ scene/3d/planar_reflection_3d.h               |   8 +-
+ tests/mariner/test_mariner_g6b.cpp            |  74 ++++++++++
+ 7 files changed, 326 insertions(+), 11 deletions(-)
+ create mode 100644 editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.cpp
+ create mode 100644 editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.h
+ create mode 100644 tests/mariner/test_mariner_g6b.cpp
+
+diff --git a/doc/classes/PlanarReflection3D.xml b/doc/classes/PlanarReflection3D.xml
+index fbadce6c7..7b735ebde 100644
+--- a/doc/classes/PlanarReflection3D.xml
++++ b/doc/classes/PlanarReflection3D.xml
+@@ -16,6 +16,13 @@
+ 				The reflection's image (the internal viewport's texture), or [code]null[/code] outside the scene tree.
+ 			</description>
+ 		</method>
++		<method name="is_in_view" qualifiers="const">
++			<return type="bool" />
++			<param index="0" name="camera" type="Camera3D" />
++			<description>
++				Returns [code]true[/code] if the mirror's rectangle ([member size], in the node's XZ plane) is at least partly in [param camera]'s frustum. A mirror out of view renders no reflection (Mariner G6b).
++			</description>
++		</method>
+ 		<method name="is_reflection_active" qualifiers="const">
+ 			<return type="bool" />
+ 			<description>
+@@ -46,7 +53,7 @@
+ 			The reflection's resolution relative to the viewport's.
+ 		</member>
+ 		<member name="size" type="Vector2" setter="set_size" getter="get_size" default="Vector2(10, 10)">
+-			The mirror's extent in the node's XZ plane (for the editor).
++			The mirror's extent in the node's XZ plane, centered on the node: shown by the editor's gizmo (with handles), and the reflection is not rendered while it is out of the camera's view ([method is_in_view]). In the editor the reflection is previewed with the editor's camera, without changing the scene.
+ 		</member>
+ 		<member name="surface_layer" type="int" setter="set_surface_layer" getter="get_surface_layer" default="20">
+ 			The render layer the node puts its children (the mirror's surfaces) on and the reflection camera leaves out, so that they do not reflect themselves. Keep it on the main camera's cull mask.
+diff --git a/editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.cpp b/editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.cpp
+new file mode 100644
+index 000000000..d40108ecf
+--- /dev/null
++++ b/editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.cpp
+@@ -0,0 +1,136 @@
++/**************************************************************************/
++/*  planar_reflection_3d_gizmo_plugin.cpp                              */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "planar_reflection_3d_gizmo_plugin.h"
++
++#include "core/math/geometry_3d.h"
++#include "editor/editor_undo_redo_manager.h"
++#include "editor/scene/3d/node_3d_editor_plugin.h"
++#include "editor/settings/editor_settings.h"
++#include "scene/3d/planar_reflection_3d.h"
++
++// The editor's camera for the reflection's preview: the last used 3D viewport's.
++static Camera3D *_planar_reflection_editor_camera() {
++	Node3DEditor *editor = Node3DEditor::get_singleton();
++	if (!editor) {
++		return nullptr;
++	}
++	Node3DEditorViewport *viewport = editor->get_last_used_viewport();
++	return viewport ? viewport->get_camera_3d() : nullptr;
++}
++
++PlanarReflection3DGizmoPlugin::PlanarReflection3DGizmoPlugin() {
++	Color gizmo_color = EDITOR_GET("editors/3d_gizmos/gizmo_colors/reflection_probe");
++	create_material("planar_reflection_material", gizmo_color);
++	gizmo_color.a = 0.1;
++	create_material("planar_reflection_solid_material", gizmo_color);
++	create_handle_material("handles");
++	PlanarReflection3D::editor_camera_func = &_planar_reflection_editor_camera;
++}
++
++bool PlanarReflection3DGizmoPlugin::has_gizmo(Node3D *p_spatial) {
++	return Object::cast_to<PlanarReflection3D>(p_spatial) != nullptr;
++}
++
++String PlanarReflection3DGizmoPlugin::get_gizmo_name() const {
++	return "PlanarReflection3D";
++}
++
++int PlanarReflection3DGizmoPlugin::get_priority() const {
++	return -1;
++}
++
++String PlanarReflection3DGizmoPlugin::get_handle_name(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary) const {
++	return p_id == 0 ? "Size X" : "Size Z";
++}
++
++Variant PlanarReflection3DGizmoPlugin::get_handle_value(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary) const {
++	return Object::cast_to<PlanarReflection3D>(p_gizmo->get_node_3d())->get_size();
++}
++
++void PlanarReflection3DGizmoPlugin::set_handle(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary, Camera3D *p_camera, const Point2 &p_point) {
++	PlanarReflection3D *mirror = Object::cast_to<PlanarReflection3D>(p_gizmo->get_node_3d());
++	const Transform3D gi = mirror->get_global_transform().affine_inverse();
++	const Vector3 ray_from = p_camera->project_ray_origin(p_point);
++	const Vector3 ray_dir = p_camera->project_ray_normal(p_point);
++	const Vector3 sg[2] = { gi.xform(ray_from), gi.xform(ray_from + ray_dir * 4096) };
++	const Vector3 axis = p_id == 0 ? Vector3(1, 0, 0) : Vector3(0, 0, 1);
++	Vector3 ra, rb;
++	Geometry3D::get_closest_points_between_segments(Vector3(), axis * 4096, sg[0], sg[1], ra, rb);
++	float d = ra.dot(axis);
++	if (Node3DEditor::get_singleton()->is_snap_enabled()) {
++		d = Math::snapped(d, Node3DEditor::get_singleton()->get_translate_snap());
++	}
++	Vector2 size = mirror->get_size();
++	size[p_id] = MAX(d * 2.0f, 0.01f); // Symmetric about the node.
++	mirror->set_size(size);
++}
++
++void PlanarReflection3DGizmoPlugin::commit_handle(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary, const Variant &p_restore, bool p_cancel) {
++	PlanarReflection3D *mirror = Object::cast_to<PlanarReflection3D>(p_gizmo->get_node_3d());
++	if (p_cancel) {
++		mirror->set_size(p_restore);
++		return;
++	}
++	EditorUndoRedoManager *ur = EditorUndoRedoManager::get_singleton();
++	ur->create_action(TTR("Change Planar Reflection Size"));
++	ur->add_do_method(mirror, "set_size", mirror->get_size());
++	ur->add_undo_method(mirror, "set_size", p_restore);
++	ur->commit_action();
++}
++
++void PlanarReflection3DGizmoPlugin::redraw(EditorNode3DGizmo *p_gizmo) {
++	PlanarReflection3D *mirror = Object::cast_to<PlanarReflection3D>(p_gizmo->get_node_3d());
++	p_gizmo->clear();
++
++	const Vector2 h = mirror->get_size() * 0.5;
++	const Vector3 corners[4] = { Vector3(-h.x, 0, -h.y), Vector3(h.x, 0, -h.y), Vector3(h.x, 0, h.y), Vector3(-h.x, 0, h.y) };
++	Vector<Vector3> lines;
++	for (int i = 0; i < 4; i++) {
++		lines.push_back(corners[i]);
++		lines.push_back(corners[(i + 1) % 4]);
++	}
++	// The normal (the reflecting side), with an arrowhead.
++	const float n = MIN(MIN(h.x, h.y), 1.0f);
++	lines.push_back(Vector3());
++	lines.push_back(Vector3(0, n, 0));
++	lines.push_back(Vector3(0, n, 0));
++	lines.push_back(Vector3(n * 0.15, n * 0.8, 0));
++	lines.push_back(Vector3(0, n, 0));
++	lines.push_back(Vector3(-n * 0.15, n * 0.8, 0));
++
++	p_gizmo->add_lines(lines, get_material("planar_reflection_material", p_gizmo));
++	p_gizmo->add_collision_segments(lines);
++	if (p_gizmo->is_selected()) {
++		p_gizmo->add_solid_box(get_material("planar_reflection_solid_material", p_gizmo), Vector3(h.x * 2.0, 0.001, h.y * 2.0));
++	}
++	const Vector<Vector3> handles = { Vector3(h.x, 0, 0), Vector3(0, 0, h.y) };
++	p_gizmo->add_handles(handles, get_material("handles"));
++}
+diff --git a/editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.h b/editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.h
+new file mode 100644
+index 000000000..87858fe94
+--- /dev/null
++++ b/editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.h
+@@ -0,0 +1,51 @@
++/**************************************************************************/
++/*  planar_reflection_3d_gizmo_plugin.h                                */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "editor/scene/3d/node_3d_editor_gizmos.h"
++
++// Mariner G6b: the mirror's rectangle (size) with handles, and its normal.
++class PlanarReflection3DGizmoPlugin : public EditorNode3DGizmoPlugin {
++	GDCLASS(PlanarReflection3DGizmoPlugin, EditorNode3DGizmoPlugin);
++
++public:
++	bool has_gizmo(Node3D *p_spatial) override;
++	String get_gizmo_name() const override;
++	int get_priority() const override;
++	void redraw(EditorNode3DGizmo *p_gizmo) override;
++
++	String get_handle_name(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary) const override;
++	Variant get_handle_value(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary) const override;
++	void set_handle(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary, Camera3D *p_camera, const Point2 &p_point) override;
++	void commit_handle(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary, const Variant &p_restore, bool p_cancel = false) override;
++
++	PlanarReflection3DGizmoPlugin();
++};
+diff --git a/editor/scene/3d/node_3d_editor_plugin.cpp b/editor/scene/3d/node_3d_editor_plugin.cpp
+index 2cdd50bc4..51750a9dc 100644
+--- a/editor/scene/3d/node_3d_editor_plugin.cpp
++++ b/editor/scene/3d/node_3d_editor_plugin.cpp
+@@ -80,6 +80,7 @@
+ #include "editor/scene/3d/gizmos/physics/soft_body_3d_gizmo_plugin.h"
+ #include "editor/scene/3d/gizmos/physics/spring_arm_3d_gizmo_plugin.h"
+ #include "editor/scene/3d/gizmos/physics/vehicle_body_3d_gizmo_plugin.h"
++#include "editor/scene/3d/gizmos/planar_reflection_3d_gizmo_plugin.h" // Mariner G6b.
+ #include "editor/scene/3d/gizmos/reflection_probe_gizmo_plugin.h"
+ #include "editor/scene/3d/gizmos/spring_bone_3d_gizmo_plugin.h"
+ #include "editor/scene/3d/gizmos/sprite_base_3d_gizmo_plugin.h"
+@@ -10104,6 +10105,7 @@ void Node3DEditor::_register_all_gizmos() {
+ 	add_gizmo_plugin(Ref<SpringBoneSimulator3DGizmoPlugin>(memnew(SpringBoneSimulator3DGizmoPlugin)));
+ 	add_gizmo_plugin(Ref<VehicleWheel3DGizmoPlugin>(memnew(VehicleWheel3DGizmoPlugin)));
+ 	add_gizmo_plugin(Ref<VisibleOnScreenNotifier3DGizmoPlugin>(memnew(VisibleOnScreenNotifier3DGizmoPlugin)));
++	add_gizmo_plugin(Ref<PlanarReflection3DGizmoPlugin>(memnew(PlanarReflection3DGizmoPlugin))); // Mariner G6b.
+ 	add_gizmo_plugin(Ref<GPUParticles3DGizmoPlugin>(memnew(GPUParticles3DGizmoPlugin)));
+ 	add_gizmo_plugin(Ref<GPUParticlesCollision3DGizmoPlugin>(memnew(GPUParticlesCollision3DGizmoPlugin)));
+ 	add_gizmo_plugin(Ref<Particles3DEmissionShapeGizmoPlugin>(memnew(Particles3DEmissionShapeGizmoPlugin)));
+diff --git a/scene/3d/planar_reflection_3d.cpp b/scene/3d/planar_reflection_3d.cpp
+index d8ee25d1a..f98891397 100644
+--- a/scene/3d/planar_reflection_3d.cpp
++++ b/scene/3d/planar_reflection_3d.cpp
+@@ -30,6 +30,7 @@
+ 
+ #include "planar_reflection_3d.h"
+ 
++#include "core/config/engine.h"
+ #include "core/object/class_db.h"
+ #include "scene/3d/camera_3d.h"
+ #include "scene/3d/mesh_instance_3d.h"
+@@ -37,6 +38,29 @@
+ #include "scene/resources/material.h"
+ #include "servers/rendering/rendering_server.h"
+ 
++Camera3D *(*PlanarReflection3D::editor_camera_func)() = nullptr;
++
++bool PlanarReflection3D::is_in_view(Camera3D *p_camera) const {
++	ERR_FAIL_NULL_V(p_camera, false);
++	const Transform3D gt = get_global_transform();
++	const Vector2 h = size * 0.5;
++	const Vector3 corners[4] = { gt.xform(Vector3(-h.x, 0, -h.y)), gt.xform(Vector3(h.x, 0, -h.y)), gt.xform(Vector3(h.x, 0, h.y)), gt.xform(Vector3(-h.x, 0, h.y)) };
++	// Out of view: all the corners outside one plane of the frustum (the planes face out).
++	for (const Plane &plane : p_camera->get_frustum()) {
++		bool outside = true;
++		for (const Vector3 &c : corners) {
++			if (!plane.is_point_over(c)) {
++				outside = false;
++				break;
++			}
++		}
++		if (outside) {
++			return false;
++		}
++	}
++	return true;
++}
++
+ Transform3D PlanarReflection3D::mirror_transform(const Transform3D &p_camera, const Plane &p_plane) {
+ 	const Vector3 n = p_plane.normal;
+ 	auto reflect_vector = [&](const Vector3 &p_v) { return p_v - n * (2.0 * n.dot(p_v)); };
+@@ -48,17 +72,25 @@ Transform3D PlanarReflection3D::mirror_transform(const Transform3D &p_camera, co
+ 	return t;
+ }
+ 
+-void PlanarReflection3D::_assign_surfaces(Node *p_node) {
++void PlanarReflection3D::_assign_surfaces(Node *p_node, bool p_preview) {
+ 	GeometryInstance3D *gi = Object::cast_to<GeometryInstance3D>(p_node);
+ 	if (gi) {
+-		// Hidden from the reflection camera.
+-		if (!gi->get_layer_mask_value(surface_layer)) {
++		// Hidden from the reflection camera. The editor's preview changes only what is drawn, not the node or its
++		// material (the scene would be saved with them).
++		if (p_preview) {
++			RS::get_singleton()->instance_set_layer_mask(gi->get_instance(), gi->get_layer_mask() | (1u << (surface_layer - 1)));
++		} else if (!gi->get_layer_mask_value(surface_layer)) {
+ 			gi->set_layer_mask_value(surface_layer, true);
+ 		}
+ 		const Ref<Texture2D> texture = get_reflection_texture();
+ 		auto assign = [&](const Ref<Material> &p_material) {
+ 			Ref<BaseMaterial3D> bm = p_material;
+-			if (bm.is_valid() && bm->get_feature(BaseMaterial3D::FEATURE_PLANAR_REFLECTION) && bm->get_texture(BaseMaterial3D::TEXTURE_PLANAR_REFLECTION) != texture) {
++			if (bm.is_null() || !bm->get_feature(BaseMaterial3D::FEATURE_PLANAR_REFLECTION) || texture.is_null()) {
++				return;
++			}
++			if (p_preview) {
++				RS::get_singleton()->material_set_param(bm->get_rid(), "texture_planar_reflection", texture->get_rid());
++			} else if (bm->get_texture(BaseMaterial3D::TEXTURE_PLANAR_REFLECTION) != texture) {
+ 				bm->set_texture(BaseMaterial3D::TEXTURE_PLANAR_REFLECTION, texture);
+ 			}
+ 		};
+@@ -72,7 +104,7 @@ void PlanarReflection3D::_assign_surfaces(Node *p_node) {
+ 	}
+ 	for (int i = 0; i < p_node->get_child_count(); i++) {
+ 		if (p_node->get_child(i) != viewport) {
+-			_assign_surfaces(p_node->get_child(i));
++			_assign_surfaces(p_node->get_child(i), p_preview);
+ 		}
+ 	}
+ }
+@@ -91,7 +123,13 @@ void PlanarReflection3D::_update() {
+ 	}
+ 	Viewport *main_viewport = get_viewport();
+ 	Camera3D *main_camera = main_viewport ? main_viewport->get_camera_3d() : nullptr;
+-	if (!main_camera || main_camera == camera) {
++	// Mariner G6b: in the editor, the editor's camera (its viewport is the one the surfaces are seen in).
++	const bool preview = Engine::get_singleton()->is_editor_hint();
++	if (preview) {
++		main_camera = editor_camera_func ? editor_camera_func() : nullptr;
++		main_viewport = main_camera ? main_camera->get_viewport() : nullptr;
++	}
++	if (!main_camera || main_camera == camera || !main_viewport) {
+ 		_set_active(false);
+ 		return;
+ 	}
+@@ -99,8 +137,8 @@ void PlanarReflection3D::_update() {
+ 	const Vector3 normal = gt.basis.get_column(1).normalized();
+ 	const Plane plane(normal, gt.origin);
+ 	const Transform3D cam = main_camera->get_global_transform();
+-	// The camera behind the mirror sees no reflection.
+-	if (plane.distance_to(cam.origin) <= 0.0) {
++	// The camera behind the mirror sees no reflection, nor does one that does not see the mirror (Mariner G6b).
++	if (plane.distance_to(cam.origin) <= 0.0 || !is_in_view(main_camera)) {
+ 		_set_active(false);
+ 		return;
+ 	}
+@@ -119,7 +157,7 @@ void PlanarReflection3D::_update() {
+ 	camera->set_cull_mask(main_camera->get_cull_mask() & cull_mask & ~(1u << (surface_layer - 1)));
+ 	RS::get_singleton()->camera_set_clip_plane(camera->get_camera(), true, Plane(normal, plane.d + clip_offset));
+ 
+-	_assign_surfaces(this);
++	_assign_surfaces(this, preview);
+ }
+ 
+ void PlanarReflection3D::_notification(int p_what) {
+@@ -212,6 +250,7 @@ float PlanarReflection3D::get_max_distance() const {
+ }
+ 
+ void PlanarReflection3D::_bind_methods() {
++	ClassDB::bind_method(D_METHOD("is_in_view", "camera"), &PlanarReflection3D::is_in_view); // Mariner G6b.
+ 	ClassDB::bind_method(D_METHOD("set_size", "size"), &PlanarReflection3D::set_size);
+ 	ClassDB::bind_method(D_METHOD("get_size"), &PlanarReflection3D::get_size);
+ 	ClassDB::bind_method(D_METHOD("set_resolution_scale", "scale"), &PlanarReflection3D::set_resolution_scale);
+diff --git a/scene/3d/planar_reflection_3d.h b/scene/3d/planar_reflection_3d.h
+index c4a72ca24..d1543b7e6 100644
+--- a/scene/3d/planar_reflection_3d.h
++++ b/scene/3d/planar_reflection_3d.h
+@@ -57,7 +57,7 @@ class PlanarReflection3D : public Node3D {
+ 
+ 	void _update();
+ 	void _set_active(bool p_active);
+-	void _assign_surfaces(Node *p_node);
++	void _assign_surfaces(Node *p_node, bool p_preview);
+ 
+ protected:
+ 	void _notification(int p_what);
+@@ -84,5 +84,11 @@ public:
+ 	// mirrored along X: the material reads it at (1 - u, v)).
+ 	static Transform3D mirror_transform(const Transform3D &p_camera, const Plane &p_plane);
+ 
++	// Mariner G6b: the editor's camera (set by the editor), for the preview in the editor's 3D viewports.
++	static Camera3D *(*editor_camera_func)();
++
++	// Whether the mirror's rectangle (size, in the node's XZ plane) is in a camera's view.
++	bool is_in_view(Camera3D *p_camera) const;
++
+ 	PlanarReflection3D();
+ };
+diff --git a/tests/mariner/test_mariner_g6b.cpp b/tests/mariner/test_mariner_g6b.cpp
+new file mode 100644
+index 000000000..62e0b465a
+--- /dev/null
++++ b/tests/mariner/test_mariner_g6b.cpp
+@@ -0,0 +1,74 @@
++/**************************************************************************/
++/*  test_mariner_g6b.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_g6b)
++
++#include "core/object/class_db.h"
++#include "scene/3d/camera_3d.h"
++#include "scene/3d/planar_reflection_3d.h"
++#include "scene/main/scene_tree.h"
++#include "scene/main/window.h"
++
++// Mariner engine patch G6b: PlanarReflection3D in the editor (a gizmo with the size's handles, the reflection's preview
++// with the editor's camera - drawn only, the scene untouched) and no reflection rendered for a mirror out of view.
++
++namespace TestMarinerG6b {
++
++TEST_CASE("[Mariner][G6b][SceneTree] PlanarReflection3D is_in_view") {
++	Window *root = SceneTree::get_singleton()->get_root();
++	PlanarReflection3D *mirror = memnew(PlanarReflection3D);
++	mirror->set_size(Vector2(4, 4));
++	Camera3D *camera = memnew(Camera3D);
++	root->add_child(mirror);
++	root->add_child(camera);
++	camera->set_perspective(60.0, 0.1, 100.0);
++
++	// Looking down at the mirror from above: in view.
++	camera->look_at_from_position(Vector3(0, 5, 5), Vector3());
++	CHECK(mirror->is_in_view(camera));
++	// Looking away from it.
++	camera->look_at_from_position(Vector3(0, 5, 5), Vector3(0, 5, 20));
++	CHECK_FALSE(mirror->is_in_view(camera));
++	// An edge of the rectangle in view is enough: the mirror off to the side, its near corner in the frustum.
++	camera->look_at_from_position(Vector3(0, 5, 5), Vector3(4.5, 0, 0));
++	mirror->set_position(Vector3(6.5, 0, 0));
++	CHECK(mirror->is_in_view(camera));
++	mirror->set_size(Vector2(0.5, 0.5));
++	camera->look_at_from_position(Vector3(0, 5, 5), Vector3(-6, 0, 0));
++	CHECK_FALSE(mirror->is_in_view(camera));
++
++	CHECK(ClassDB::has_method("PlanarReflection3D", "is_in_view"));
++	memdelete(camera);
++	memdelete(mirror);
++}
++
++} // namespace TestMarinerG6b
+-- 
+2.43.0
+

@@ -1,0 +1,2487 @@
+From 0a5b80939eba25f0cbf87db4232d0cc3bea7ba42 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 5 Nov 2026 04:58:52 +0000
+Subject: [PATCH] Mariner E20: ReSTIR DI - many lights with ray traced shadows,
+ own denoiser
+
+Light3D.light_restir (RenderingServer.light_set_restir) and
+Environment.restir_enabled / _candidates / _spatial_samples / _temporal /
+_denoise (RenderingServer.environment_set_restir), Forward+ with the
+raytracing scene (Vulkan, ray query).
+
+After the depth prepass, compute passes per pixel (restir_di.glsl, after
+Bitterli et al. 2020, own implementation): resampled importance sampling of
+light candidates from a world grid of light lists built on the CPU over the
+union of the light spheres, a shadow ray for the chosen sample, temporal reuse
+of the reprojected pixel's temporal reservoir (lights matched between frames
+by instance), spatial reuse of neighbours with the Z normalization, shading
+with a shadow ray: demodulated Burley diffuse and GGX specular without
+Fresnel plus its Schlick weight, as the rasterizer's light_compute().
+Denoiser (restir_denoise.glsl, after SVGF, own implementation): temporal
+accumulation with luminance moments, 4 a-trous passes stopped at planes,
+normals and luminance against the variance.
+
+The flagged lights stay in the clusters with a flag in the light data: the
+opaque pass skips them and adds the ReSTIR textures (binding 50, 51, screen
+space effect flag 6); transparent and late opaque passes light with them as
+usual. Negative lights stay rasterized.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/Environment.xml                   |  17 +
+ doc/classes/Light3D.xml                       |   4 +
+ doc/classes/RenderingServer.xml               |  20 +
+ scene/3d/light_3d.cpp                         |  14 +
+ scene/3d/light_3d.h                           |   4 +
+ scene/resources/environment.cpp               |  69 +++
+ scene/resources/environment.h                 |  20 +
+ .../render_forward_clustered.cpp              |  53 ++
+ .../render_forward_clustered.h                |   2 +
+ .../forward_clustered/render_restir.cpp       | 471 +++++++++++++++
+ .../forward_clustered/render_restir.h         | 142 +++++
+ .../scene_forward_clustered.glsl              |  28 +
+ .../scene_forward_clustered_inc.glsl          |   3 +
+ .../renderer_rd/shaders/light_data_inc.glsl   |   3 +-
+ .../shaders/raytracing/restir_denoise.glsl    | 214 +++++++
+ .../shaders/raytracing/restir_di.glsl         | 552 ++++++++++++++++++
+ .../renderer_rd/storage_rd/light_storage.cpp  |  16 +
+ .../renderer_rd/storage_rd/light_storage.h    |   6 +-
+ .../renderer_rd/storage_rd/render_data_rd.h   |   1 +
+ .../storage_rd/render_scene_buffers_rd.cpp    |  15 +
+ .../storage_rd/render_scene_buffers_rd.h      |  23 +
+ servers/rendering/renderer_scene_cull.h       |   1 +
+ servers/rendering/renderer_scene_render.cpp   |   4 +
+ servers/rendering/renderer_scene_render.h     |   1 +
+ servers/rendering/rendering_method.h          |   1 +
+ servers/rendering/rendering_server.cpp        |   2 +
+ servers/rendering/rendering_server.h          |   2 +
+ servers/rendering/rendering_server_default.h  |   2 +
+ .../rendering/storage/environment_storage.cpp |  40 ++
+ .../rendering/storage/environment_storage.h   |  15 +
+ servers/rendering/storage/light_storage.h     |   3 +
+ tests/mariner/test_mariner_e20.cpp            | 150 +++++
+ 32 files changed, 1896 insertions(+), 2 deletions(-)
+ create mode 100644 servers/rendering/renderer_rd/forward_clustered/render_restir.cpp
+ create mode 100644 servers/rendering/renderer_rd/forward_clustered/render_restir.h
+ create mode 100644 servers/rendering/renderer_rd/shaders/raytracing/restir_denoise.glsl
+ create mode 100644 servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl
+ create mode 100644 tests/mariner/test_mariner_e20.cpp
+
+diff --git a/doc/classes/Environment.xml b/doc/classes/Environment.xml
+index 8dfb2e9e5..cd8c43ce1 100644
+--- a/doc/classes/Environment.xml
++++ b/doc/classes/Environment.xml
+@@ -274,6 +274,23 @@
+ 		<member name="reflected_light_source" type="int" setter="set_reflection_source" getter="get_reflection_source" enum="Environment.ReflectionSource" default="0">
+ 			The reflected (specular) light source.
+ 		</member>
++		<member name="restir_candidates" type="int" setter="set_restir_candidates" getter="get_restir_candidates" default="8">
++			Light samples considered per pixel and frame, among the lights that can reach the pixel. More candidates find small or distant lights faster, at a higher cost.
++		</member>
++		<member name="restir_denoise" type="bool" setter="set_restir_denoise" getter="is_restir_denoise" default="true">
++			If [code]true[/code], the ReSTIR light is denoised: accumulated over frames on the same surface, then filtered spatially, stopped at edges of depth, normals and brightness (after SVGF). Without it the light is noisy, one sample per pixel.
++		</member>
++		<member name="restir_enabled" type="bool" setter="set_restir_enabled" getter="is_restir_enabled" default="false">
++			If [code]true[/code], the direct light of the omni and spot lights with [member Light3D.light_restir] comes from ReSTIR DI (spatiotemporal reservoir resampling): every pixel of the opaque pass takes one light sample, chosen among many candidates and reused from neighbouring pixels and previous frames, with a ray traced shadow, then the result is denoised. This lets hundreds of lights cast shadows at a fixed cost per pixel, without shadow maps.
++			The light matches the rasterizer's lights (Burley diffuse, GGX specular, distance and spot attenuation) where nothing is in the way. Transparent surfaces and [code]render_mode opaque_late[/code] surfaces still get these lights from the rasterizer, without shadows.
++			[b]Note:[/b] Needs the Forward+ renderer on Vulkan with ray query support, [member ProjectSettings.rendering/raytracing/scene_acceleration_structures] and [member Viewport.raytracing_scene_enabled] on the viewport, a single view and 3D MSAA disabled; otherwise the lights are rasterized as usual.
++		</member>
++		<member name="restir_spatial_samples" type="int" setter="set_restir_spatial_samples" getter="get_restir_spatial_samples" default="3">
++			Neighbouring pixels whose chosen samples are reused per pixel. [code]0[/code] disables the spatial reuse.
++		</member>
++		<member name="restir_temporal" type="bool" setter="set_restir_temporal" getter="is_restir_temporal" default="true">
++			If [code]true[/code], the chosen samples of the same surface point in the previous frames are reused (reprojected with the camera motion).
++		</member>
+ 		<member name="sdfgi_bounce_feedback" type="float" setter="set_sdfgi_bounce_feedback" getter="get_sdfgi_bounce_feedback" default="0.5">
+ 			The energy multiplier applied to light every time it bounces from a surface when using SDFGI. Values greater than [code]0.0[/code] will simulate multiple bounces, resulting in a more realistic appearance. Increasing [member sdfgi_bounce_feedback] generally has no performance impact. See also [member sdfgi_energy].
+ 			[b]Note:[/b] Values greater than [code]0.5[/code] can cause infinite feedback loops and should be avoided in scenes with bright materials.
+diff --git a/doc/classes/Light3D.xml b/doc/classes/Light3D.xml
+index e8905ae9d..1caf3c5ce 100644
+--- a/doc/classes/Light3D.xml
++++ b/doc/classes/Light3D.xml
+@@ -94,6 +94,10 @@
+ 			[b]Note:[/b] Unlike [BaseMaterial3D] whose filter mode can be adjusted on a per-material basis, the filter mode for light projector textures is set globally with [member ProjectSettings.rendering/textures/light_projectors/filter].
+ 			[b]Note:[/b] Light projector textures are only supported in the Forward+ and Mobile rendering methods, not Compatibility.
+ 		</member>
++		<member name="light_restir" type="bool" setter="set_restir" getter="is_restir" default="false">
++			If [code]true[/code] and [member Environment.restir_enabled] is on (Forward+ with raytracing), the opaque pass gets the direct light of this omni or spot light from ReSTIR DI, with a ray traced shadow from every surface; its shadow map is not used, so [member shadow_enabled] can be left off. Many such lights cost about the same as a few. See [member Environment.restir_enabled].
++			[b]Note:[/b] Negative lights stay rasterized. The render layers of [member light_cull_mask], [member light_size] in the specular term and the user [code]light()[/code] shader function do not apply to the ReSTIR light. Directional lights are not supported.
++		</member>
+ 		<member name="light_size" type="float" setter="set_param" getter="get_param" default="0.0" keywords="pcss">
+ 			The simulated size of the light in Godot units, affecting shading and shadows. For [OmniLight3D]s and [SpotLight3D]s, increasing this value simulates a spherical area light, expanding the size of specular highlights. If shadows are enabled, a penumbra is rendered, making shadows appear blurrier. For [AreaLight3D]s, only the shadows are affected. Penumbras are simulated with percentage-closer soft shadows, or PCSS, which has a noticeable performance cost for values above [code]0.0[/code].
+ 			[b]Note:[/b] [member light_size] is not affected by [member Node3D.scale] (the light's scale or its parent's scale).
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index dcfef1e32..100a938df 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -1536,6 +1536,18 @@
+ 				Sets the accumulation parameters of the environment's path tracer, see [member Environment.pathtracing_accumulate], [member Environment.pathtracing_max_samples] and [member Environment.pathtracing_firefly_clamp].
+ 			</description>
+ 		</method>
++		<method name="environment_set_restir">
++			<return type="void" />
++			<param index="0" name="env" type="RID" />
++			<param index="1" name="enable" type="bool" />
++			<param index="2" name="candidates" type="int" />
++			<param index="3" name="spatial_samples" type="int" />
++			<param index="4" name="temporal" type="bool" />
++			<param index="5" name="denoise" type="bool" />
++			<description>
++				Sets the ReSTIR DI parameters of the environment. See [member Environment.restir_enabled], [member Environment.restir_candidates], [member Environment.restir_spatial_samples], [member Environment.restir_temporal] and [member Environment.restir_denoise].
++			</description>
++		</method>
+ 		<method name="environment_set_sdfgi">
+ 			<return type="void" />
+ 			<param index="0" name="env" type="RID" />
+@@ -2436,6 +2448,14 @@
+ 				Sets the projector texture to use for the specified 3D light. Equivalent to [member Light3D.light_projector].
+ 			</description>
+ 		</method>
++		<method name="light_set_restir">
++			<return type="void" />
++			<param index="0" name="light" type="RID" />
++			<param index="1" name="enable" type="bool" />
++			<description>
++				If [param enable] is [code]true[/code], the direct light of this omni or spot light comes from ReSTIR DI with ray traced shadows. Equivalent to [member Light3D.light_restir].
++			</description>
++		</method>
+ 		<method name="light_set_reverse_cull_face_mode">
+ 			<return type="void" />
+ 			<param index="0" name="light" type="RID" />
+diff --git a/scene/3d/light_3d.cpp b/scene/3d/light_3d.cpp
+index 8023bf5fc..97812630a 100644
+--- a/scene/3d/light_3d.cpp
++++ b/scene/3d/light_3d.cpp
+@@ -159,6 +159,15 @@ uint32_t Light3D::get_shadow_caster_mask() const {
+ 	return shadow_caster_mask;
+ }
+ 
++void Light3D::set_restir(bool p_enable) {
++	restir = p_enable;
++	RS::get_singleton()->light_set_restir(light, restir);
++}
++
++bool Light3D::is_restir() const {
++	return restir;
++}
++
+ AABB Light3D::get_aabb() const {
+ 	if (type == RSE::LIGHT_DIRECTIONAL) {
+ 		return AABB(Vector3(-1, -1, -1), Vector3(2, 2, 2));
+@@ -344,6 +353,8 @@ void Light3D::_validate_property(PropertyInfo &p_property) const {
+ 		p_property.usage = PROPERTY_USAGE_NONE;
+ 	} else if (get_light_type() == RSE::LIGHT_AREA && p_property.name == "light_projector") {
+ 		p_property.usage = PROPERTY_USAGE_NONE;
++	} else if (get_light_type() != RSE::LIGHT_OMNI && get_light_type() != RSE::LIGHT_SPOT && p_property.name == "light_restir") {
++		p_property.usage = PROPERTY_USAGE_NONE; // Mariner E20: omni and spot lights only.
+ 	}
+ }
+ 
+@@ -381,6 +392,8 @@ void Light3D::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("set_shadow_reverse_cull_face", "enable"), &Light3D::set_shadow_reverse_cull_face);
+ 	ClassDB::bind_method(D_METHOD("get_shadow_reverse_cull_face"), &Light3D::get_shadow_reverse_cull_face);
+ 
++	ClassDB::bind_method(D_METHOD("set_restir", "enable"), &Light3D::set_restir);
++	ClassDB::bind_method(D_METHOD("is_restir"), &Light3D::is_restir);
+ 	ClassDB::bind_method(D_METHOD("set_shadow_caster_mask", "caster_mask"), &Light3D::set_shadow_caster_mask);
+ 	ClassDB::bind_method(D_METHOD("get_shadow_caster_mask"), &Light3D::get_shadow_caster_mask);
+ 
+@@ -410,6 +423,7 @@ void Light3D::_bind_methods() {
+ 	ADD_PROPERTYI(PropertyInfo(Variant::FLOAT, "light_specular", PROPERTY_HINT_RANGE, "0,16,0.001,or_greater"), "set_param", "get_param", PARAM_SPECULAR);
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "light_bake_mode", PROPERTY_HINT_ENUM, "Disabled,Static,Dynamic"), "set_bake_mode", "get_bake_mode");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "light_cull_mask", PROPERTY_HINT_LAYERS_3D_RENDER), "set_cull_mask", "get_cull_mask");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "light_restir"), "set_restir", "is_restir");
+ 
+ 	ADD_GROUP("Shadow", "shadow_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "shadow_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_shadow", "has_shadow");
+diff --git a/scene/3d/light_3d.h b/scene/3d/light_3d.h
+index 437f1f00d..5bc015401 100644
+--- a/scene/3d/light_3d.h
++++ b/scene/3d/light_3d.h
+@@ -75,6 +75,7 @@ private:
+ 	bool reverse_cull = false;
+ 	uint32_t cull_mask = 0;
+ 	uint32_t shadow_caster_mask = 0xFFFFFFFF;
++	bool restir = false; // Mariner E20.
+ 	bool distance_fade_enabled = false;
+ 	real_t distance_fade_begin = 40.0;
+ 	real_t distance_fade_shadow = 50.0;
+@@ -138,6 +139,9 @@ public:
+ 	void set_shadow_caster_mask(uint32_t p_caster_mask);
+ 	uint32_t get_shadow_caster_mask() const;
+ 
++	void set_restir(bool p_enable);
++	bool is_restir() const;
++
+ 	void set_bake_mode(BakeMode p_mode);
+ 	BakeMode get_bake_mode() const;
+ 
+diff --git a/scene/resources/environment.cpp b/scene/resources/environment.cpp
+index 2e67c6ec1..f4623825d 100644
+--- a/scene/resources/environment.cpp
++++ b/scene/resources/environment.cpp
+@@ -414,6 +414,56 @@ void Environment::_update_ssao() {
+ 	RS::get_singleton()->environment_set_ssao_gtao(environment, ssao_gtao, ssao_bent_normals);
+ }
+ 
++void Environment::_update_restir() {
++	RS::get_singleton()->environment_set_restir(environment, restir_enabled, restir_candidates, restir_spatial_samples, restir_temporal, restir_denoise);
++}
++
++void Environment::set_restir_enabled(bool p_enabled) {
++	restir_enabled = p_enabled;
++	_update_restir();
++	notify_property_list_changed();
++}
++
++bool Environment::is_restir_enabled() const {
++	return restir_enabled;
++}
++
++void Environment::set_restir_candidates(int p_candidates) {
++	restir_candidates = CLAMP(p_candidates, 1, 32);
++	_update_restir();
++}
++
++int Environment::get_restir_candidates() const {
++	return restir_candidates;
++}
++
++void Environment::set_restir_spatial_samples(int p_samples) {
++	restir_spatial_samples = CLAMP(p_samples, 0, 8);
++	_update_restir();
++}
++
++int Environment::get_restir_spatial_samples() const {
++	return restir_spatial_samples;
++}
++
++void Environment::set_restir_temporal(bool p_enabled) {
++	restir_temporal = p_enabled;
++	_update_restir();
++}
++
++bool Environment::is_restir_temporal() const {
++	return restir_temporal;
++}
++
++void Environment::set_restir_denoise(bool p_enabled) {
++	restir_denoise = p_enabled;
++	_update_restir();
++}
++
++bool Environment::is_restir_denoise() const {
++	return restir_denoise;
++}
++
+ void Environment::set_ssao_gtao(bool p_enabled) {
+ 	ssao_gtao = p_enabled;
+ 	_update_ssao();
+@@ -1618,6 +1668,25 @@ void Environment::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ssao_gtao"), "set_ssao_gtao", "is_ssao_gtao");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ssao_bent_normals"), "set_ssao_bent_normals", "is_ssao_bent_normals");
+ 
++	// Mariner E20: ReSTIR DI.
++	ClassDB::bind_method(D_METHOD("set_restir_enabled", "enabled"), &Environment::set_restir_enabled);
++	ClassDB::bind_method(D_METHOD("is_restir_enabled"), &Environment::is_restir_enabled);
++	ClassDB::bind_method(D_METHOD("set_restir_candidates", "candidates"), &Environment::set_restir_candidates);
++	ClassDB::bind_method(D_METHOD("get_restir_candidates"), &Environment::get_restir_candidates);
++	ClassDB::bind_method(D_METHOD("set_restir_spatial_samples", "samples"), &Environment::set_restir_spatial_samples);
++	ClassDB::bind_method(D_METHOD("get_restir_spatial_samples"), &Environment::get_restir_spatial_samples);
++	ClassDB::bind_method(D_METHOD("set_restir_temporal", "enabled"), &Environment::set_restir_temporal);
++	ClassDB::bind_method(D_METHOD("is_restir_temporal"), &Environment::is_restir_temporal);
++	ClassDB::bind_method(D_METHOD("set_restir_denoise", "enabled"), &Environment::set_restir_denoise);
++	ClassDB::bind_method(D_METHOD("is_restir_denoise"), &Environment::is_restir_denoise);
++
++	ADD_GROUP("ReSTIR", "restir_");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "restir_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_restir_enabled", "is_restir_enabled");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "restir_candidates", PROPERTY_HINT_RANGE, "1,32,1"), "set_restir_candidates", "get_restir_candidates");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "restir_spatial_samples", PROPERTY_HINT_RANGE, "0,8,1"), "set_restir_spatial_samples", "get_restir_spatial_samples");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "restir_temporal"), "set_restir_temporal", "is_restir_temporal");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "restir_denoise"), "set_restir_denoise", "is_restir_denoise");
++
+ 	// SSIL
+ 	ClassDB::bind_method(D_METHOD("set_ssil_enabled", "enabled"), &Environment::set_ssil_enabled);
+ 	ClassDB::bind_method(D_METHOD("is_ssil_enabled"), &Environment::is_ssil_enabled);
+diff --git a/scene/resources/environment.h b/scene/resources/environment.h
+index 79d03941f..4da72a089 100644
+--- a/scene/resources/environment.h
++++ b/scene/resources/environment.h
+@@ -169,6 +169,14 @@ private:
+ 	float ssao_direct_light_affect = 0.0;
+ 	float ssao_ao_channel_affect = 0.0;
+ 	bool ssao_gtao = false; // Mariner E18.
++
++	// Mariner E20: ReSTIR DI.
++	bool restir_enabled = false;
++	int restir_candidates = 8;
++	int restir_spatial_samples = 3;
++	bool restir_temporal = true;
++	bool restir_denoise = true;
++	void _update_restir();
+ 	bool ssao_bent_normals = true;
+ 	void _update_ssao();
+ 
+@@ -373,6 +381,18 @@ public:
+ 	float get_ssao_ao_channel_affect() const;
+ 	void set_ssao_gtao(bool p_enabled);
+ 	bool is_ssao_gtao() const;
++
++	// Mariner E20: ReSTIR DI.
++	void set_restir_enabled(bool p_enabled);
++	bool is_restir_enabled() const;
++	void set_restir_candidates(int p_candidates);
++	int get_restir_candidates() const;
++	void set_restir_spatial_samples(int p_samples);
++	int get_restir_spatial_samples() const;
++	void set_restir_temporal(bool p_enabled);
++	bool is_restir_temporal() const;
++	void set_restir_denoise(bool p_enabled);
++	bool is_restir_denoise() const;
+ 	void set_ssao_bent_normals(bool p_enabled);
+ 	bool is_ssao_bent_normals() const;
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 94ac40682..13e93f23f 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -33,6 +33,7 @@
+ #include "render_ddgi.h"
+ #include "render_pathtracer.h"
+ #include "render_raytracing.h"
++#include "render_restir.h"
+ 
+ #include "core/config/project_settings.h"
+ #include "servers/rendering/renderer_rd/environment/fog.h"
+@@ -805,6 +806,9 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
+ 				ss_flags |= (1 << 4);
+ 				ss_flags |= environment_get_ssao_bent_normals(p_render_data->environment) ? (1 << 5) : 0;
+ 			}
++			if (p_render_data->restir_active) {
++				ss_flags |= (1 << 6); // Mariner E20: the Light3D.light_restir lights come from the ReSTIR textures.
++			}
+ 
+ 			if (rd.is_valid()) {
+ 				Ref<RenderBufferDataForwardClustered> rb_data;
+@@ -2056,6 +2060,23 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 	if (!using_pathtracing && !is_reflection_probe && rb->pathtracing.accum.is_valid()) {
+ 		rb->free_pathtracing();
+ 	}
++
++	// Mariner E20: ReSTIR DI (Environment.restir_enabled). Decided here, after the TLAS build: the light buffers mark
++	// the Light3D.light_restir lights for the opaque pass, which takes their light from ReSTIR.
++	if (rb.is_valid() && !is_reflection_probe && !using_pathtracing && is_environment(p_render_data->environment) && RendererEnvironmentStorage::get_singleton()->environment_get_restir_enabled(p_render_data->environment) && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED) {
++		if (!RenderRestirDI::is_supported()) {
++			WARN_PRINT_ONCE("ReSTIR needs Forward+ on Vulkan with ray query support and the rendering/raytracing/scene_acceleration_structures project setting; Light3D.light_restir lights are rasterized.");
++		} else if (!p_render_data->rt_instances) {
++			WARN_PRINT_ONCE("ReSTIR needs Viewport.raytracing_scene_enabled on the viewport; Light3D.light_restir lights are rasterized.");
++		} else if (rb->get_view_count() != 1 || rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
++			WARN_PRINT_ONCE("ReSTIR needs a single view and 3D MSAA disabled; Light3D.light_restir lights are rasterized.");
++		} else if (rb->has_raytracing_scene()) {
++			p_render_data->restir_active = true;
++		}
++	}
++	if (!p_render_data->restir_active && !is_reflection_probe && rb.is_valid() && rb->restir.params_buffer.is_valid()) {
++		rb->free_restir();
++	}
+ 	if (using_pathtracing) {
+ 		using_ssr = false;
+ 		using_ssil = false;
+@@ -2093,6 +2114,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 					environment_get_ssao_enabled(p_render_data->environment) ||
+ 					using_ssil ||
+ 					ce_needs_normal_roughness ||
++					p_render_data->restir_active || // Mariner E20: ReSTIR reads the normals and roughness.
+ 					get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER ||
+ 					scene_state.used_normal_texture) {
+ 				depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
+@@ -2432,6 +2454,17 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 		}
+ 	}
+ 
++	// Mariner E20: ReSTIR DI light of the opaque pass.
++	if (p_render_data->restir_active) {
++		RENDER_TIMESTAMP("ReSTIR DI");
++		if (!restir) {
++			restir = memnew(RenderRestirDI);
++		}
++		rb->restir.diffuse = RID();
++		rb->restir.specular = RID();
++		restir->update(this, p_render_data, normal_roughness_views[0]);
++	}
++
+ 	if (current_cluster_builder) {
+ 		base_specialization.cluster_has_area_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_AREA_LIGHT) != 0;
+ 	}
+@@ -4536,6 +4569,22 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
+ 		d.append_id(use ? distance : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
+ 		uniforms.push_back(d);
+ 	}
++	{
++		// Mariner E20: ReSTIR DI light (diffuse, specular) of this frame.
++		Ref<RenderSceneBuffersRD> rb = p_render_data ? p_render_data->render_buffers : Ref<RenderSceneBuffersRD>();
++		const bool use = rb.is_valid() && p_render_data->restir_active && rb->restir.diffuse.is_valid() && rb->restir.frame == RSG::rasterizer->get_frame_number();
++		const RID black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
++		RD::Uniform u;
++		u.binding = 50;
++		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
++		u.append_id(use ? rb->restir.diffuse : black);
++		uniforms.push_back(u);
++		RD::Uniform s;
++		s.binding = 51;
++		s.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
++		s.append_id(use ? rb->restir.specular : black);
++		uniforms.push_back(s);
++	}
+ 
+ 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);
+ }
+@@ -6059,6 +6108,10 @@ RenderForwardClustered::~RenderForwardClustered() {
+ 		memdelete(pathtracer);
+ 		pathtracer = nullptr;
+ 	}
++	if (restir) {
++		memdelete(restir); // Mariner E20.
++		restir = nullptr;
++	}
+ 	if (ddgi) {
+ 		memdelete(ddgi); // Mariner E12.
+ 		ddgi = nullptr;
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index 3279c0125..7a68f29a7 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -65,6 +65,7 @@ namespace RendererSceneRenderImplementation {
+ 
+ class RenderPathtracer;
+ class RenderDDGI;
++class RenderRestirDI;
+ class RenderRaytracing;
+ 
+ class RenderForwardClustered : public RendererSceneRenderRD {
+@@ -781,6 +782,7 @@ private:
+ 	RenderRaytracing *raytracing = nullptr; // Raytracing scene (TLAS) for compositor effects, created on first use.
+ 	RenderPathtracer *pathtracer = nullptr; // Path tracer (Mariner E5c, Environment.pathtracing_enabled), created on first use.
+ 	RenderDDGI *ddgi = nullptr; // DDGI probes (Mariner E12, Environment.ddgi_enabled).
++	RenderRestirDI *restir = nullptr; // Mariner E20, created on first use.
+ 	RendererRD::DLSSEffect *dlss_effect = nullptr;
+ 	RendererRD::SSEffects *ss_effects = nullptr;
+ 	RendererRD::GTAO *gtao = nullptr; // Mariner E18, created on first use.
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_restir.cpp b/servers/rendering/renderer_rd/forward_clustered/render_restir.cpp
+new file mode 100644
+index 000000000..ee9f8c7d3
+--- /dev/null
++++ b/servers/rendering/renderer_rd/forward_clustered/render_restir.cpp
+@@ -0,0 +1,471 @@
++/**************************************************************************/
++/*  render_restir.cpp                                                     */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "render_restir.h"
++
++#include "render_pathtracer.h"
++
++#include "core/templates/hash_map.h"
++#include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
++#include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
++#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
++#include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
++#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
++#include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
++#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
++#include "servers/rendering/rendering_server_globals.h"
++#include "servers/rendering/storage/camera_attributes_storage.h"
++#include "servers/rendering/storage/environment_storage.h"
++
++using namespace RendererSceneRenderImplementation;
++
++namespace {
++
++struct PushConstant {
++	uint32_t pass;
++	int32_t step;
++	uint32_t pad[2];
++};
++
++void store_projection(const Projection &p_projection, float *r_mat4) {
++	for (int i = 0; i < 4; i++) {
++		for (int j = 0; j < 4; j++) {
++			r_mat4[i * 4 + j] = p_projection.columns[i][j];
++		}
++	}
++}
++
++} // namespace
++
++bool RenderRestirDI::is_supported() {
++	return RenderPathtracer::is_supported();
++}
++
++void RenderRestirDI::build_grid(const LocalVector<Light> &p_lights, const Vector3 &p_camera, float p_max_distance, Grid &r_grid) {
++	r_grid.cells.clear();
++	r_grid.indices.clear();
++	r_grid.size = Vector3i();
++	if (p_lights.is_empty()) {
++		return;
++	}
++	// The grid covers the lit space: the union of the light spheres (clipped to the max distance around the camera).
++	// Points outside it are lit by no light.
++	AABB bounds;
++	double mean_range = 0.0;
++	for (uint32_t i = 0; i < p_lights.size(); i++) {
++		const Light &l = p_lights[i];
++		const float range = l.inv_range > 0.0f ? 1.0f / l.inv_range : 0.0f;
++		const AABB sphere(Vector3(l.position[0], l.position[1], l.position[2]) - Vector3(range, range, range), Vector3(range, range, range) * 2.0f);
++		bounds = i == 0 ? sphere : bounds.merge(sphere);
++		mean_range += range;
++	}
++	mean_range /= p_lights.size();
++	const AABB clip(p_camera - Vector3(p_max_distance, p_max_distance, p_max_distance), Vector3(p_max_distance, p_max_distance, p_max_distance) * 2.0f);
++	bounds = bounds.intersection(clip);
++	if (!bounds.has_volume()) {
++		r_grid.size = Vector3i(1, 1, 1); // All lights are out of reach: one empty cell.
++		r_grid.origin = p_camera;
++		r_grid.cell_size = 1.0f;
++		r_grid.cells.resize(2);
++		r_grid.cells[0] = 0;
++		r_grid.cells[1] = 0;
++		r_grid.indices.resize(1);
++		return;
++	}
++
++	// Cells about half the mean light range (a light lands in some 4^3 cells), coarser when there would be too many.
++	float cell = CLAMP(float(mean_range) * 0.5f, 0.25f, 1024.0f);
++	LocalVector<uint32_t> counts;
++	for (int attempt = 0; attempt < 24; attempt++, cell *= 1.5f) {
++		const Vector3i size = Vector3i(Math::ceil(bounds.size.x / cell), Math::ceil(bounds.size.y / cell), Math::ceil(bounds.size.z / cell)).maxi(1);
++		if (size.x > MAX_GRID_AXIS || size.y > MAX_GRID_AXIS || size.z > MAX_GRID_AXIS || uint64_t(size.x) * size.y * size.z > MAX_GRID_CELLS) {
++			continue;
++		}
++		const Vector3 origin = bounds.position;
++		const uint32_t cell_count = uint32_t(size.x) * uint32_t(size.y) * uint32_t(size.z);
++		counts.resize(cell_count);
++		memset(counts.ptr(), 0, cell_count * sizeof(uint32_t));
++		uint64_t total = 0;
++		auto cell_range = [&](const Light &l, Vector3i &r_from, Vector3i &r_to) -> bool {
++			const float range = l.inv_range > 0.0f ? 1.0f / l.inv_range : 0.0f;
++			const Vector3 p(l.position[0], l.position[1], l.position[2]);
++			const Vector3 from = ((p - Vector3(range, range, range) - origin) / cell).floor();
++			const Vector3 to = ((p + Vector3(range, range, range) - origin) / cell).floor();
++			r_from = Vector3i(MAX(int(from.x), 0), MAX(int(from.y), 0), MAX(int(from.z), 0));
++			r_to = Vector3i(MIN(int(to.x), size.x - 1), MIN(int(to.y), size.y - 1), MIN(int(to.z), size.z - 1));
++			return r_from.x <= r_to.x && r_from.y <= r_to.y && r_from.z <= r_to.z;
++		};
++		for (const Light &l : p_lights) {
++			Vector3i from, to;
++			if (cell_range(l, from, to)) {
++				for (int z = from.z; z <= to.z; z++) {
++					for (int y = from.y; y <= to.y; y++) {
++						for (int x = from.x; x <= to.x; x++) {
++							counts[(z * size.y + y) * size.x + x]++;
++						}
++					}
++				}
++				total += uint64_t(to.x - from.x + 1) * (to.y - from.y + 1) * (to.z - from.z + 1);
++			}
++		}
++		if (total > MAX_GRID_INDICES) {
++			continue;
++		}
++		r_grid.origin = origin;
++		r_grid.cell_size = cell;
++		r_grid.size = size;
++		r_grid.cells.resize(cell_count * 2);
++		uint32_t offset = 0;
++		for (uint32_t c = 0; c < cell_count; c++) {
++			r_grid.cells[c * 2 + 0] = offset;
++			r_grid.cells[c * 2 + 1] = 0;
++			offset += counts[c];
++		}
++		r_grid.indices.resize(MAX(offset, 1u));
++		for (uint32_t i = 0; i < p_lights.size(); i++) {
++			Vector3i from, to;
++			if (!cell_range(p_lights[i], from, to)) {
++				continue;
++			}
++			for (int z = from.z; z <= to.z; z++) {
++				for (int y = from.y; y <= to.y; y++) {
++					for (int x = from.x; x <= to.x; x++) {
++						const uint32_t c = (z * size.y + y) * size.x + x;
++						r_grid.indices[r_grid.cells[c * 2] + r_grid.cells[c * 2 + 1]++] = i;
++					}
++				}
++			}
++		}
++		return;
++	}
++	// No grid fits (lights everywhere at once): all points sample all lights.
++	r_grid.size = Vector3i();
++}
++
++void RenderRestirDI::build_remap(const LocalVector<uint64_t> &p_previous, const LocalVector<uint64_t> &p_current, LocalVector<uint32_t> &r_remap) {
++	HashMap<uint64_t, uint32_t> index;
++	for (uint32_t i = 0; i < p_current.size(); i++) {
++		index.insert(p_current[i], i);
++	}
++	r_remap.resize(p_previous.size());
++	for (uint32_t i = 0; i < p_previous.size(); i++) {
++		HashMap<uint64_t, uint32_t>::ConstIterator it = index.find(p_previous[i]);
++		r_remap[i] = it ? it->value : uint32_t(INVALID_LIGHT);
++	}
++}
++
++void RenderRestirDI::_initialize() {
++	if (initialized) {
++		return;
++	}
++	initialized = true;
++	RD *rd = RD::get_singleton();
++	Vector<String> variants;
++	variants.push_back("");
++	di_shader.initialize(variants);
++	di_version = di_shader.version_create();
++	di_shader_rd = di_shader.version_get_shader(di_version, 0);
++	di_pipeline = di_shader_rd.is_valid() ? rd->compute_pipeline_create(di_shader_rd) : RID();
++	denoise_shader.initialize(variants);
++	denoise_version = denoise_shader.version_create();
++	denoise_shader_rd = denoise_shader.version_get_shader(denoise_version, 0);
++	denoise_pipeline = denoise_shader_rd.is_valid() ? rd->compute_pipeline_create(denoise_shader_rd) : RID();
++}
++
++RenderRestirDI::~RenderRestirDI() {
++	if (initialized) {
++		di_shader.version_free(di_version);
++		denoise_shader.version_free(denoise_version);
++	}
++}
++
++bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_render_data, RID p_normal_roughness) {
++	ERR_FAIL_NULL_V(p_render_data, false);
++	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
++	ERR_FAIL_COND_V(rb.is_null() || !rb->has_raytracing_scene(), false);
++	_initialize();
++	ERR_FAIL_COND_V(di_pipeline.is_null() || denoise_pipeline.is_null(), false);
++
++	RD *rd = RD::get_singleton();
++	RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton();
++	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
++	RendererEnvironmentStorage *env_storage = RendererEnvironmentStorage::get_singleton();
++	RenderSceneBuffersRD::Restir &st = rb->restir;
++	const RenderSceneDataRD *scene_data = p_render_data->scene_data;
++	const RID env = p_render_data->environment;
++	const uint64_t frame = RSG::rasterizer->get_frame_number();
++
++	// Lights of this frame (as the rasterizer's light buffer: energy × π or the physical units, exposure, fade).
++	lights.clear();
++	light_ids.clear();
++	const Vector3 cam_pos = scene_data->cam_transform.origin;
++	const float exposure = p_render_data->camera_attributes.is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes) : 1.0f;
++	if (p_render_data->lights) {
++		const PagedArray<RID> &list = *p_render_data->lights;
++		for (uint32_t i = 0; i < (uint32_t)list.size() && lights.size() < MAX_LIGHTS; i++) {
++			const RID instance = list[i];
++			const RID base = ls->light_instance_get_base_light(instance);
++			if (base.is_null() || !ls->light_is_restir(base)) {
++				continue;
++			}
++			const RSE::LightType type = ls->light_get_type(base);
++			if (type != RSE::LIGHT_OMNI && type != RSE::LIGHT_SPOT) {
++				continue;
++			}
++			const Transform3D xform = ls->light_instance_get_base_transform(instance);
++			float fade = 1.0f;
++			if (ls->light_is_distance_fade_enabled(base)) {
++				const float distance = cam_pos.distance_to(xform.origin);
++				const float begin = ls->light_get_distance_fade_begin(base);
++				const float length = ls->light_get_distance_fade_length(base);
++				if (distance > begin + length) {
++					continue;
++				}
++				if (distance > begin) {
++					fade = Math::smoothstep(0.0f, 1.0f, 1.0f - (distance - begin) / length);
++				}
++			}
++			float energy = (ls->light_is_negative(base) ? -1.0f : 1.0f) * ls->light_get_param(base, RSE::LIGHT_PARAM_ENERGY) * fade;
++			if (p_owner->is_using_physical_light_units()) {
++				energy *= ls->light_get_param(base, RSE::LIGHT_PARAM_INTENSITY);
++				energy *= type == RSE::LIGHT_OMNI ? 1.0f / (Math::PI * 4.0f) : 1.0f / Math::PI;
++			} else {
++				energy *= Math::PI;
++			}
++			energy *= exposure;
++			if (energy <= 0.0f) {
++				continue; // Negative lights are not resampled (the target must be positive).
++			}
++			const Color c = ls->light_get_color(base).srgb_to_linear();
++			Light l = {};
++			l.position[0] = xform.origin.x;
++			l.position[1] = xform.origin.y;
++			l.position[2] = xform.origin.z;
++			l.inv_range = 1.0f / MAX(0.001f, ls->light_get_param(base, RSE::LIGHT_PARAM_RANGE));
++			l.color[0] = c.r * energy;
++			l.color[1] = c.g * energy;
++			l.color[2] = c.b * energy;
++			l.attenuation = ls->light_get_param(base, RSE::LIGHT_PARAM_ATTENUATION);
++			const Vector3 dir = -xform.basis.get_column(2).normalized();
++			l.direction[0] = dir.x;
++			l.direction[1] = dir.y;
++			l.direction[2] = dir.z;
++			l.type = type == RSE::LIGHT_SPOT ? LIGHT_SPOT : LIGHT_OMNI;
++			l.cos_spot_angle = type == RSE::LIGHT_SPOT ? Math::cos(Math::deg_to_rad(ls->light_get_param(base, RSE::LIGHT_PARAM_SPOT_ANGLE))) : -1.0f;
++			l.inv_spot_attenuation = 1.0f / MAX(0.001f, ls->light_get_param(base, RSE::LIGHT_PARAM_SPOT_ATTENUATION));
++			l.size = ls->light_get_param(base, RSE::LIGHT_PARAM_SIZE);
++			l.specular = ls->light_get_param(base, RSE::LIGHT_PARAM_SPECULAR) * 2.0f;
++			lights.push_back(l);
++			light_ids.push_back(instance.get_id());
++		}
++	}
++
++	build_grid(lights, cam_pos, MAX(scene_data->z_far, 1.0f), grid);
++	build_remap(st.light_ids, light_ids, remap);
++
++	// Buffers (grow only).
++	auto ensure_buffer = [&](RID &r_buffer, uint32_t &r_capacity, uint32_t p_bytes) {
++		p_bytes = MAX(p_bytes, 64u);
++		if (r_buffer.is_null() || r_capacity < p_bytes) {
++			if (r_buffer.is_valid()) {
++				rd->free_rid(r_buffer);
++			}
++			r_capacity = Math::next_power_of_2(p_bytes);
++			r_buffer = rd->storage_buffer_create(r_capacity);
++		}
++	};
++	ensure_buffer(st.light_buffer, st.light_capacity, lights.size() * sizeof(Light));
++	ensure_buffer(st.cell_buffer, st.cell_capacity, grid.cells.size() * sizeof(uint32_t));
++	ensure_buffer(st.index_buffer, st.index_capacity, grid.indices.size() * sizeof(uint32_t));
++	ensure_buffer(st.remap_buffer, st.remap_capacity, remap.size() * sizeof(uint32_t));
++	if (st.params_buffer.is_null()) {
++		st.params_buffer = rd->uniform_buffer_create(sizeof(Params));
++	}
++	if (!lights.is_empty()) {
++		rd->buffer_update(st.light_buffer, 0, lights.size() * sizeof(Light), lights.ptr());
++	}
++	if (!grid.cells.is_empty()) {
++		rd->buffer_update(st.cell_buffer, 0, grid.cells.size() * sizeof(uint32_t), grid.cells.ptr());
++		rd->buffer_update(st.index_buffer, 0, grid.indices.size() * sizeof(uint32_t), grid.indices.ptr());
++	}
++	if (!remap.is_empty()) {
++		rd->buffer_update(st.remap_buffer, 0, remap.size() * sizeof(uint32_t), remap.ptr());
++	}
++
++	// Textures.
++	const Size2i size = rb->get_internal_size();
++	const StringName ctx = SNAME("mariner_restir");
++	if (st.size != size) {
++		if (rb->has_texture(ctx, SNAME("surface0"))) {
++			rb->clear_context(ctx);
++		}
++		st.size = size;
++		st.history_valid = false;
++	}
++	auto tex = [&](const char *p_name, RD::DataFormat p_format) -> RID {
++		const StringName name = StringName(p_name);
++		if (!rb->has_texture(ctx, name)) {
++			return rb->create_texture(ctx, name, p_format, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, size);
++		}
++		return rb->get_texture(ctx, name);
++	};
++	const uint32_t cur = st.parity;
++	const uint32_t prev = cur ^ 1u;
++	const RD::DataFormat RES = RD::DATA_FORMAT_R32G32B32A32_UINT;
++	const RD::DataFormat F32 = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
++	const RD::DataFormat F16 = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
++	// Temporal reservoirs (ping-pong): the history of a pixel holds only samples found at that surface, the spatial
++	// reuse of a frame is not fed back (a neighbour's sample may not reach the pixel, which darkens many short-range
++	// lights). The final (spatially reused) reservoir is shaded.
++	const RID res_temporal[2] = { tex("reservoir_temporal0", RES), tex("reservoir_temporal1", RES) };
++	const RID res_final = tex("reservoir_final", RES);
++	const RID surface[2] = { tex("surface0", F32), tex("surface1", F32) };
++	const RID noisy_d = tex("noisy_diffuse", F16);
++	const RID noisy_s = tex("noisy_specular", F16);
++
++	// Parameters.
++	const bool history_valid = st.history_valid && st.frame + 1 == frame;
++	Params params = {};
++	const Projection projection = scene_data->get_cam_projection(); // As rasterized (depth correction, jitter).
++	store_projection(projection.inverse(), params.inv_projection);
++	store_projection(Projection(scene_data->cam_transform), params.view_to_world);
++	store_projection(st.prev_world_to_clip, params.prev_world_to_clip);
++	params.grid_origin[0] = grid.origin.x;
++	params.grid_origin[1] = grid.origin.y;
++	params.grid_origin[2] = grid.origin.z;
++	params.grid_origin[3] = grid.cell_size;
++	params.grid_size[0] = grid.size.x;
++	params.grid_size[1] = grid.size.y;
++	params.grid_size[2] = grid.size.z;
++	params.grid_size[3] = int32_t(lights.size());
++	params.screen_size[0] = size.width;
++	params.screen_size[1] = size.height;
++	params.frame = uint32_t(frame);
++	params.flags = (env_storage->environment_get_restir_temporal(env) ? FLAG_TEMPORAL : 0) | (history_valid ? FLAG_HISTORY_VALID : 0);
++	params.candidates = uint32_t(env_storage->environment_get_restir_candidates(env));
++	params.spatial_samples = uint32_t(env_storage->environment_get_restir_spatial_samples(env));
++	params.spatial_radius = MAX(8.0f, size.height * (30.0f / 1080.0f));
++	params.prev_light_count = remap.size();
++	rd->buffer_update(st.params_buffer, 0, sizeof(Params), &params);
++
++	UniformSetCacheRD *cache = UniformSetCacheRD::get_singleton();
++	const RID nearest = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
++	const RID depth = rb->get_depth_texture();
++	const RenderSceneBuffersRD::RaytracingScene &rts = rb->raytracing_scene;
++
++	auto di_set = [&](RID p_res_in, RID p_res_out, RID p_surface_in, RID p_surface_out) -> RID {
++		return cache->get_cache(di_shader_rd, 0,
++				RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, rts.tlas),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, st.light_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, st.cell_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, st.index_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ nearest, depth })),
++				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ nearest, p_normal_roughness })),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, p_res_in),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, p_res_out),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, p_surface_in),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 9, p_surface_out),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, noisy_d),
++				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 11, noisy_s),
++				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 12, st.params_buffer),
++				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, st.remap_buffer));
++	};
++
++	RD::get_singleton()->draw_command_begin_label("ReSTIR DI");
++	auto dispatch = [&](RID p_pipeline, RID p_set, uint32_t p_pass, int32_t p_step) {
++		PushConstant push = {};
++		push.pass = p_pass;
++		push.step = p_step;
++		RD::ComputeListID list = rd->compute_list_begin();
++		rd->compute_list_bind_compute_pipeline(list, p_pipeline);
++		rd->compute_list_bind_uniform_set(list, p_set, 0);
++		rd->compute_list_set_push_constant(list, &push, sizeof(PushConstant));
++		rd->compute_list_dispatch_threads(list, size.width, size.height, 1);
++		rd->compute_list_end();
++	};
++	// Initial candidates + temporal reuse (previous temporal reservoirs, previous surfaces).
++	dispatch(di_pipeline, di_set(res_temporal[prev], res_temporal[cur], surface[prev], surface[cur]), 0, 0);
++	// Spatial reuse of this frame's temporal reservoirs (this frame's surfaces).
++	dispatch(di_pipeline, di_set(res_temporal[cur], res_final, surface[cur], surface[prev]), 1, 0);
++	// Shading with the final sample.
++	dispatch(di_pipeline, di_set(res_final, res_temporal[prev], surface[cur], surface[prev]), 2, 0);
++
++	st.diffuse = noisy_d;
++	st.specular = noisy_s;
++
++	if (env_storage->environment_get_restir_denoise(env)) {
++		const RID hist_d[2] = { tex("history_diffuse0", F16), tex("history_diffuse1", F16) };
++		const RID hist_s[2] = { tex("history_specular0", F16), tex("history_specular1", F16) };
++		const RID moments[2] = { tex("moments0", F16), tex("moments1", F16) };
++		const RID var_t = tex("variance_temporal", F16);
++		const RID filt_d[2] = { tex("filtered_diffuse0", F16), tex("filtered_diffuse1", F16) };
++		const RID filt_s[2] = { tex("filtered_specular0", F16), tex("filtered_specular1", F16) };
++		const RID var[2] = { tex("variance0", F16), tex("variance1", F16) };
++		auto dn_set = [&](RID p_in_d, RID p_in_s, RID p_hd, RID p_hs, RID p_hm, RID p_out_d, RID p_out_s, RID p_out_m, RID p_in_var, RID p_out_var) -> RID {
++			return cache->get_cache(denoise_shader_rd, 0,
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, p_in_d),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, p_in_s),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, p_hd),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, p_hs),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, p_hm),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, p_out_d),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, p_out_s),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, p_out_m),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, p_in_var),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 9, p_out_var),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, surface[cur]),
++					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 11, surface[prev]),
++					RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 12, st.params_buffer));
++		};
++		// Temporal accumulation into this frame's history.
++		dispatch(denoise_pipeline, dn_set(noisy_d, noisy_s, hist_d[prev], hist_s[prev], moments[prev], hist_d[cur], hist_s[cur], moments[cur], var[1], var_t), 0, 0);
++		// À-trous: history -> 0 -> 1 -> 0 -> 1.
++		RID in_d = hist_d[cur];
++		RID in_s = hist_s[cur];
++		RID in_var = var_t;
++		for (int i = 0; i < DENOISE_ITERATIONS; i++) {
++			const int o = i & 1;
++			dispatch(denoise_pipeline, dn_set(in_d, in_s, hist_d[prev], hist_s[prev], moments[prev], filt_d[o], filt_s[o], moments[cur], in_var, var[o]), 1, 1 << i);
++			in_d = filt_d[o];
++			in_s = filt_s[o];
++			in_var = var[o];
++		}
++		st.diffuse = in_d;
++		st.specular = in_s;
++	}
++	RD::get_singleton()->draw_command_end_label();
++
++	st.light_ids = light_ids;
++	st.prev_world_to_clip = projection * Projection(scene_data->cam_transform.affine_inverse());
++	st.frame = frame;
++	st.parity = prev;
++	st.history_valid = true;
++	return true;
++}
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_restir.h b/servers/rendering/renderer_rd/forward_clustered/render_restir.h
+new file mode 100644
+index 000000000..4e74d1d53
+--- /dev/null
++++ b/servers/rendering/renderer_rd/forward_clustered/render_restir.h
+@@ -0,0 +1,142 @@
++/**************************************************************************/
++/*  render_restir.h                                                       */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++// Mariner E20: ReSTIR DI (Environment.restir_enabled) for Forward+ - the direct light of omni and spot lights marked
++// Light3D.light_restir, with shadows ray traced on the raytracing scene of the viewport (TLAS, patch E5a), resampled
++// in space and time per pixel of the depth prepass and denoised; the opaque pass adds it in place of these lights.
++// See shaders/raytracing/restir_di.glsl and restir_denoise.glsl.
++
++#include "core/math/vector3.h"
++#include "core/math/vector3i.h"
++#include "core/templates/local_vector.h"
++#include "servers/rendering/renderer_rd/shaders/raytracing/restir_denoise.glsl.gen.h"
++#include "servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl.gen.h"
++#include "servers/rendering/rendering_device.h"
++
++class RenderDataRD;
++class RendererSceneRenderRD;
++
++namespace RendererSceneRenderImplementation {
++
++class RenderRestirDI {
++public:
++	enum {
++		LIGHT_OMNI = 0,
++		LIGHT_SPOT = 1,
++		MAX_LIGHTS = 65536,
++		MAX_GRID_INDICES = 1 << 22,
++		MAX_GRID_AXIS = 128,
++		MAX_GRID_CELLS = 1 << 20,
++		INVALID_LIGHT = 0xFFFFFFFFu,
++		DENOISE_ITERATIONS = 4,
++	};
++
++	// Must match RestirLight of restir_di.glsl (std430, 64 bytes).
++	struct Light {
++		float position[3];
++		float inv_range;
++		float color[3]; // Linear, × energy as the rasterizer's light buffer (π, exposure).
++		float attenuation;
++		float direction[3];
++		float cos_spot_angle; // Spot: cosine of the cone angle; omni: -1.
++		float inv_spot_attenuation;
++		float size;
++		float specular;
++		uint32_t type;
++	};
++	static_assert(sizeof(Light) == 64, "RestirDI::Light must be 64 bytes for std430.");
++
++	// Must match Params of restir_di.glsl / restir_denoise.glsl (std140).
++	struct Params {
++		float inv_projection[16];
++		float view_to_world[16];
++		float prev_world_to_clip[16];
++		float grid_origin[4]; // xyz: corner of cell 0, w: cell size.
++		int32_t grid_size[4]; // xyz: cells, w: light count.
++		int32_t screen_size[2];
++		uint32_t frame;
++		uint32_t flags; // FLAG_*.
++		uint32_t candidates;
++		uint32_t spatial_samples;
++		float spatial_radius;
++		uint32_t prev_light_count;
++	};
++	static_assert(sizeof(Params) == 256, "RestirDI::Params must be 256 bytes for std140.");
++
++	enum {
++		FLAG_TEMPORAL = 1,
++		FLAG_HISTORY_VALID = 2,
++	};
++
++	// World grid of light lists over the lit space (the union of the light spheres within p_max_distance of the
++	// camera): each cell lists the lights whose range reaches into it, so a surface point samples only lights that can
++	// light it; points outside the grid get no light. Size 0: no grid fitted, every point samples all lights.
++	struct Grid {
++		Vector3 origin; // Corner of cell 0.
++		float cell_size = 1.0;
++		Vector3i size; // Cells per axis; 0 = no grid.
++		LocalVector<uint32_t> cells; // Offset, count per cell.
++		LocalVector<uint32_t> indices;
++	};
++	static void build_grid(const LocalVector<Light> &p_lights, const Vector3 &p_camera, float p_max_distance, Grid &r_grid);
++	// For each light index of the previous frame: its index this frame (lights are matched by instance), or
++	// INVALID_LIGHT.
++	static void build_remap(const LocalVector<uint64_t> &p_previous, const LocalVector<uint64_t> &p_current, LocalVector<uint32_t> &r_remap);
++
++	static bool is_supported();
++
++	// Computes this frame's ReSTIR light of the viewport (after the depth prepass); stores the results in
++	// RenderSceneBuffersRD::restir (diffuse, specular). Returns false if nothing was computed.
++	bool update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_render_data, RID p_normal_roughness);
++
++	~RenderRestirDI();
++
++private:
++	RestirDiShaderRD di_shader;
++	RID di_version;
++	RID di_shader_rd;
++	RID di_pipeline;
++	RestirDenoiseShaderRD denoise_shader;
++	RID denoise_version;
++	RID denoise_shader_rd;
++	RID denoise_pipeline;
++	bool initialized = false;
++
++	LocalVector<Light> lights;
++	LocalVector<uint64_t> light_ids;
++	LocalVector<uint32_t> remap;
++	Grid grid;
++
++	void _initialize();
++};
++
++} // namespace RendererSceneRenderImplementation
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index 44108cc85..bdea14b85 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -577,6 +577,10 @@ void vertex_shader(vec3 vertex_input,
+ 					continue; //not masked
+ 				}
+ 
++				if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR) && omni_lights.data[light_index].restir > 0.5) {
++					continue; // Mariner E20: lit by ReSTIR DI (restir_diffuse / restir_specular).
++				}
++
+ 				if (omni_lights.data[light_index].bake_mode == LIGHT_BAKE_STATIC && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
+ 					continue; // Statically baked light and object uses lightmap, skip
+ 				}
+@@ -612,6 +616,10 @@ void vertex_shader(vec3 vertex_input,
+ 					continue; //not masked
+ 				}
+ 
++				if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR) && spot_lights.data[light_index].restir > 0.5) {
++					continue; // Mariner E20: lit by ReSTIR DI (restir_diffuse / restir_specular).
++				}
++
+ 				if (spot_lights.data[light_index].bake_mode == LIGHT_BAKE_STATIC && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
+ 					continue; // Statically baked light and object uses lightmap, skip
+ 				}
+@@ -2846,6 +2854,10 @@ void fragment_shader(in SceneData scene_data) {
+ 					continue; //not masked
+ 				}
+ 
++				if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR) && omni_lights.data[light_index].restir > 0.5) {
++					continue; // Mariner E20: lit by ReSTIR DI (restir_diffuse / restir_specular).
++				}
++
+ 				if (omni_lights.data[light_index].bake_mode == LIGHT_BAKE_STATIC && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
+ 					continue; // Statically baked light and object uses lightmap, skip
+ 				}
+@@ -2907,6 +2919,10 @@ void fragment_shader(in SceneData scene_data) {
+ 					continue; //not masked
+ 				}
+ 
++				if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR) && spot_lights.data[light_index].restir > 0.5) {
++					continue; // Mariner E20: lit by ReSTIR DI (restir_diffuse / restir_specular).
++				}
++
+ 				if (spot_lights.data[light_index].bake_mode == LIGHT_BAKE_STATIC && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
+ 					continue; // Statically baked light and object uses lightmap, skip
+ 				}
+@@ -2996,6 +3012,18 @@ void fragment_shader(in SceneData scene_data) {
+ 		}
+ 	}
+ #endif // !USE_VERTEX_LIGHTING
++
++	if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR)) {
++		// Mariner E20: light of the Light3D.light_restir lights with ray traced shadows, from ReSTIR DI (this pixel of the
++		// depth prepass). The specular is stored without Fresnel; alpha is the share weighted by the Schlick term.
++		ivec2 restir_pixel = ivec2(gl_FragCoord.xy);
++		vec3 restir_d = texelFetch(sampler2D(restir_diffuse, SAMPLER_NEAREST_CLAMP), restir_pixel, 0).rgb;
++		vec4 restir_s = texelFetch(sampler2D(restir_specular, SAMPLER_NEAREST_CLAMP), restir_pixel, 0);
++		vec3 restir_f0 = vec3(f0);
++		float restir_f90 = clamp(dot(restir_f0, vec3(50.0 * 0.33)), float(metallic), 1.0);
++		diffuse_light += restir_d;
++		direct_specular_light += vec3(energy_compensation) * restir_s.rgb * (restir_f0 + (restir_f90 - restir_f0) * restir_s.a);
++	}
+ #endif //!defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
+ 
+ #ifdef USE_SHADOW_TO_OPACITY
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+index 0cdccc4cb..2cd1ac4cd 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered_inc.glsl
+@@ -195,6 +195,7 @@ layout(set = 0, binding = 2) uniform sampler shadow_sampler;
+ #define SCREEN_SPACE_EFFECTS_FLAGS_RESOLVE_SSR (1 << 3)
+ #define SCREEN_SPACE_EFFECTS_FLAGS_USE_GTAO (1 << 4) // Mariner E18: ao_buffer holds the world bent normal (rgb) and the visibility (a).
+ #define SCREEN_SPACE_EFFECTS_FLAGS_GTAO_BENT_NORMALS (1 << 5)
++#define SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR (1 << 6) // Mariner E20: Light3D.light_restir lights come from restir_diffuse / restir_specular.
+ 
+ layout(set = 0, binding = 3, std430) restrict readonly buffer OmniLights {
+ 	LightData data[];
+@@ -501,6 +502,8 @@ layout(set = 1, binding = 46) uniform texture2D ddgi_probe_data_local;
+ layout(set = 1, binding = 47) uniform texture2D ddgi_irradiance_lights_local;
+ layout(set = 1, binding = 48) uniform texture2D translucent_shadow_color; // Mariner E21: transmitted colour of the nearest translucent caster.
+ layout(set = 1, binding = 49) uniform texture2D translucent_shadow_distance; // Mariner E21: its distance along the light.
++layout(set = 1, binding = 50) uniform texture2D restir_diffuse; // Mariner E20: demodulated diffuse light of the ReSTIR lights.
++layout(set = 1, binding = 51) uniform texture2D restir_specular; // Mariner E20: specular without Fresnel (rgb), Fresnel weight (a).
+ #define DDGI_VOLUMES ddgi_block.volumes
+ #define DDGI_IRRADIANCE_0 ddgi_irradiance_world
+ #define DDGI_DISTANCE_0 ddgi_distance_world
+diff --git a/servers/rendering/renderer_rd/shaders/light_data_inc.glsl b/servers/rendering/renderer_rd/shaders/light_data_inc.glsl
+index cd5046e96..6be48fd76 100644
+--- a/servers/rendering/renderer_rd/shaders/light_data_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/light_data_inc.glsl
+@@ -20,7 +20,8 @@ struct LightData { //this structure needs to be as packed as possible
+ 
+ 	float specular_amount;
+ 	float shadow_opacity;
+-	float pad[2];
++	float restir; // Mariner E20: 1.0 if the opaque pass gets this light from ReSTIR DI (it skips it).
++	float pad;
+ 
+ 	vec4 atlas_rect; // rect in the shadow atlas
+ 	mat4 shadow_matrix;
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/restir_denoise.glsl b/servers/rendering/renderer_rd/shaders/raytracing/restir_denoise.glsl
+new file mode 100644
+index 000000000..b8b5f0833
+--- /dev/null
++++ b/servers/rendering/renderer_rd/shaders/raytracing/restir_denoise.glsl
+@@ -0,0 +1,214 @@
++#[compute]
++
++#version 450
++
++#VERSION_DEFINES
++
++// Mariner E20: denoiser of the ReSTIR DI light (diffuse and specular, one sample per pixel). After the idea of SVGF
++// (Schied et al. 2017, "Spatiotemporal Variance-Guided Filtering"); own implementation for Godot:
++//  PASS_TEMPORAL - the light of this frame blended into the history of the same surface point (reprojected with the
++//                  previous camera, rejected on another surface), with the first two moments of the luminance; the
++//                  variance comes from the moments (short histories: boosted).
++//  PASS_ATROUS   - 5x5 B3 spline à-trous filter (step 1, 2, 4, 8 pixels), stopped at other planes, normals and at
++//                  luminance differences large for the variance; the variance is filtered with the squared weights.
++
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++#define PASS_TEMPORAL 0
++#define PASS_ATROUS 1
++
++#define FLAG_HISTORY_VALID 2u
++
++layout(rgba16f, set = 0, binding = 0) uniform restrict readonly image2D in_diffuse;
++layout(rgba16f, set = 0, binding = 1) uniform restrict readonly image2D in_specular;
++layout(rgba16f, set = 0, binding = 2) uniform restrict readonly image2D history_diffuse;
++layout(rgba16f, set = 0, binding = 3) uniform restrict readonly image2D history_specular;
++layout(rgba16f, set = 0, binding = 4) uniform restrict readonly image2D history_moments;
++layout(rgba16f, set = 0, binding = 5) uniform restrict writeonly image2D out_diffuse;
++layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D out_specular;
++layout(rgba16f, set = 0, binding = 7) uniform restrict writeonly image2D out_moments;
++layout(rgba16f, set = 0, binding = 8) uniform restrict readonly image2D in_variance;
++layout(rgba16f, set = 0, binding = 9) uniform restrict writeonly image2D out_variance;
++layout(rgba32f, set = 0, binding = 10) uniform restrict readonly image2D surface_current;
++layout(rgba32f, set = 0, binding = 11) uniform restrict readonly image2D surface_previous;
++
++layout(set = 0, binding = 12, std140) uniform Params { // Shared with restir_di.glsl.
++	mat4 inv_projection;
++	mat4 view_to_world;
++	mat4 prev_world_to_clip;
++	vec4 grid_origin;
++	ivec4 grid_size;
++	ivec2 screen_size;
++	uint frame;
++	uint flags;
++	uint candidates;
++	uint spatial_samples;
++	float spatial_radius;
++	uint prev_light_count;
++}
++params;
++
++layout(push_constant, std430) uniform PushConstant {
++	uint pass;
++	int step;
++	uint pad0;
++	uint pad1;
++}
++push;
++
++vec3 oct_decode(vec2 o) {
++	o = o * 2.0 - 1.0;
++	vec3 n = vec3(o, 1.0 - abs(o.x) - abs(o.y));
++	float t = max(-n.z, 0.0);
++	n.xy += vec2(n.x >= 0.0 ? -t : t, n.y >= 0.0 ? -t : t);
++	return normalize(n);
++}
++
++vec3 unpack_normal(float p) {
++	uint v = uint(p);
++	return oct_decode(vec2(float(v >> 12u), float(v & 4095u)) / 4095.0);
++}
++
++float luminance(vec3 c) {
++	return dot(c, vec3(0.2126, 0.7152, 0.0722));
++}
++
++void main() {
++	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
++	if (any(greaterThanEqual(pixel, params.screen_size))) {
++		return;
++	}
++	vec4 surface = imageLoad(surface_current, pixel);
++	vec4 diffuse = imageLoad(in_diffuse, pixel);
++	vec4 specular = imageLoad(in_specular, pixel);
++	if (surface.w < 0.0) {
++		imageStore(out_diffuse, pixel, vec4(0.0));
++		imageStore(out_specular, pixel, vec4(0.0));
++		imageStore(out_variance, pixel, vec4(0.0));
++		if (push.pass == PASS_TEMPORAL) {
++			imageStore(out_moments, pixel, vec4(0.0));
++		}
++		return;
++	}
++	vec3 position = surface.xyz;
++	vec3 normal = unpack_normal(surface.w);
++	float scale = max(length(position - params.view_to_world[3].xyz), 1.0);
++
++	if (push.pass == PASS_TEMPORAL) {
++		float ld = luminance(diffuse.rgb);
++		float ls = luminance(specular.rgb);
++		vec4 moments = vec4(ld, ld * ld, ls, ls * ls);
++		float history_length = 0.0;
++		vec4 hd = vec4(0.0);
++		vec4 hs = vec4(0.0);
++		vec4 hm = vec4(0.0);
++
++		if (bool(params.flags & FLAG_HISTORY_VALID)) {
++			vec4 clip = params.prev_world_to_clip * vec4(position, 1.0);
++			if (clip.w > 0.0) {
++				// Bilinear footprint of the reprojected point, only taps on the same surface.
++				vec2 prev = (clip.xy / clip.w * 0.5 + 0.5) * vec2(params.screen_size) - 0.5;
++				ivec2 base = ivec2(floor(prev));
++				vec2 f = prev - vec2(base);
++				float wsum = 0.0;
++				for (int i = 0; i < 4; i++) {
++					ivec2 o = ivec2(i & 1, i >> 1);
++					ivec2 q = base + o;
++					if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, params.screen_size))) {
++						continue;
++					}
++					vec4 ps = imageLoad(surface_previous, q);
++					if (ps.w < 0.0 || abs(dot(ps.xyz - position, normal)) > 0.02 * scale || dot(unpack_normal(ps.w), normal) < 0.9) {
++						continue;
++					}
++					float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
++					hd += imageLoad(history_diffuse, q) * w;
++					hs += imageLoad(history_specular, q) * w;
++					hm += imageLoad(history_moments, q) * w;
++					wsum += w;
++				}
++				if (wsum > 0.01) {
++					hd /= wsum;
++					hs /= wsum;
++					hm /= wsum;
++					history_length = hd.a;
++				}
++			}
++		}
++
++		history_length = min(history_length + 1.0, 64.0);
++		float alpha = max(1.0 / history_length, 0.08);
++		float alpha_moments = max(1.0 / history_length, 0.2);
++		vec3 d = mix(hd.rgb, diffuse.rgb, history_length > 1.0 ? alpha : 1.0);
++		vec4 s = mix(hs, specular, history_length > 1.0 ? alpha : 1.0);
++		vec4 m = mix(hm, moments, history_length > 1.0 ? alpha_moments : 1.0);
++		vec2 variance = max(vec2(m.y - m.x * m.x, m.w - m.z * m.z), vec2(0.0));
++		// Young histories: the moments say little, assume more variance so the filter works harder.
++		variance *= history_length < 4.0 ? 4.0 / history_length : 1.0;
++
++		imageStore(out_diffuse, pixel, vec4(d, history_length));
++		imageStore(out_specular, pixel, s);
++		imageStore(out_moments, pixel, m);
++		imageStore(out_variance, pixel, vec4(variance, 0.0, 0.0));
++		return;
++	}
++
++	// PASS_ATROUS.
++	const float kernel[3] = float[](3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0);
++	vec2 variance = imageLoad(in_variance, pixel).xy;
++	// Variance at the center, slightly blurred (3x3 gaussian) for a steadier edge stopping.
++	vec2 var_blur = vec2(0.0);
++	{
++		float wsum = 0.0;
++		for (int y = -1; y <= 1; y++) {
++			for (int x = -1; x <= 1; x++) {
++				ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), params.screen_size - 1);
++				float w = (x == 0 ? 0.5 : 0.25) * (y == 0 ? 0.5 : 0.25);
++				var_blur += imageLoad(in_variance, q).xy * w;
++				wsum += w;
++			}
++		}
++		var_blur /= wsum;
++	}
++	float ld = luminance(diffuse.rgb);
++	float ls = luminance(specular.rgb);
++	const float sigma_l = 4.0;
++	float denom_d = sigma_l * sqrt(max(var_blur.x, 0.0)) + 1e-4;
++	float denom_s = sigma_l * sqrt(max(var_blur.y, 0.0)) + 1e-4;
++
++	vec4 sum_d = vec4(0.0);
++	vec4 sum_s = vec4(0.0);
++	vec2 sum_var = vec2(0.0);
++	vec2 wsum = vec2(0.0);
++	for (int y = -2; y <= 2; y++) {
++		for (int x = -2; x <= 2; x++) {
++			ivec2 q = pixel + ivec2(x, y) * push.step;
++			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, params.screen_size))) {
++				continue;
++			}
++			vec4 qs = imageLoad(surface_current, q);
++			if (qs.w < 0.0) {
++				continue;
++			}
++			float k = kernel[abs(x)] * kernel[abs(y)];
++			float w_plane = exp(-abs(dot(qs.xyz - position, normal)) / (0.01 * scale));
++			float w_normal = pow(max(dot(unpack_normal(qs.w), normal), 0.0), 64.0);
++			vec4 qd = imageLoad(in_diffuse, q);
++			vec4 qsp = imageLoad(in_specular, q);
++			vec2 qvar = imageLoad(in_variance, q).xy;
++			float wd = k * w_plane * w_normal * exp(-abs(luminance(qd.rgb) - ld) / denom_d);
++			float ws = k * w_plane * w_normal * exp(-abs(luminance(qsp.rgb) - ls) / denom_s);
++			sum_d += qd * wd;
++			sum_s += qsp * ws;
++			sum_var += vec2(wd * wd, ws * ws) * qvar;
++			wsum += vec2(wd, ws);
++		}
++	}
++	vec4 out_d = wsum.x > 0.0 ? sum_d / wsum.x : diffuse;
++	vec4 out_s = wsum.y > 0.0 ? sum_s / wsum.y : specular;
++	out_d.a = diffuse.a; // History length passes through.
++	vec2 out_var = vec2(wsum.x > 0.0 ? sum_var.x / (wsum.x * wsum.x) : variance.x, wsum.y > 0.0 ? sum_var.y / (wsum.y * wsum.y) : variance.y);
++	imageStore(out_diffuse, pixel, out_d);
++	imageStore(out_specular, pixel, out_s);
++	imageStore(out_variance, pixel, vec4(out_var, 0.0, 0.0));
++}
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl b/servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl
+new file mode 100644
+index 000000000..4b5b7efaa
+--- /dev/null
++++ b/servers/rendering/renderer_rd/shaders/raytracing/restir_di.glsl
+@@ -0,0 +1,552 @@
++#[compute]
++
++#version 460
++
++#VERSION_DEFINES
++
++#extension GL_EXT_ray_query : require
++
++// Mariner E20: ReSTIR DI - direct light of many omni / spot lights (Light3D.light_restir) with ray traced shadows, for
++// the opaque pass of Forward+. Algorithm after Bitterli et al. 2020 ("Spatiotemporal reservoir resampling for
++// real-time ray tracing with dynamic direct lighting"); own implementation for Godot.
++//
++// Per pixel of the depth prepass (position from the depth, normal and roughness from the normal-roughness buffer):
++//  PASS_INITIAL  - resampled importance sampling of `candidates` light samples (light + a point on its disk) from the
++//                  light grid cell of the pixel, target = unshadowed luminance of the light (diffuse + specular);
++//                  the chosen sample is tested with a shadow ray (occluded: weight 0); then temporal reuse of the
++//                  reservoir of the reprojected pixel of the previous frame (same surface, M capped).
++//  PASS_SPATIAL  - reuse of the reservoirs of random neighbours on the same surface.
++//  PASS_SHADE    - the light of the final sample with a shadow ray: demodulated diffuse (the scene shader multiplies
++//                  the albedo) and specular without Fresnel (rgb) with the Fresnel weight in alpha: the scene shader
++//                  adds rgb * (f0 + (f90 - f0) * alpha), as its own lights do.
++// Same light model as the rasterizer (scene_forward_lights_inc.glsl): Burley diffuse, GGX specular, windowed distance
++// attenuation, spot cone.
++
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++#define PASS_INITIAL 0
++#define PASS_SPATIAL 1
++#define PASS_SHADE 2
++
++#define FLAG_TEMPORAL 1u
++#define FLAG_HISTORY_VALID 2u
++
++#define LIGHT_OMNI 0u
++#define LIGHT_SPOT 1u
++
++#define INVALID_LIGHT 0xFFFFFFFFu
++#define M_CAP 20.0
++
++#define M_PI 3.14159265359
++
++struct RestirLight { // 64 bytes, must match RestirDI::Light.
++	vec3 position;
++	float inv_range;
++	vec3 color; // Linear, energy (× π / exposure as the rasterizer).
++	float attenuation;
++	vec3 direction; // Spot: direction of the cone.
++	float cos_spot_angle;
++	float inv_spot_attenuation;
++	float size; // Radius of the light (soft shadows).
++	float specular;
++	uint type;
++};
++
++layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
++
++layout(set = 0, binding = 1, std430) restrict readonly buffer Lights {
++	RestirLight lights[];
++};
++
++layout(set = 0, binding = 2, std430) restrict readonly buffer GridCells {
++	uvec2 grid_cells[]; // Offset in grid_indices, count.
++};
++
++layout(set = 0, binding = 3, std430) restrict readonly buffer GridIndices {
++	uint grid_indices[];
++};
++
++layout(set = 0, binding = 4) uniform sampler2D depth_buffer;
++layout(set = 0, binding = 5) uniform sampler2D normal_roughness_buffer;
++
++layout(rgba32ui, set = 0, binding = 6) uniform restrict readonly uimage2D reservoir_in;
++layout(rgba32ui, set = 0, binding = 7) uniform restrict writeonly uimage2D reservoir_out;
++layout(rgba32f, set = 0, binding = 8) uniform restrict readonly image2D surface_in;
++layout(rgba32f, set = 0, binding = 9) uniform restrict writeonly image2D surface_out;
++layout(rgba16f, set = 0, binding = 10) uniform restrict writeonly image2D diffuse_out;
++layout(rgba16f, set = 0, binding = 11) uniform restrict writeonly image2D specular_out;
++
++layout(set = 0, binding = 12, std140) uniform Params {
++	mat4 inv_projection; // Clip (as rasterized) -> view.
++	mat4 view_to_world;
++	mat4 prev_world_to_clip; // World -> clip of the previous frame (as rasterized).
++	vec4 grid_origin; // xyz: world position of the corner of cell 0, w: cell size.
++	ivec4 grid_size; // xyz: cells, w: light count.
++	ivec2 screen_size;
++	uint frame;
++	uint flags;
++	uint candidates;
++	uint spatial_samples;
++	float spatial_radius; // Pixels.
++	uint prev_light_count; // Size of prev_to_current.
++}
++params;
++
++layout(set = 0, binding = 13, std430) restrict readonly buffer Remap {
++	uint prev_to_current[]; // Light index of the previous frame -> index of this frame (INVALID_LIGHT: gone).
++};
++
++layout(push_constant, std430) uniform PushConstant {
++	uint pass;
++	uint pad0;
++	uint pad1;
++	uint pad2;
++}
++push;
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Random numbers.
++
++uint rng_state;
++
++uint pcg(uint v) {
++	uint state = v * 747796405u + 2891336453u;
++	uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
++	return (word >> 22u) ^ word;
++}
++
++float rand() {
++	rng_state = pcg(rng_state);
++	return float(rng_state >> 8) * (1.0 / 16777216.0);
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Surface of a pixel.
++
++struct Surface {
++	vec3 position; // World.
++	vec3 normal; // World.
++	vec3 view; // Towards the camera.
++	float roughness;
++	bool valid;
++};
++
++vec2 oct_encode(vec3 n) {
++	n /= abs(n.x) + abs(n.y) + abs(n.z);
++	vec2 o = n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
++	return o * 0.5 + 0.5;
++}
++
++vec3 oct_decode(vec2 o) {
++	o = o * 2.0 - 1.0;
++	vec3 n = vec3(o, 1.0 - abs(o.x) - abs(o.y));
++	float t = max(-n.z, 0.0);
++	n.xy += vec2(n.x >= 0.0 ? -t : t, n.y >= 0.0 ? -t : t);
++	return normalize(n);
++}
++
++// Normal in two 12 bit halves of a float (exact in 24 bits of mantissa); -1: no surface (sky).
++float pack_normal(vec3 n) {
++	uvec2 q = uvec2(clamp(oct_encode(n), 0.0, 1.0) * 4095.0 + 0.5);
++	return float(q.x * 4096u + q.y);
++}
++
++vec3 unpack_normal(float p) {
++	uint v = uint(p);
++	return oct_decode(vec2(float(v >> 12u), float(v & 4095u)) / 4095.0);
++}
++
++Surface surface_from_buffers(ivec2 pixel) {
++	Surface s;
++	s.valid = false;
++	float depth = texelFetch(depth_buffer, pixel, 0).r;
++	if (depth <= 0.0) {
++		return s; // Sky (reverse Z).
++	}
++	vec2 uv = (vec2(pixel) + 0.5) / vec2(params.screen_size);
++	vec4 view = params.inv_projection * vec4(uv * 2.0 - 1.0, depth, 1.0);
++	view.xyz /= view.w;
++	vec4 nr = texelFetch(normal_roughness_buffer, pixel, 0);
++	vec3 view_normal = normalize(nr.xyz * 2.0 - 1.0);
++	float r = nr.w > 0.5 ? 1.0 - nr.w : nr.w; // Dynamic objects are stored mirrored above 0.5.
++	s.roughness = clamp(r * (255.0 / 127.0), 0.0, 1.0);
++	s.position = (params.view_to_world * vec4(view.xyz, 1.0)).xyz;
++	s.normal = normalize(mat3(params.view_to_world) * view_normal);
++	s.view = normalize(params.view_to_world[3].xyz - s.position);
++	s.valid = true;
++	return s;
++}
++
++// Position and normal of a pixel from a surface image (the previous frame's, or this frame's in the spatial pass).
++bool surface_from_image(ivec2 pixel, out vec3 position, out vec3 normal) {
++	vec4 v = imageLoad(surface_in, pixel);
++	if (v.w < 0.0) {
++		return false;
++	}
++	position = v.xyz;
++	normal = unpack_normal(v.w);
++	return true;
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Light model (as light_compute() of the rasterizer, without the user light() code, rim, clearcoat, anisotropy).
++
++float schlick_fresnel(float u) {
++	float m = 1.0 - u;
++	float m2 = m * m;
++	return m2 * m2 * m;
++}
++
++float d_ggx(float NdotH, float alpha) {
++	float a = NdotH * alpha;
++	float k = alpha / (1.0 - NdotH * NdotH + a * a);
++	return k * k * (1.0 / M_PI);
++}
++
++float v_ggx(float NdotL, float NdotV, float alpha) {
++	return clamp(0.5 / mix(2.0 * NdotL * NdotV, NdotL + NdotV, alpha), 0.0, 1.0);
++}
++
++// Point of the light sample: a point on the disk of the light facing the surface.
++vec3 light_point(RestirLight l, vec2 u, vec3 p) {
++	if (l.size <= 0.0) {
++		return l.position;
++	}
++	vec3 axis = normalize(p - l.position);
++	vec3 t = normalize(cross(abs(axis.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), axis));
++	vec3 b = cross(axis, t);
++	float r = sqrt(u.x) * l.size;
++	float phi = 2.0 * M_PI * u.y;
++	return l.position + (t * cos(phi) + b * sin(phi)) * r;
++}
++
++// Light of a sample at a surface: diffuse (demodulated), specular without Fresnel, specular × Schlick weight.
++// Returns false if the sample gives no light.
++bool evaluate(Surface s, uint index, vec2 u, out vec3 diffuse, out vec3 specular, out vec3 specular_fc, out vec3 to_point, out float point_distance) {
++	diffuse = vec3(0.0);
++	specular = vec3(0.0);
++	specular_fc = vec3(0.0);
++	to_point = vec3(0.0);
++	point_distance = 0.0;
++	if (index >= uint(params.grid_size.w)) {
++		return false;
++	}
++	RestirLight l = lights[index];
++
++	vec3 rel = l.position - s.position;
++	float center_distance = length(rel);
++	if (center_distance * l.inv_range >= 1.0) {
++		return false;
++	}
++	float nd = center_distance * l.inv_range;
++	nd *= nd;
++	nd *= nd;
++	nd = max(1.0 - nd, 0.0);
++	nd *= nd;
++	float attenuation = nd * pow(max(center_distance, 0.0001), -l.attenuation);
++	if (l.type == LIGHT_SPOT) {
++		float scos = max(dot(-rel / center_distance, l.direction), l.cos_spot_angle);
++		float spot_rim = max(1e-4, (1.0 - scos) / (1.0 - l.cos_spot_angle));
++		attenuation *= 1.0 - pow(spot_rim, l.inv_spot_attenuation);
++	}
++	if (attenuation <= 0.0) {
++		return false;
++	}
++
++	vec3 point = light_point(l, u, s.position);
++	vec3 d = point - s.position;
++	point_distance = length(d);
++	vec3 L = d / max(point_distance, 1e-6);
++	to_point = L;
++	float NdotL = dot(s.normal, L);
++	if (NdotL <= 0.0) {
++		return false;
++	}
++	vec3 N = s.normal;
++	vec3 V = s.view;
++	float cNdotL = min(NdotL, 1.0);
++	float cNdotV = max(dot(N, V), 1e-4);
++	vec3 H = normalize(V + L);
++	float cLdotH = clamp(dot(L, H), 0.0, 1.0);
++	float roughness = s.roughness;
++
++	// Burley.
++	float FD90_minus_1 = 2.0 * cLdotH * cLdotH * roughness - 0.5;
++	float FdV = 1.0 + FD90_minus_1 * schlick_fresnel(cNdotV);
++	float FdL = 1.0 + FD90_minus_1 * schlick_fresnel(cNdotL);
++	diffuse = l.color * ((1.0 / M_PI) * FdV * FdL * cNdotL * attenuation);
++
++	if (roughness > 0.0) {
++		float cNdotH = clamp(dot(N, H), 0.0, 1.0);
++		float alpha = roughness * roughness;
++		float D = d_ggx(cNdotH, alpha);
++		float G = v_ggx(cNdotL, cNdotV, alpha);
++		specular = l.color * (cNdotL * D * G * attenuation * l.specular);
++		specular_fc = specular * schlick_fresnel(cLdotH);
++	}
++	return true;
++}
++
++float luminance(vec3 c) {
++	return dot(c, vec3(0.2126, 0.7152, 0.0722));
++}
++
++// Target function of the resampling: unshadowed luminance of the light (specular at a mid reflectance).
++float target(Surface s, uint index, vec2 u) {
++	vec3 diffuse, specular, specular_fc, L;
++	float dist;
++	if (!evaluate(s, index, u, diffuse, specular, specular_fc, L, dist)) {
++		return 0.0;
++	}
++	return luminance(diffuse) + luminance(specular) * 0.25;
++}
++
++// Shadow ray from the surface to the light point (the light itself is not in the scene: lights have no geometry).
++bool visible(Surface s, vec3 L, float dist) {
++	float scale = max(length(s.position - params.view_to_world[3].xyz), 1.0);
++	vec3 origin = s.position + s.normal * (0.002 * scale) + L * (0.001 * scale);
++	float t_max = dist - 0.002 * scale;
++	if (t_max <= 0.0) {
++		return true;
++	}
++	rayQueryEXT q;
++	rayQueryInitializeEXT(q, tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, origin, 0.0, L, t_max);
++	while (rayQueryProceedEXT(q)) {
++	}
++	return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Reservoirs.
++
++struct Reservoir {
++	uint light; // INVALID_LIGHT: empty.
++	vec2 u; // Point on the light.
++	float w_sum; // While building; the unbiased contribution weight W once finished.
++	float M;
++	float target; // Target of the chosen sample at the pixel being built.
++};
++
++Reservoir reservoir_empty() {
++	Reservoir r;
++	r.light = INVALID_LIGHT;
++	r.u = vec2(0.0);
++	r.w_sum = 0.0;
++	r.M = 0.0;
++	r.target = 0.0;
++	return r;
++}
++
++uvec4 reservoir_pack(Reservoir r, float W) {
++	return uvec4(r.light, packUnorm2x16(r.u), floatBitsToUint(W), floatBitsToUint(r.M));
++}
++
++void reservoir_unpack(uvec4 v, out uint light, out vec2 u, out float W, out float M) {
++	light = v.x;
++	u = unpackUnorm2x16(v.y);
++	W = uintBitsToFloat(v.z);
++	M = uintBitsToFloat(v.w);
++	if (!(W >= 0.0) || isinf(W)) {
++		W = 0.0;
++	}
++	if (!(M >= 0.0) || isinf(M)) {
++		M = 0.0;
++	}
++}
++
++bool reservoir_update(inout Reservoir r, uint light, vec2 u, float weight, float M, float target_value) {
++	r.w_sum += weight;
++	r.M += M;
++	if (weight > 0.0 && rand() * r.w_sum <= weight) {
++		r.light = light;
++		r.u = u;
++		r.target = target_value;
++		return true;
++	}
++	return false;
++}
++
++float reservoir_W(Reservoir r) {
++	return (r.light != INVALID_LIGHT && r.target > 0.0 && r.M > 0.0) ? r.w_sum / (r.M * r.target) : 0.0;
++}
++
++// Merges a finished reservoir of another pixel (light, u, W, M) into r, with the target at this surface.
++void reservoir_merge(inout Reservoir r, Surface s, uint light, vec2 u, float W, float M) {
++	float t = (light != INVALID_LIGHT && W > 0.0) ? target(s, light, u) : 0.0;
++	reservoir_update(r, light, u, t * W * M, M, t);
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++
++// Light candidates of a world position: the list of its grid cell (outside the grid: none); all lights if there is no
++// grid.
++void grid_list(vec3 p, out uint offset, out uint count, out bool global) {
++	offset = 0u;
++	global = params.grid_size.x == 0;
++	if (global) {
++		count = uint(params.grid_size.w);
++		return;
++	}
++	vec3 c = floor((p - params.grid_origin.xyz) / params.grid_origin.w);
++	ivec3 ci = ivec3(c);
++	if (any(lessThan(ci, ivec3(0))) || any(greaterThanEqual(ci, params.grid_size.xyz))) {
++		count = 0u;
++		return;
++	}
++	uvec2 cell = grid_cells[(ci.z * params.grid_size.y + ci.y) * params.grid_size.x + ci.x];
++	offset = cell.x;
++	count = cell.y;
++	global = false;
++}
++
++void main() {
++	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
++	if (any(greaterThanEqual(pixel, params.screen_size))) {
++		return;
++	}
++	rng_state = pcg(uint(pixel.x) + pcg(uint(pixel.y) + pcg(params.frame * 3u + push.pass)));
++
++	Surface s = surface_from_buffers(pixel);
++
++	if (push.pass == PASS_INITIAL) {
++		if (!s.valid) {
++			imageStore(surface_out, pixel, vec4(0.0, 0.0, 0.0, -1.0));
++			imageStore(reservoir_out, pixel, uvec4(INVALID_LIGHT, 0u, 0u, 0u));
++			return;
++		}
++		imageStore(surface_out, pixel, vec4(s.position, pack_normal(s.normal)));
++
++		// Resampled importance sampling of the candidates.
++		Reservoir r = reservoir_empty();
++		uint offset, count;
++		bool global;
++		grid_list(s.position, offset, count, global);
++		if (count > 0u) {
++			float inv_pdf = float(count); // Uniform over the list, uniform u.
++			for (uint i = 0u; i < params.candidates; i++) {
++				uint k = min(uint(rand() * float(count)), count - 1u);
++				uint light = global ? k : grid_indices[offset + k];
++				vec2 u = vec2(rand(), rand());
++				float t = target(s, light, u);
++				reservoir_update(r, light, u, t * inv_pdf, 0.0, t);
++			}
++		}
++		r.M = 1.0;
++		float W = r.w_sum > 0.0 ? r.w_sum / (float(params.candidates) * r.target) : 0.0;
++		r.w_sum = W * r.target; // Normalized: a reservoir of M = 1 with weight W.
++
++		// Visibility of the chosen sample: an occluded sample is not passed on.
++		if (r.light != INVALID_LIGHT && W > 0.0) {
++			vec3 d, sp, sf, L;
++			float dist;
++			if (evaluate(s, r.light, r.u, d, sp, sf, L, dist) && !visible(s, L, dist)) {
++				r.w_sum = 0.0;
++			}
++		}
++
++		// Temporal reuse: the reservoir of this surface point in the previous frame.
++		if (bool(params.flags & FLAG_TEMPORAL) && bool(params.flags & FLAG_HISTORY_VALID)) {
++			vec4 clip = params.prev_world_to_clip * vec4(s.position, 1.0);
++			if (clip.w > 0.0) {
++				vec2 prev_uv = clip.xy / clip.w * 0.5 + 0.5;
++				ivec2 prev_pixel = ivec2(floor(prev_uv * vec2(params.screen_size)));
++				vec3 prev_position, prev_normal;
++				if (all(greaterThanEqual(prev_pixel, ivec2(0))) && all(lessThan(prev_pixel, params.screen_size)) && surface_from_image(prev_pixel, prev_position, prev_normal)) {
++					float scale = max(length(s.position - params.view_to_world[3].xyz), 1.0);
++					if (abs(dot(prev_position - s.position, s.normal)) < 0.02 * scale && dot(prev_normal, s.normal) > 0.9) {
++						uint light;
++						vec2 u;
++						float W_prev, M_prev;
++						reservoir_unpack(imageLoad(reservoir_in, prev_pixel), light, u, W_prev, M_prev);
++						light = light < params.prev_light_count ? prev_to_current[light] : INVALID_LIGHT;
++						if (light != INVALID_LIGHT) {
++							reservoir_merge(r, s, light, u, W_prev, min(M_prev, M_CAP * r.M));
++						}
++					}
++				}
++			}
++		}
++		imageStore(reservoir_out, pixel, reservoir_pack(r, reservoir_W(r)));
++		return;
++	}
++
++	if (push.pass == PASS_SPATIAL) {
++		uint light;
++		vec2 u;
++		float W, M;
++		reservoir_unpack(imageLoad(reservoir_in, pixel), light, u, W, M);
++		if (!s.valid || params.spatial_samples == 0u) {
++			imageStore(reservoir_out, pixel, uvec4(light, packUnorm2x16(u), floatBitsToUint(W), floatBitsToUint(M)));
++			return;
++		}
++		Reservoir r = reservoir_empty();
++		reservoir_merge(r, s, light, u, W, M);
++		float scale = max(length(s.position - params.view_to_world[3].xyz), 1.0);
++		// Neighbours that took part (surface, M) for the normalization below.
++		vec3 n_position[8];
++		vec3 n_normal[8];
++		float n_M[8];
++		uint n_count = 0u;
++		for (uint i = 0u; i < params.spatial_samples; i++) {
++			float radius = params.spatial_radius * sqrt(rand());
++			float phi = 2.0 * M_PI * rand();
++			ivec2 q = pixel + ivec2(round(vec2(cos(phi), sin(phi)) * radius));
++			if (q == pixel || any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, params.screen_size))) {
++				continue;
++			}
++			vec3 qp, qn;
++			if (!surface_from_image(q, qp, qn) || abs(dot(qp - s.position, s.normal)) > 0.02 * scale || dot(qn, s.normal) < 0.9) {
++				continue;
++			}
++			uint ql;
++			vec2 qu;
++			float qW, qM;
++			reservoir_unpack(imageLoad(reservoir_in, q), ql, qu, qW, qM);
++			reservoir_merge(r, s, ql, qu, qW, qM);
++			n_position[n_count] = qp;
++			n_normal[n_count] = qn;
++			n_M[n_count] = qM;
++			n_count++;
++		}
++		// Normalization over the reservoirs that could have produced the chosen sample (Bitterli et al. 2020, Z): a
++		// neighbour whose surface the sample does not reach (out of the light's range, behind the surface) does not
++		// count. Plain 1/M darkens many short-range lights.
++		float Z = r.light != INVALID_LIGHT ? M : 0.0;
++		if (r.light != INVALID_LIGHT) {
++			for (uint i = 0u; i < n_count; i++) {
++				Surface ns;
++				ns.position = n_position[i];
++				ns.normal = n_normal[i];
++				ns.view = normalize(params.view_to_world[3].xyz - ns.position);
++				ns.roughness = s.roughness;
++				ns.valid = true;
++				if (target(ns, r.light, r.u) > 0.0) {
++					Z += n_M[i];
++				}
++			}
++		}
++		float W_out = (r.light != INVALID_LIGHT && r.target > 0.0 && Z > 0.0) ? r.w_sum / (Z * r.target) : 0.0;
++		imageStore(reservoir_out, pixel, reservoir_pack(r, W_out));
++		return;
++	}
++
++	// PASS_SHADE.
++	vec4 diffuse_result = vec4(0.0);
++	vec4 specular_result = vec4(0.0);
++	if (s.valid) {
++		uint light;
++		vec2 u;
++		float W, M;
++		reservoir_unpack(imageLoad(reservoir_in, pixel), light, u, W, M);
++		vec3 diffuse, specular, specular_fc, L;
++		float dist;
++		if (light != INVALID_LIGHT && W > 0.0 && evaluate(s, light, u, diffuse, specular, specular_fc, L, dist) && visible(s, L, dist)) {
++			diffuse_result.rgb = diffuse * W;
++			specular_result.rgb = specular * W;
++			float ls = luminance(specular);
++			specular_result.a = ls > 0.0 ? luminance(specular_fc) / ls : 0.0;
++		}
++	}
++	imageStore(diffuse_out, pixel, diffuse_result);
++	imageStore(specular_out, pixel, specular_result);
++}
+diff --git a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+index c2f8069bc..eadb099cc 100644
+--- a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+@@ -344,6 +344,20 @@ uint32_t LightStorage::light_get_shadow_caster_mask(RID p_light) const {
+ 	return light->shadow_caster_mask;
+ }
+ 
++void LightStorage::light_set_restir(RID p_light, bool p_enable) {
++	Light *light = light_owner.get_or_null(p_light);
++	ERR_FAIL_NULL(light);
++	light->restir = p_enable;
++	light->version++;
++	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
++}
++
++bool LightStorage::light_is_restir(RID p_light) const {
++	Light *light = light_owner.get_or_null(p_light);
++	ERR_FAIL_NULL_V(light, false);
++	return light->restir;
++}
++
+ void LightStorage::light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mode) {
+ 	Light *light = light_owner.get_or_null(p_light);
+ 	ERR_FAIL_NULL(light);
+@@ -1263,6 +1277,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
+ 		light_data.color[1] = linear_col.g * energy;
+ 		light_data.color[2] = linear_col.b * energy;
+ 		light_data.specular_amount = light->param[RSE::LIGHT_PARAM_SPECULAR] * 2.0;
++		// Mariner E20: lit by ReSTIR DI in the opaque pass (negative lights stay rasterized: they are not resampled).
++		light_data.restir = (light->restir && !light->negative && p_render_data && p_render_data->restir_active && (type == RSE::LIGHT_OMNI || type == RSE::LIGHT_SPOT)) ? 1.0f : 0.0f;
+ 		light_data.volumetric_fog_energy = light->param[RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY];
+ 		light_data.bake_mode = light->bake_mode;
+ 
+diff --git a/servers/rendering/renderer_rd/storage_rd/light_storage.h b/servers/rendering/renderer_rd/storage_rd/light_storage.h
+index 76f52a6de..35d5b47a1 100644
+--- a/servers/rendering/renderer_rd/storage_rd/light_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/light_storage.h
+@@ -70,6 +70,7 @@ private:
+ 		uint32_t max_sdfgi_cascade = 2;
+ 		uint32_t cull_mask = 0xFFFFFFFF;
+ 		uint32_t shadow_caster_mask = 0xFFFFFFFF;
++		bool restir = false; // Mariner E20.
+ 		bool distance_fade = false;
+ 		real_t distance_fade_begin = 40.0;
+ 		real_t distance_fade_shadow = 50.0;
+@@ -161,7 +162,8 @@ private:
+ 		float specular_amount;
+ 		float shadow_opacity;
+ 
+-		float pad[2];
++		float restir; // Mariner E20: 1.0 if the opaque pass gets this light from ReSTIR DI (it skips it), else 0.0.
++		float pad;
+ 		float atlas_rect[4]; // in omni, used for atlas uv, in spot, used for projector uv
+ 		float shadow_matrix[16];
+ 		float shadow_bias;
+@@ -527,6 +529,8 @@ public:
+ 	virtual void light_set_reverse_cull_face_mode(RID p_light, bool p_enabled) override;
+ 	virtual void light_set_shadow_caster_mask(RID p_light, uint32_t p_caster_mask) override;
+ 	virtual uint32_t light_get_shadow_caster_mask(RID p_light) const override;
++	virtual void light_set_restir(RID p_light, bool p_enable) override;
++	virtual bool light_is_restir(RID p_light) const override;
+ 	virtual void light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mode) override;
+ 	virtual void light_set_max_sdfgi_cascade(RID p_light, uint32_t p_cascade) override;
+ 
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_data_rd.h b/servers/rendering/renderer_rd/storage_rd/render_data_rd.h
+index d9cab5d43..71f42e5e0 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_data_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_data_rd.h
+@@ -102,6 +102,7 @@ public:
+ 	const PagedArray<RenderGeometryInstance *> *rt_instances = nullptr;
+ 	/* Mariner E12: omni / spot light instances within the raytracing range (also outside the view frustum). */
+ 	const PagedArray<RID> *rt_lights = nullptr;
++	bool restir_active = false; // Mariner E20: ReSTIR DI lights this frame's opaque pass (decided after the TLAS build).
+ 	/* Mariner E12 DG2: DDGI probe volume of the scenario (ship), nullptr for reflection probes. */
+ 	const RendererSceneRender::DDGIVolumeData *ddgi_volume = nullptr;
+ };
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+index 7cd6ffe92..c1b6d552b 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+@@ -250,6 +250,20 @@ void RenderSceneBuffersRD::free_ddgi() {
+ 	ddgi = DDGI();
+ }
+ 
++void RenderSceneBuffersRD::free_restir() {
++	RD *rd = RD::get_singleton();
++	RID *buffers[] = { &restir.light_buffer, &restir.cell_buffer, &restir.index_buffer, &restir.remap_buffer, &restir.params_buffer };
++	for (RID *b : buffers) {
++		if (b->is_valid()) {
++			rd->free_rid(*b);
++		}
++	}
++	if (has_texture(SNAME("mariner_restir"), SNAME("surface0"))) {
++		clear_context(SNAME("mariner_restir"));
++	}
++	restir = Restir();
++}
++
+ bool RenderSceneBuffersRD::has_raytracing_scene() const {
+ 	return raytracing_scene.tlas.is_valid() && raytracing_scene.frame == RSG::rasterizer->get_frame_number();
+ }
+@@ -383,6 +397,7 @@ void RenderSceneBuffersRD::cleanup() {
+ 	free_raytracing_scene();
+ 	free_pathtracing();
+ 	free_ddgi();
++	free_restir(); // Mariner E20.
+ 	free_hiz_readback();
+ 
+ 	// Clear weight_buffer / blur textures.
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+index 692c395eb..86b57de51 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+@@ -590,6 +590,29 @@ public:
+ 	void free_ddgi_volume(uint32_t p_volume);
+ 	void free_ddgi();
+ 
++	/* Mariner E20: ReSTIR DI state of the viewport (the textures are named textures of the "mariner_restir" context). */
++	struct Restir {
++		RID light_buffer; // RestirDI::Light[].
++		RID cell_buffer; // uvec2 (offset, count) per grid cell.
++		RID index_buffer; // Light indices of the cells.
++		RID remap_buffer; // Light index of the previous frame -> index of this frame.
++		RID params_buffer; // RestirDI::Params (std140).
++		uint32_t light_capacity = 0;
++		uint32_t cell_capacity = 0;
++		uint32_t index_capacity = 0;
++		uint32_t remap_capacity = 0;
++		LocalVector<uint64_t> light_ids; // Light instance of each light index of the last frame.
++		Projection prev_world_to_clip; // As rasterized.
++		Size2i size;
++		uint32_t parity = 0;
++		uint64_t frame = UINT64_MAX; // Frame of the last update.
++		bool history_valid = false;
++		RID diffuse; // Results of this frame for the opaque pass.
++		RID specular;
++	} restir;
++
++	void free_restir();
++
+ 	// Mariner E13: read backs of the reduced depth (RendererSceneHiZOcclusion), several in flight.
+ 	struct HiZReadback {
+ 		RID buffer;
+diff --git a/servers/rendering/renderer_scene_cull.h b/servers/rendering/renderer_scene_cull.h
+index 3b4b5f9b3..9c8ad418c 100644
+--- a/servers/rendering/renderer_scene_cull.h
++++ b/servers/rendering/renderer_scene_cull.h
+@@ -1511,6 +1511,7 @@ public:
+ 	PASS3(environment_set_ddgi_channels, RID, float, float)
+ 	PASS4(environment_set_ddgi_sea, RID, bool, float, const Color &)
+ 	PASS3(environment_set_ssao_gtao, RID, bool, bool)
++	PASS6(environment_set_restir, RID, bool, int, int, bool, bool)
+ 	PASS1RC(bool, environment_get_pathtracing_enabled, RID)
+ 	PASS0RC(bool, pathtracing_is_supported)
+ 
+diff --git a/servers/rendering/renderer_scene_render.cpp b/servers/rendering/renderer_scene_render.cpp
+index 6f1494338..971176f96 100644
+--- a/servers/rendering/renderer_scene_render.cpp
++++ b/servers/rendering/renderer_scene_render.cpp
+@@ -761,6 +761,10 @@ void RendererSceneRender::environment_set_ssao_gtao(RID p_env, bool p_enable, bo
+ 	environment_storage.environment_set_ssao_gtao(p_env, p_enable, p_bent_normals);
+ }
+ 
++void RendererSceneRender::environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise) {
++	environment_storage.environment_set_restir(p_env, p_enable, p_candidates, p_spatial_samples, p_temporal, p_denoise);
++}
++
+ bool RendererSceneRender::environment_get_ssao_gtao(RID p_env) const {
+ 	return environment_storage.environment_get_ssao_gtao(p_env);
+ }
+diff --git a/servers/rendering/renderer_scene_render.h b/servers/rendering/renderer_scene_render.h
+index da5294a67..8318b9c9b 100644
+--- a/servers/rendering/renderer_scene_render.h
++++ b/servers/rendering/renderer_scene_render.h
+@@ -270,6 +270,7 @@ public:
+ 	void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy);
+ 	void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color);
+ 	void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals);
++	void environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise); // Mariner E20.
+ 	bool environment_get_ssao_gtao(RID p_env) const;
+ 	bool environment_get_ssao_bent_normals(RID p_env) const;
+ 	void environment_set_ddgi_update(RID p_env, int p_probes_per_frame, bool p_relocation);
+diff --git a/servers/rendering/rendering_method.h b/servers/rendering/rendering_method.h
+index 04057e308..ca18b4c93 100644
+--- a/servers/rendering/rendering_method.h
++++ b/servers/rendering/rendering_method.h
+@@ -334,6 +334,7 @@ public:
+ 	virtual void environment_set_ddgi_channels(RID p_env, float p_sky_energy, float p_lights_energy) = 0;
+ 	virtual void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) = 0;
+ 	virtual void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals) = 0;
++	virtual void environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise) = 0; // Mariner E20.
+ 	virtual bool environment_get_pathtracing_enabled(RID p_env) const = 0;
+ 	virtual bool pathtracing_is_supported() const = 0;
+ 
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index b5e05a5d7..0dbc02591 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -2608,6 +2608,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("light_set_distance_fade", "decal", "enabled", "begin", "shadow", "length"), &RenderingServer::light_set_distance_fade);
+ 	ClassDB::bind_method(D_METHOD("light_set_reverse_cull_face_mode", "light", "enabled"), &RenderingServer::light_set_reverse_cull_face_mode);
+ 	ClassDB::bind_method(D_METHOD("light_set_shadow_caster_mask", "light", "mask"), &RenderingServer::light_set_shadow_caster_mask);
++	ClassDB::bind_method(D_METHOD("light_set_restir", "light", "enable"), &RenderingServer::light_set_restir);
+ 	ClassDB::bind_method(D_METHOD("light_set_bake_mode", "light", "bake_mode"), &RenderingServer::light_set_bake_mode);
+ 	ClassDB::bind_method(D_METHOD("light_set_max_sdfgi_cascade", "light", "cascade"), &RenderingServer::light_set_max_sdfgi_cascade);
+ 
+@@ -3173,6 +3174,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("environment_set_ddgi_channels", "env", "sky_energy", "lights_energy"), &RenderingServer::environment_set_ddgi_channels);
+ 	ClassDB::bind_method(D_METHOD("environment_set_ddgi_sea", "env", "enable", "level", "color"), &RenderingServer::environment_set_ddgi_sea);
+ 	ClassDB::bind_method(D_METHOD("environment_set_ssao_gtao", "env", "enable", "bent_normals"), &RenderingServer::environment_set_ssao_gtao);
++	ClassDB::bind_method(D_METHOD("environment_set_restir", "env", "enable", "candidates", "spatial_samples", "temporal", "denoise"), &RenderingServer::environment_set_restir);
+ 	ClassDB::bind_method(D_METHOD("pathtracing_is_supported"), &RenderingServer::pathtracing_is_supported);
+ 	ClassDB::bind_method(D_METHOD("directional_shadow_cache_set_enabled", "enabled"), &RenderingServer::directional_shadow_cache_set_enabled);
+ 	ClassDB::bind_method(D_METHOD("directional_shadow_cache_get_stats"), &RenderingServer::directional_shadow_cache_get_stats);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index ebd7eded0..8bf33cd53 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -324,6 +324,7 @@ public:
+ 	virtual void light_set_distance_fade(RID p_light, bool p_enabled, float p_begin, float p_shadow, float p_length) = 0;
+ 	virtual void light_set_reverse_cull_face_mode(RID p_light, bool p_enabled) = 0;
+ 	virtual void light_set_shadow_caster_mask(RID p_light, uint32_t p_caster_mask) = 0;
++	virtual void light_set_restir(RID p_light, bool p_enable) = 0; // Mariner E20.
+ 
+ 	virtual void light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mode) = 0;
+ 	virtual void light_set_max_sdfgi_cascade(RID p_light, uint32_t p_cascade) = 0;
+@@ -699,6 +700,7 @@ public:
+ 	virtual void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) = 0;
+ 	// Mariner E18: ground truth ambient occlusion with bent normals in place of the stock SSAO.
+ 	virtual void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals) = 0;
++	virtual void environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise) = 0; // Mariner E20.
+ 
+ 	virtual void environment_set_ssr(RID p_env, bool p_enable, int p_max_steps, float p_fade_in, float p_fade_out, float p_depth_tolerance) = 0;
+ 
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index ece5bd052..20d4de3cb 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -510,6 +510,7 @@ public:
+ 	FUNC5(light_set_distance_fade, RID, bool, float, float, float)
+ 	FUNC2(light_set_reverse_cull_face_mode, RID, bool)
+ 	FUNC2(light_set_shadow_caster_mask, RID, uint32_t)
++	FUNC2(light_set_restir, RID, bool)
+ 	FUNC2(light_set_bake_mode, RID, RSE::LightBakeMode)
+ 	FUNC2(light_set_max_sdfgi_cascade, RID, uint32_t)
+ 
+@@ -909,6 +910,7 @@ public:
+ 	FUNC3(environment_set_ddgi_channels, RID, float, float)
+ 	FUNC4(environment_set_ddgi_sea, RID, bool, float, const Color &)
+ 	FUNC3(environment_set_ssao_gtao, RID, bool, bool)
++	FUNC6(environment_set_restir, RID, bool, int, int, bool, bool)
+ 	FUNC0RC(bool, pathtracing_is_supported)
+ 	FUNC1(directional_shadow_cache_set_enabled, bool)
+ 	FUNC0RC(Dictionary, directional_shadow_cache_get_stats)
+diff --git a/servers/rendering/storage/environment_storage.cpp b/servers/rendering/storage/environment_storage.cpp
+index f542fd4f0..c14ccc55e 100644
+--- a/servers/rendering/storage/environment_storage.cpp
++++ b/servers/rendering/storage/environment_storage.cpp
+@@ -1186,6 +1186,46 @@ void RendererEnvironmentStorage::environment_set_ssao_gtao(RID p_env, bool p_ena
+ 	env->ssao_bent_normals = p_bent_normals;
+ }
+ 
++void RendererEnvironmentStorage::environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise) {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL(env);
++	env->restir_enabled = p_enable;
++	env->restir_candidates = CLAMP(p_candidates, 1, 32);
++	env->restir_spatial_samples = CLAMP(p_spatial_samples, 0, 8);
++	env->restir_temporal = p_temporal;
++	env->restir_denoise = p_denoise;
++}
++
++bool RendererEnvironmentStorage::environment_get_restir_enabled(RID p_env) const {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL_V(env, false);
++	return env->restir_enabled;
++}
++
++int RendererEnvironmentStorage::environment_get_restir_candidates(RID p_env) const {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL_V(env, 8);
++	return env->restir_candidates;
++}
++
++int RendererEnvironmentStorage::environment_get_restir_spatial_samples(RID p_env) const {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL_V(env, 3);
++	return env->restir_spatial_samples;
++}
++
++bool RendererEnvironmentStorage::environment_get_restir_temporal(RID p_env) const {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL_V(env, true);
++	return env->restir_temporal;
++}
++
++bool RendererEnvironmentStorage::environment_get_restir_denoise(RID p_env) const {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL_V(env, true);
++	return env->restir_denoise;
++}
++
+ bool RendererEnvironmentStorage::environment_get_ssao_gtao(RID p_env) const {
+ 	Environment *env = environment_owner.get_or_null(p_env);
+ 	ERR_FAIL_NULL_V(env, false);
+diff --git a/servers/rendering/storage/environment_storage.h b/servers/rendering/storage/environment_storage.h
+index 0403cfa03..ead81cb01 100644
+--- a/servers/rendering/storage/environment_storage.h
++++ b/servers/rendering/storage/environment_storage.h
+@@ -165,6 +165,13 @@ private:
+ 		bool ssao_gtao = false; // Mariner E18.
+ 		bool ssao_bent_normals = true;
+ 
++		// Mariner E20: ReSTIR DI.
++		bool restir_enabled = false;
++		int restir_candidates = 8;
++		int restir_spatial_samples = 3;
++		bool restir_temporal = true;
++		bool restir_denoise = true;
++
+ 		// SSIL
+ 		bool ssil_enabled = false;
+ 		float ssil_radius = 5.0;
+@@ -343,6 +350,14 @@ public:
+ 	float environment_get_ssao_ao_channel_affect(RID p_env) const;
+ 	void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals);
+ 	bool environment_get_ssao_gtao(RID p_env) const;
++
++	// Mariner E20.
++	void environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise);
++	bool environment_get_restir_enabled(RID p_env) const;
++	int environment_get_restir_candidates(RID p_env) const;
++	int environment_get_restir_spatial_samples(RID p_env) const;
++	bool environment_get_restir_temporal(RID p_env) const;
++	bool environment_get_restir_denoise(RID p_env) const;
+ 	bool environment_get_ssao_bent_normals(RID p_env) const;
+ 
+ 	// SSIL
+diff --git a/servers/rendering/storage/light_storage.h b/servers/rendering/storage/light_storage.h
+index 9fc3b9ba2..c1da926ba 100644
+--- a/servers/rendering/storage/light_storage.h
++++ b/servers/rendering/storage/light_storage.h
+@@ -63,6 +63,9 @@ public:
+ 	virtual void light_set_reverse_cull_face_mode(RID p_light, bool p_enabled) = 0;
+ 	virtual void light_set_shadow_caster_mask(RID p_light, uint32_t p_caster_mask) = 0;
+ 	virtual uint32_t light_get_shadow_caster_mask(RID p_light) const = 0;
++	// Mariner E20: direct light of the light from ReSTIR DI with ray traced shadows (Forward+ with raytracing).
++	virtual void light_set_restir(RID p_light, bool p_enable) {}
++	virtual bool light_is_restir(RID p_light) const { return false; }
+ 	virtual void light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mode) = 0;
+ 	virtual void light_set_max_sdfgi_cascade(RID p_light, uint32_t p_cascade) = 0;
+ 
+diff --git a/tests/mariner/test_mariner_e20.cpp b/tests/mariner/test_mariner_e20.cpp
+new file mode 100644
+index 000000000..a22703350
+--- /dev/null
++++ b/tests/mariner/test_mariner_e20.cpp
+@@ -0,0 +1,150 @@
++/**************************************************************************/
++/*  test_mariner_e20.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_e20)
++
++#include "core/object/class_db.h"
++#include "scene/3d/light_3d.h"
++#include "scene/resources/environment.h"
++#include "servers/rendering/renderer_rd/forward_clustered/render_restir.h"
++#include "servers/rendering/rendering_server.h"
++
++// Mariner engine patch E20: ReSTIR DI - many omni / spot lights with ray traced shadows (Light3D.light_restir,
++// Environment.restir_*). Here: the properties, the light grid and the light index remapping between frames; the image
++// (same light as the rasterizer where nothing is in the way, shadows of every light, less noise with the denoiser) on
++// lavapipe by engine/tests/e20/restir.gd.
++
++namespace TestMarinerE20 {
++
++using RendererSceneRenderImplementation::RenderRestirDI;
++
++static RenderRestirDI::Light make_light(const Vector3 &p_position, float p_range) {
++	RenderRestirDI::Light l = {};
++	l.position[0] = p_position.x;
++	l.position[1] = p_position.y;
++	l.position[2] = p_position.z;
++	l.inv_range = 1.0f / p_range;
++	return l;
++}
++
++// Lights listed in the grid cell of a point (the shader's lookup).
++static Vector<uint32_t> cell_lights(const RenderRestirDI::Grid &p_grid, const Vector3 &p_point) {
++	Vector<uint32_t> out;
++	const Vector3 c = ((p_point - p_grid.origin) / p_grid.cell_size).floor();
++	const Vector3i ci(int(c.x), int(c.y), int(c.z));
++	if (ci.x < 0 || ci.y < 0 || ci.z < 0 || ci.x >= p_grid.size.x || ci.y >= p_grid.size.y || ci.z >= p_grid.size.z) {
++		return out;
++	}
++	const uint32_t cell = (ci.z * p_grid.size.y + ci.y) * p_grid.size.x + ci.x;
++	for (uint32_t i = 0; i < p_grid.cells[cell * 2 + 1]; i++) {
++		out.push_back(p_grid.indices[p_grid.cells[cell * 2] + i]);
++	}
++	return out;
++}
++
++TEST_CASE("[Mariner][E20] Light3D.light_restir and Environment.restir_*") {
++	OmniLight3D *omni = memnew(OmniLight3D);
++	CHECK_FALSE(omni->is_restir());
++	omni->set_restir(true);
++	CHECK(omni->is_restir());
++	CHECK(bool(omni->get("light_restir")));
++	memdelete(omni);
++	CHECK(ClassDB::has_method("RenderingServer", "light_set_restir"));
++	CHECK(ClassDB::has_method("RenderingServer", "environment_set_restir"));
++
++	Ref<Environment> env;
++	env.instantiate();
++	CHECK_FALSE(env->is_restir_enabled());
++	CHECK(env->get_restir_candidates() == 8);
++	CHECK(env->get_restir_spatial_samples() == 3);
++	CHECK(env->is_restir_temporal());
++	CHECK(env->is_restir_denoise());
++	env->set_restir_candidates(100);
++	CHECK(env->get_restir_candidates() == 32);
++	env->set_restir_spatial_samples(-1);
++	CHECK(env->get_restir_spatial_samples() == 0);
++	env->set_restir_enabled(true);
++	CHECK(env->is_restir_enabled());
++}
++
++TEST_CASE("[Mariner][E20] ReSTIR light grid and light remapping") {
++	LocalVector<RenderRestirDI::Light> lights;
++	lights.push_back(make_light(Vector3(0, 1, 0), 2.0f)); // 0: at the camera.
++	lights.push_back(make_light(Vector3(10, 1, 0), 2.0f)); // 1: 10 m away.
++	lights.push_back(make_light(Vector3(0, 1, 0), 30.0f)); // 2: large range.
++	RenderRestirDI::Grid grid;
++	RenderRestirDI::build_grid(lights, Vector3(0, 14, 0), 1000.0f, grid); // Camera high above (the grid follows the lights).
++	REQUIRE(grid.size.x > 0);
++	CHECK(grid.cell_size > 0.0f);
++	// The grid covers the union of the light spheres: 60 m across (light 2).
++	CHECK(grid.size.x * grid.cell_size >= 59.9f);
++	// Outside every light: no cell (no light).
++	CHECK(cell_lights(grid, Vector3(0, 40, 0)).is_empty());
++
++	// Every light that reaches a point is listed in its cell (no light missed), far lights are not.
++	Vector<uint32_t> at_camera = cell_lights(grid, Vector3(0.5, 0.5, 0.5));
++	CHECK(at_camera.has(0));
++	CHECK(at_camera.has(2));
++	CHECK_FALSE(at_camera.has(1));
++	Vector<uint32_t> near_far = cell_lights(grid, Vector3(10.5, 1.0, 0.5));
++	CHECK(near_far.has(1));
++	CHECK(near_far.has(2));
++	CHECK_FALSE(near_far.has(0));
++	// Points of all lights' ranges on a ring around light 1: always listed.
++	for (int i = 0; i < 16; i++) {
++		const float a = Math::TAU * i / 16.0f;
++		CHECK(cell_lights(grid, Vector3(10.0f + Math::cos(a) * 1.9f, 1.0f, Math::sin(a) * 1.9f)).has(1));
++	}
++
++	// No lights: no grid.
++	LocalVector<RenderRestirDI::Light> none;
++	RenderRestirDI::build_grid(none, Vector3(), 1000.0f, grid);
++	CHECK(grid.size == Vector3i());
++
++	// Lights are matched between frames by their instance.
++	LocalVector<uint64_t> previous;
++	previous.push_back(10);
++	previous.push_back(20);
++	previous.push_back(30);
++	LocalVector<uint64_t> current;
++	current.push_back(30);
++	current.push_back(10);
++	current.push_back(40);
++	LocalVector<uint32_t> remap;
++	RenderRestirDI::build_remap(previous, current, remap);
++	REQUIRE(remap.size() == 3);
++	CHECK(remap[0] == 1);
++	CHECK(remap[1] == uint32_t(RenderRestirDI::INVALID_LIGHT));
++	CHECK(remap[2] == 0);
++}
++
++} // namespace TestMarinerE20
+-- 
+2.43.0
+

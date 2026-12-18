@@ -1,0 +1,710 @@
+From b3c55b492f02d6b04b1c29cb1077a962d02ab60b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 3 Nov 2026 18:24:57 +0000
+Subject: [PATCH] Mariner E12 DG-F: raytracing-only stand-ins and partial
+ opacity for rays (flora in DDGI)
+
+- GeometryInstance3D.raytracing_mode: Default / Raytracing Only (not drawn, no shadow maps, not in SDFGI, skipped by
+  camera rays of the path tracer; for stand-ins of GPU-driven content such as Terra's forest, which is left out of the
+  raytracing scene) / Disabled (drawn, not in the raytracing scene: grass, clutter).
+  RenderingServer.instance_geometry_set_raytracing(); RendererSceneCull: InstanceData FLAG_RAYTRACING_ONLY / _DISABLED,
+  no draw / shadow casting for stand-ins (can_cast_shadows, FLAG_CAST_SHADOWS cleared), raytracing culling honours both.
+- GeometryInstance3D.raytracing_opacity: share of rays stopped per surface (canopy stand-ins, nets, rigging).
+  RenderGeometryInstance::set_raytracing_data(); the TLAS instance gets the transmission in bits 24-31 of
+  RT_InstanceData::layer_mask, RT_GEOM_FLAG_RAYTRACING_ONLY, and is non-opaque (candidates) when either applies;
+  pt_alpha_test() in the DDGI ray pass and the path tracer decides per ray and triangle (hashed seed per ray).
+- Lavapipe (engine/tests/e12/flora_proxy.gd): a stand-in canopy over a box (sky light only): box / box in the open
+  0.80 (opacity 1), 0.91 (0.5), 1.04 (0); stand-ins add nothing to the raster image (no draw, no shadow map); a drawn
+  roof with raytracing disabled does not shade GI (1.00 vs 0.77); the path tracer shows the sky behind a stand-in.
+- Tests: [Mariner][E12].
+---
+ doc/classes/GeometryInstance3D.xml            | 15 ++++++
+ doc/classes/RenderingServer.xml               | 18 +++++++
+ scene/3d/visual_instance_3d.cpp               | 28 +++++++++++
+ scene/3d/visual_instance_3d.h                 | 14 ++++++
+ .../rendering/renderer_geometry_instance.h    |  8 +++
+ .../forward_clustered/render_raytracing.cpp   | 26 ++++++++--
+ .../forward_clustered/render_raytracing.h     |  8 +++
+ .../shaders/raytracing/ddgi_trace.glsl        | 17 ++++++-
+ .../shaders/raytracing/pathtracer.glsl        | 21 +++++++-
+ .../raytracing/pathtracer_scene_inc.glsl      |  3 ++
+ servers/rendering/renderer_scene_cull.cpp     | 50 +++++++++++++++++--
+ servers/rendering/renderer_scene_cull.h       |  7 +++
+ servers/rendering/rendering_method.h          |  1 +
+ servers/rendering/rendering_server.cpp        |  5 ++
+ servers/rendering/rendering_server.h          |  2 +
+ servers/rendering/rendering_server_default.h  |  1 +
+ servers/rendering/rendering_server_enums.h    |  7 +++
+ tests/mariner/test_mariner_ddgi.cpp           | 23 +++++++++
+ 18 files changed, 243 insertions(+), 11 deletions(-)
+
+diff --git a/doc/classes/GeometryInstance3D.xml b/doc/classes/GeometryInstance3D.xml
+index 30061387b..a9a6757e4 100644
+--- a/doc/classes/GeometryInstance3D.xml
++++ b/doc/classes/GeometryInstance3D.xml
+@@ -66,6 +66,12 @@
+ 			The material override for the whole geometry.
+ 			If a material is assigned to this property, it will be used instead of any material set in any material slot of the mesh.
+ 		</member>
++		<member name="raytracing_mode" type="int" setter="set_raytracing_mode" getter="get_raytracing_mode" enum="GeometryInstance3D.RaytracingMode" default="0">
++			How this instance takes part in the raytracing scene of viewports with [member Viewport.raytracing_scene_enabled] (DDGI, the path tracer, compositor effects). [constant RAYTRACING_MODE_ONLY] makes a stand-in that only rays see: it is not drawn, casts no shadow maps and is skipped by camera rays of the path tracer (simple shapes for a forest, a crowd, things drawn by GPU-driven systems that are left out of the raytracing scene). [constant RAYTRACING_MODE_DISABLED] keeps a drawn instance out of the raytracing scene (grass, small clutter, effects). Mariner engine patch E12.
++		</member>
++		<member name="raytracing_opacity" type="float" setter="set_raytracing_opacity" getter="get_raytracing_opacity" default="1.0">
++			Share of the rays this instance stops in the raytracing scene, per surface crossed and decided per ray: [code]1.0[/code] opaque, [code]0.5[/code] lets half of the rays through (a canopy stand-in, nets, rigging, railings). Values below [code]1.0[/code] make ray queries test the instance's triangles one by one, which costs more. Mariner engine patch E12.
++		</member>
+ 		<member name="shadow_cache_mode" type="int" setter="set_shadow_cache_mode" getter="get_shadow_cache_mode" enum="GeometryInstance3D.ShadowCacheMode" default="0">
+ 			How this instance takes part in the directional shadow cache (Forward+, [member ProjectSettings.rendering/lights_and_shadows/directional_shadow/cache]). [constant SHADOW_CACHE_MODE_AUTO] fits most objects; use [constant SHADOW_CACHE_MODE_DYNAMIC] for an object that moves in jumps, and [constant SHADOW_CACHE_MODE_STATIC] for wind-animated vegetation whose swaying shadow is not needed.
+ 			[b]Note:[/b] Mariner fork (patch E10).
+@@ -119,6 +125,15 @@
+ 		<constant name="SHADOW_CACHE_MODE_DYNAMIC" value="2" enum="ShadowCacheMode">
+ 			Never cached: drawn into the directional shadow every frame.
+ 		</constant>
++		<constant name="RAYTRACING_MODE_DEFAULT" value="0" enum="RaytracingMode">
++			Drawn and in the raytracing scene.
++		</constant>
++		<constant name="RAYTRACING_MODE_ONLY" value="1" enum="RaytracingMode">
++			Only in the raytracing scene: not drawn, no shadow maps, not seen by camera rays of the path tracer.
++		</constant>
++		<constant name="RAYTRACING_MODE_DISABLED" value="2" enum="RaytracingMode">
++			Drawn, but not in the raytracing scene.
++		</constant>
+ 		<constant name="GI_MODE_DISABLED" value="0" enum="GIMode">
+ 			Disabled global illumination mode. Use for dynamic objects that do not contribute to global illumination (such as characters). When using [VoxelGI] and SDFGI, the geometry will [i]receive[/i] indirect lighting and reflections but the geometry will not be considered in GI baking.
+ 		</constant>
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index 82705b0b8..5363d6162 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -2019,6 +2019,15 @@
+ 				Sets a material that will override the material for all surfaces on the mesh associated with this instance. Equivalent to [member GeometryInstance3D.material_override].
+ 			</description>
+ 		</method>
++		<method name="instance_geometry_set_raytracing">
++			<return type="void" />
++			<param index="0" name="instance" type="RID" />
++			<param index="1" name="mode" type="int" enum="RenderingServer.RaytracingMode" />
++			<param index="2" name="opacity" type="float" />
++			<description>
++				Sets how the instance takes part in raytracing scenes and the share of rays it stops, see [member GeometryInstance3D.raytracing_mode] and [member GeometryInstance3D.raytracing_opacity].
++			</description>
++		</method>
+ 		<method name="instance_geometry_set_shader_parameter">
+ 			<return type="void" />
+ 			<param index="0" name="instance" type="RID" />
+@@ -6161,6 +6170,15 @@
+ 		<constant name="SHADOW_CACHE_MODE_DYNAMIC" value="2" enum="ShadowCacheMode">
+ 			The instance is never cached: it is drawn into the directional shadow every frame.
+ 		</constant>
++		<constant name="RAYTRACING_MODE_DEFAULT" value="0" enum="RaytracingMode">
++			Drawn and in the raytracing scene.
++		</constant>
++		<constant name="RAYTRACING_MODE_ONLY" value="1" enum="RaytracingMode">
++			Only in the raytracing scene: not drawn, no shadow maps.
++		</constant>
++		<constant name="RAYTRACING_MODE_DISABLED" value="2" enum="RaytracingMode">
++			Drawn, not in the raytracing scene.
++		</constant>
+ 		<constant name="VISIBILITY_RANGE_FADE_DISABLED" value="0" enum="VisibilityRangeFadeMode" keywords="LOD_FADE_DISABLED">
+ 			Disable visibility range fading for the given instance.
+ 		</constant>
+diff --git a/scene/3d/visual_instance_3d.cpp b/scene/3d/visual_instance_3d.cpp
+index 0900bc591..401a1f4b5 100644
+--- a/scene/3d/visual_instance_3d.cpp
++++ b/scene/3d/visual_instance_3d.cpp
+@@ -389,6 +389,24 @@ GeometryInstance3D::ShadowCacheMode GeometryInstance3D::get_shadow_cache_mode()
+ 	return shadow_cache_mode;
+ }
+ 
++void GeometryInstance3D::set_raytracing_mode(RaytracingMode p_mode) {
++	raytracing_mode = p_mode;
++	RS::get_singleton()->instance_geometry_set_raytracing(get_instance(), (RSE::RaytracingMode)p_mode, raytracing_opacity);
++}
++
++GeometryInstance3D::RaytracingMode GeometryInstance3D::get_raytracing_mode() const {
++	return raytracing_mode;
++}
++
++void GeometryInstance3D::set_raytracing_opacity(float p_opacity) {
++	raytracing_opacity = CLAMP(p_opacity, 0.0f, 1.0f);
++	RS::get_singleton()->instance_geometry_set_raytracing(get_instance(), (RSE::RaytracingMode)raytracing_mode, raytracing_opacity);
++}
++
++float GeometryInstance3D::get_raytracing_opacity() const {
++	return raytracing_opacity;
++}
++
+ void GeometryInstance3D::set_extra_cull_margin(float p_margin) {
+ 	ERR_FAIL_COND(p_margin < 0);
+ 	extra_cull_margin = p_margin;
+@@ -566,6 +584,10 @@ void GeometryInstance3D::_bind_methods() {
+ 
+ 	ClassDB::bind_method(D_METHOD("set_shadow_cache_mode", "mode"), &GeometryInstance3D::set_shadow_cache_mode);
+ 	ClassDB::bind_method(D_METHOD("get_shadow_cache_mode"), &GeometryInstance3D::get_shadow_cache_mode);
++	ClassDB::bind_method(D_METHOD("set_raytracing_mode", "mode"), &GeometryInstance3D::set_raytracing_mode);
++	ClassDB::bind_method(D_METHOD("get_raytracing_mode"), &GeometryInstance3D::get_raytracing_mode);
++	ClassDB::bind_method(D_METHOD("set_raytracing_opacity", "opacity"), &GeometryInstance3D::set_raytracing_opacity);
++	ClassDB::bind_method(D_METHOD("get_raytracing_opacity"), &GeometryInstance3D::get_raytracing_opacity);
+ 
+ 	ClassDB::bind_method(D_METHOD("set_lod_bias", "bias"), &GeometryInstance3D::set_lod_bias);
+ 	ClassDB::bind_method(D_METHOD("get_lod_bias"), &GeometryInstance3D::get_lod_bias);
+@@ -619,6 +641,8 @@ void GeometryInstance3D::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "transparency", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_transparency", "get_transparency");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "cast_shadow", PROPERTY_HINT_ENUM, "Off,On,Double-Sided,Shadows Only"), "set_cast_shadows_setting", "get_cast_shadows_setting");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "shadow_cache_mode", PROPERTY_HINT_ENUM, "Auto,Static,Dynamic"), "set_shadow_cache_mode", "get_shadow_cache_mode");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "raytracing_mode", PROPERTY_HINT_ENUM, "Default,Raytracing Only,Disabled"), "set_raytracing_mode", "get_raytracing_mode");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "raytracing_opacity", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_raytracing_opacity", "get_raytracing_opacity");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "extra_cull_margin", PROPERTY_HINT_RANGE, "0,16384,0.01,suffix:m"), "set_extra_cull_margin", "get_extra_cull_margin");
+ 	ADD_PROPERTY(PropertyInfo(Variant::AABB, "custom_aabb", PROPERTY_HINT_NONE, "suffix:m"), "set_custom_aabb", "get_custom_aabb");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lod_bias", PROPERTY_HINT_RANGE, "0.001,128,0.001"), "set_lod_bias", "get_lod_bias");
+@@ -647,6 +671,10 @@ void GeometryInstance3D::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(SHADOW_CACHE_MODE_STATIC);
+ 	BIND_ENUM_CONSTANT(SHADOW_CACHE_MODE_DYNAMIC);
+ 
++	BIND_ENUM_CONSTANT(RAYTRACING_MODE_DEFAULT);
++	BIND_ENUM_CONSTANT(RAYTRACING_MODE_ONLY);
++	BIND_ENUM_CONSTANT(RAYTRACING_MODE_DISABLED);
++
+ 	BIND_ENUM_CONSTANT(GI_MODE_DISABLED);
+ 	BIND_ENUM_CONSTANT(GI_MODE_STATIC);
+ 	BIND_ENUM_CONSTANT(GI_MODE_DYNAMIC);
+diff --git a/scene/3d/visual_instance_3d.h b/scene/3d/visual_instance_3d.h
+index 52335ee4c..0f78bbf63 100644
+--- a/scene/3d/visual_instance_3d.h
++++ b/scene/3d/visual_instance_3d.h
+@@ -127,9 +127,18 @@ public:
+ 		SHADOW_CACHE_MODE_DYNAMIC = RSE::SHADOW_CACHE_MODE_DYNAMIC,
+ 	};
+ 
++	// Mariner E12 DG-F: raytracing scene membership.
++	enum RaytracingMode {
++		RAYTRACING_MODE_DEFAULT = RSE::RAYTRACING_MODE_DEFAULT,
++		RAYTRACING_MODE_ONLY = RSE::RAYTRACING_MODE_ONLY,
++		RAYTRACING_MODE_DISABLED = RSE::RAYTRACING_MODE_DISABLED,
++	};
++
+ private:
+ 	ShadowCastingSetting shadow_casting_setting = SHADOW_CASTING_SETTING_ON;
+ 	ShadowCacheMode shadow_cache_mode = SHADOW_CACHE_MODE_AUTO;
++	RaytracingMode raytracing_mode = RAYTRACING_MODE_DEFAULT;
++	float raytracing_opacity = 1.0;
+ 	Ref<Material> material_override;
+ 	Ref<Material> material_overlay;
+ 
+@@ -168,6 +177,10 @@ public:
+ 
+ 	void set_shadow_cache_mode(ShadowCacheMode p_mode);
+ 	ShadowCacheMode get_shadow_cache_mode() const;
++	void set_raytracing_mode(RaytracingMode p_mode);
++	RaytracingMode get_raytracing_mode() const;
++	void set_raytracing_opacity(float p_opacity);
++	float get_raytracing_opacity() const;
+ 
+ 	void set_transparency(float p_transparency);
+ 	float get_transparency() const;
+@@ -231,3 +244,4 @@ VARIANT_ENUM_CAST(GeometryInstance3D::GIMode);
+ VARIANT_ENUM_CAST(GeometryInstance3D::LightmapScale);
+ VARIANT_ENUM_CAST(GeometryInstance3D::VisibilityRangeFadeMode);
+ VARIANT_ENUM_CAST(GeometryInstance3D::ShadowCacheMode);
++VARIANT_ENUM_CAST(GeometryInstance3D::RaytracingMode);
+diff --git a/servers/rendering/renderer_geometry_instance.h b/servers/rendering/renderer_geometry_instance.h
+index 7c7991e19..d852cb68c 100644
+--- a/servers/rendering/renderer_geometry_instance.h
++++ b/servers/rendering/renderer_geometry_instance.h
+@@ -61,6 +61,8 @@ public:
+ 	virtual void set_lightmap_capture(const Color *p_sh9) = 0;
+ 	virtual void set_instance_shader_uniforms_offset(int32_t p_offset) = 0;
+ 	virtual void set_cast_double_sided_shadows(bool p_enable) = 0;
++	// Mariner E12 DG-F: only in the raytracing scene (not drawn); share of rays the instance stops there (1: opaque).
++	virtual void set_raytracing_data(bool p_only, float p_opacity) {}
+ 
+ 	virtual void reset_motion_vectors() = 0;
+ 
+@@ -108,6 +110,8 @@ public:
+ 
+ 	float parent_fade_alpha = 1.0;
+ 	float force_alpha = 1.0;
++	float raytracing_opacity = 1.0; // Mariner E12 DG-F.
++	bool raytracing_only = false;
+ 
+ 	int32_t shader_uniforms_offset = -1;
+ 
+@@ -148,6 +152,10 @@ public:
+ 	virtual void set_use_dynamic_gi(bool p_enable) override;
+ 	virtual void set_instance_shader_uniforms_offset(int32_t p_offset) override;
+ 	virtual void set_cast_double_sided_shadows(bool p_enable) override;
++	virtual void set_raytracing_data(bool p_only, float p_opacity) override {
++		raytracing_only = p_only;
++		raytracing_opacity = p_opacity;
++	}
+ 
+ 	virtual void reset_motion_vectors() override;
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_raytracing.cpp b/servers/rendering/renderer_rd/forward_clustered/render_raytracing.cpp
+index 97819b4e9..7c46bd37b 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_raytracing.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_raytracing.cpp
+@@ -1134,6 +1134,7 @@ void RenderRaytracing::build_scene(const RenderDataRD *p_render_data) {
+ 		uint32_t inst_flags;
+ 		uint8_t mask;
+ 		uint32_t layer_mask;
++		uint32_t geom_flags = 0;
+ 	};
+ 	LocalVector<PendingMMSurface> pending_mm_surfaces;
+ 
+@@ -1169,6 +1170,18 @@ void RenderRaytracing::build_scene(const RenderDataRD *p_render_data) {
+ 			continue;
+ 		}
+ 		const uint8_t mask = _rt_instance_mask(inst->layer_mask);
++		// Mariner E12 DG-F: stand-ins only for rays and partly transparent instances (canopies, nets) give candidates
++		// to the ray queries (stochastic transmission in pt_alpha_test()).
++		const uint32_t transmission = uint32_t(Math::round(CLAMP(1.0f - inst->raytracing_opacity, 0.0f, 1.0f) * 255.0f));
++		const uint32_t rt_layer_mask = (inst->layer_mask & RT_LAYER_MASK_LAYERS) | (transmission << RT_LAYER_MASK_TRANSMISSION_SHIFT);
++		const uint32_t rt_geom_flags = inst->raytracing_only ? uint32_t(RT_GEOM_FLAG_RAYTRACING_ONLY) : 0u;
++		const bool rt_candidates = inst->raytracing_only || transmission > 0;
++		auto rt_inst_flags = [rt_candidates](uint32_t p_flags) -> uint32_t {
++			if (!rt_candidates) {
++				return p_flags;
++			}
++			return (p_flags & ~uint32_t(RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_OPAQUE_BIT)) | RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_NO_OPAQUE_BIT;
++		};
+ 
+ 		if (inst->data->base_type == RSE::INSTANCE_MULTIMESH) {
+ 			RID mm_rid = inst->data->base;
+@@ -1202,9 +1215,10 @@ void RenderRaytracing::build_scene(const RenderDataRD *p_render_data) {
+ 				pending.surface_counter = mesh_storage->mesh_surface_get_rt_invalidation_counter(surf->surface);
+ 				pending.transform = inst->transform;
+ 				pending.material = _process_material(resolve_material(surf, mesh), surf->shader ? surf->shader->cull_mode : RSE::CULL_MODE_BACK, alpha_tested);
+-				pending.inst_flags = _rt_instance_flags(surf->shader, alpha_tested || (pending.material.flags & RT_MAT_FLAG_DIELECTRIC));
++				pending.inst_flags = rt_inst_flags(_rt_instance_flags(surf->shader, alpha_tested || (pending.material.flags & RT_MAT_FLAG_DIELECTRIC)));
++				pending.geom_flags = rt_geom_flags;
+ 				pending.mask = mask;
+-				pending.layer_mask = inst->layer_mask;
++				pending.layer_mask = rt_layer_mask;
+ 				pending_mm_surfaces.push_back(pending);
+ 			}
+ 			continue;
+@@ -1238,9 +1252,10 @@ void RenderRaytracing::build_scene(const RenderDataRD *p_render_data) {
+ 			bool alpha_tested = surf->shader && surf->shader->uses_alpha_clip;
+ 			const RT_MaterialData &mat = _process_material(resolve_material(surf, mesh), surf->shader ? surf->shader->cull_mode : RSE::CULL_MODE_BACK, alpha_tested);
+ 			RT_InstanceData geom = surf_data->geometry;
+-			geom.layer_mask = inst->layer_mask;
++			geom.layer_mask = rt_layer_mask;
++			geom.flags |= rt_geom_flags;
+ 			Transform3D xform = surf_data->is_compressed ? inst->transform * surf_data->aabb_transform : inst->transform;
+-			push_instance(surf_data->blas, xform, geom, mat, _rt_instance_flags(surf->shader, alpha_tested || (mat.flags & RT_MAT_FLAG_DIELECTRIC)), mask);
++			push_instance(surf_data->blas, xform, geom, mat, rt_inst_flags(_rt_instance_flags(surf->shader, alpha_tested || (mat.flags & RT_MAT_FLAG_DIELECTRIC))), mask);
+ 		}
+ 	}
+ 
+@@ -1255,6 +1270,7 @@ void RenderRaytracing::build_scene(const RenderDataRD *p_render_data) {
+ 		if (_build_merged_mm_blas(pending.mm_rid, pending.mm_gpu_buffer, pending.mesh_surface, pending.mm_count, pending.surf->surface_index, pending.surface_counter, compute_list, dirty_blas_list, dirty_blas_update_list, &merged_sd)) {
+ 			RT_InstanceData geom = merged_sd.geometry;
+ 			geom.layer_mask = pending.layer_mask;
++			geom.flags |= pending.geom_flags;
+ 			geom.multimesh_address = mm_address + uint64_t(mm_cur_offset) * mm_stride * sizeof(float);
+ 			geom.mm_stride = mm_stride;
+ 			geom.mm_color_offset = mesh_storage->multimesh_get_color_offset(pending.mm_rid);
+@@ -1280,7 +1296,7 @@ void RenderRaytracing::build_scene(const RenderDataRD *p_render_data) {
+ 		}
+ 		RT_InstanceData geom = surf_data->geometry;
+ 		geom.layer_mask = pending.layer_mask;
+-		geom.flags |= RT_GEOM_FLAG_MULTIMESH_INSTANCE;
++		geom.flags |= RT_GEOM_FLAG_MULTIMESH_INSTANCE | pending.geom_flags;
+ 		geom.mm_vertices_per_instance = 0;
+ 		geom.mm_stride = mm_stride;
+ 		geom.mm_color_offset = mesh_storage->multimesh_get_color_offset(pending.mm_rid);
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_raytracing.h b/servers/rendering/renderer_rd/forward_clustered/render_raytracing.h
+index 28e0a2e64..b4b16a975 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_raytracing.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_raytracing.h
+@@ -149,6 +149,14 @@ enum {
+ 	RT_GEOM_FLAG_DEFORMED = 4u, // Skinned / blend shape mesh (vertices copied each frame).
+ 	RT_GEOM_FLAG_MULTIMESH = 8u, // Merged MultiMesh (all instances in one BLAS, MultiMesh-space positions).
+ 	RT_GEOM_FLAG_MULTIMESH_INSTANCE = 16u, // One MultiMesh instance per TLAS instance (large MultiMeshes).
++	RT_GEOM_FLAG_RAYTRACING_ONLY = 32u, // Mariner E12 DG-F: stand-in that is not drawn (camera rays of the path tracer skip it).
++};
++
++// Mariner E12 DG-F: RT_InstanceData::layer_mask holds the render layers in bits 0-19 and the share of rays an instance
++// lets through (1 - GeometryInstance3D.raytracing_opacity, 0..255) in bits 24-31.
++enum {
++	RT_LAYER_MASK_LAYERS = 0xFFFFFu,
++	RT_LAYER_MASK_TRANSMISSION_SHIFT = 24u,
+ };
+ 
+ class RenderRaytracing {
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl
+index 780e8361a..bc18e6cb6 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/ddgi_trace.glsl
+@@ -145,12 +145,26 @@ vec4 sample_material_texture(uint tex_idx, vec2 uv, uint mat_flags, float lod) {
+ 	return textureLod(sampler2D(rt_textures[nonuniformEXT(tex_idx)], material_sampler), uv, lod);
+ }
+ 
++// Per ray state for pt_alpha_test() (DG-F): seed of the stochastic transmission, camera ray (stand-ins skipped).
++uint pt_transmission_seed = 0u;
++bool pt_camera_ray = false;
++
+ bool pt_alpha_test(uint inst, uint prim, vec2 candidate_bary) {
++	// Mariner E12 DG-F: stand-ins only for rays are invisible to camera rays; partly transparent instances
++	// (canopies, nets) let a share of the rays through, decided per ray and triangle.
++	GeometryData g = geometries[inst];
++	if (pt_camera_ray && (g.flags & GEOM_FLAG_RAYTRACING_ONLY) != 0u) {
++		return false;
++	}
++	uint transmission = g.layer_mask >> GEOM_TRANSMISSION_SHIFT;
++	if (transmission != 0u && (pcg_hash(pt_transmission_seed ^ (inst * 0x9E3779B9u) ^ (prim * 0x85EBCA6Bu)) >> 24u) < transmission) {
++		return false;
++	}
+ 	MaterialData mat = materials[inst];
+ 	if (mat.alpha_scissor <= 0.0) {
+ 		return true;
+ 	}
+-	GeometryData geom = geometries[inst];
++	GeometryData geom = g;
+ 	vec3 bary = vec3(1.0 - candidate_bary.x - candidate_bary.y, candidate_bary.x, candidate_bary.y);
+ 	uint i0, i1, i2;
+ 	get_triangle_indices_ex(geom, prim, i0, i1, i2);
+@@ -310,6 +324,7 @@ void main() {
+ 
+ 	vec3 radiance;
+ 	float dist;
++	pt_transmission_seed = pcg_hash(slot_index * 7919u + ray_index * 104729u + floatBitsToUint(d.ray_rotation[0][0]));
+ 	RayHit r = trace_closest_two_sided(origin, dir, params.ray_length);
+ 	if (!r.hit) {
+ 		radiance = ambient_radiance(dir, 0.5); // Prefiltered a little: a sun disk in the sky would flicker.
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/pathtracer.glsl b/servers/rendering/renderer_rd/shaders/raytracing/pathtracer.glsl
+index c9f28c0a6..993b633fd 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/pathtracer.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/pathtracer.glsl
+@@ -135,12 +135,26 @@ vec4 sample_material_texture(uint tex_idx, vec2 uv, uint mat_flags, float lod) {
+ 	return textureLod(sampler2D(rt_textures[nonuniformEXT(tex_idx)], material_sampler), uv, lod);
+ }
+ 
++// Per ray state for pt_alpha_test() (DG-F): seed of the stochastic transmission, camera ray (stand-ins skipped).
++uint pt_transmission_seed = 0u;
++bool pt_camera_ray = false;
++
+ bool pt_alpha_test(uint inst, uint prim, vec2 candidate_bary) {
++	// Mariner E12 DG-F: stand-ins only for rays are invisible to camera rays; partly transparent instances
++	// (canopies, nets) let a share of the rays through, decided per ray and triangle.
++	GeometryData g = geometries[inst];
++	if (pt_camera_ray && (g.flags & GEOM_FLAG_RAYTRACING_ONLY) != 0u) {
++		return false;
++	}
++	uint transmission = g.layer_mask >> GEOM_TRANSMISSION_SHIFT;
++	if (transmission != 0u && (pcg_hash(pt_transmission_seed ^ (inst * 0x9E3779B9u) ^ (prim * 0x85EBCA6Bu)) >> 24u) < transmission) {
++		return false;
++	}
+ 	MaterialData mat = materials[inst];
+ 	if (mat.alpha_scissor <= 0.0) {
+ 		return true;
+ 	}
+-	GeometryData geom = geometries[inst];
++	GeometryData geom = g;
+ 	vec3 bary = vec3(1.0 - candidate_bary.x - candidate_bary.y, candidate_bary.x, candidate_bary.y);
+ 	uint i0, i1, i2;
+ 	get_triangle_indices_ex(geom, prim, i0, i1, i2);
+@@ -528,7 +542,10 @@ vec4 trace_path(uvec2 pixel, uint sample_idx, CameraMedium cam) {
+ 	float water_level = cam.level;
+ 
+ 	[[dont_unroll]] for (uint event = 0u; event < max_bounces + 6u; event++) {
++		pt_camera_ray = event == 0u;
++		pt_transmission_seed = pcg_hash(rng ^ (event * 0x632BE5ABu));
+ 		RayHit r = trace_closest(origin, dir, ray_length);
++		pt_camera_ray = false;
+ 		bool primary = event == 0u;
+ 
+ 		if (in_water) {
+@@ -830,7 +847,9 @@ void main() {
+ 		if ((flags & PT_FLAG_WRITE_DEPTH) != 0u) {
+ 			vec3 o, d;
+ 			primary_ray(vec2(pixel) + 0.5, o, d);
++			pt_camera_ray = true;
+ 			RayHit r = trace_closest(o, d, params.config2.y);
++			pt_camera_ray = false;
+ 			float depth = 0.0;
+ 			if (r.hit) {
+ 				mat4 view_mat = transpose(mat4(scene_data_block.data.view_matrix[0], scene_data_block.data.view_matrix[1], scene_data_block.data.view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
+diff --git a/servers/rendering/renderer_rd/shaders/raytracing/pathtracer_scene_inc.glsl b/servers/rendering/renderer_rd/shaders/raytracing/pathtracer_scene_inc.glsl
+index 3e02a411d..ca31b1a92 100644
+--- a/servers/rendering/renderer_rd/shaders/raytracing/pathtracer_scene_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/raytracing/pathtracer_scene_inc.glsl
+@@ -18,6 +18,9 @@ const uint GEOM_FLAG_COMPRESSED = 1u;
+ const uint GEOM_FLAG_DEFORMED = 4u;
+ const uint GEOM_FLAG_MULTIMESH = 8u;
+ const uint GEOM_FLAG_MULTIMESH_INSTANCE = 16u;
++const uint GEOM_FLAG_RAYTRACING_ONLY = 32u; // Mariner E12 DG-F: stand-in that is not drawn.
++// GeometryData.layer_mask: render layers in bits 0-19, share of rays let through (0..255) in bits 24-31 (DG-F).
++const uint GEOM_TRANSMISSION_SHIFT = 24u;
+ 
+ const uint MAT_FLAG_HAS_NORMAL_MAP = 1u;
+ const uint MAT_FLAG_HAS_EMISSION_TEX = 2u;
+diff --git a/servers/rendering/renderer_scene_cull.cpp b/servers/rendering/renderer_scene_cull.cpp
+index ea06b96e8..ad1564556 100644
+--- a/servers/rendering/renderer_scene_cull.cpp
++++ b/servers/rendering/renderer_scene_cull.cpp
+@@ -736,6 +736,7 @@ void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
+ 				geom->geometry_instance = scene_render->geometry_instance_create(p_base);
+ 
+ 				ERR_FAIL_NULL(geom->geometry_instance);
++				geom->geometry_instance->set_raytracing_data(instance->raytracing_mode == RSE::RAYTRACING_MODE_ONLY, instance->raytracing_opacity); // Mariner E12 DG-F.
+ 
+ 				geom->geometry_instance->set_skeleton(instance->skeleton);
+ 				geom->geometry_instance->set_material_override(instance->material_override);
+@@ -1362,6 +1363,45 @@ void RendererSceneCull::instance_geometry_set_shadow_cache_mode(RID p_instance,
+ 	instance->version_frame = RSG::rasterizer->get_frame_number();
+ }
+ 
++void RendererSceneCull::instance_geometry_set_raytracing(RID p_instance, RSE::RaytracingMode p_mode, float p_opacity) {
++	Instance *instance = instance_owner.get_or_null(p_instance);
++	ERR_FAIL_NULL(instance);
++	ERR_FAIL_INDEX(int(p_mode), int(RSE::RAYTRACING_MODE_DISABLED) + 1);
++	const bool only_changed = (instance->raytracing_mode == RSE::RAYTRACING_MODE_ONLY) != (p_mode == RSE::RAYTRACING_MODE_ONLY);
++	instance->raytracing_mode = p_mode;
++	instance->raytracing_opacity = CLAMP(p_opacity, 0.0f, 1.0f);
++	if (instance->scenario && instance->array_index >= 0) {
++		_update_instance_data_raytracing_flags(instance, instance->scenario->instance_data[instance->array_index]);
++	}
++	if (((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) && instance->base_data) {
++		InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(instance->base_data);
++		if (geom->geometry_instance) {
++			geom->geometry_instance->set_raytracing_data(instance->raytracing_mode == RSE::RAYTRACING_MODE_ONLY, instance->raytracing_opacity);
++		}
++	}
++	if (only_changed) {
++		_instance_queue_update(instance, false, true); // Shadow casting (can_cast_shadows) depends on the mode.
++	}
++}
++
++void RendererSceneCull::_update_instance_data_raytracing_flags(const Instance *p_instance, InstanceData &r_idata) {
++	r_idata.flags &= ~(InstanceData::FLAG_RAYTRACING_ONLY | InstanceData::FLAG_RAYTRACING_DISABLED);
++	if (p_instance->raytracing_mode == RSE::RAYTRACING_MODE_ONLY) {
++		r_idata.flags |= InstanceData::FLAG_RAYTRACING_ONLY;
++		r_idata.flags &= ~(InstanceData::FLAG_CAST_SHADOWS | InstanceData::FLAG_CAST_SHADOWS_ONLY);
++	} else {
++		if (p_instance->raytracing_mode == RSE::RAYTRACING_MODE_DISABLED) {
++			r_idata.flags |= InstanceData::FLAG_RAYTRACING_DISABLED;
++		}
++		if (p_instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF) {
++			r_idata.flags |= InstanceData::FLAG_CAST_SHADOWS;
++		}
++		if (p_instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY) {
++			r_idata.flags |= InstanceData::FLAG_CAST_SHADOWS_ONLY;
++		}
++	}
++}
++
+ void RendererSceneCull::_update_instance_shadow_cache_class(Instance *p_instance) const {
+ 	bool dynamic = false;
+ 	if (((1 << p_instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) && p_instance->base_data) {
+@@ -1406,6 +1446,7 @@ void RendererSceneCull::instance_geometry_set_cast_shadows_setting(RID p_instanc
+ 		} else {
+ 			idata.flags &= ~InstanceData::FLAG_CAST_SHADOWS_ONLY;
+ 		}
++		_update_instance_data_raytracing_flags(instance, idata);
+ 	}
+ 
+ 	if ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK && instance->base_data) {
+@@ -1899,6 +1940,7 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
+ 		if (p_instance->redraw_if_visible) {
+ 			idata.flags |= InstanceData::FLAG_REDRAW_IF_VISIBLE;
+ 		}
++		_update_instance_data_raytracing_flags(p_instance, idata); // Mariner E12 DG-F.
+ 		// dirty flags should not be set here, since no pairing has happened
+ 		if (p_instance->baked_light) {
+ 			idata.flags |= InstanceData::FLAG_USES_BAKED_LIGHT;
+@@ -3036,7 +3078,7 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
+ #define OCCLUSION_CULLED (cull_data.occlusion_buffer != nullptr && (cull_data.scenario->instance_data[i].flags & InstanceData::FLAG_IGNORE_OCCLUSION_CULLING) == 0 && cull_data.occlusion_buffer->is_occluded(cull_data.scenario->instance_aabbs[i].bounds, cull_data.cam_transform.origin, inv_cam_transform, *cull_data.camera_matrix, z_near, is_orthogonal, cull_data.scenario->instance_data[i].occlusion_timeout))
+ 
+ 		if (!HIDDEN_BY_VISIBILITY_CHECKS) {
+-			if ((LAYER_CHECK && IN_FRUSTUM(cull_data.cull->frustum) && VIS_CHECK && !OCCLUSION_CULLED) || (cull_data.scenario->instance_data[i].flags & InstanceData::FLAG_IGNORE_ALL_CULLING)) {
++			if (!(idata.flags & InstanceData::FLAG_RAYTRACING_ONLY) && ((LAYER_CHECK && IN_FRUSTUM(cull_data.cull->frustum) && VIS_CHECK && !OCCLUSION_CULLED) || (cull_data.scenario->instance_data[i].flags & InstanceData::FLAG_IGNORE_ALL_CULLING))) {
+ 				in_frustum = true;
+ 				uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
+ 				if (base_type == RSE::INSTANCE_LIGHT) {
+@@ -3404,7 +3446,7 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
+ 			// cull mask are skipped; visibility ranges are respected like for drawing.
+ 			if (cull_data.cull->rt_enabled && (idata.layer_mask & cull_data.cull->rt_cull_mask)) {
+ 				uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
+-				if ((base_type == RSE::INSTANCE_MESH || base_type == RSE::INSTANCE_MULTIMESH) && !(idata.flags & InstanceData::FLAG_CAST_SHADOWS_ONLY)) {
++				if ((base_type == RSE::INSTANCE_MESH || base_type == RSE::INSTANCE_MULTIMESH) && !(idata.flags & (InstanceData::FLAG_CAST_SHADOWS_ONLY | InstanceData::FLAG_RAYTRACING_DISABLED))) {
+ 					bool rt_in_range = in_frustum || (cull_data.scenario->instance_aabbs[i].in_aabb(cull_data.cull->rt_aabb) && VIS_CHECK);
+ 					// When a visibility parent is still cross-fading its children, keep only the parent (a ray hits one LOD).
+ 					if (rt_in_range && idata.parent_array_index >= 0 && (cull_data.scenario->instance_data[idata.parent_array_index].flags & InstanceData::FLAG_VISIBILITY_DEPENDENCY_FADE_CHILDREN)) {
+@@ -3445,7 +3487,7 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
+ 						}
+ 					}
+ 				} else if ((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK) {
+-					if ((idata.flags & InstanceData::FLAG_USES_BAKED_LIGHT) && (cull_data.visible_layers & idata.layer_mask)) {
++					if ((idata.flags & InstanceData::FLAG_USES_BAKED_LIGHT) && !(idata.flags & InstanceData::FLAG_RAYTRACING_ONLY) && (cull_data.visible_layers & idata.layer_mask)) {
+ 						cull_result.sdfgi_region_geometry_instances[j].push_back(idata.instance_geometry);
+ 						mesh_visible = true;
+ 					}
+@@ -4445,7 +4487,7 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
+ 
+ 			p_instance->instance_uniforms.materials_start();
+ 
+-			if (p_instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_OFF) {
++			if (p_instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_OFF || p_instance->raytracing_mode == RSE::RAYTRACING_MODE_ONLY) {
+ 				can_cast_shadows = false;
+ 			}
+ 
+diff --git a/servers/rendering/renderer_scene_cull.h b/servers/rendering/renderer_scene_cull.h
+index 3783c7fbf..bbbea5e80 100644
+--- a/servers/rendering/renderer_scene_cull.h
++++ b/servers/rendering/renderer_scene_cull.h
+@@ -276,6 +276,8 @@ public:
+ 			FLAG_VISIBILITY_DEPENDENCY_FADE_CHILDREN = (1 << 22),
+ 			FLAG_GEOM_PROJECTOR_SOFTSHADOW_DIRTY = (1 << 23),
+ 			FLAG_IGNORE_ALL_CULLING = (1 << 24),
++			FLAG_RAYTRACING_ONLY = (1 << 25), // Mariner E12 DG-F: not drawn, no shadows, only in the raytracing scene.
++			FLAG_RAYTRACING_DISABLED = (1 << 26), // Mariner E12 DG-F: not in the raytracing scene.
+ 		};
+ 
+ 		uint32_t flags = 0;
+@@ -489,6 +491,9 @@ public:
+ 		uint64_t version_frame = 0;
+ 		RSE::ShadowCacheMode shadow_cache_mode = RSE::SHADOW_CACHE_MODE_AUTO;
+ 		bool shadow_cache_dynamic = false;
++		// Mariner E12 DG-F: raytracing scene membership and the share of rays the instance stops.
++		RSE::RaytracingMode raytracing_mode = RSE::RAYTRACING_MODE_DEFAULT;
++		float raytracing_opacity = 1.0;
+ 
+ 		InstanceBaseData *base_data = nullptr;
+ 
+@@ -1120,6 +1125,8 @@ public:
+ 	virtual void instance_geometry_set_flag(RID p_instance, RSE::InstanceFlags p_flags, bool p_enabled);
+ 	virtual void instance_geometry_set_cast_shadows_setting(RID p_instance, RSE::ShadowCastingSetting p_shadow_casting_setting);
+ 	virtual void instance_geometry_set_shadow_cache_mode(RID p_instance, RSE::ShadowCacheMode p_mode); // Mariner E10.
++	static void _update_instance_data_raytracing_flags(const Instance *p_instance, InstanceData &r_idata);
++	virtual void instance_geometry_set_raytracing(RID p_instance, RSE::RaytracingMode p_mode, float p_opacity); // Mariner E12 DG-F.
+ 
+ 	// Mariner E10 helpers (public for tests).
+ 	static uint64_t shadow_cache_mix(uint64_t p_value);
+diff --git a/servers/rendering/rendering_method.h b/servers/rendering/rendering_method.h
+index f3368bd90..f46bd364b 100644
+--- a/servers/rendering/rendering_method.h
++++ b/servers/rendering/rendering_method.h
+@@ -112,6 +112,7 @@ public:
+ 	virtual void instance_geometry_set_flag(RID p_instance, RSE::InstanceFlags p_flags, bool p_enabled) = 0;
+ 	virtual void instance_geometry_set_cast_shadows_setting(RID p_instance, RSE::ShadowCastingSetting p_shadow_casting_setting) = 0;
+ 	virtual void instance_geometry_set_shadow_cache_mode(RID p_instance, RSE::ShadowCacheMode p_mode) = 0; // Mariner E10.
++	virtual void instance_geometry_set_raytracing(RID p_instance, RSE::RaytracingMode p_mode, float p_opacity) = 0; // Mariner E12 DG-F.
+ 	virtual void instance_geometry_set_material_override(RID p_instance, RID p_material) = 0;
+ 	virtual void instance_geometry_set_material_overlay(RID p_instance, RID p_material) = 0;
+ 
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index 8d313bf8f..c917ed52f 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -3266,6 +3266,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("instance_geometry_set_flag", "instance", "flag", "enabled"), &RenderingServer::instance_geometry_set_flag);
+ 	ClassDB::bind_method(D_METHOD("instance_geometry_set_cast_shadows_setting", "instance", "shadow_casting_setting"), &RenderingServer::instance_geometry_set_cast_shadows_setting);
+ 	ClassDB::bind_method(D_METHOD("instance_geometry_set_shadow_cache_mode", "instance", "mode"), &RenderingServer::instance_geometry_set_shadow_cache_mode);
++	ClassDB::bind_method(D_METHOD("instance_geometry_set_raytracing", "instance", "mode", "opacity"), &RenderingServer::instance_geometry_set_raytracing);
+ 	ClassDB::bind_method(D_METHOD("instance_geometry_set_material_override", "instance", "material"), &RenderingServer::instance_geometry_set_material_override);
+ 	ClassDB::bind_method(D_METHOD("instance_geometry_set_material_overlay", "instance", "material"), &RenderingServer::instance_geometry_set_material_overlay);
+ 	ClassDB::bind_method(D_METHOD("instance_geometry_set_visibility_range", "instance", "min", "max", "min_margin", "max_margin", "fade_mode"), &RenderingServer::instance_geometry_set_visibility_range);
+@@ -3313,6 +3314,10 @@ void RenderingServer::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(RSE::SHADOW_CACHE_MODE_STATIC);
+ 	BIND_ENUM_CONSTANT(RSE::SHADOW_CACHE_MODE_DYNAMIC);
+ 
++	BIND_ENUM_CONSTANT(RSE::RAYTRACING_MODE_DEFAULT);
++	BIND_ENUM_CONSTANT(RSE::RAYTRACING_MODE_ONLY);
++	BIND_ENUM_CONSTANT(RSE::RAYTRACING_MODE_DISABLED);
++
+ 	BIND_ENUM_CONSTANT(RSE::VISIBILITY_RANGE_FADE_DISABLED);
+ 	BIND_ENUM_CONSTANT(RSE::VISIBILITY_RANGE_FADE_SELF);
+ 	BIND_ENUM_CONSTANT(RSE::VISIBILITY_RANGE_FADE_DEPENDENCIES);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 4078a2d3a..453bad62f 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -777,6 +777,7 @@ public:
+ 	virtual void instance_geometry_set_flag(RID p_instance, RSE::InstanceFlags p_flags, bool p_enabled) = 0;
+ 	virtual void instance_geometry_set_cast_shadows_setting(RID p_instance, RSE::ShadowCastingSetting p_shadow_casting_setting) = 0;
+ 	virtual void instance_geometry_set_shadow_cache_mode(RID p_instance, RSE::ShadowCacheMode p_mode) = 0; // Mariner E10.
++	virtual void instance_geometry_set_raytracing(RID p_instance, RSE::RaytracingMode p_mode, float p_opacity) = 0; // Mariner E12 DG-F.
+ 	virtual void instance_geometry_set_material_override(RID p_instance, RID p_material) = 0;
+ 	virtual void instance_geometry_set_material_overlay(RID p_instance, RID p_material) = 0;
+ 	virtual void instance_geometry_set_visibility_range(RID p_instance, float p_min, float p_max, float p_min_margin, float p_max_margin, RSE::VisibilityRangeFadeMode p_fade_mode) = 0;
+@@ -1177,6 +1178,7 @@ VARIANT_ENUM_CAST_EXT(RSE::InstanceType, RenderingServer::InstanceType);
+ VARIANT_ENUM_CAST_EXT(RSE::InstanceFlags, RenderingServer::InstanceFlags);
+ VARIANT_ENUM_CAST_EXT(RSE::ShadowCastingSetting, RenderingServer::ShadowCastingSetting);
+ VARIANT_ENUM_CAST_EXT(RSE::ShadowCacheMode, RenderingServer::ShadowCacheMode);
++VARIANT_ENUM_CAST_EXT(RSE::RaytracingMode, RenderingServer::RaytracingMode);
+ VARIANT_ENUM_CAST_EXT(RSE::VisibilityRangeFadeMode, RenderingServer::VisibilityRangeFadeMode);
+ VARIANT_ENUM_CAST_EXT(RSE::NinePatchAxisMode, RenderingServer::NinePatchAxisMode);
+ VARIANT_ENUM_CAST_EXT(RSE::CanvasItemTextureFilter, RenderingServer::CanvasItemTextureFilter);
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index b9389834e..12e2543e6 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -978,6 +978,7 @@ public:
+ 	FUNC3(instance_geometry_set_flag, RID, RSE::InstanceFlags, bool)
+ 	FUNC2(instance_geometry_set_cast_shadows_setting, RID, RSE::ShadowCastingSetting)
+ 	FUNC2(instance_geometry_set_shadow_cache_mode, RID, RSE::ShadowCacheMode)
++	FUNC3(instance_geometry_set_raytracing, RID, RSE::RaytracingMode, float)
+ 	FUNC2(instance_geometry_set_material_override, RID, RID)
+ 	FUNC2(instance_geometry_set_material_overlay, RID, RID)
+ 
+diff --git a/servers/rendering/rendering_server_enums.h b/servers/rendering/rendering_server_enums.h
+index 4ed56fdf6..cbb0fe571 100644
+--- a/servers/rendering/rendering_server_enums.h
++++ b/servers/rendering/rendering_server_enums.h
+@@ -812,6 +812,13 @@ enum ShadowCacheMode {
+ 	SHADOW_CACHE_MODE_DYNAMIC, // Never cached: drawn every frame.
+ };
+ 
++// Mariner E12 DG-F: how a geometry instance takes part in the raytracing scene (TLAS) of viewports.
++enum RaytracingMode {
++	RAYTRACING_MODE_DEFAULT, // Drawn and in the raytracing scene.
++	RAYTRACING_MODE_ONLY, // Only in the raytracing scene: not drawn, no shadow maps (stand-ins for GI / reflections).
++	RAYTRACING_MODE_DISABLED, // Drawn, not in the raytracing scene.
++};
++
+ enum VisibilityRangeFadeMode {
+ 	VISIBILITY_RANGE_FADE_DISABLED,
+ 	VISIBILITY_RANGE_FADE_SELF,
+diff --git a/tests/mariner/test_mariner_ddgi.cpp b/tests/mariner/test_mariner_ddgi.cpp
+index 920a18d57..81ccdc59e 100644
+--- a/tests/mariner/test_mariner_ddgi.cpp
++++ b/tests/mariner/test_mariner_ddgi.cpp
+@@ -37,6 +37,7 @@ TEST_FORCE_LINK(test_mariner_ddgi)
+ #include "core/object/method_bind.h"
+ #include "core/templates/hash_set.h"
+ #include "scene/3d/ddgi_volume_3d.h"
++#include "scene/3d/mesh_instance_3d.h"
+ #include "scene/resources/environment.h"
+ #include "servers/rendering/renderer_rd/forward_clustered/render_ddgi.h"
+ #include "servers/rendering/rendering_server.h"
+@@ -299,4 +300,26 @@ TEST_CASE("[Mariner][E12] DDGIVolume3D: properties, probe layout and the Renderi
+ 	CHECK_FALSE(bool(GLOBAL_GET("rendering/raytracing/include_indirect_multimesh")));
+ }
+ 
++TEST_CASE("[Mariner][E12] GeometryInstance3D raytracing mode and opacity") {
++	bool valid = false;
++	CHECK(int(ClassDB::class_get_default_property_value("MeshInstance3D", "raytracing_mode", &valid)) == GeometryInstance3D::RAYTRACING_MODE_DEFAULT);
++	CHECK(valid);
++	CHECK(double(ClassDB::class_get_default_property_value("MeshInstance3D", "raytracing_opacity", &valid)) == 1.0);
++	CHECK(valid);
++	MeshInstance3D *m = memnew(MeshInstance3D);
++	m->set_raytracing_mode(GeometryInstance3D::RAYTRACING_MODE_ONLY);
++	CHECK(m->get_raytracing_mode() == GeometryInstance3D::RAYTRACING_MODE_ONLY);
++	m->set_raytracing_opacity(1.5);
++	CHECK(m->get_raytracing_opacity() == 1.0);
++	m->set_raytracing_opacity(-0.5);
++	CHECK(m->get_raytracing_opacity() == 0.0);
++	memdelete(m);
++	MethodBind *mb = ClassDB::get_method("RenderingServer", "instance_geometry_set_raytracing");
++	REQUIRE(mb != nullptr);
++	CHECK(mb->get_argument_count() == 3);
++	CHECK(int(RSE::RAYTRACING_MODE_DEFAULT) == int(GeometryInstance3D::RAYTRACING_MODE_DEFAULT));
++	CHECK(int(RSE::RAYTRACING_MODE_ONLY) == int(GeometryInstance3D::RAYTRACING_MODE_ONLY));
++	CHECK(int(RSE::RAYTRACING_MODE_DISABLED) == int(GeometryInstance3D::RAYTRACING_MODE_DISABLED));
++}
++
+ } // namespace TestMarinerDDGI
+-- 
+2.43.0
+

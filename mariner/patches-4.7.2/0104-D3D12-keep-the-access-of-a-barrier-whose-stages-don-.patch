@@ -1,0 +1,216 @@
+From f6c3a9b0dcf26d0aa523b8ac42cf58fecccc7d67 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 23:16:40 +0000
+Subject: [PATCH] D3D12: keep the access of a barrier whose stages don't match
+ it; V5a: no barrier from indirect or copy use
+
+The D3D12 driver turned an access whose synchronization scope didn't match
+the given stages into COMMON; a global barrier from COMMON may only go to
+COMMON, so the command list could not be closed (debug layer: message 1331).
+It happened with V5a: the mesh's vertex buffer read as vertex input by a
+shadow pass, then by the software raster's compute shader. The access is now
+kept, with the global synchronization scope.
+
+V5a also reads the instance count from the cull's counters instead of the
+draw commands (no storage read after an indirect read), keeps the shadow
+counters directly in the viewport's buffers (no texture copy), and clears its
+textures once at creation.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ .../d3d12/rendering_device_driver_d3d12.cpp   |  6 ++--
+ .../render_forward_clustered.cpp              | 34 +++++++++++--------
+ .../render_forward_clustered.h                |  1 +
+ .../forward_clustered/render_sw_raster.cpp    | 10 +++---
+ .../forward_clustered/render_sw_raster.h      | 12 +++----
+ 5 files changed, 35 insertions(+), 28 deletions(-)
+
+diff --git a/drivers/d3d12/rendering_device_driver_d3d12.cpp b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+index 2951986eb..7d947a5dd 100644
+--- a/drivers/d3d12/rendering_device_driver_d3d12.cpp
++++ b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+@@ -2291,9 +2291,11 @@ static void _rd_stages_and_access_to_d3d12(BitField<RDD::PipelineStageBits> p_st
+ 			// No valid synchronization scope was defined and no access in particular is required.
+ 			r_access = D3D12_BARRIER_ACCESS_NO_ACCESS;
+ 		} else {
+-			// Access is required but the synchronization scope wasn't compatible. We fall back to the global synchronization scope and access.
++			// Access is required but the synchronization scope wasn't compatible. We fall back to the global synchronization scope.
++			// Mariner: the access is kept - a global barrier from COMMON may only go to COMMON (the debug layer: message
++			// 1331, then the command list can't be closed), e.g. a buffer read as vertex input then by a compute shader
++			// while the graph's stages before it are compute only.
+ 			r_sync = D3D12_BARRIER_SYNC_ALL;
+-			r_access = D3D12_BARRIER_ACCESS_COMMON;
+ 		}
+ 	}
+ }
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 1211663fd..18195f582 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -1916,6 +1916,8 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
+ 
+ 	//prepare shadow rendering
+ 	if (render_shadows) {
++		// Mariner V5a: the software raster's shadow counters of this render go to the viewport's buffers (tests, tools).
++		sw_shadow_rb = p_render_data->reflection_probe.is_null() ? p_render_data->render_buffers : Ref<RenderSceneBuffersRD>();
+ 		_render_shadow_begin();
+ 
+ 		//render directional shadows
+@@ -1937,6 +1939,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
+ 
+ 	if (render_shadows) {
+ 		_render_shadow_end();
++		sw_shadow_rb.unref();
+ 	}
+ 
+ 	if (translucent_shadow_job.valid) {
+@@ -2694,18 +2697,6 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 	}
+ 	_pre_opaque_render(p_render_data, using_ssao, using_ssil, using_ssr, using_sdfgi || using_voxelgi, normal_roughness_views, rb_data.is_valid() && rb_data->has_voxelgi() ? rb_data->get_voxelgi() : RID());
+ 
+-	if (sw_raster && rb.is_valid() && !is_reflection_probe) {
+-		// Mariner V5a: the software raster's shadow stats of this render, for the viewport's buffers (tests, tools).
+-		const RID shadow_stats = sw_raster->get_shadow_stats(get_scene_pass());
+-		if (shadow_stats.is_valid()) {
+-			const StringName scope = SNAME("mariner_swraster");
+-			const StringName name = SNAME("shadow_stats");
+-			if (!rb->has_texture(scope, name)) {
+-				rb->create_texture(scope, name, RD::DATA_FORMAT_R32_UINT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT, RD::TEXTURE_SAMPLES_1, Size2i(4, 1));
+-			}
+-			RD::get_singleton()->texture_copy(shadow_stats, rb->get_texture(scope, name), Vector3(), Vector3(), Vector3(4, 1, 1), 0, 0, 0, 0);
+-		}
+-	}
+ 
+ 	if (using_contact_shadows) {
+ 		RENDER_TIMESTAMP("Contact Shadows");
+@@ -4492,8 +4483,11 @@ void RenderForwardClustered::_render_shadow_software(const SceneState::ShadowPas
+ 		item.source_buffer = cull->data_buffer;
+ 		item.source_offset = region * cull->capacity;
+ 		item.source_capacity = cull->capacity;
+-		item.command_buffer = cull->command_buffer;
+-		item.command_word = region * cull->surface_count * RendererRD::MeshStorage::INDIRECT_MULTIMESH_COMMAND_STRIDE;
++		// The instance count from the cull's counters (the raster reads word command_word + 1), not from the draw
++		// commands: those were read as indirect arguments by the pass's draws, a storage read after that is a barrier
++		// Direct3D 12 rejects (the render graph's global barrier with mismatched stages).
++		item.command_buffer = cull->counter_buffer;
++		item.command_word = region - 1;
+ 		items.push_back(item);
+ 	}
+ 	if (items.is_empty()) {
+@@ -4506,7 +4500,17 @@ void RenderForwardClustered::_render_shadow_software(const SceneState::ShadowPas
+ 	if (rect.size == Size2i()) {
+ 		rect.size = RD::get_singleton()->framebuffer_get_size(p_shadow_pass.framebuffer);
+ 	}
+-	sw_raster->render_shadow(items, p_shadow_pass.software_view_projection, p_shadow_pass.software_pancake, p_shadow_pass.framebuffer, rect, get_scene_pass());
++	RID stats;
++	if (sw_shadow_rb.is_valid()) {
++		const StringName scope = SNAME("mariner_swraster");
++		const StringName name = SNAME("shadow_stats");
++		if (!sw_shadow_rb->has_texture(scope, name)) {
++			sw_shadow_rb->create_texture(scope, name, RD::DATA_FORMAT_R32_UINT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT, RD::TEXTURE_SAMPLES_1, Size2i(4, 1));
++			RD::get_singleton()->texture_clear(sw_shadow_rb->get_texture(scope, name), Color(0, 0, 0, 0), 0, 1, 0, 1); // First use.
++		}
++		stats = sw_shadow_rb->get_texture(scope, name);
++	}
++	sw_raster->render_shadow(items, p_shadow_pass.software_view_projection, p_shadow_pass.software_pancake, p_shadow_pass.framebuffer, rect, stats, get_scene_pass());
+ }
+ 
+ void RenderForwardClustered::_render_particle_collider_heightfield(RID p_fb, const Transform3D &p_cam_transform, const Projection &p_cam_projection, const PagedArray<RenderGeometryInstance *> &p_instances) {
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index 7fd4723e1..3af7ab1dc 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -870,6 +870,7 @@ private:
+ 	RenderPathtracer *pathtracer = nullptr; // Path tracer (Mariner E5c, Environment.pathtracing_enabled), created on first use.
+ 	RenderDDGI *ddgi = nullptr; // DDGI probes (Mariner E12, Environment.ddgi_enabled).
+ 	RenderSoftwareRaster *sw_raster = nullptr; // Mariner V5 (created on first use).
++	Ref<RenderSceneBuffersRD> sw_shadow_rb; // Mariner V5a: the render buffers of the shadow passes being drawn (their counters).
+ 	// Mariner V5-T2: the visibility buffer of the scene being drawn (depth, payload, attributes; null else) for the
+ 	// render pass uniforms 62-64 of the opaque list, and the empty textures bound otherwise.
+ 	RID sw_raster_frame_textures[3];
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp
+index 97a9901cf..2bf8aa885 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.cpp
+@@ -251,7 +251,7 @@ void RenderSoftwareRaster::render(const RenderDataRD *p_render_data) {
+ 	rd->draw_command_end_label();
+ }
+ 
+-void RenderSoftwareRaster::render_shadow(const LocalVector<Item> &p_items, const Projection &p_view_projection, bool p_pancake, RID p_framebuffer, const Rect2i &p_rect, uint64_t p_scene_pass) {
++void RenderSoftwareRaster::render_shadow(const LocalVector<Item> &p_items, const Projection &p_view_projection, bool p_pancake, RID p_framebuffer, const Rect2i &p_rect, RID p_stats, uint64_t p_scene_pass) {
+ 	if (p_items.is_empty() || p_rect.size.width <= 0 || p_rect.size.height <= 0) {
+ 		return;
+ 	}
+@@ -275,6 +275,7 @@ void RenderSoftwareRaster::render_shadow(const LocalVector<Item> &p_items, const
+ 		tf.height = 1;
+ 		tf.usage_bits = usage;
+ 		shadow_stats = rd->texture_create(tf, RD::TextureView());
++		rd->texture_clear(shadow_stats, Color(0, 0, 0, 0), 0, 1, 0, 1); // Its first use (later clears: by compute).
+ 		Vector<String> clear_modes;
+ 		clear_modes.push_back("");
+ 		shadow_clear_shader.initialize(clear_modes);
+@@ -293,10 +294,11 @@ void RenderSoftwareRaster::render_shadow(const LocalVector<Item> &p_items, const
+ 		tf.usage_bits = usage;
+ 		shadow_scratch = rd->texture_create(tf, RD::TextureView());
+ 		rd->set_resource_name(shadow_scratch, "Mariner software raster shadow scratch");
++		rd->texture_clear(shadow_scratch, Color(0, 0, 0, 0), 0, 1, 0, 1); // Its first use (later clears: by compute).
+ 	}
+ 	const bool clear_stats = shadow_stats_pass != p_scene_pass;
+ 	shadow_stats_pass = p_scene_pass;
+-	shadow_stats_used = true;
++	const RID stats = p_stats.is_valid() ? p_stats : shadow_stats; // Without render buffers: counted, not kept.
+ 
+ 	rd->draw_command_begin_label("Software raster shadow (Mariner V5a)");
+ 	RD::ComputeListID cl = rd->compute_list_begin();
+@@ -305,7 +307,7 @@ void RenderSoftwareRaster::render_shadow(const LocalVector<Item> &p_items, const
+ 	RID clear_shader = shadow_clear_shader.version_get_shader(shadow_clear_version, 0);
+ 	rd->compute_list_bind_compute_pipeline(cl, shadow_clear_pipeline);
+ 	for (int k = clear_stats ? 0 : 1; k < 2; k++) {
+-		const RID target = k == 0 ? shadow_stats : shadow_scratch;
++		const RID target = k == 0 ? stats : shadow_scratch;
+ 		const Size2i size = k == 0 ? Size2i(4, 1) : p_rect.size;
+ 		const int32_t clear_push[4] = { size.width, size.height, 0, 0 };
+ 		rd->compute_list_bind_uniform_set(cl, UniformSetCacheRD::get_singleton()->get_cache(clear_shader, 0, RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, target)), 0);
+@@ -316,7 +318,7 @@ void RenderSoftwareRaster::render_shadow(const LocalVector<Item> &p_items, const
+ 	rd->compute_list_bind_compute_pipeline(cl, pipeline[MODE_SHADOW]);
+ 	bool drawn = false;
+ 	for (const Item &item : p_items) {
+-		drawn = _dispatch(cl, MODE_SHADOW, item, 0, p_view_projection, p_rect.size, p_pancake ? 64u : 0u, shadow_scratch, RID(), shadow_stats, RID()) || drawn;
++		drawn = _dispatch(cl, MODE_SHADOW, item, 0, p_view_projection, p_rect.size, p_pancake ? 64u : 0u, shadow_scratch, RID(), stats, RID()) || drawn;
+ 	}
+ 	rd->compute_list_end();
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h
+index 4d553856c..03374ae48 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_sw_raster.h
+@@ -96,9 +96,8 @@ private:
+ 	RID shadow_clear_pipeline;
+ 	RID shadow_scratch; // R32UI, grown to the largest pass.
+ 	Size2i shadow_scratch_size;
+-	RID shadow_stats; // R32UI 4x1, as "stats", summed over the shadow passes of a scene render.
+-	uint64_t shadow_stats_pass = UINT64_MAX;
+-	bool shadow_stats_used = false;
++	RID shadow_stats; // R32UI 4x1: the counters when the render has no buffers to keep them in.
++	uint64_t shadow_stats_pass = UINT64_MAX; // The scene pass whose counters were cleared last.
+ 
+ 	void _initialize();
+ 	// Dispatches the triangles of an item (one invocation each) into p_depth (MODE_DEPTH / MODE_PAYLOAD: the visibility
+@@ -125,10 +124,9 @@ public:
+ 
+ 	// Mariner V5a: rasterizes p_items (their sources: the pass's software bucket) with p_view_projection (clip from
+ 	// world, depth corrected as the pass's) into the scratch (p_size: the pass's rectangle), then merges it into the
+-	// shadow map p_framebuffer at p_rect with the depth test. Call between scene passes p_scene_pass (the stats).
+-	void render_shadow(const LocalVector<Item> &p_items, const Projection &p_view_projection, bool p_pancake, RID p_framebuffer, const Rect2i &p_rect, uint64_t p_scene_pass);
+-	// The shadow stats of the scene pass (triangles, pixels, too large, near), RID() if no shadow pass drew.
+-	RID get_shadow_stats(uint64_t p_scene_pass) const { return shadow_stats_used && shadow_stats_pass == p_scene_pass ? shadow_stats : RID(); }
++	// shadow map p_framebuffer at p_rect with the depth test. The counters (triangles, texels, too large, near) are
++	// summed into p_stats (R32UI 4x1, cleared at the first pass of scene pass p_scene_pass; RID(): not kept).
++	void render_shadow(const LocalVector<Item> &p_items, const Projection &p_view_projection, bool p_pancake, RID p_framebuffer, const Rect2i &p_rect, RID p_stats, uint64_t p_scene_pass);
+ 
+ 	~RenderSoftwareRaster();
+ };
+-- 
+2.43.0
+

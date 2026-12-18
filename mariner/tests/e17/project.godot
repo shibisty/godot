@@ -1,0 +1,21 @@
+; Engine configuration file.
+; It's best edited using the editor UI and not directly,
+; since the parameters that go here are not all obvious.
+;
+; Format:
+;   [section] ; section goes between []
+;   param=value ; assign values to parameters
+
+config_version=5
+
+[application]
+
+config/name="mariner_e17_streaming"
+config/features=PackedStringArray("4.7")
+
+[rendering]
+
+occlusion_culling/jitter_projection=false
+textures/streaming/enabled=true
+textures/streaming/drop_delay=0.5
+textures/default_filters/anisotropic_filtering_level=0

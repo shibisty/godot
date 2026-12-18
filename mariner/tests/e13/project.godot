@@ -1,0 +1,12 @@
+; Mariner E13 test project (engine/tests/e13).
+
+config_version=5
+
+[application]
+
+config/name="mariner_e13"
+config/features=PackedStringArray("4.7")
+
+[rendering]
+
+occlusion_culling/jitter_projection=false

@@ -1,0 +1,1667 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 11 Nov 2026 19:02:48 +0000
+Subject: [PATCH 061/119] Mariner G6: planar reflections
+
+Mirrors, glass, a wet deck, calm water without raytracing (X-Ray DG 3.23):
+a camera mirrored in a plane renders the scene, the surfaces of the plane
+read it in screen space.
+
+* REFLECTION (spatial fragment, vec4): replaces the indirect specular light
+  with its weight after the probes, the sky, SSR and RT reflections - in
+  Forward+, Mobile and Compatibility (decoded from sRGB there, as the radiance
+  it reads).
+* RS.camera_set_clip_plane(camera, enable, plane): a world-space clip plane
+  by the hardware's clip distances (gl_ClipDistance from a view-space plane in
+  the scene data; RD::SUPPORTS_CLIP_DISTANCE - Vulkan when the device has it,
+  D3D12, Metal; Compatibility on desktop OpenGL from a clip-space plane, around
+  the opaque, depth and transparent passes, not the sky). Not an oblique
+  projection: the projection's near and far, the light clusters and the
+  screen-space effects stay as they are.
+* RS.camera_set_raw_output(camera, enable): the scene's light as it is - no
+  tone mapping (linear, exposure 1), auto exposure, glow, adjustments, color
+  grading or camera effects (RD post-process and Mobile's subpass; GLES3).
+* PlanarReflection3D (Node3D): the node's XZ plane; every frame a camera
+  mirrored in it (X turned to keep the basis right-handed; field of view, near,
+  far, cull mask of the viewport's camera) renders into an internal HDR
+  SubViewport (resolution_scale) with the clip plane (clip_offset) and the raw
+  output; nothing while the camera is behind the mirror. Its GeometryInstance3D
+  children get the texture in their BaseMaterial3D and surface_layer (left out
+  by the reflection camera). cull_mask, max_distance, size;
+  mirror_transform() static.
+* BaseMaterial3D.planar_reflection_enabled / _amount / _distortion: the
+  reflection read at (1 - u, v), tilted by the normal map, blurred by the
+  roughness (8 taps).
+
+engine/tests/g/planar_reflection.gd (all three renderers): a metallic mirror
+floor, a red box above, a blue box below on the reflection camera's line of
+sight, AgX with exposure 1.4 and glow - the reflection of the box exactly its
+own color (tone mapped once: 0.831 / 0.247 / 0.149 both), red and not blue
+(the clip plane); amount 0: no box; roughness 0.6 spills red past the mirror
+image's edge (0.012 -> 0.395); no reflection rendered with the camera below
+the floor.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/BaseMaterial3D.xml                |  22 +-
+ doc/classes/PlanarReflection3D.xml            |  55 ++++
+ doc/classes/RenderingDevice.xml               |   3 +
+ doc/classes/RenderingServer.xml               |  17 ++
+ .../d3d12/rendering_device_driver_d3d12.cpp   |   2 +
+ drivers/gles3/rasterizer_scene_gles3.cpp      |  66 ++++-
+ drivers/gles3/rasterizer_scene_gles3.h        |   6 +
+ drivers/gles3/shaders/scene.glsl              |  17 ++
+ drivers/gles3/storage/material_storage.cpp    |   2 +
+ .../metal/rendering_device_driver_metal.cpp   |  12 +-
+ .../vulkan/rendering_device_driver_vulkan.cpp |   2 +
+ scene/3d/planar_reflection_3d.cpp             | 241 ++++++++++++++++++
+ scene/3d/planar_reflection_3d.h               |  88 +++++++
+ scene/register_scene_types.cpp                |   2 +
+ scene/resources/material.cpp                  |  72 ++++++
+ scene/resources/material.h                    |  12 +
+ .../render_forward_clustered.cpp              |   3 +
+ .../scene_shader_forward_clustered.cpp        |   2 +
+ .../forward_mobile/render_forward_mobile.cpp  |   3 +
+ .../scene_shader_forward_mobile.cpp           |   2 +
+ .../renderer_rd/renderer_scene_render_rd.cpp  |  19 ++
+ .../scene_forward_clustered.glsl              |  13 +
+ .../forward_mobile/scene_forward_mobile.glsl  |  13 +
+ .../renderer_rd/shaders/scene_data_inc.glsl   |   1 +
+ .../storage_rd/render_scene_data_rd.cpp       |  14 +
+ .../storage_rd/render_scene_data_rd.h         |   5 +
+ servers/rendering/renderer_scene_cull.cpp     |  23 +-
+ servers/rendering/renderer_scene_cull.h       |   5 +
+ servers/rendering/renderer_scene_render.h     |   4 +
+ servers/rendering/rendering_device.cpp        |   1 +
+ servers/rendering/rendering_device_commons.h  |   2 +
+ servers/rendering/rendering_method.h          |   2 +
+ servers/rendering/rendering_server.cpp        |   2 +
+ servers/rendering/rendering_server.h          |   5 +
+ servers/rendering/rendering_server_default.h  |   2 +
+ servers/rendering/shader_types.cpp            |   1 +
+ tests/mariner/test_mariner_g6.cpp             | 136 ++++++++++
+ 37 files changed, 853 insertions(+), 24 deletions(-)
+ create mode 100644 doc/classes/PlanarReflection3D.xml
+ create mode 100644 scene/3d/planar_reflection_3d.cpp
+ create mode 100644 scene/3d/planar_reflection_3d.h
+ create mode 100644 tests/mariner/test_mariner_g6.cpp
+
+diff --git a/doc/classes/BaseMaterial3D.xml b/doc/classes/BaseMaterial3D.xml
+index 067e33d95f..6c2fe1966d 100644
+--- a/doc/classes/BaseMaterial3D.xml
++++ b/doc/classes/BaseMaterial3D.xml
+@@ -407,6 +407,18 @@
+ 			The number of vertical frames in the particle sprite sheet.
+ 			Only enabled when [member particles_anim_enabled] is [code]true[/code] or [member billboard_mode] is set to [constant BILLBOARD_PARTICLES].
+ 		</member>
++		<member name="planar_reflection_amount" type="float" setter="set_planar_reflection_amount" getter="get_planar_reflection_amount" default="1.0">
++			How much of the planar reflection replaces the indirect specular light (the reflection probes', the sky's and screen-space reflections'). [code]1[/code]: all of it.
++		</member>
++		<member name="planar_reflection_distortion" type="float" setter="set_planar_reflection_distortion" getter="get_planar_reflection_distortion" default="0.03">
++			How far the normal map tilts the reflection (in screen units, at full normal map depth): ripples on water, a dented deck.
++		</member>
++		<member name="planar_reflection_enabled" type="bool" setter="set_feature" getter="get_feature" default="false">
++			If [code]true[/code], the material shows the planar reflection of the [PlanarReflection3D] it is under (Mariner G6): the scene seen by the camera mirrored in the node's plane, read in screen space ([code]REFLECTION[/code] in the shader) - sharp for a smooth surface, blurred by [member roughness], tilted by the normal map ([member planar_reflection_distortion]). The node sets [member planar_reflection_texture]; a material shared with surfaces under another plane would show the wrong reflection. Not for unshaded materials.
++		</member>
++		<member name="planar_reflection_texture" type="Texture2D" setter="set_texture" getter="get_texture">
++			The planar reflection's image, set by the [PlanarReflection3D] above the surface.
++		</member>
+ 		<member name="point_size" type="float" setter="set_point_size" getter="get_point_size" default="1.0">
+ 			The point size in pixels. See [member use_point_size].
+ 		</member>
+@@ -643,6 +655,9 @@
+ 		<constant name="TEXTURE_INTERIOR_MASK" value="22" enum="TextureParam">
+ 			Texture specifying where the windows' glass is. Used by [member interior_mask_texture].
+ 		</constant>
++		<constant name="TEXTURE_PLANAR_REFLECTION" value="23" enum="TextureParam">
++			Texture of the planar reflection. Used by [member planar_reflection_texture].
++		</constant>
+ 		<constant name="TEXTURE_RIM" value="5" enum="TextureParam">
+ 			Texture specifying per-pixel rim value.
+ 		</constant>
+@@ -682,7 +697,7 @@
+ 		<constant name="TEXTURE_ORM" value="17" enum="TextureParam">
+ 			Texture holding ambient occlusion, roughness, and metallic.
+ 		</constant>
+-		<constant name="TEXTURE_MAX" value="23" enum="TextureParam">
++		<constant name="TEXTURE_MAX" value="24" enum="TextureParam">
+ 			Represents the size of the [enum TextureParam] enum.
+ 		</constant>
+ 		<constant name="TEXTURE_FILTER_NEAREST" value="0" enum="TextureFilter">
+@@ -793,7 +808,10 @@
+ 		<constant name="FEATURE_INTERIOR" value="16" enum="Feature">
+ 			Constant for setting [member interior_enabled].
+ 		</constant>
+-		<constant name="FEATURE_MAX" value="17" enum="Feature">
++		<constant name="FEATURE_PLANAR_REFLECTION" value="17" enum="Feature">
++			Constant for setting [member planar_reflection_enabled].
++		</constant>
++		<constant name="FEATURE_MAX" value="18" enum="Feature">
+ 			Represents the size of the [enum Feature] enum.
+ 		</constant>
+ 		<constant name="METAL_ALUMINUM" value="0" enum="Metal">
+diff --git a/doc/classes/PlanarReflection3D.xml b/doc/classes/PlanarReflection3D.xml
+new file mode 100644
+index 0000000000..fbadce6c78
+--- /dev/null
++++ b/doc/classes/PlanarReflection3D.xml
+@@ -0,0 +1,55 @@
++<?xml version="1.0" encoding="UTF-8" ?>
++<class name="PlanarReflection3D" inherits="Node3D" api_type="core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../class.xsd">
++	<brief_description>
++		A planar reflection: mirrors, glass, a wet deck, calm water - without raytracing (Mariner G6).
++	</brief_description>
++	<description>
++		The node's XZ plane (normal +Y) is a mirror. Every frame a camera mirrored in it (following the viewport's current camera: field of view, near and far, cull mask) renders the scene into a texture - the scene's light as it is, in linear HDR, without tone mapping or camera effects ([method RenderingServer.camera_set_raw_output]), with nothing behind the mirror ([method RenderingServer.camera_set_clip_plane]). The [BaseMaterial3D] of the node's [GeometryInstance3D] children with [member BaseMaterial3D.planar_reflection_enabled] read it in screen space; the children themselves are kept out of the reflection by [member surface_layer]. Nothing is rendered while the camera is behind the mirror or the node is hidden.
++		[b]Note:[/b] every visible planar reflection renders the scene once more (at [member resolution_scale]): keep few of them, small and close (a bridge's windows, a puddle, a mirror), and use [member cull_mask] and [member max_distance] to render less. The reflection camera has no clip plane on GPUs without [constant RenderingDevice.SUPPORTS_CLIP_DISTANCE] or on GLES 3 (mobile, web).
++	</description>
++	<tutorials>
++	</tutorials>
++	<methods>
++		<method name="get_reflection_texture" qualifiers="const">
++			<return type="Texture2D" />
++			<description>
++				The reflection's image (the internal viewport's texture), or [code]null[/code] outside the scene tree.
++			</description>
++		</method>
++		<method name="is_reflection_active" qualifiers="const">
++			<return type="bool" />
++			<description>
++				Returns [code]true[/code] if the reflection was rendered this frame (the node visible, a current camera in front of the mirror).
++			</description>
++		</method>
++		<method name="mirror_transform" qualifiers="static">
++			<return type="Transform3D" />
++			<param index="0" name="camera" type="Transform3D" />
++			<param index="1" name="plane" type="Plane" />
++			<description>
++				Returns [param camera] mirrored in [param plane], with its X axis turned so that the basis stays right-handed (its image is mirrored along X: the materials read it at [code](1 - u, v)[/code]).
++			</description>
++		</method>
++	</methods>
++	<members>
++		<member name="clip_offset" type="float" setter="set_clip_offset" getter="get_clip_offset" default="0.0">
++			Moves the clip plane along the normal: a little negative keeps the bottom of what stands on the mirror; positive hides what is just above it.
++		</member>
++		<member name="cull_mask" type="int" setter="set_cull_mask" getter="get_cull_mask" default="1048575">
++			The layers the reflection camera renders (with the main camera's cull mask, without [member surface_layer]).
++		</member>
++		<member name="max_distance" type="float" setter="set_max_distance" getter="get_max_distance" default="0.0">
++			The reflection camera's far distance; [code]0[/code]: the main camera's.
++		</member>
++		<member name="process_priority" type="int" setter="set_process_priority" getter="get_process_priority" overrides="Node" default="1000" />
++		<member name="resolution_scale" type="float" setter="set_resolution_scale" getter="get_resolution_scale" default="0.5">
++			The reflection's resolution relative to the viewport's.
++		</member>
++		<member name="size" type="Vector2" setter="set_size" getter="get_size" default="Vector2(10, 10)">
++			The mirror's extent in the node's XZ plane (for the editor).
++		</member>
++		<member name="surface_layer" type="int" setter="set_surface_layer" getter="get_surface_layer" default="20">
++			The render layer the node puts its children (the mirror's surfaces) on and the reflection camera leaves out, so that they do not reflect themselves. Keep it on the main camera's cull mask.
++		</member>
++	</members>
++</class>
+diff --git a/doc/classes/RenderingDevice.xml b/doc/classes/RenderingDevice.xml
+index 6b45cf4fc5..2e643cb5cc 100644
+--- a/doc/classes/RenderingDevice.xml
++++ b/doc/classes/RenderingDevice.xml
+@@ -2978,6 +2978,9 @@
+ 		<constant name="SUPPORTS_MESH_SHADER_INDIRECT_COUNT" value="15" enum="Features">
+ 			Support for [method draw_list_draw_mesh_tasks_indirect_count] (mesh shaders with a draw count read on the GPU).
+ 		</constant>
++		<constant name="SUPPORTS_CLIP_DISTANCE" value="16" enum="Features">
++			Support for user clip distances in vertex shaders ([code]gl_ClipDistance[/code]). Mariner G6: the scene shaders use them for [method RenderingServer.camera_set_clip_plane]. Not on some mobile GPUs (Mali).
++		</constant>
+ 		<constant name="LIMIT_MAX_BOUND_UNIFORM_SETS" value="0" enum="Limit">
+ 			Maximum number of uniform sets that can be bound at a given time.
+ 		</constant>
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index 6e7576713f..c7b916dfc9 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -187,6 +187,15 @@
+ 				Sets the camera_attributes created with [method camera_attributes_create] to the given camera.
+ 			</description>
+ 		</method>
++		<method name="camera_set_clip_plane">
++			<return type="void" />
++			<param index="0" name="camera" type="RID" />
++			<param index="1" name="enable" type="bool" />
++			<param index="2" name="plane" type="Plane" />
++			<description>
++				Mariner G6. Sets a clip plane in world space for the camera: what is behind [param plane] (its negative side) is not drawn - for the camera of a planar reflection, which must not see what is under the mirror. Done by the hardware's clip distances in the vertex shaders (Forward+ and Mobile where [constant RenderingDevice.SUPPORTS_CLIP_DISTANCE] is supported; Compatibility on desktop OpenGL), so the projection, light clusters and screen-space effects are unchanged.
++			</description>
++		</method>
+ 		<method name="camera_set_compositor">
+ 			<return type="void" />
+ 			<param index="0" name="camera" type="RID" />
+@@ -242,6 +251,14 @@
+ 				Sets camera to use perspective projection. Objects on the screen becomes smaller when they are far away.
+ 			</description>
+ 		</method>
++		<method name="camera_set_raw_output">
++			<return type="void" />
++			<param index="0" name="camera" type="RID" />
++			<param index="1" name="enable" type="bool" />
++			<description>
++				Mariner G6. If [param enable] is [code]true[/code], the camera's image is the scene's light as it is: no tone mapping (linear, exposure 1), auto exposure, glow, adjustments, color grading or camera effects - with an HDR viewport ([member Viewport.use_hdr_2d]), unclamped. For the camera of a planar reflection, whose image is lit again by the main camera's tone mapping.
++			</description>
++		</method>
+ 		<method name="camera_set_transform">
+ 			<return type="void" />
+ 			<param index="0" name="camera" type="RID" />
+diff --git a/drivers/d3d12/rendering_device_driver_d3d12.cpp b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+index 56b61bf315..f97907318c 100644
+--- a/drivers/d3d12/rendering_device_driver_d3d12.cpp
++++ b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+@@ -6262,6 +6262,8 @@ bool RenderingDeviceDriverD3D12::has_feature(Features p_feature) {
+ 			return false;
+ 		case SUPPORTS_POINT_SIZE:
+ 			return false;
++		case SUPPORTS_CLIP_DISTANCE: // Mariner G6: SV_ClipDistance.
++			return true;
+ 		case SUPPORTS_HDR_OUTPUT:
+ 			return true;
+ 		case SUPPORTS_GPU_MAPPABLE_BUFFER:
+diff --git a/drivers/gles3/rasterizer_scene_gles3.cpp b/drivers/gles3/rasterizer_scene_gles3.cpp
+index 1f6c57439f..03cb59db91 100644
+--- a/drivers/gles3/rasterizer_scene_gles3.cpp
++++ b/drivers/gles3/rasterizer_scene_gles3.cpp
+@@ -1594,6 +1594,25 @@ void RasterizerSceneGLES3::_setup_environment(const RenderDataGLES3 *p_render_da
+ 	GLES3::MaterialStorage::store_transform(p_render_data->main_cam_transform, scene_state.data.main_cam_inv_view_matrix);
+ 	scene_state.data.camera_visible_layers = p_render_data->camera_visible_layers;
+ 
++	// Mariner G6: the clip plane in clip space (gl_ClipDistance = dot(clip position, plane)).
++	if (p_render_data->use_clip_plane) {
++		const Plane view_plane = p_render_data->inv_cam_transform.xform(p_render_data->clip_plane);
++		const real_t pv[4] = { view_plane.normal.x, view_plane.normal.y, view_plane.normal.z, -view_plane.d };
++		const Projection inv = projection.inverse();
++		for (int k = 0; k < 4; k++) {
++			real_t v = 0.0;
++			for (int i = 0; i < 4; i++) {
++				v += pv[i] * inv.columns[k][i];
++			}
++			scene_state.data.clip_plane[k] = v;
++		}
++	} else {
++		scene_state.data.clip_plane[0] = 0.0;
++		scene_state.data.clip_plane[1] = 0.0;
++		scene_state.data.clip_plane[2] = 0.0;
++		scene_state.data.clip_plane[3] = 1.0;
++	}
++
+ 	if (p_render_data->view_count > 1) {
+ 		scene_state.multiview_data.view_index = 0;
+ 		for (uint32_t v = 0; v < p_render_data->view_count; v++) {
+@@ -2470,9 +2489,10 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
+ 	if (p_environment.is_valid()) {
+ 		// We apply tonemapping, etc. in post when any of these are true. In this
+ 		// case, set apply_environment_effects_in_post to true to skip tonemapping during rendering.
+-		glow_enabled = environment_get_glow_enabled(p_environment);
++		// Mariner G6: a raw HDR output (the camera of a planar reflection) - no glow or adjustments.
++		glow_enabled = environment_get_glow_enabled(p_environment) && !p_camera_data->raw_output;
+ 		ssao_enabled = environment_get_ssao_enabled(p_environment);
+-		use_bcs = environment_get_adjustments_enabled(p_environment);
++		use_bcs = environment_get_adjustments_enabled(p_environment) && !p_camera_data->raw_output;
+ 		bool canvas_tonemapping = environment_get_background(p_environment) == RSE::ENV_BG_CANVAS && environment_get_tone_mapper(p_environment) != RSE::ENV_TONE_MAPPER_LINEAR;
+ 		if (glow_enabled || ssao_enabled || use_bcs || canvas_tonemapping) {
+ 			apply_environment_effects_in_post = true;
+@@ -2496,6 +2516,9 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
+ 		render_data.cam_projection = p_camera_data->main_projection;
+ 		render_data.cam_orthogonal = p_camera_data->is_orthogonal;
+ 		render_data.camera_visible_layers = p_camera_data->visible_layers;
++		render_data.use_clip_plane = p_camera_data->use_clip_plane; // Mariner G6.
++		render_data.clip_plane = p_camera_data->clip_plane;
++		render_data.raw_output = p_camera_data->raw_output;
+ 		render_data.main_cam_transform = p_camera_data->main_transform;
+ 
+ 		render_data.view_count = p_camera_data->view_count;
+@@ -2561,6 +2584,9 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
+ 
+ 	bool fb_cleared = false;
+ 
++	// Mariner G6: the camera's clip plane (desktop OpenGL; the sky is drawn without it).
++	const bool use_clip_distance = render_data.use_clip_plane && RasterizerUtilGLES3::is_gles_over_gl();
++
+ 	Size2i screen_size = rb->internal_size;
+ 
+ 	bool use_wireframe = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME;
+@@ -2578,6 +2604,14 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
+ 		tonemap_ubo.contrast = environment_get_adjustments_contrast(render_data.environment);
+ 		tonemap_ubo.saturation = environment_get_adjustments_saturation(render_data.environment);
+ 	}
++	if (render_data.raw_output) {
++		// Mariner G6: the scene's light as it is.
++		tonemap_ubo.exposure = 1.0;
++		tonemap_ubo.tonemapper = int32_t(RSE::ENV_TONE_MAPPER_LINEAR);
++		tonemap_ubo.brightness = 1.0;
++		tonemap_ubo.contrast = 1.0;
++		tonemap_ubo.saturation = 1.0;
++	}
+ 
+ 	if (scene_state.tonemap_buffer == 0) {
+ 		// Only create if using 3D
+@@ -2783,8 +2817,14 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
+ 		glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+ 		glViewport(0, 0, rb->internal_size.x, rb->internal_size.y);
+ 
+-		// Do depth prepass if it's explicitly enabled
+-		bool use_depth_prepass = config->use_depth_prepass;
++		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, spec_constant, use_wireframe);
++		if (use_clip_distance) {
++			glEnable(GL_CLIP_DISTANCE0);
++		}
++		_render_list_template<PASS_MODE_DEPTH>(&render_list_params, &render_data, 0, render_list[RENDER_LIST_OPAQUE].elements.size());
++		if (use_clip_distance) {
++			glDisable(GL_CLIP_DISTANCE0);
++		}
+ 
+ 		// Forcibly enable depth prepass if opaque stencil writes are used.
+ 		use_depth_prepass = use_depth_prepass || scene_state.used_opaque_stencil;
+@@ -2939,7 +2979,13 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
+ 		// Render Opaque Objects.
+ 		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, spec_constant_base_flags, use_wireframe);
+ 
+-		_render_list_template<PASS_MODE_COLOR>(&render_list_params, &render_data, 0, render_list[RENDER_LIST_OPAQUE].elements.size());
++	if (use_clip_distance) {
++		glEnable(GL_CLIP_DISTANCE0);
++	}
++	_render_list_template<PASS_MODE_COLOR>(&render_list_params, &render_data, 0, render_list[RENDER_LIST_OPAQUE].elements.size());
++	if (use_clip_distance) {
++		glDisable(GL_CLIP_DISTANCE0);
++	}
+ 
+ 		scene_state.enable_gl_depth_draw(false);
+ 		scene_state.enable_gl_stencil_test(false);
+@@ -2999,7 +3045,13 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
+ 		//Render transparent pass
+ 		RenderListParameters render_list_params_alpha(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, spec_constant_base_flags, use_wireframe);
+ 
+-		_render_list_template<PASS_MODE_COLOR_TRANSPARENT>(&render_list_params_alpha, &render_data, 0, render_list[RENDER_LIST_ALPHA].elements.size(), true);
++	if (use_clip_distance) {
++		glEnable(GL_CLIP_DISTANCE0);
++	}
++	_render_list_template<PASS_MODE_COLOR_TRANSPARENT>(&render_list_params_alpha, &render_data, 0, render_list[RENDER_LIST_ALPHA].elements.size(), true);
++	if (use_clip_distance) {
++		glDisable(GL_CLIP_DISTANCE0);
++	}
+ 
+ 		scene_state.enable_gl_stencil_test(false);
+ 
+@@ -3054,7 +3106,7 @@ void RasterizerSceneGLES3::_render_post_processing(const RenderDataGLES3 *p_rend
+ 	float glow_hdr_luminance_cap = 12.0;
+ 	float srgb_white = 1.0;
+ 	if (p_render_data->environment.is_valid()) {
+-		glow_enabled = environment_get_glow_enabled(p_render_data->environment);
++		glow_enabled = environment_get_glow_enabled(p_render_data->environment) && !p_render_data->raw_output; // Mariner G6.
+ 		glow_intensity = environment_get_glow_intensity(p_render_data->environment);
+ 		glow_bloom = environment_get_glow_bloom(p_render_data->environment);
+ 		glow_hdr_bleed_threshold = environment_get_glow_hdr_bleed_threshold(p_render_data->environment);
+diff --git a/drivers/gles3/rasterizer_scene_gles3.h b/drivers/gles3/rasterizer_scene_gles3.h
+index f0fa8d1820..50fcfa43f5 100644
+--- a/drivers/gles3/rasterizer_scene_gles3.h
++++ b/drivers/gles3/rasterizer_scene_gles3.h
+@@ -109,6 +109,10 @@ struct RenderDataGLES3 {
+ 	Projection cam_projection;
+ 	bool cam_orthogonal = false;
+ 	uint32_t camera_visible_layers = 0xFFFFFFFF;
++	// Mariner G6: RS.camera_set_clip_plane() (world space; desktop OpenGL only) and RS.camera_set_raw_output().
++	bool use_clip_plane = false;
++	Plane clip_plane;
++	bool raw_output = false;
+ 
+ 	// For billboards to cast correct shadows.
+ 	Transform3D main_cam_transform;
+@@ -461,6 +465,8 @@ private:
+ 			float luminance_multiplier;
+ 			uint32_t camera_visible_layers;
+ 			bool pancake_shadows;
++
++			float clip_plane[4]; // Mariner G6: clip space; (0, 0, 0, 1) - none.
+ 		};
+ 		static_assert(sizeof(UBO) % 16 == 0, "Scene UBO size must be a multiple of 16 bytes");
+ 		static_assert(sizeof(UBO) < 16384, "Scene UBO size must be 16384 bytes or smaller");
+diff --git a/drivers/gles3/shaders/scene.glsl b/drivers/gles3/shaders/scene.glsl
+index bdefc9d383..0f87cd4b1a 100644
+--- a/drivers/gles3/shaders/scene.glsl
++++ b/drivers/gles3/shaders/scene.glsl
+@@ -235,6 +235,8 @@ struct SceneData {
+ 	float luminance_multiplier;
+ 	uint camera_visible_layers;
+ 	bool pancake_shadows;
++
++	vec4 clip_plane; // Mariner G6: clip space; (0, 0, 0, 1) - none.
+ };
+ 
+ // The containing data block is for historic reasons.
+@@ -1011,6 +1013,10 @@ void main() {
+ 			clip_position);
+ 
+ 	gl_Position = clip_position;
++#ifdef USE_GLES_OVER_GL
++	// Mariner G6: the camera's clip plane (planar reflections; GL_CLIP_DISTANCE0 is on only for such cameras).
++	gl_ClipDistance[0] = dot(clip_position, scene_data_block.data.clip_plane);
++#endif
+ }
+ 
+ /* clang-format off */
+@@ -1245,6 +1251,8 @@ struct SceneData {
+ 	float luminance_multiplier;
+ 	uint camera_visible_layers;
+ 	bool pancake_shadows;
++
++	vec4 clip_plane; // Mariner G6: clip space; (0, 0, 0, 1) - none.
+ };
+ 
+ layout(std140) uniform SceneDataBlock { // ubo:2
+@@ -2274,6 +2282,9 @@ void main() {
+ #if defined(CUSTOM_RADIANCE_USED)
+ 	vec4 custom_radiance = vec4(0.0);
+ #endif
++#if defined(CUSTOM_REFLECTION_USED)
++	vec4 custom_reflection = vec4(0.0); // Mariner G6.
++#endif
+ #if defined(CUSTOM_IRRADIANCE_USED)
+ 	vec4 custom_irradiance = vec4(0.0);
+ #endif
+@@ -2775,6 +2786,12 @@ void main() {
+ 
+ #endif // !AMBIENT_LIGHT_DISABLED
+ 
++#if defined(CUSTOM_REFLECTION_USED) && !defined(AMBIENT_LIGHT_DISABLED)
++	// Mariner G6: the material's own reflection (a planar reflection) over the probes' and the sky's. This renderer
++	// writes its 3D output in sRGB (like the radiance it reads), so a planar reflection's image is decoded.
++	specular_light = mix(specular_light, srgb_to_linear(custom_reflection.rgb), clamp(custom_reflection.a, 0.0, 1.0));
++#endif
++
+ 	// convert ao to direct light ao
+ 	ao = mix(1.0, ao, ao_light_affect);
+ #ifndef AMBIENT_LIGHT_DISABLED
+diff --git a/drivers/gles3/storage/material_storage.cpp b/drivers/gles3/storage/material_storage.cpp
+index dbe3d67b80..257b2c146a 100644
+--- a/drivers/gles3/storage/material_storage.cpp
++++ b/drivers/gles3/storage/material_storage.cpp
+@@ -1351,6 +1351,7 @@ MaterialStorage::MaterialStorage() {
+ 		actions.renames["DEPTH"] = "gl_FragDepth";
+ 		actions.renames["FOG"] = "fog";
+ 		actions.renames["RADIANCE"] = "custom_radiance";
++		actions.renames["REFLECTION"] = "custom_reflection"; // Mariner G6.
+ 		actions.renames["IRRADIANCE"] = "custom_irradiance";
+ 		actions.renames["BONE_INDICES"] = "bone_attrib";
+ 		actions.renames["BONE_WEIGHTS"] = "weight_attrib";
+@@ -1438,6 +1439,7 @@ MaterialStorage::MaterialStorage() {
+ 
+ 		actions.usage_defines["FOG"] = "#define CUSTOM_FOG_USED\n";
+ 		actions.usage_defines["RADIANCE"] = "#define CUSTOM_RADIANCE_USED\n";
++		actions.usage_defines["REFLECTION"] = "#define CUSTOM_REFLECTION_USED\n"; // Mariner G6.
+ 		actions.usage_defines["IRRADIANCE"] = "#define CUSTOM_IRRADIANCE_USED\n";
+ 
+ 		actions.render_mode_defines["skip_vertex_transform"] = "#define SKIP_TRANSFORM_USED\n";
+diff --git a/drivers/metal/rendering_device_driver_metal.cpp b/drivers/metal/rendering_device_driver_metal.cpp
+index da9b707d9b..b699aa24b9 100644
+--- a/drivers/metal/rendering_device_driver_metal.cpp
++++ b/drivers/metal/rendering_device_driver_metal.cpp
+@@ -2821,17 +2821,7 @@ bool RenderingDeviceDriverMetal::has_feature(Features p_feature) {
+ 			return true;
+ 		case SUPPORTS_POINT_SIZE:
+ 			return true;
+-		case SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE:
+-			return device_properties->features.supports_msaa_depth_resolve;
+-		case SUPPORTS_RASTERIZATION_RATE_MAP: {
+-			bool is_supported = device->supportsRasterizationRateMap(1);
+-#if defined(VISIONOS_ENABLED)
+-			// We need to support 2 layers on visionOS. Using more than 2 layers shouldn't be needed.
+-			is_supported &= device->supportsRasterizationRateMap(2);
+-#endif
+-			return is_supported;
+-		}
+-		case SUPPORTS_GPU_MAPPABLE_BUFFER:
++		case SUPPORTS_CLIP_DISTANCE: // Mariner G6: [[clip_distance]].
+ 			return true;
+ 		default:
+ 			return false;
+diff --git a/drivers/vulkan/rendering_device_driver_vulkan.cpp b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+index 52ed73e697..c4c07d7686 100644
+--- a/drivers/vulkan/rendering_device_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+@@ -8061,6 +8061,8 @@ bool RenderingDeviceDriverVulkan::has_feature(Features p_feature) {
+ 			return framebuffer_depth_resolve;
+ 		case SUPPORTS_POINT_SIZE:
+ 			return true;
++		case SUPPORTS_CLIP_DISTANCE: // Mariner G6.
++			return requested_device_features.shaderClipDistance;
+ 		case SUPPORTS_RAY_QUERY:
+ 			return acceleration_structure_capabilities.acceleration_structure_support && ray_query_support;
+ 		case SUPPORTS_RAYTRACING_PIPELINE:
+diff --git a/scene/3d/planar_reflection_3d.cpp b/scene/3d/planar_reflection_3d.cpp
+new file mode 100644
+index 0000000000..d8ee25d1a0
+--- /dev/null
++++ b/scene/3d/planar_reflection_3d.cpp
+@@ -0,0 +1,241 @@
++/**************************************************************************/
++/*  planar_reflection_3d.cpp                                              */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "planar_reflection_3d.h"
++
++#include "core/object/class_db.h"
++#include "scene/3d/camera_3d.h"
++#include "scene/3d/mesh_instance_3d.h"
++#include "scene/main/viewport.h"
++#include "scene/resources/material.h"
++#include "servers/rendering/rendering_server.h"
++
++Transform3D PlanarReflection3D::mirror_transform(const Transform3D &p_camera, const Plane &p_plane) {
++	const Vector3 n = p_plane.normal;
++	auto reflect_vector = [&](const Vector3 &p_v) { return p_v - n * (2.0 * n.dot(p_v)); };
++	Transform3D t;
++	t.origin = p_camera.origin - n * (2.0 * p_plane.distance_to(p_camera.origin));
++	t.basis.set_column(0, -reflect_vector(p_camera.basis.get_column(0)));
++	t.basis.set_column(1, reflect_vector(p_camera.basis.get_column(1)));
++	t.basis.set_column(2, reflect_vector(p_camera.basis.get_column(2)));
++	return t;
++}
++
++void PlanarReflection3D::_assign_surfaces(Node *p_node) {
++	GeometryInstance3D *gi = Object::cast_to<GeometryInstance3D>(p_node);
++	if (gi) {
++		// Hidden from the reflection camera.
++		if (!gi->get_layer_mask_value(surface_layer)) {
++			gi->set_layer_mask_value(surface_layer, true);
++		}
++		const Ref<Texture2D> texture = get_reflection_texture();
++		auto assign = [&](const Ref<Material> &p_material) {
++			Ref<BaseMaterial3D> bm = p_material;
++			if (bm.is_valid() && bm->get_feature(BaseMaterial3D::FEATURE_PLANAR_REFLECTION) && bm->get_texture(BaseMaterial3D::TEXTURE_PLANAR_REFLECTION) != texture) {
++				bm->set_texture(BaseMaterial3D::TEXTURE_PLANAR_REFLECTION, texture);
++			}
++		};
++		assign(gi->get_material_override());
++		MeshInstance3D *mi = Object::cast_to<MeshInstance3D>(gi);
++		if (mi && mi->get_mesh().is_valid()) {
++			for (int i = 0; i < mi->get_mesh()->get_surface_count(); i++) {
++				assign(mi->get_active_material(i));
++			}
++		}
++	}
++	for (int i = 0; i < p_node->get_child_count(); i++) {
++		if (p_node->get_child(i) != viewport) {
++			_assign_surfaces(p_node->get_child(i));
++		}
++	}
++}
++
++void PlanarReflection3D::_set_active(bool p_active) {
++	active = p_active;
++	if (viewport) {
++		viewport->set_update_mode(p_active ? SubViewport::UPDATE_ALWAYS : SubViewport::UPDATE_DISABLED);
++	}
++}
++
++void PlanarReflection3D::_update() {
++	if (!viewport || !camera || !is_visible_in_tree()) {
++		_set_active(false);
++		return;
++	}
++	Viewport *main_viewport = get_viewport();
++	Camera3D *main_camera = main_viewport ? main_viewport->get_camera_3d() : nullptr;
++	if (!main_camera || main_camera == camera) {
++		_set_active(false);
++		return;
++	}
++	const Transform3D gt = get_global_transform();
++	const Vector3 normal = gt.basis.get_column(1).normalized();
++	const Plane plane(normal, gt.origin);
++	const Transform3D cam = main_camera->get_global_transform();
++	// The camera behind the mirror sees no reflection.
++	if (plane.distance_to(cam.origin) <= 0.0) {
++		_set_active(false);
++		return;
++	}
++	_set_active(true);
++
++	const Size2 main_size = main_viewport->get_visible_rect().size;
++	viewport->set_size(Size2i(MAX(int(main_size.x * resolution_scale), 1), MAX(int(main_size.y * resolution_scale), 1)));
++	camera->set_global_transform(mirror_transform(cam, plane));
++	camera->set_keep_aspect_mode(main_camera->get_keep_aspect_mode());
++	const float far = max_distance > 0.0 ? max_distance : main_camera->get_far();
++	if (main_camera->get_projection() == Camera3D::PROJECTION_ORTHOGONAL) {
++		camera->set_orthogonal(main_camera->get_size(), main_camera->get_near(), far);
++	} else {
++		camera->set_perspective(main_camera->get_fov(), main_camera->get_near(), far);
++	}
++	camera->set_cull_mask(main_camera->get_cull_mask() & cull_mask & ~(1u << (surface_layer - 1)));
++	RS::get_singleton()->camera_set_clip_plane(camera->get_camera(), true, Plane(normal, plane.d + clip_offset));
++
++	_assign_surfaces(this);
++}
++
++void PlanarReflection3D::_notification(int p_what) {
++	switch (p_what) {
++		case NOTIFICATION_ENTER_TREE: {
++			viewport = memnew(SubViewport);
++			viewport->set_use_hdr_2d(true); // Linear HDR: the scene's light as it is.
++			viewport->set_transparent_background(false);
++			viewport->set_msaa_3d(Viewport::MSAA_DISABLED);
++			viewport->set_screen_space_aa(Viewport::SCREEN_SPACE_AA_DISABLED);
++			viewport->set_use_taa(false);
++			viewport->set_use_debanding(false);
++			viewport->set_scaling_3d_scale(1.0);
++			viewport->set_update_mode(SubViewport::UPDATE_DISABLED);
++			camera = memnew(Camera3D);
++			viewport->add_child(camera);
++			add_child(viewport, false, INTERNAL_MODE_FRONT);
++			camera->make_current();
++			RS::get_singleton()->camera_set_raw_output(camera->get_camera(), true);
++			set_process_internal(true);
++			_update();
++		} break;
++		case NOTIFICATION_INTERNAL_PROCESS: {
++			_update();
++		} break;
++		case NOTIFICATION_EXIT_TREE: {
++			set_process_internal(false);
++			if (viewport) {
++				remove_child(viewport);
++				viewport->queue_free();
++				viewport = nullptr;
++				camera = nullptr;
++			}
++			active = false;
++		} break;
++	}
++}
++
++Ref<Texture2D> PlanarReflection3D::get_reflection_texture() const {
++	return viewport ? Ref<Texture2D>(viewport->get_texture()) : Ref<Texture2D>();
++}
++
++void PlanarReflection3D::set_size(const Vector2 &p_size) {
++	size = p_size.maxf(0.01);
++	update_gizmos();
++}
++
++Vector2 PlanarReflection3D::get_size() const {
++	return size;
++}
++
++void PlanarReflection3D::set_resolution_scale(float p_scale) {
++	resolution_scale = CLAMP(p_scale, 0.05f, 2.0f);
++}
++
++float PlanarReflection3D::get_resolution_scale() const {
++	return resolution_scale;
++}
++
++void PlanarReflection3D::set_cull_mask(uint32_t p_mask) {
++	cull_mask = p_mask;
++}
++
++uint32_t PlanarReflection3D::get_cull_mask() const {
++	return cull_mask;
++}
++
++void PlanarReflection3D::set_surface_layer(int p_layer) {
++	surface_layer = CLAMP(p_layer, 1, 20);
++}
++
++int PlanarReflection3D::get_surface_layer() const {
++	return surface_layer;
++}
++
++void PlanarReflection3D::set_clip_offset(float p_offset) {
++	clip_offset = p_offset;
++}
++
++float PlanarReflection3D::get_clip_offset() const {
++	return clip_offset;
++}
++
++void PlanarReflection3D::set_max_distance(float p_distance) {
++	max_distance = MAX(p_distance, 0.0f);
++}
++
++float PlanarReflection3D::get_max_distance() const {
++	return max_distance;
++}
++
++void PlanarReflection3D::_bind_methods() {
++	ClassDB::bind_method(D_METHOD("set_size", "size"), &PlanarReflection3D::set_size);
++	ClassDB::bind_method(D_METHOD("get_size"), &PlanarReflection3D::get_size);
++	ClassDB::bind_method(D_METHOD("set_resolution_scale", "scale"), &PlanarReflection3D::set_resolution_scale);
++	ClassDB::bind_method(D_METHOD("get_resolution_scale"), &PlanarReflection3D::get_resolution_scale);
++	ClassDB::bind_method(D_METHOD("set_cull_mask", "mask"), &PlanarReflection3D::set_cull_mask);
++	ClassDB::bind_method(D_METHOD("get_cull_mask"), &PlanarReflection3D::get_cull_mask);
++	ClassDB::bind_method(D_METHOD("set_surface_layer", "layer"), &PlanarReflection3D::set_surface_layer);
++	ClassDB::bind_method(D_METHOD("get_surface_layer"), &PlanarReflection3D::get_surface_layer);
++	ClassDB::bind_method(D_METHOD("set_clip_offset", "offset"), &PlanarReflection3D::set_clip_offset);
++	ClassDB::bind_method(D_METHOD("get_clip_offset"), &PlanarReflection3D::get_clip_offset);
++	ClassDB::bind_method(D_METHOD("set_max_distance", "distance"), &PlanarReflection3D::set_max_distance);
++	ClassDB::bind_method(D_METHOD("get_max_distance"), &PlanarReflection3D::get_max_distance);
++	ClassDB::bind_method(D_METHOD("get_reflection_texture"), &PlanarReflection3D::get_reflection_texture);
++	ClassDB::bind_method(D_METHOD("is_reflection_active"), &PlanarReflection3D::is_reflection_active);
++	ClassDB::bind_static_method("PlanarReflection3D", D_METHOD("mirror_transform", "camera", "plane"), &PlanarReflection3D::mirror_transform);
++
++	ADD_PROPERTY(PropertyInfo(Variant::VECTOR2, "size", PROPERTY_HINT_NONE, "suffix:m"), "set_size", "get_size");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "resolution_scale", PROPERTY_HINT_RANGE, "0.05,2,0.01"), "set_resolution_scale", "get_resolution_scale");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "cull_mask", PROPERTY_HINT_LAYERS_3D_RENDER), "set_cull_mask", "get_cull_mask");
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "surface_layer", PROPERTY_HINT_RANGE, "1,20,1"), "set_surface_layer", "get_surface_layer");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "clip_offset", PROPERTY_HINT_RANGE, "-1,1,0.001,or_less,or_greater,suffix:m"), "set_clip_offset", "get_clip_offset");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "max_distance", PROPERTY_HINT_RANGE, "0,10000,0.1,or_greater,suffix:m"), "set_max_distance", "get_max_distance");
++}
++
++PlanarReflection3D::PlanarReflection3D() {
++	set_process_priority(1000); // After the cameras have moved.
++}
+diff --git a/scene/3d/planar_reflection_3d.h b/scene/3d/planar_reflection_3d.h
+new file mode 100644
+index 0000000000..c4a72ca24f
+--- /dev/null
++++ b/scene/3d/planar_reflection_3d.h
+@@ -0,0 +1,88 @@
++/**************************************************************************/
++/*  planar_reflection_3d.h                                                */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "scene/3d/node_3d.h"
++
++class Camera3D;
++class SubViewport;
++class GeometryInstance3D;
++
++// Mariner G6: a planar reflection (mirrors, glass, a wet deck, calm water without raytracing). The plane is the node's
++// XZ plane (normal +Y); every frame a camera mirrored in it renders the scene into a texture (linear HDR, without tone
++// mapping or camera effects, clipped at the plane), and the BaseMaterial3D of the node's GeometryInstance3D children
++// with planar_reflection_enabled read it (REFLECTION in the scene shaders). The children are hidden from the
++// reflection camera by `surface_layer`.
++class PlanarReflection3D : public Node3D {
++	GDCLASS(PlanarReflection3D, Node3D);
++
++	Vector2 size = Vector2(10, 10);
++	float resolution_scale = 0.5;
++	uint32_t cull_mask = 0xFFFFF;
++	int surface_layer = 20;
++	float clip_offset = 0.0;
++	float max_distance = 0.0;
++
++	SubViewport *viewport = nullptr;
++	Camera3D *camera = nullptr;
++	bool active = false;
++
++	void _update();
++	void _set_active(bool p_active);
++	void _assign_surfaces(Node *p_node);
++
++protected:
++	void _notification(int p_what);
++	static void _bind_methods();
++
++public:
++	void set_size(const Vector2 &p_size);
++	Vector2 get_size() const;
++	void set_resolution_scale(float p_scale);
++	float get_resolution_scale() const;
++	void set_cull_mask(uint32_t p_mask);
++	uint32_t get_cull_mask() const;
++	void set_surface_layer(int p_layer);
++	int get_surface_layer() const;
++	void set_clip_offset(float p_offset);
++	float get_clip_offset() const;
++	void set_max_distance(float p_distance);
++	float get_max_distance() const;
++
++	Ref<Texture2D> get_reflection_texture() const;
++	bool is_reflection_active() const { return active; }
++
++	// The camera mirrored in a plane, with its X axis turned so that the basis stays right-handed (the image is then
++	// mirrored along X: the material reads it at (1 - u, v)).
++	static Transform3D mirror_transform(const Transform3D &p_camera, const Plane &p_plane);
++
++	PlanarReflection3D();
++};
+diff --git a/scene/register_scene_types.cpp b/scene/register_scene_types.cpp
+index 8c0061708c..1be752af23 100644
+--- a/scene/register_scene_types.cpp
++++ b/scene/register_scene_types.cpp
+@@ -264,6 +264,7 @@
+ #include "scene/3d/node_3d.h"
+ #include "scene/3d/occluder_instance_3d.h"
+ #include "scene/3d/path_3d.h"
++#include "scene/3d/planar_reflection_3d.h" // Mariner G6.
+ #include "scene/3d/reflection_probe.h"
+ #include "scene/3d/remote_transform_3d.h"
+ #include "scene/3d/retarget_modifier_3d.h"
+@@ -674,6 +675,7 @@ void register_scene_types() {
+ 	GDREGISTER_CLASS(ReflectionProbe);
+ 	GDREGISTER_CLASS(Decal);
+ 	GDREGISTER_CLASS(BoxImpostorBaker); // Mariner G5b.
++	GDREGISTER_CLASS(PlanarReflection3D); // Mariner G6.
+ 	GDREGISTER_CLASS(VoxelGI);
+ 	GDREGISTER_CLASS(VoxelGIData);
+ 	GDREGISTER_CLASS(LightmapGI);
+diff --git a/scene/resources/material.cpp b/scene/resources/material.cpp
+index 7c5dbfecd4..e50995a474 100644
+--- a/scene/resources/material.cpp
++++ b/scene/resources/material.cpp
+@@ -600,6 +600,8 @@ void BaseMaterial3D::init_shaders() {
+ 	shader_names->wetness_porosity = "wetness_porosity";
+ 	shader_names->wetness_puddles = "wetness_puddles";
+ 	shader_names->impostor_faces = "impostor_faces"; // Mariner G5c.
++	shader_names->planar_reflection_amount = "planar_reflection_amount"; // Mariner G6.
++	shader_names->planar_reflection_distortion = "planar_reflection_distortion";
+ 	shader_names->interior_rooms = "interior_rooms"; // Mariner G5a.
+ 	shader_names->interior_room_size = "interior_room_size";
+ 	shader_names->interior_atlas_size = "interior_atlas_size";
+@@ -649,6 +651,7 @@ void BaseMaterial3D::init_shaders() {
+ 	shader_names->texture_names[TEXTURE_IRIDESCENCE] = "texture_iridescence";
+ 	shader_names->texture_names[TEXTURE_INTERIOR] = "texture_interior"; // Mariner G5a.
+ 	shader_names->texture_names[TEXTURE_INTERIOR_MASK] = "texture_interior_mask";
++	shader_names->texture_names[TEXTURE_PLANAR_REFLECTION] = "texture_planar_reflection"; // Mariner G6.
+ 	shader_names->texture_names[TEXTURE_RIM] = "texture_rim";
+ 	shader_names->texture_names[TEXTURE_CLEARCOAT] = "texture_clearcoat";
+ 	shader_names->texture_names[TEXTURE_FLOWMAP] = "texture_flowmap";
+@@ -1140,6 +1143,14 @@ uniform sampler2D texture_clearcoat : hint_default_white, %s;
+ uniform float wetness_amount : hint_range(0.0, 1.0, 0.01);
+ uniform float wetness_porosity : hint_range(0.0, 1.0, 0.01);
+ uniform float wetness_puddles : hint_range(0.0, 1.0, 0.01);
++)";
++	}
++	if (features[FEATURE_PLANAR_REFLECTION] && shading_mode != SHADING_MODE_UNSHADED) {
++		// Mariner G6: the scene's light (linear HDR) seen by the mirrored camera of a PlanarReflection3D.
++		code += R"(
++uniform sampler2D texture_planar_reflection : hint_default_black, filter_linear, repeat_disable;
++uniform float planar_reflection_amount : hint_range(0.0, 1.0, 0.01);
++uniform float planar_reflection_distortion : hint_range(0.0, 0.2, 0.001);
+ )";
+ 	}
+ 	if (features[FEATURE_INTERIOR]) {
+@@ -2543,6 +2554,33 @@ void fragment() {)";
+ 		code += "	}\n";
+ 	}
+ 
++	if (features[FEATURE_PLANAR_REFLECTION] && shading_mode != SHADING_MODE_UNSHADED) {
++		// Mariner G6: the reflection camera's image is mirrored along X (its basis kept right-handed), so the mirror's
++		// point of the screen is at (1 - u, v). Tilted by the normal map, blurred by the roughness (8 taps on a disc).
++		code += R"(
++	// Planar Reflection: Enabled (Mariner G6)
++	{
++		vec2 pr_uv = vec2(1.0 - SCREEN_UV.x, SCREEN_UV.y);
++)";
++		if (features[FEATURE_NORMAL_MAPPING]) {
++			code += "		pr_uv += vec2(1.0, -1.0) * (NORMAL_MAP.xy * 2.0 - 1.0) * NORMAL_MAP_DEPTH * planar_reflection_distortion;\n";
++		}
++		code += R"(		float pr_radius = ROUGHNESS * ROUGHNESS * 0.08;
++		vec3 pr_color = texture(texture_planar_reflection, pr_uv).rgb;
++		if (pr_radius > 0.0005) {
++			vec2 pr_aspect = vec2(1.0, VIEWPORT_SIZE.x / VIEWPORT_SIZE.y);
++			for (int i = 0; i < 8; i++) {
++				float pr_angle = float(i) * 2.39996;
++				float pr_r = sqrt((float(i) + 0.5) / 8.0) * pr_radius;
++				pr_color += texture(texture_planar_reflection, pr_uv + vec2(cos(pr_angle), sin(pr_angle)) * pr_r * pr_aspect).rgb;
++			}
++			pr_color /= 9.0;
++		}
++		REFLECTION = vec4(pr_color, planar_reflection_amount);
++	}
++)";
++	}
++
+ 	if (impostor_uv) {
+ 		code += "\n	// Box impostor (Mariner G5b): the ray left the face or reached the bottom of the relief.\n	if (impostor_miss) {\n		discard;\n	}\n";
+ 	}
+@@ -3651,6 +3689,25 @@ PackedVector4Array BaseMaterial3D::get_heightmap_impostor_faces() const {
+ 	return heightmap_impostor_faces;
+ }
+ 
++// Mariner G6.
++void BaseMaterial3D::set_planar_reflection_amount(float p_value) {
++	planar_reflection_amount = CLAMP(p_value, 0.0f, 1.0f);
++	_material_set_param(shader_names->planar_reflection_amount, planar_reflection_amount);
++}
++
++float BaseMaterial3D::get_planar_reflection_amount() const {
++	return planar_reflection_amount;
++}
++
++void BaseMaterial3D::set_planar_reflection_distortion(float p_value) {
++	planar_reflection_distortion = MAX(p_value, 0.0f);
++	_material_set_param(shader_names->planar_reflection_distortion, planar_reflection_distortion);
++}
++
++float BaseMaterial3D::get_planar_reflection_distortion() const {
++	return planar_reflection_distortion;
++}
++
+ void BaseMaterial3D::set_heightmap_deep_parallax(bool p_enable) {
+ 	deep_parallax = p_enable;
+ 	_queue_shader_change();
+@@ -4347,6 +4404,10 @@ void BaseMaterial3D::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("is_heightmap_impostor_enabled"), &BaseMaterial3D::is_heightmap_impostor_enabled);
+ 	ClassDB::bind_method(D_METHOD("set_heightmap_impostor_faces", "faces"), &BaseMaterial3D::set_heightmap_impostor_faces); // Mariner G5c.
+ 	ClassDB::bind_method(D_METHOD("get_heightmap_impostor_faces"), &BaseMaterial3D::get_heightmap_impostor_faces);
++	ClassDB::bind_method(D_METHOD("set_planar_reflection_amount", "value"), &BaseMaterial3D::set_planar_reflection_amount); // Mariner G6.
++	ClassDB::bind_method(D_METHOD("get_planar_reflection_amount"), &BaseMaterial3D::get_planar_reflection_amount);
++	ClassDB::bind_method(D_METHOD("set_planar_reflection_distortion", "value"), &BaseMaterial3D::set_planar_reflection_distortion);
++	ClassDB::bind_method(D_METHOD("get_planar_reflection_distortion"), &BaseMaterial3D::get_planar_reflection_distortion);
+ 	ClassDB::bind_method(D_METHOD("set_heightmap_deep_parallax", "enable"), &BaseMaterial3D::set_heightmap_deep_parallax);
+ 	ClassDB::bind_method(D_METHOD("is_heightmap_deep_parallax_enabled"), &BaseMaterial3D::is_heightmap_deep_parallax_enabled);
+ 
+@@ -4534,6 +4595,13 @@ void BaseMaterial3D::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "interior_lit_fraction", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_interior_lit_fraction", "get_interior_lit_fraction");
+ 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "interior_light_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_interior_light_color", "get_interior_light_color");
+ 
++	// Mariner G6.
++	ADD_GROUP("Planar Reflection", "planar_reflection_");
++	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "planar_reflection_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_PLANAR_REFLECTION);
++	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "planar_reflection_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_PLANAR_REFLECTION);
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "planar_reflection_amount", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_planar_reflection_amount", "get_planar_reflection_amount");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "planar_reflection_distortion", PROPERTY_HINT_RANGE, "0,0.2,0.001"), "set_planar_reflection_distortion", "get_planar_reflection_distortion");
++
+ 	ADD_GROUP("Sheen", "sheen_");
+ 	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "sheen_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_SHEEN);
+ 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "sheen_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_sheen_color", "get_sheen_color");
+@@ -4694,6 +4762,7 @@ void BaseMaterial3D::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(TEXTURE_IRIDESCENCE);
+ 	BIND_ENUM_CONSTANT(TEXTURE_INTERIOR); // Mariner G5a.
+ 	BIND_ENUM_CONSTANT(TEXTURE_INTERIOR_MASK);
++	BIND_ENUM_CONSTANT(TEXTURE_PLANAR_REFLECTION); // Mariner G6.
+ 	BIND_ENUM_CONSTANT(TEXTURE_RIM);
+ 	BIND_ENUM_CONSTANT(TEXTURE_CLEARCOAT);
+ 	BIND_ENUM_CONSTANT(TEXTURE_FLOWMAP);
+@@ -4749,6 +4818,7 @@ void BaseMaterial3D::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(FEATURE_IRIDESCENCE);
+ 	BIND_ENUM_CONSTANT(FEATURE_WETNESS); // Mariner G4.
+ 	BIND_ENUM_CONSTANT(FEATURE_INTERIOR); // Mariner G5a.
++	BIND_ENUM_CONSTANT(FEATURE_PLANAR_REFLECTION); // Mariner G6.
+ 	BIND_ENUM_CONSTANT(FEATURE_MAX);
+ 
+ 	BIND_ENUM_CONSTANT(METAL_ALUMINUM);
+@@ -4895,6 +4965,8 @@ BaseMaterial3D::BaseMaterial3D(bool p_orm) :
+ 	set_interior_lights(0.0);
+ 	set_interior_lit_fraction(0.3);
+ 	set_interior_light_color(Color(1.0, 0.8, 0.55));
++	set_planar_reflection_amount(1.0); // Mariner G6.
++	set_planar_reflection_distortion(0.03);
+ 	set_sheen_color(Color(1, 1, 1));
+ 	set_sheen_roughness(0.5);
+ 	set_iridescence(1.0);
+diff --git a/scene/resources/material.h b/scene/resources/material.h
+index e3bb2e68cd..2aba38481c 100644
+--- a/scene/resources/material.h
++++ b/scene/resources/material.h
+@@ -168,6 +168,7 @@ public:
+ 		TEXTURE_IRIDESCENCE, // Mariner F5.
+ 		TEXTURE_INTERIOR, // Mariner G5a.
+ 		TEXTURE_INTERIOR_MASK,
++		TEXTURE_PLANAR_REFLECTION, // Mariner G6.
+ 		TEXTURE_MAX
+ 	};
+ 
+@@ -246,6 +247,7 @@ public:
+ 		FEATURE_IRIDESCENCE, // Mariner F5.
+ 		FEATURE_WETNESS, // Mariner G4.
+ 		FEATURE_INTERIOR, // Mariner G5a.
++		FEATURE_PLANAR_REFLECTION, // Mariner G6.
+ 		FEATURE_MAX
+ 	};
+ 
+@@ -538,6 +540,8 @@ private:
+ 		StringName wetness_porosity;
+ 		StringName wetness_puddles;
+ 		StringName impostor_faces; // Mariner G5c.
++		StringName planar_reflection_amount; // Mariner G6.
++		StringName planar_reflection_distortion;
+ 		StringName interior_rooms; // Mariner G5a.
+ 		StringName interior_room_size;
+ 		StringName interior_atlas_size;
+@@ -654,6 +658,8 @@ private:
+ 	bool heightmap_depth_offset = false;
+ 	bool heightmap_impostor = false; // Mariner G5b.
+ 	PackedVector4Array heightmap_impostor_faces; // Mariner G5c.
++	float planar_reflection_amount = 1.0; // Mariner G6.
++	float planar_reflection_distortion = 0.03;
+ 	// Mariner M6, F5, F6, M4.
+ 	Color sheen_color = Color(1, 1, 1);
+ 	float sheen_roughness = 0.5;
+@@ -862,6 +868,12 @@ public:
+ 	void set_heightmap_impostor_faces(const PackedVector4Array &p_faces);
+ 	PackedVector4Array get_heightmap_impostor_faces() const;
+ 
++	// Mariner G6: the planar reflection of a PlanarReflection3D (its texture is set by the node).
++	void set_planar_reflection_amount(float p_value);
++	float get_planar_reflection_amount() const;
++	void set_planar_reflection_distortion(float p_value);
++	float get_planar_reflection_distortion() const;
++
+ 	void set_subsurface_scattering_strength(float p_subsurface_scattering_strength);
+ 	float get_subsurface_scattering_strength() const;
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index d4325ebb5e..6ec1fe8182 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -6413,6 +6413,9 @@ RenderForwardClustered::RenderForwardClustered() {
+ 		}
+ 		defines += "\n#define SDFGI_OCT_SIZE " + itos(gi.sdfgi_get_lightprobe_octahedron_size()) + "\n";
+ 		defines += "\n#define MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS " + itos(MAX_DIRECTIONAL_LIGHTS) + "\n";
++		if (RD::get_singleton()->has_feature(RD::SUPPORTS_CLIP_DISTANCE)) {
++			defines += "\n#define USE_CLIP_PLANE\n"; // Mariner G6.
++		}
+ 
+ 		bool force_vertex_shading = GLOBAL_GET("rendering/shading/overrides/force_vertex_shading");
+ 		if (force_vertex_shading) {
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+index 8e0a3a9e76..58640cc8df 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+@@ -807,6 +807,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
+ 		actions.renames["DEPTH"] = "gl_FragDepth";
+ 		actions.renames["FOG"] = "fog";
+ 		actions.renames["RADIANCE"] = "custom_radiance";
++		actions.renames["REFLECTION"] = "custom_reflection"; // Mariner G6.
+ 		actions.renames["IRRADIANCE"] = "custom_irradiance";
+ 		actions.renames["BONE_INDICES"] = "bone_attrib";
+ 		actions.renames["BONE_WEIGHTS"] = "weight_attrib";
+@@ -893,6 +894,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
+ 
+ 		actions.usage_defines["FOG"] = "#define CUSTOM_FOG_USED\n";
+ 		actions.usage_defines["RADIANCE"] = "#define CUSTOM_RADIANCE_USED\n";
++		actions.usage_defines["REFLECTION"] = "#define CUSTOM_REFLECTION_USED\n"; // Mariner G6.
+ 		actions.usage_defines["IRRADIANCE"] = "#define CUSTOM_IRRADIANCE_USED\n";
+ 
+ 		actions.usage_defines["MODEL_MATRIX"] = "#define MODEL_MATRIX_USED\n";
+diff --git a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
+index b6b2babd8e..73f76af833 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
++++ b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
+@@ -3638,6 +3638,9 @@ RenderForwardMobile::RenderForwardMobile() {
+ 	}
+ 	// defines += "\n#define SDFGI_OCT_SIZE " + itos(gi.sdfgi_get_lightprobe_octahedron_size()) + "\n";
+ 	defines += "\n#define MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS " + itos(MAX_DIRECTIONAL_LIGHTS) + "\n";
++	if (RD::get_singleton()->has_feature(RD::SUPPORTS_CLIP_DISTANCE)) {
++		defines += "\n#define USE_CLIP_PLANE\n"; // Mariner G6.
++	}
+ 	// Mariner M1-M3.
+ 	if (GLOBAL_GET("rendering/shading/overrides/multiscatter_diffuse")) {
+ 		defines += "\n#define DIFFUSE_MULTISCATTER\n";
+diff --git a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+index 71d446e739..64e8184ec1 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
++++ b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+@@ -729,6 +729,7 @@ void SceneShaderForwardMobile::init(const String p_defines) {
+ 		actions.renames["DEPTH"] = "gl_FragDepth";
+ 		actions.renames["FOG"] = "fog_highp";
+ 		actions.renames["RADIANCE"] = "custom_radiance_highp";
++		actions.renames["REFLECTION"] = "custom_reflection_highp"; // Mariner G6.
+ 		actions.renames["IRRADIANCE"] = "custom_irradiance_highp";
+ 		actions.renames["BONE_INDICES"] = "bone_attrib";
+ 		actions.renames["BONE_WEIGHTS"] = "weight_attrib";
+@@ -815,6 +816,7 @@ void SceneShaderForwardMobile::init(const String p_defines) {
+ 
+ 		actions.usage_defines["FOG"] = "#define CUSTOM_FOG_USED\n";
+ 		actions.usage_defines["RADIANCE"] = "#define CUSTOM_RADIANCE_USED\n";
++		actions.usage_defines["REFLECTION"] = "#define CUSTOM_REFLECTION_USED\n"; // Mariner G6.
+ 		actions.usage_defines["IRRADIANCE"] = "#define CUSTOM_IRRADIANCE_USED\n";
+ 
+ 		actions.usage_defines["MODEL_MATRIX"] = "#define MODEL_MATRIX_USED\n";
+diff --git a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+index 903c202908..aefdd5b006 100644
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+@@ -467,6 +467,9 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
+ 	Size2i target_size = rb->get_target_size();
+ 	bool can_use_effects = target_size.x >= 8 && target_size.y >= 8; // FIXME I think this should check internal size, we do all our post processing at this size...
+ 	can_use_effects &= _debug_draw_can_use_effects(debug_draw);
++	// Mariner G6: a raw HDR output (the camera of a planar reflection) - no camera effects, glow or adjustments.
++	const bool raw_output = p_render_data->scene_data && p_render_data->scene_data->raw_output;
++	can_use_effects &= !raw_output;
+ 	bool can_use_storage = _render_buffers_can_be_storage();
+ 
+ 	RSE::ViewportScaling3DMode scale_mode = rb->get_scaling_3d_mode();
+@@ -830,6 +833,12 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
+ 			tonemap.exposure = environment_get_exposure(p_render_data->environment);
+ 			tonemap.max_value = max_value;
+ 		}
++		if (raw_output) {
++			// Mariner G6: the scene's light as it is (linear, exposure 1, unclamped in an HDR target).
++			tonemap.tonemap_mode = RSE::ENV_TONE_MAPPER_LINEAR;
++			tonemap.exposure = 1.0;
++			tonemap.white = 1.0;
++		}
+ 
+ 		tonemap.use_color_correction = false;
+ 		tonemap.use_1d_color_correction = false;
+@@ -1021,6 +1030,8 @@ void RendererSceneRenderRD::_post_process_subpass(RID p_source_texture, RID p_fr
+ 	// Seeing we don't support FSR in our mobile renderer right now target_size = internal_size...
+ 	Size2i target_size = rb->get_target_size();
+ 	bool can_use_effects = target_size.x >= 8 && target_size.y >= 8 && debug_draw == RSE::VIEWPORT_DEBUG_DRAW_DISABLED;
++	const bool raw_output = p_render_data->scene_data && p_render_data->scene_data->raw_output; // Mariner G6.
++	can_use_effects &= !raw_output;
+ 
+ 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
+ 
+@@ -1050,6 +1061,11 @@ void RendererSceneRenderRD::_post_process_subpass(RID p_source_texture, RID p_fr
+ 		tonemap.white = environment_get_white(p_render_data->environment, limit_agx_white, max_value);
+ 		tonemap.max_value = max_value;
+ 	}
++	if (raw_output) {
++		tonemap.tonemap_mode = RSE::ENV_TONE_MAPPER_LINEAR; // Mariner G6.
++		tonemap.exposure = 1.0;
++		tonemap.white = 1.0;
++	}
+ 
+ 	// We don't support glow or auto exposure here, if they are needed, don't use subpasses!
+ 	// The problem is that we need to use the result so far and process them before we can
+@@ -1489,6 +1505,9 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
+ 		scene_data.cam_projection = p_camera_data->main_projection;
+ 		scene_data.cam_orthogonal = p_camera_data->is_orthogonal;
+ 		scene_data.camera_visible_layers = p_camera_data->visible_layers;
++		scene_data.use_clip_plane = p_camera_data->use_clip_plane; // Mariner G6.
++		scene_data.clip_plane = p_camera_data->clip_plane;
++		scene_data.raw_output = p_camera_data->raw_output;
+ 		scene_data.taa_jitter = p_camera_data->taa_jitter;
+ 		scene_data.taa_frame_count = p_camera_data->taa_frame_count;
+ 		scene_data.main_cam_transform = p_camera_data->main_transform;
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index 733b2a8d34..2f74ad21e1 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -526,6 +526,11 @@ void vertex_shader(vec3 vertex_input,
+ 	gl_Position = projection_matrix * vec4(vertex_interp, 1.0);
+ #endif
+ 
++#ifdef USE_CLIP_PLANE
++	// Mariner G6: the camera's clip plane (planar reflections: what is behind the mirror).
++	gl_ClipDistance[0] = dot(vec4(vertex_interp, 1.0), scene_data.clip_plane);
++#endif
++
+ #ifdef USE_MULTIVIEW
+ 	combined_projected = combined_projection * vec4(vertex_interp, 1.0);
+ #endif
+@@ -1233,6 +1238,9 @@ void fragment_shader(in SceneData scene_data) {
+ #if defined(CUSTOM_RADIANCE_USED)
+ 	vec4 custom_radiance = vec4(0.0);
+ #endif
++#if defined(CUSTOM_REFLECTION_USED)
++	vec4 custom_reflection = vec4(0.0); // Mariner G6.
++#endif
+ #if defined(CUSTOM_IRRADIANCE_USED)
+ 	vec4 custom_irradiance = vec4(0.0);
+ #endif
+@@ -2427,6 +2435,11 @@ void fragment_shader(in SceneData scene_data) {
+ 	}
+ #endif // AMBIENT_LIGHT_DISABLED
+ 
++#if defined(CUSTOM_REFLECTION_USED) && !defined(AMBIENT_LIGHT_DISABLED)
++	// Mariner G6: the material's own reflection (a planar reflection) over the probes', the sky's and SSR's.
++	indirect_specular_light = mix(indirect_specular_light, custom_reflection.rgb, clamp(custom_reflection.a, 0.0, 1.0));
++#endif
++
+ 	// convert ao to direct light ao
+ 	ao = mix(1.0, ao, ao_light_affect);
+ 
+diff --git a/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl b/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
+index 7e8d2597b5..61bd234e9a 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
+@@ -643,6 +643,11 @@ void vertex_shader(in vec3 vertex,
+ 	gl_Position = projection_matrix * vec4(vertex_interp, 1.0);
+ #endif // OVERRIDE_POSITION
+ 
++#ifdef USE_CLIP_PLANE
++	// Mariner G6: the camera's clip plane (planar reflections: what is behind the mirror).
++	gl_ClipDistance[0] = dot(vec4(vertex_interp, 1.0), scene_data.clip_plane);
++#endif
++
+ #if defined(Z_CLIP_SCALE_USED) && !defined(SHADOW_PASS)
+ 	gl_Position.z = mix(gl_Position.w, gl_Position.z, z_clip_scale);
+ #endif
+@@ -1155,6 +1160,9 @@ void main() {
+ #if defined(CUSTOM_RADIANCE_USED)
+ 	vec4 custom_radiance_highp = vec4(0.0);
+ #endif
++#if defined(CUSTOM_REFLECTION_USED)
++	vec4 custom_reflection_highp = vec4(0.0); // Mariner G6.
++#endif
+ #if defined(CUSTOM_IRRADIANCE_USED)
+ 	vec4 custom_irradiance_highp = vec4(0.0);
+ #endif
+@@ -1970,6 +1978,11 @@ void main() {
+ 
+ #endif // !AMBIENT_LIGHT_DISABLED
+ 
++#if defined(CUSTOM_REFLECTION_USED) && !defined(AMBIENT_LIGHT_DISABLED)
++	// Mariner G6: the material's own reflection (a planar reflection) over the probes' and the sky's.
++	indirect_specular_light = mix(indirect_specular_light, hvec3(custom_reflection_highp.rgb), half(clamp(custom_reflection_highp.a, 0.0, 1.0)));
++#endif
++
+ 	// convert ao to direct light ao
+ 	ao = mix(half(1.0), ao, ao_light_affect);
+ 
+diff --git a/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl b/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl
+index 6ab86a5152..f053d143ee 100644
+--- a/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl
+@@ -87,4 +87,5 @@ struct SceneData {
+ 	float pass_alpha_multiplier;
+ 
+ 	vec4 weather; // Mariner G4: x the wetness of the world (Environment.wetness), yzw reserved.
++	vec4 clip_plane; // Mariner G6: view space; (0, 0, 0, 1) - none.
+ };
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
+index 131805f42c..8ab0887790 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
+@@ -275,6 +275,20 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw
+ 	ubo.weather[2] = 0.0f;
+ 	ubo.weather[3] = 0.0f;
+ 
++	// Mariner G6: the camera's clip plane in view space (gl_ClipDistance in the scene shaders).
++	if (use_clip_plane) {
++		const Plane view_plane = cam_transform.affine_inverse().xform(clip_plane);
++		ubo.clip_plane[0] = view_plane.normal.x;
++		ubo.clip_plane[1] = view_plane.normal.y;
++		ubo.clip_plane[2] = view_plane.normal.z;
++		ubo.clip_plane[3] = -view_plane.d;
++	} else {
++		ubo.clip_plane[0] = 0.0f;
++		ubo.clip_plane[1] = 0.0f;
++		ubo.clip_plane[2] = 0.0f;
++		ubo.clip_plane[3] = 1.0f;
++	}
++
+ 	bool roughness_limiter_enabled = p_opaque_render_buffers && render_scene_render->screen_space_roughness_limiter_is_active();
+ 	ubo.flags |= roughness_limiter_enabled ? SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER : 0;
+ 	// Mariner F4: under a temporal upscaler the image is resolved at the output resolution, so the normal variance
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
+index 8dce5707bd..e49b953395 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
+@@ -50,6 +50,10 @@ public:
+ 	float roughness_limiter_resolution_scale = 1.0f;
+ 	uint32_t camera_visible_layers;
+ 	bool cam_orthogonal = false;
++	// Mariner G6: RS.camera_set_clip_plane() (world space) and RS.camera_set_raw_output().
++	bool use_clip_plane = false;
++	Plane clip_plane;
++	bool raw_output = false;
+ 	bool flip_y = false;
+ 
+ 	// For billboards to cast correct shadows.
+@@ -190,6 +194,7 @@ private:
+ 		float pass_alpha_multiplier;
+ 
+ 		float weather[4]; // Mariner G4: x the wetness of the world (Environment.wetness), yzw reserved.
++		float clip_plane[4]; // Mariner G6: view space; (0, 0, 0, 1) - none.
+ 	};
+ 
+ 	struct UBODATA {
+diff --git a/servers/rendering/renderer_scene_cull.cpp b/servers/rendering/renderer_scene_cull.cpp
+index 43ffc78846..62a6443b0e 100644
+--- a/servers/rendering/renderer_scene_cull.cpp
++++ b/servers/rendering/renderer_scene_cull.cpp
+@@ -179,6 +179,20 @@ void RendererSceneCull::camera_set_use_vertical_aspect(RID p_camera, bool p_enab
+ 	camera->vaspect = p_enable;
+ }
+ 
++// Mariner G6.
++void RendererSceneCull::camera_set_clip_plane(RID p_camera, bool p_enable, const Plane &p_plane) {
++	Camera *camera = camera_owner.get_or_null(p_camera);
++	ERR_FAIL_NULL(camera);
++	camera->use_clip_plane = p_enable;
++	camera->clip_plane = p_plane;
++}
++
++void RendererSceneCull::camera_set_raw_output(RID p_camera, bool p_enable) {
++	Camera *camera = camera_owner.get_or_null(p_camera);
++	ERR_FAIL_NULL(camera);
++	camera->raw_output = p_enable;
++}
++
+ bool RendererSceneCull::is_camera(RID p_camera) const {
+ 	return camera_owner.owns(p_camera);
+ }
+@@ -2999,10 +3013,11 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
+ 		is_orthogonal |= projection.is_orthogonal();
+ 	}
+ 
+-	if (camera->projections.size() == 1) {
+-		camera_data.set_camera(transform * camera->offsets[0], camera->projections[0], is_orthogonal, vaspect, jitter, taa_frame_count, camera->visible_layers);
+-	} else if (camera->projections.size() == 2) {
+-		camera_data.set_multiview_camera(transform, camera->offsets, camera->projections, is_orthogonal, vaspect, camera->visible_layers);
++		camera_data.set_camera(transform, projection, is_orthogonal, vaspect, jitter, taa_frame_count, camera->visible_layers);
++		camera_data.use_clip_plane = camera->use_clip_plane; // Mariner G6.
++		camera_data.clip_plane = camera->clip_plane;
++		camera_data.raw_output = camera->raw_output;
++#ifndef XR_DISABLED
+ 	} else {
+ 		ERR_FAIL_MSG("Unsupported camera setup.");
+ 	}
+diff --git a/servers/rendering/renderer_scene_cull.h b/servers/rendering/renderer_scene_cull.h
+index 5f470673db..5306c8b3ad 100644
+--- a/servers/rendering/renderer_scene_cull.h
++++ b/servers/rendering/renderer_scene_cull.h
+@@ -88,6 +88,9 @@ public:
+ 		RID env;
+ 		RID attributes;
+ 		RID compositor;
++		bool use_clip_plane = false; // Mariner G6.
++		Plane clip_plane;
++		bool raw_output = false;
+ 
+ 		Transform3D transform; // Our main camera transform
+ 		LocalVector<Transform3D> offsets; // camera offsets for each view
+@@ -120,6 +123,8 @@ public:
+ 	virtual void camera_set_camera_attributes(RID p_camera, RID p_attributes);
+ 	virtual void camera_set_compositor(RID p_camera, RID p_compositor);
+ 	virtual void camera_set_use_vertical_aspect(RID p_camera, bool p_enable);
++	virtual void camera_set_clip_plane(RID p_camera, bool p_enable, const Plane &p_plane); // Mariner G6.
++	virtual void camera_set_raw_output(RID p_camera, bool p_enable);
+ 	virtual bool is_camera(RID p_camera) const;
+ #ifndef XR_DISABLED
+ 	virtual bool is_xr_camera(RID p_camera) const;
+diff --git a/servers/rendering/renderer_scene_render.h b/servers/rendering/renderer_scene_render.h
+index 5b3953a9e2..8924cca8ce 100644
+--- a/servers/rendering/renderer_scene_render.h
++++ b/servers/rendering/renderer_scene_render.h
+@@ -368,6 +368,10 @@ public:
+ 		Projection view_projection[RendererSceneRender::MAX_RENDER_VIEWS];
+ 		Vector2 taa_jitter;
+ 		float taa_frame_count = 0.0f;
++		// Mariner G6: RS.camera_set_clip_plane() (world space), RS.camera_set_raw_output().
++		bool use_clip_plane = false;
++		Plane clip_plane;
++		bool raw_output = false;
+ 
+ 		void set_camera(const Transform3D p_transform, const Projection p_projection, bool p_is_orthogonal, bool p_vaspect, const Vector2 &p_taa_jitter = Vector2(), float p_taa_frame_count = 0.0f, uint32_t p_visible_layers = 0xFFFFFFFF);
+ 		void set_multiview_camera(const Transform3D &p_transform, const LocalVector<Transform3D> &p_offsets, const LocalVector<Projection> &p_projection, bool p_is_orthogonal, bool p_vaspect, uint32_t p_visible_layers = 0xFFFFFFFF);
+diff --git a/servers/rendering/rendering_device.cpp b/servers/rendering/rendering_device.cpp
+index 5253af071f..8242f10566 100644
+--- a/servers/rendering/rendering_device.cpp
++++ b/servers/rendering/rendering_device.cpp
+@@ -11310,6 +11310,7 @@ void RenderingDevice::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(SUPPORTS_HDR_OUTPUT);
+ 	BIND_ENUM_CONSTANT(SUPPORTS_MESH_SHADER);
+ 	BIND_ENUM_CONSTANT(SUPPORTS_MESH_SHADER_INDIRECT_COUNT);
++	BIND_ENUM_CONSTANT(SUPPORTS_CLIP_DISTANCE); // Mariner G6.
+ 
+ 	BIND_ENUM_CONSTANT(LIMIT_MAX_BOUND_UNIFORM_SETS);
+ 	BIND_ENUM_CONSTANT(LIMIT_MAX_FRAMEBUFFER_COLOR_ATTACHMENTS);
+diff --git a/servers/rendering/rendering_device_commons.h b/servers/rendering/rendering_device_commons.h
+index 3dd8c5ef0d..87e0c1dd3b 100644
+--- a/servers/rendering/rendering_device_commons.h
++++ b/servers/rendering/rendering_device_commons.h
+@@ -1074,6 +1074,8 @@ public:
+ 		SUPPORTS_MESH_SHADER,
+ 		// Mariner E7: GPU-side draw count (draw_list_draw_mesh_tasks_indirect_count).
+ 		SUPPORTS_MESH_SHADER_INDIRECT_COUNT,
++		// Mariner G6: user clip distances in vertex shaders (gl_ClipDistance).
++		SUPPORTS_CLIP_DISTANCE,
+ 	};
+ 
+ 	enum SubgroupOperations {
+diff --git a/servers/rendering/rendering_method.h b/servers/rendering/rendering_method.h
+index 4e99aef2d9..051b486af3 100644
+--- a/servers/rendering/rendering_method.h
++++ b/servers/rendering/rendering_method.h
+@@ -61,6 +61,8 @@ public:
+ 	virtual void camera_set_camera_attributes(RID p_camera, RID p_attributes) = 0;
+ 	virtual void camera_set_compositor(RID p_camera, RID p_compositor) = 0;
+ 	virtual void camera_set_use_vertical_aspect(RID p_camera, bool p_enable) = 0;
++	virtual void camera_set_clip_plane(RID p_camera, bool p_enable, const Plane &p_plane) = 0; // Mariner G6.
++	virtual void camera_set_raw_output(RID p_camera, bool p_enable) = 0;
+ 	virtual bool is_camera(RID p_camera) const = 0;
+ #ifndef XR_DISABLED
+ 	virtual bool is_xr_camera(RID p_camera) const = 0;
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index 6a670a00d9..2615fff320 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -2884,6 +2884,8 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("camera_set_camera_attributes", "camera", "effects"), &RenderingServer::camera_set_camera_attributes);
+ 	ClassDB::bind_method(D_METHOD("camera_set_compositor", "camera", "compositor"), &RenderingServer::camera_set_compositor);
+ 	ClassDB::bind_method(D_METHOD("camera_set_use_vertical_aspect", "camera", "enable"), &RenderingServer::camera_set_use_vertical_aspect);
++	ClassDB::bind_method(D_METHOD("camera_set_clip_plane", "camera", "enable", "plane"), &RenderingServer::camera_set_clip_plane); // Mariner G6.
++	ClassDB::bind_method(D_METHOD("camera_set_raw_output", "camera", "enable"), &RenderingServer::camera_set_raw_output);
+ 
+ 	/* VIEWPORT */
+ 
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 6353b11000..debdb2465c 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -553,6 +553,11 @@ public:
+ 	virtual void camera_set_camera_attributes(RID p_camera, RID p_camera_attributes) = 0;
+ 	virtual void camera_set_compositor(RID p_camera, RID p_compositor) = 0;
+ 	virtual void camera_set_use_vertical_aspect(RID p_camera, bool p_enable) = 0;
++	// Mariner G6: a world-space clip plane (what is behind it is not drawn; hardware clip distances, Forward+ and
++	// Mobile) and the raw HDR output (no tone mapping, exposure, glow, adjustments or camera effects) - for the cameras
++	// of planar reflections.
++	virtual void camera_set_clip_plane(RID p_camera, bool p_enable, const Plane &p_plane) = 0;
++	virtual void camera_set_raw_output(RID p_camera, bool p_enable) = 0;
+ 
+ 	/* VIEWPORT API */
+ 
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index d14078ff7a..6c8c0eb03b 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -740,6 +740,8 @@ public:
+ 	FUNC2(camera_set_camera_attributes, RID, RID)
+ 	FUNC2(camera_set_compositor, RID, RID)
+ 	FUNC2(camera_set_use_vertical_aspect, RID, bool)
++	FUNC3(camera_set_clip_plane, RID, bool, const Plane &) // Mariner G6.
++	FUNC2(camera_set_raw_output, RID, bool)
+ 
+ 	/* OCCLUDER */
+ 	FUNCRIDSPLIT(occluder)
+diff --git a/servers/rendering/shader_types.cpp b/servers/rendering/shader_types.cpp
+index bea0b3a1c1..da72dee1fc 100644
+--- a/servers/rendering/shader_types.cpp
++++ b/servers/rendering/shader_types.cpp
+@@ -210,6 +210,7 @@ ShaderTypes::ShaderTypes() {
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["VIEWPORT_SIZE"] = constt(ShaderLanguage::TYPE_VEC2);
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["FOG"] = ShaderLanguage::TYPE_VEC4; // TODO consider adding to light shader
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["RADIANCE"] = ShaderLanguage::TYPE_VEC4;
++	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["REFLECTION"] = ShaderLanguage::TYPE_VEC4; // Mariner G6.
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["IRRADIANCE"] = ShaderLanguage::TYPE_VEC4;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].can_discard = true;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].main_function = true;
+diff --git a/tests/mariner/test_mariner_g6.cpp b/tests/mariner/test_mariner_g6.cpp
+new file mode 100644
+index 0000000000..7db864e6ec
+--- /dev/null
++++ b/tests/mariner/test_mariner_g6.cpp
+@@ -0,0 +1,136 @@
++/**************************************************************************/
++/*  test_mariner_g6.cpp                                                   */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_g6)
++
++#include "core/object/class_db.h"
++#include "scene/3d/planar_reflection_3d.h"
++#include "scene/resources/material.h"
++#include "servers/rendering/rendering_server.h"
++#include "servers/rendering/shader_language.h"
++#include "servers/rendering/shader_types.h"
++
++// Mariner engine patch G6: planar reflections. REFLECTION (spatial fragment) replaces the indirect specular light (over
++// the probes, the sky and SSR); RS.camera_set_clip_plane() (gl_ClipDistance, RD::SUPPORTS_CLIP_DISTANCE) and
++// RS.camera_set_raw_output(); PlanarReflection3D renders the mirrored camera; BaseMaterial3D.planar_reflection_*.
++// Images on lavapipe: engine/tests/g/planar_reflection.gd.
++
++namespace TestMarinerG6 {
++
++static Error compile_spatial(const String &p_code, String *r_error) {
++	ShaderLanguage sl;
++	ShaderLanguage::ShaderCompileInfo info;
++	info.functions = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL);
++	info.render_modes = ShaderTypes::get_singleton()->get_modes(RSE::SHADER_SPATIAL);
++	info.stencil_modes = ShaderTypes::get_singleton()->get_stencil_modes(RSE::SHADER_SPATIAL);
++	info.shader_types = ShaderTypes::get_singleton()->get_types();
++	ERR_PRINT_OFF;
++	const Error err = sl.compile(p_code, info);
++	ERR_PRINT_ON;
++	*r_error = sl.get_error_text();
++	return err;
++}
++
++TEST_CASE("[Mariner][G6] REFLECTION built-in") {
++	String error;
++	CHECK_MESSAGE(compile_spatial("shader_type spatial;\nvoid fragment() { REFLECTION = vec4(1.0, 0.0, 0.0, 0.5); }\n", &error) == OK, error);
++	// An output: not readable in vertex(), not a constant.
++	CHECK(compile_spatial("shader_type spatial;\nvoid vertex() { REFLECTION = vec4(1.0); }\n", &error) != OK);
++}
++
++TEST_CASE("[Mariner][G6] BaseMaterial3D.planar_reflection") {
++	Ref<StandardMaterial3D> material;
++	material.instantiate();
++	CHECK(material->get_planar_reflection_amount() == doctest::Approx(1.0));
++	CHECK(material->get_planar_reflection_distortion() == doctest::Approx(0.03));
++	BaseMaterial3D::flush_changes();
++	CHECK_FALSE(RS::get_singleton()->shader_get_code(material->get_shader_rid()).contains("texture_planar_reflection"));
++
++	material->set_feature(BaseMaterial3D::FEATURE_PLANAR_REFLECTION, true);
++	material->set_feature(BaseMaterial3D::FEATURE_NORMAL_MAPPING, true);
++	BaseMaterial3D::flush_changes();
++	String code = RS::get_singleton()->shader_get_code(material->get_shader_rid());
++	CHECK(code.contains("uniform sampler2D texture_planar_reflection"));
++	CHECK(code.contains("vec2 pr_uv = vec2(1.0 - SCREEN_UV.x, SCREEN_UV.y);"));
++	CHECK(code.contains("REFLECTION = vec4(pr_color, planar_reflection_amount);"));
++	String error;
++	CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
++
++	// Unshaded: no reflection.
++	material->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
++	BaseMaterial3D::flush_changes();
++	CHECK_FALSE(RS::get_singleton()->shader_get_code(material->get_shader_rid()).contains("REFLECTION ="));
++
++	material->set_planar_reflection_amount(2.0);
++	CHECK(material->get_planar_reflection_amount() == doctest::Approx(1.0));
++	CHECK(ClassDB::has_property("BaseMaterial3D", "planar_reflection_texture"));
++}
++
++TEST_CASE("[Mariner][G6] PlanarReflection3D") {
++	PlanarReflection3D *node = memnew(PlanarReflection3D);
++	CHECK(node->get_size() == Vector2(10, 10));
++	CHECK(node->get_resolution_scale() == doctest::Approx(0.5));
++	CHECK(node->get_surface_layer() == 20);
++	CHECK(node->get_cull_mask() == 0xFFFFF);
++	node->set_surface_layer(30);
++	CHECK(node->get_surface_layer() == 20);
++	node->set_resolution_scale(0.0);
++	CHECK(node->get_resolution_scale() == doctest::Approx(0.05));
++	CHECK(node->get_reflection_texture().is_null()); // Outside the tree: no viewport yet.
++	memdelete(node);
++
++	// The mirrored camera: the position across the plane, a right-handed basis, the view direction reflected, X turned.
++	const Plane floor(Vector3(0, 1, 0), 0.0);
++	Transform3D cam;
++	cam.origin = Vector3(1, 2, 3);
++	cam.basis = Basis::looking_at(Vector3(0, -1, -2).normalized());
++	const Transform3D m = PlanarReflection3D::mirror_transform(cam, floor);
++	CHECK(m.origin.is_equal_approx(Vector3(1, -2, 3)));
++	CHECK(m.basis.determinant() == doctest::Approx(1.0));
++	const Vector3 fwd = -cam.basis.get_column(2);
++	const Vector3 mfwd = -m.basis.get_column(2);
++	CHECK(mfwd.is_equal_approx(Vector3(fwd.x, -fwd.y, fwd.z)));
++	CHECK(m.basis.get_column(0).is_equal_approx(-cam.basis.get_column(0) * Vector3(1, -1, 1)));
++	// A tilted plane through a point.
++	const Plane tilted(Vector3(0, 1, 1).normalized(), Vector3(0, 0.5, 0));
++	const Transform3D mt = PlanarReflection3D::mirror_transform(cam, tilted);
++	CHECK(tilted.distance_to(mt.origin) == doctest::Approx(-tilted.distance_to(cam.origin)));
++
++	// The rendering server's camera options exist (RD::SUPPORTS_CLIP_DISTANCE decides the shaders' clipping).
++	const RID c = RS::get_singleton()->camera_create();
++	RS::get_singleton()->camera_set_clip_plane(c, true, floor);
++	RS::get_singleton()->camera_set_raw_output(c, true);
++	RS::get_singleton()->free_rid(c);
++	CHECK(ClassDB::class_exists("PlanarReflection3D"));
++}
++
++} // namespace TestMarinerG6

@@ -1,0 +1,1210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 17:55:37 +0000
+Subject: [PATCH 096/119] V4: streaming of the cluster LOD into a GPU pool
+
+With rendering/mesh_lod/cluster_streaming/pool_size_mb > 0, the cluster index
+data of surfaces lives in one GPU pool: pages (the clusters one DAG group
+consumes) load on demand, the roots stay resident, a page needs the pages of
+its group's coarser clusters. The cluster selection draws a too coarse cluster
+when the refining page is not resident and requests it, and marks the pages it
+used; ClusterStreaming reads the marks back asynchronously, loads requested
+pages within a per frame budget and evicts the least recently used.
+RenderingServer.cluster_streaming_get_stats().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/ProjectSettings.xml               |   4 +
+ doc/classes/RenderingServer.xml               |   6 +
+ .../forward_clustered/render_cluster_lod.cpp  |  31 +-
+ .../forward_clustered/render_cluster_lod.h    |   4 +
+ .../render_forward_clustered.cpp              |   4 +
+ .../forward_clustered/cluster_select.glsl     |  80 ++-
+ .../storage_rd/cluster_streaming.cpp          | 478 ++++++++++++++++++
+ .../storage_rd/cluster_streaming.h            | 136 +++++
+ .../renderer_rd/storage_rd/mesh_storage.cpp   |  28 +-
+ .../renderer_rd/storage_rd/mesh_storage.h     |  19 +-
+ servers/rendering/rendering_server.cpp        |   2 +
+ servers/rendering/rendering_server.h          |   1 +
+ servers/rendering/rendering_server_default.h  |   1 +
+ servers/rendering/storage/mesh_storage.h      |   3 +
+ tests/mariner/test_mariner_v4.cpp             |  56 ++
+ 15 files changed, 836 insertions(+), 17 deletions(-)
+ create mode 100644 servers/rendering/renderer_rd/storage_rd/cluster_streaming.cpp
+ create mode 100644 servers/rendering/renderer_rd/storage_rd/cluster_streaming.h
+ create mode 100644 tests/mariner/test_mariner_v4.cpp
+
+diff --git a/doc/classes/ProjectSettings.xml b/doc/classes/ProjectSettings.xml
+index 82696b9d26..7d4d4f1439 100644
+--- a/doc/classes/ProjectSettings.xml
++++ b/doc/classes/ProjectSettings.xml
+@@ -3299,6 +3299,10 @@
+ 			Maximum time (in seconds) before the [code]TIME[/code] shader built-in variable rolls over. The [code]TIME[/code] variable increments by [code]delta[/code] each frame, and when it exceeds this value, it rolls over to [code]0.0[/code]. Since large floating-point values are less precise than small floating-point values, this should be set as low as possible to maximize the precision of the [code]TIME[/code] built-in variable in shaders. This is especially important on mobile platforms where precision in shaders is significantly reduced. However, if this is set too low, shader animations may appear to restart from the beginning while the project is running.
+ 			On desktop platforms, values below [code]4096[/code] are recommended, ideally below [code]2048[/code]. On mobile platforms, values below [code]64[/code] are recommended, ideally below [code]32[/code].
+ 		</member>
++		<member name="rendering/mesh_lod/cluster_streaming/pool_size_mb" type="int" setter="" getter="" default="0">
++			Size in megabytes of the GPU pool the cluster LOD of meshes ([method ArrayMesh.build_cluster_lod]) streams into (Forward+). [code]0[/code] disables streaming: every surface's clusters stay in video memory. With a pool, only each surface's coarsest clusters stay resident; finer clusters are loaded in groups when the GPU's cluster selection needs them (a few frames later; until then the coarser clusters are drawn) and the least recently used are evicted when the pool is full. See [method RenderingServer.cluster_streaming_get_stats]. Mariner engine patch V4.
++			[b]Note:[/b] This property is only read when the project starts.
++		</member>
+ 		<member name="rendering/mesh_lod/lod_change/threshold_pixels" type="float" setter="" getter="" default="1.0">
+ 			The automatic LOD bias to use for meshes rendered within the [ReflectionProbe]. Higher values will use less detailed versions of meshes that have LOD variations generated. If set to [code]0.0[/code], automatic LOD is disabled. Increase [member rendering/mesh_lod/lod_change/threshold_pixels] to improve performance at the cost of geometry detail.
+ 			[b]Note:[/b] Depending on the mesh's attributes (vertex colors, blend shapes, ...), a mesh may have fewer levels of LOD generated to avoid visible distortion of the mesh once it is affected by vertex colors or blend shapes. Meshes with a very low vertex count will also not have any LODs generated, which means this setting will not affect them at all. In general, this setting makes the largest impact on static meshes with a high vertex count.
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index 7887fbd8ce..a7f1ece329 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -1167,6 +1167,12 @@
+ 				Sets the texture [param repeat] mode to use for the canvas texture specified by the [param canvas_texture] RID.
+ 			</description>
+ 		</method>
++		<method name="cluster_streaming_get_stats" qualifiers="const">
++			<return type="Dictionary" />
++			<description>
++				Returns the state of the cluster LOD streaming ([member ProjectSettings.rendering/mesh_lod/cluster_streaming/pool_size_mb]): [code]enabled[/code], [code]pool_indices[/code] and [code]pool_used_indices[/code] (the pool's size and use, in 32-bit indices), [code]pages[/code] and [code]resident_pages[/code] (groups of clusters), [code]pages_loaded[/code] and [code]pages_evicted[/code] (since the start), [code]requests[/code] (pages the GPU asked for in the last feedback) and [code]loads_failed[/code] (no room in the pool). Empty with renderers other than Forward+ and Mobile. Mariner engine patch V4.
++			</description>
++		</method>
+ 		<method name="compositor_create">
+ 			<return type="RID" />
+ 			<description>
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_cluster_lod.cpp b/servers/rendering/renderer_rd/forward_clustered/render_cluster_lod.cpp
+index 08921a47f4..0da8829139 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_cluster_lod.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_cluster_lod.cpp
+@@ -73,6 +73,23 @@ void RenderClusterLOD::_initialize() {
+ 		shader_rd[m] = shader.version_get_shader(version, m);
+ 		pipeline[m] = shader_rd[m].is_valid() ? RD::get_singleton()->compute_pipeline_create(shader_rd[m]) : RID();
+ 	}
++	dummy_buffer = RD::get_singleton()->storage_buffer_create(16);
++}
++
++uint32_t RenderClusterLOD::_stream_bindings(void *p_mesh_surface, RID r_bindings[3]) {
++	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
++	const RID stream = mesh_storage->mesh_surface_get_cluster_stream(p_mesh_surface);
++	RendererRD::ClusterStreaming *streaming = mesh_storage->get_cluster_streaming();
++	if (stream.is_null() || !streaming || !streaming->is_enabled()) {
++		r_bindings[0] = dummy_buffer;
++		r_bindings[1] = dummy_buffer;
++		r_bindings[2] = dummy_buffer;
++		return 0;
++	}
++	r_bindings[0] = stream;
++	r_bindings[1] = streaming->get_residency();
++	r_bindings[2] = streaming->get_feedback();
++	return 0x80000000u | streaming->get_feedback_words();
+ }
+ 
+ void RenderClusterLOD::_free_cut(Cut &r_cut) {
+@@ -162,6 +179,8 @@ const RenderClusterLOD::Cut *RenderClusterLOD::select(uint64_t p_key, void *p_me
+ 	push.misc[0] = scale > 0.0f ? 1.0f / scale : 1.0f;
+ 	push.misc[1] = scene_data->cam_orthogonal ? 0.0f : 1.0f;
+ 	push.cluster_count = cluster_count;
++	RID stream_bindings[3];
++	push.pad[2] = _stream_bindings(p_mesh_surface, stream_bindings);
+ 	Vector4 planes[4];
+ 	RendererRD::MultiMeshShadowCull::get_side_planes(scene_data->cam_projection * Projection(scene_data->cam_transform.affine_inverse()) * Projection(p_transform), planes);
+ 	for (int p = 0; p < 4; p++) {
+@@ -177,7 +196,10 @@ const RenderClusterLOD::Cut *RenderClusterLOD::select(uint64_t p_key, void *p_me
+ 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, cut.camera_buffer),
+ 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, cut.shadow_buffer),
+ 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, cut.commands),
+-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, stats));
++			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, stats),
++			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, stream_bindings[0]),
++			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, stream_bindings[1]),
++			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, stream_bindings[2]));
+ 	if (request.uniform_set.is_null()) {
+ 		return nullptr;
+ 	}
+@@ -248,6 +270,7 @@ int RenderClusterLOD::shadow_add(void *p_mesh_surface, const Transform3D &p_tran
+ 	}
+ 	push.cluster_count = request.cluster_count;
+ 	push.pad[0] = shadow_requests.size(); // The request.
++	push.pad[2] = _stream_bindings(p_mesh_surface, request.stream);
+ 	static_assert(sizeof(push) == sizeof(request.push));
+ 	memcpy(request.push, &push, sizeof(push));
+ 	// A cut has at most the full detail's indices: the surface's own index count.
+@@ -307,9 +330,9 @@ void RenderClusterLOD::shadow_process() {
+ 		for (const ShadowRequest &request : shadow_requests) {
+ 			RID set;
+ 			if (mode == MODE_SHADOW_COUNT) {
+-				set = UniformSetCacheRD::get_singleton()->get_cache(shader_rd[mode], 0, RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, request.clusters), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, request.indices), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, request_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, shadow_commands), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, stats));
++				set = UniformSetCacheRD::get_singleton()->get_cache(shader_rd[mode], 0, RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, request.clusters), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, request.indices), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, request_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, shadow_commands), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, stats), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, request.stream[0]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, request.stream[1]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, request.stream[2]));
+ 			} else {
+-				set = UniformSetCacheRD::get_singleton()->get_cache(shader_rd[mode], 0, RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, request.clusters), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, request.indices), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, shared_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, request_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, shadow_commands), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, stats));
++				set = UniformSetCacheRD::get_singleton()->get_cache(shader_rd[mode], 0, RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, request.clusters), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, request.indices), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, shared_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, request_buffer), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, shadow_commands), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, stats), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, request.stream[0]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, request.stream[1]), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, request.stream[2]));
+ 			}
+ 			ClusterSelectPushConstant push;
+ 			memcpy(&push, request.push, sizeof(push));
+@@ -345,7 +368,7 @@ RenderClusterLOD::~RenderClusterLOD() {
+ 	if (private_stats.is_valid()) {
+ 		RD::get_singleton()->free_rid(private_stats);
+ 	}
+-	for (RID rid : { shared_array, shared_buffer, request_buffer, shadow_commands }) {
++	for (RID rid : { shared_array, shared_buffer, request_buffer, shadow_commands, dummy_buffer }) {
+ 		if (rid.is_valid()) {
+ 			RD::get_singleton()->free_rid(rid);
+ 		}
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_cluster_lod.h b/servers/rendering/renderer_rd/forward_clustered/render_cluster_lod.h
+index 07691bdbc1..219a10a0a0 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_cluster_lod.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_cluster_lod.h
+@@ -82,6 +82,7 @@ private:
+ 	struct ShadowRequest {
+ 		RID clusters;
+ 		RID indices;
++		RID stream[3]; // V4.
+ 		uint8_t push[112];
+ 		uint32_t cluster_count = 0;
+ 	};
+@@ -97,6 +98,9 @@ private:
+ 	HashMap<uint64_t, Cut> cuts; // By surface cache.
+ 	RID stats; // The render's stats texture (when selecting).
+ 	RID private_stats; // Renders without render buffers.
++	RID dummy_buffer; // V4: the stream bindings of surfaces that are not streamed.
++	// V4: the stream bindings (6: stream records, 7: residency, 8: feedback) and the push constant's word of a surface.
++	uint32_t _stream_bindings(void *p_mesh_surface, RID r_bindings[3]);
+ 
+ 	void _initialize();
+ 	void _free_cut(Cut &r_cut);
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 449aae2baa..97f99ee76b 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -4214,6 +4214,10 @@ void RenderForwardClustered::_view_cull_indirect_multimeshes(const RenderDataRD
+ // cut of a surface the camera sees; surfaces only in shadows are drawn whole.
+ void RenderForwardClustered::_select_cluster_lods(const RenderDataRD *p_render_data) {
+ 	cluster_cuts.clear();
++	RendererRD::ClusterStreaming *streaming = RendererRD::MeshStorage::get_singleton()->get_cluster_streaming();
++	if (streaming && streaming->is_enabled()) {
++		streaming->update(RSG::rasterizer->get_frame_number()); // Mariner V4: loads and evictions, once a frame.
++	}
+ 	if (p_render_data->scene_data->view_count != 1) {
+ 		if (cluster_lod) {
+ 			cluster_lod->begin(p_render_data);
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/cluster_select.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/cluster_select.glsl
+index e6125c498f..65c4011efa 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/cluster_select.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/cluster_select.glsl
+@@ -18,6 +18,10 @@
+ //   MODE_SHADOW_PREFIX one invocation: each request's range in the shared buffer and its indirect command (requests that
+ //                      no longer fit draw nothing and are counted as overflow);
+ //   MODE_SHADOW_WRITE  per cluster: its indices into its request's range.
++//
++// V4, streaming (params.stream bit 31): the source indices are the streaming pool; a cluster counts only when its page
++// is resident, and a cluster too coarse for the threshold still counts when the page refining it is not resident -
++// that page is requested. Every page drawn from is marked used (ClusterStreaming reads both marks back).
+ 
+ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+ 
+@@ -80,6 +84,25 @@ layout(set = 0, binding = 4, std430) restrict buffer Commands {
+ }
+ commands;
+ 
++#if !defined(MODE_SHADOW_PREFIX)
++// V4: per cluster (own page, refining page, offset in the own page, 0); per page its pool offset; request bits then used
++// bits of the pages (feedback words each).
++layout(set = 0, binding = 6, std430) restrict readonly buffer Stream {
++	uvec4 data[];
++}
++stream;
++
++layout(set = 0, binding = 7, std430) restrict readonly buffer Residency {
++	uint data[];
++}
++residency;
++
++layout(set = 0, binding = 8, std430) restrict buffer Feedback {
++	uint data[];
++}
++feedback;
++#endif
++
+ // Totals of the render (all surfaces): camera triangles, shadow triangles, camera clusters, shadow clusters (the camera's
+ // cut); shadow pass triangles, shadow pass clusters, requests over the shared buffer, shadow pass requests (V3).
+ layout(set = 0, binding = 5, r32ui) uniform restrict uimage2D stats_image;
+@@ -91,7 +114,7 @@ layout(push_constant, std430) uniform Params {
+ 	uint cluster_count;
+ 	uint request; // Shadow modes: this request; MODE_SHADOW_PREFIX: the request count.
+ 	uint capacity; // Shadow modes: indices in the shared buffer.
+-	uint pad0;
++	uint stream; // V4: bit 31 streamed; the feedback words.
+ }
+ params;
+ 
+@@ -103,10 +126,47 @@ float projected_error(vec4 p_sphere, float p_error) {
+ 	return p_error / distance_to_sphere * params.camera.w;
+ }
+ 
+-bool selected(Cluster c, bool p_side_planes) {
+-	if (!(projected_error(c.self_sphere, c.self_error) <= 1.0 && projected_error(c.parent_sphere, c.parent_error) > 1.0)) {
++#if !defined(MODE_SHADOW_PREFIX)
++const uint NO_PAGE = 0xFFFFFFFFu;
++
++// The first source index of a cluster: its own range, or (streamed) its page's place in the pool plus its offset.
++uint source_offset(Cluster c, uint p_index) {
++	if ((params.stream & 0x80000000u) == 0u) {
++		return c.index_offset;
++	}
++	uvec4 s = stream.data[p_index];
++	return residency.data[s.x] + s.z;
++}
++#endif
++
++bool selected(Cluster c, uint p_index, bool p_side_planes) {
++	if (!(projected_error(c.parent_sphere, c.parent_error) > 1.0)) {
++		return false; // The coarser clusters replace it (always resident when this one is).
++	}
++	bool fine_enough = projected_error(c.self_sphere, c.self_error) <= 1.0;
++#if !defined(MODE_SHADOW_PREFIX)
++	if ((params.stream & 0x80000000u) != 0u) {
++		uvec4 s = stream.data[p_index];
++		if (residency.data[s.x] == NO_PAGE) {
++			return false; // Not resident: its coarser ancestor stands in.
++		}
++		if (!fine_enough) {
++			if (s.y == NO_PAGE || residency.data[s.y] != NO_PAGE) {
++				return false; // The finer clusters are drawn (or this is the finest).
++			}
++			// Too coarse, but the finer page is not resident: draw this one and ask for it.
++			atomicOr(feedback.data[s.y >> 5u], 1u << (s.y & 31u));
++		}
++		uint words = params.stream & 0x7FFFFFFFu;
++		atomicOr(feedback.data[words + (s.x >> 5u)], 1u << (s.x & 31u));
++	} else if (!fine_enough) {
++		return false;
++	}
++#else
++	if (!fine_enough) {
+ 		return false;
+ 	}
++#endif
+ 	if (p_side_planes) {
+ 		for (int p = 0; p < 4; p++) {
+ 			if (dot(params.planes[p].xyz, c.cull_sphere.xyz) + params.planes[p].w < -c.cull_sphere.w) {
+@@ -152,27 +212,29 @@ void main() {
+ 	}
+ 	Cluster c = clusters.data[index];
+ #if defined(MODE_SHADOW_COUNT)
+-	if (selected(c, true)) {
++	if (selected(c, index, true)) {
+ 		atomicAdd(requests.data[params.request * 3u], c.index_count);
+ 		imageAtomicAdd(stats_image, ivec2(5, 0), 1u);
+ 	}
+ #elif defined(MODE_SHADOW_WRITE)
+ 	uint count = requests.data[params.request * 3u];
+-	if (count == 0u || !selected(c, true)) {
++	if (count == 0u || !selected(c, index, true)) {
+ 		return;
+ 	}
+ 	uint at = requests.data[params.request * 3u + 1u] + atomicAdd(requests.data[params.request * 3u + 2u], c.index_count);
++	uint from = source_offset(c, index);
+ 	for (uint k = 0; k < c.index_count; k++) {
+-		shared_indices.data[at + k] = source_indices.data[c.index_offset + k];
++		shared_indices.data[at + k] = source_indices.data[from + k];
+ 	}
+ #else
+-	if (!selected(c, false)) {
++	if (!selected(c, index, false)) {
+ 		return;
+ 	}
+ 	uint count = c.index_count;
++	uint from = source_offset(c, index);
+ 	uint shadow_offset = atomicAdd(commands.data[5], count);
+ 	for (uint k = 0; k < count; k++) {
+-		shadow_indices.data[shadow_offset + k] = source_indices.data[c.index_offset + k];
++		shadow_indices.data[shadow_offset + k] = source_indices.data[from + k];
+ 	}
+ 	imageAtomicAdd(stats_image, ivec2(1, 0), count / 3u);
+ 	imageAtomicAdd(stats_image, ivec2(3, 0), 1u);
+@@ -186,7 +248,7 @@ void main() {
+ 	}
+ 	uint camera_offset = atomicAdd(commands.data[0], count);
+ 	for (uint k = 0; k < count; k++) {
+-		camera_indices.data[camera_offset + k] = source_indices.data[c.index_offset + k];
++		camera_indices.data[camera_offset + k] = source_indices.data[from + k];
+ 	}
+ 	imageAtomicAdd(stats_image, ivec2(0, 0), count / 3u);
+ 	imageAtomicAdd(stats_image, ivec2(2, 0), 1u);
+diff --git a/servers/rendering/renderer_rd/storage_rd/cluster_streaming.cpp b/servers/rendering/renderer_rd/storage_rd/cluster_streaming.cpp
+new file mode 100644
+index 0000000000..dca11833c1
+--- /dev/null
++++ b/servers/rendering/renderer_rd/storage_rd/cluster_streaming.cpp
+@@ -0,0 +1,478 @@
++/**************************************************************************/
++/*  cluster_streaming.cpp                                                 */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++
++#include "cluster_streaming.h"
++
++#include "core/object/callable_mp.h"
++#include "core/templates/hash_map.h"
++
++using namespace RendererRD;
++
++ClusterStreaming *ClusterStreaming::singleton = nullptr;
++
++namespace {
++uint32_t _lowest_bit(uint32_t p_value) {
++	uint32_t bit = 0;
++	while (!(p_value & 1u)) {
++		p_value >>= 1u;
++		bit++;
++	}
++	return bit;
++}
++
++// A DAG group, by its LOD sphere and error (what its consumed clusters carry as parent, its produced ones as self).
++struct GroupKey {
++	uint32_t words[5] = {};
++	bool operator==(const GroupKey &p_other) const { return memcmp(words, p_other.words, sizeof(words)) == 0; }
++};
++struct GroupKeyHasher {
++	static uint32_t hash(const GroupKey &p_key) { return hash_murmur3_buffer(p_key.words, sizeof(p_key.words)); }
++};
++GroupKey group_key(const uint8_t *p_sphere, const uint8_t *p_error) {
++	GroupKey key;
++	memcpy(key.words, p_sphere, 16);
++	memcpy(key.words + 4, p_error, 4);
++	return key;
++}
++} // namespace
++
++uint32_t ClusterStreaming::_alloc(uint32_t p_size) {
++	for (uint32_t i = 0; i < free_ranges.size(); i++) {
++		FreeRange &range = free_ranges[i];
++		if (range.size >= p_size) {
++			const uint32_t offset = range.offset;
++			range.offset += p_size;
++			range.size -= p_size;
++			if (range.size == 0) {
++				free_ranges.remove_at(i);
++			}
++			pool_used += p_size;
++			return offset;
++		}
++	}
++	return NO_PAGE;
++}
++
++void ClusterStreaming::_free(uint32_t p_offset, uint32_t p_size) {
++	pool_used -= p_size;
++	uint32_t at = 0;
++	while (at < free_ranges.size() && free_ranges[at].offset < p_offset) {
++		at++;
++	}
++	free_ranges.insert(at, { p_offset, p_size });
++	// Merge with the neighbours.
++	if (at + 1 < free_ranges.size() && free_ranges[at].offset + free_ranges[at].size == free_ranges[at + 1].offset) {
++		free_ranges[at].size += free_ranges[at + 1].size;
++		free_ranges.remove_at(at + 1);
++	}
++	if (at > 0 && free_ranges[at - 1].offset + free_ranges[at - 1].size == free_ranges[at].offset) {
++		free_ranges[at - 1].size += free_ranges[at].size;
++		free_ranges.remove_at(at);
++	}
++}
++
++void ClusterStreaming::_grow_pages(uint32_t p_count) {
++	if (p_count <= page_capacity) {
++		return;
++	}
++	RD *rd = RD::get_singleton();
++	uint32_t capacity = MAX(page_capacity * 2u, 1024u);
++	while (capacity < p_count) {
++		capacity *= 2u;
++	}
++	page_capacity = capacity; // A multiple of 32 (bit words).
++	const uint32_t old_size = residency_cpu.size();
++	residency_cpu.resize(page_capacity);
++	for (uint32_t i = old_size; i < page_capacity; i++) {
++		residency_cpu[i] = NO_PAGE;
++	}
++	if (residency.is_valid()) {
++		rd->free_rid(residency);
++		rd->free_rid(feedback);
++	}
++	residency = rd->storage_buffer_create(page_capacity * sizeof(uint32_t));
++	Vector<uint8_t> zero;
++	zero.resize_initialized(page_capacity / 32 * 2 * sizeof(uint32_t));
++	feedback = rd->storage_buffer_create(zero.size(), zero);
++	residency_dirty = true;
++}
++
++uint32_t ClusterStreaming::surface_register(const Vector<uint8_t> &p_clusters, const Vector<uint8_t> &p_indices, RID &r_stream_buffer) {
++	const uint32_t cluster_count = p_clusters.size() / CLUSTER_SIZE;
++	const uint32_t index_count = p_indices.size() / 4;
++	if (!is_enabled() || cluster_count == 0) {
++		return NO_PAGE;
++	}
++	const uint8_t *records = p_clusters.ptr();
++	const uint32_t *indices = reinterpret_cast<const uint32_t *>(p_indices.ptr());
++
++	// Local pages: 0 the roots, then one per consuming group.
++	HashMap<GroupKey, uint32_t, GroupKeyHasher> consumer_pages;
++	LocalVector<uint32_t> own;
++	own.resize(cluster_count);
++	uint32_t local_pages = 1;
++	for (uint32_t c = 0; c < cluster_count; c++) {
++		const uint8_t *r = records + c * CLUSTER_SIZE;
++		float parent_error;
++		memcpy(&parent_error, r + 52, 4);
++		if (parent_error >= 3.0e38f) {
++			own[c] = 0;
++			continue;
++		}
++		const GroupKey key = group_key(r + 32, r + 52);
++		const uint32_t *found = consumer_pages.getptr(key);
++		if (found) {
++			own[c] = *found;
++		} else {
++			own[c] = local_pages;
++			consumer_pages[key] = local_pages++;
++		}
++	}
++	// The page refining each cluster (the group that produced it consumes it), and what each page needs: the pages of
++	// its group's produced clusters.
++	LocalVector<uint32_t> refining;
++	refining.resize(cluster_count);
++	LocalVector<LocalVector<uint32_t>> needs;
++	needs.resize(local_pages);
++	for (uint32_t c = 0; c < cluster_count; c++) {
++		const uint8_t *r = records + c * CLUSTER_SIZE;
++		float self_error;
++		memcpy(&self_error, r + 48, 4);
++		refining[c] = NO_PAGE;
++		if (self_error <= 0.0f) {
++			continue; // Full detail: nothing finer.
++		}
++		const uint32_t *found = consumer_pages.getptr(group_key(r + 16, r + 48));
++		if (!found) {
++			continue;
++		}
++		refining[c] = *found;
++		LocalVector<uint32_t> &n = needs[*found];
++		if (own[c] != *found && n.find(own[c]) < 0) {
++			n.push_back(own[c]);
++		}
++	}
++
++	// The page data: each page's clusters' indices together.
++	Surface surface;
++	LocalVector<uint32_t> page_offset;
++	page_offset.resize(local_pages);
++	LocalVector<uint32_t> page_count;
++	page_count.resize(local_pages);
++	LocalVector<uint32_t> local_offset;
++	local_offset.resize(cluster_count);
++	for (uint32_t p = 0; p < local_pages; p++) {
++		page_count[p] = 0;
++	}
++	for (uint32_t c = 0; c < cluster_count; c++) {
++		uint32_t count;
++		memcpy(&count, records + c * CLUSTER_SIZE + 60, 4);
++		page_count[own[c]] += count;
++	}
++	uint32_t total = 0;
++	for (uint32_t p = 0; p < local_pages; p++) {
++		page_offset[p] = total;
++		total += page_count[p];
++	}
++	surface.page_data.resize(total);
++	LocalVector<uint32_t> fill;
++	fill.resize(local_pages);
++	for (uint32_t p = 0; p < local_pages; p++) {
++		fill[p] = 0;
++	}
++	for (uint32_t c = 0; c < cluster_count; c++) {
++		uint32_t offset;
++		uint32_t count;
++		memcpy(&offset, records + c * CLUSTER_SIZE + 56, 4);
++		memcpy(&count, records + c * CLUSTER_SIZE + 60, 4);
++		ERR_FAIL_COND_V(offset + count > index_count, NO_PAGE);
++		const uint32_t p = own[c];
++		local_offset[c] = fill[p];
++		memcpy(surface.page_data.ptr() + page_offset[p] + fill[p], indices + offset, count * sizeof(uint32_t));
++		fill[p] += count;
++	}
++
++	const uint32_t surface_id = surfaces.size();
++	const uint32_t base = pages.size();
++	_grow_pages(base + local_pages);
++	for (uint32_t p = 0; p < local_pages; p++) {
++		Page page;
++		page.surface = surface_id;
++		page.data_offset = page_offset[p];
++		page.index_count = page_count[p];
++		page.root = p == 0;
++		for (uint32_t n : needs[p]) {
++			page.needs.push_back(base + n);
++		}
++		pages.push_back(page);
++		surface.pages.push_back(base + p);
++	}
++
++	// The roots stay resident.
++	uint64_t budget = UINT64_MAX;
++	surfaces.push_back(surface);
++	if (pages[base].index_count == 0 || !_load(base, last_update_frame, budget)) {
++		ERR_PRINT_ONCE("Cluster streaming: no room for a surface's root clusters in the pool; the surface is not streamed.");
++		surface_unregister(surface_id);
++		return NO_PAGE;
++	}
++
++	LocalVector<uint32_t> stream;
++	stream.resize(cluster_count * 4);
++	for (uint32_t c = 0; c < cluster_count; c++) {
++		stream[c * 4 + 0] = base + own[c];
++		stream[c * 4 + 1] = refining[c] == NO_PAGE ? NO_PAGE : base + refining[c];
++		stream[c * 4 + 2] = local_offset[c];
++		stream[c * 4 + 3] = 0;
++	}
++	Vector<uint8_t> stream_bytes;
++	stream_bytes.resize(stream.size() * sizeof(uint32_t));
++	memcpy(stream_bytes.ptrw(), stream.ptr(), stream_bytes.size());
++	surfaces[surface_id].stream_buffer = RD::get_singleton()->storage_buffer_create(stream_bytes.size(), stream_bytes);
++	r_stream_buffer = surfaces[surface_id].stream_buffer;
++	return surface_id;
++}
++
++void ClusterStreaming::surface_unregister(uint32_t p_surface) {
++	ERR_FAIL_UNSIGNED_INDEX(p_surface, surfaces.size());
++	Surface &surface = surfaces[p_surface];
++	if (!surface.alive) {
++		return;
++	}
++	for (uint32_t p : surface.pages) {
++		Page &page = pages[p];
++		if (page.pool_offset != NO_PAGE) {
++			_free(page.pool_offset, page.index_count);
++			page.pool_offset = NO_PAGE;
++			residency_cpu[p] = NO_PAGE;
++		}
++		page.alive = false;
++		page.needs.clear();
++	}
++	residency_dirty = true;
++	if (surface.stream_buffer.is_valid()) {
++		RD::get_singleton()->free_rid(surface.stream_buffer);
++	}
++	surface.stream_buffer = RID();
++	surface.page_data.reset();
++	surface.alive = false;
++}
++
++bool ClusterStreaming::_load(uint32_t p_page, uint64_t p_frame, uint64_t &r_budget, uint32_t p_depth) {
++	Page &page = pages[p_page];
++	if (!page.alive) {
++		return false;
++	}
++	if (page.pool_offset != NO_PAGE) {
++		page.last_used = MAX(page.last_used, p_frame);
++		return true;
++	}
++	ERR_FAIL_COND_V(p_depth > 64, false);
++	for (uint32_t need : page.needs) {
++		if (!_load(need, p_frame, r_budget, p_depth + 1)) {
++			return false;
++		}
++	}
++	const uint64_t bytes = uint64_t(page.index_count) * sizeof(uint32_t);
++	if (bytes > r_budget) {
++		return false;
++	}
++	uint32_t offset = _alloc(page.index_count);
++	if (offset == NO_PAGE && _make_room(page.index_count, p_frame)) {
++		offset = _alloc(page.index_count);
++	}
++	if (offset == NO_PAGE) {
++		loads_failed++;
++		return false;
++	}
++	const Surface &surface = surfaces[page.surface];
++	RD::get_singleton()->buffer_update(pool, offset * sizeof(uint32_t), bytes, surface.page_data.ptr() + page.data_offset);
++	page.pool_offset = offset;
++	page.last_used = p_frame;
++	residency_cpu[p_page] = offset;
++	residency_dirty = true;
++	for (uint32_t need : page.needs) {
++		pages[need].resident_dependents++;
++	}
++	r_budget -= bytes;
++	pages_loaded++;
++	return true;
++}
++
++void ClusterStreaming::_evict(uint32_t p_page) {
++	Page &page = pages[p_page];
++	_free(page.pool_offset, page.index_count);
++	page.pool_offset = NO_PAGE;
++	residency_cpu[p_page] = NO_PAGE;
++	residency_dirty = true;
++	for (uint32_t need : page.needs) {
++		pages[need].resident_dependents--;
++	}
++	pages_evicted++;
++}
++
++bool ClusterStreaming::_make_room(uint32_t p_size, uint64_t p_frame) {
++	// Evict the least recently used pages that no resident page needs and that were not used in the last frames,
++	// until a free range is large enough.
++	while (true) {
++		for (const FreeRange &range : free_ranges) {
++			if (range.size >= p_size) {
++				return true;
++			}
++		}
++		uint32_t victim = NO_PAGE;
++		uint64_t oldest = UINT64_MAX;
++		for (uint32_t p = 0; p < pages.size(); p++) {
++			const Page &page = pages[p];
++			if (page.pool_offset == NO_PAGE || page.root || page.resident_dependents > 0 || page.last_used + 2 >= p_frame) {
++				continue;
++			}
++			if (page.last_used < oldest) {
++				oldest = page.last_used;
++				victim = p;
++			}
++		}
++		if (victim == NO_PAGE) {
++			return false;
++		}
++		_evict(victim);
++	}
++}
++
++void ClusterStreaming::_feedback_received(const PackedByteArray &p_data) {
++	if (!singleton) {
++		return;
++	}
++	singleton->received = p_data;
++	singleton->received_new = true;
++	singleton->readback_pending = false;
++}
++
++void ClusterStreaming::update(uint64_t p_frame) {
++	if (!is_enabled() || p_frame == last_update_frame) {
++		return;
++	}
++	last_update_frame = p_frame;
++	RD *rd = RD::get_singleton();
++
++	LocalVector<uint32_t> requested;
++	if (received_new) {
++		received_new = false;
++		const uint32_t words = MIN(uint32_t(received.size() / 8), page_capacity / 32);
++		const uint32_t *bits = reinterpret_cast<const uint32_t *>(received.ptr());
++		for (uint32_t w = 0; w < words; w++) {
++			uint32_t used = bits[words + w];
++			while (used) {
++				const uint32_t b = _lowest_bit(used);
++				used &= used - 1;
++				const uint32_t p = w * 32 + b;
++				if (p < pages.size()) {
++					pages[p].last_used = p_frame;
++				}
++			}
++			uint32_t request = bits[w];
++			while (request) {
++				const uint32_t b = _lowest_bit(request);
++				request &= request - 1;
++				const uint32_t p = w * 32 + b;
++				if (p < pages.size() && pages[p].alive && pages[p].pool_offset == NO_PAGE) {
++					requested.push_back(p);
++				}
++			}
++		}
++		requests_last = requested.size();
++	}
++	// Up to 8 MB of pages a frame.
++	uint64_t budget = 8u << 20;
++	for (uint32_t p : requested) {
++		if (!_load(p, p_frame, budget)) {
++			if (budget < (64u << 10)) {
++				break;
++			}
++		}
++	}
++	if (residency_dirty && residency.is_valid()) {
++		rd->buffer_update(residency, 0, page_capacity * sizeof(uint32_t), residency_cpu.ptr());
++		residency_dirty = false;
++	}
++	if (!readback_pending && feedback.is_valid()) {
++		// This frame's selection writes the marks after this: read back the last frame's, then clear them.
++		readback_pending = true;
++		rd->buffer_get_data_async(feedback, callable_mp_static(&ClusterStreaming::_feedback_received));
++		rd->buffer_clear(feedback, 0, page_capacity / 32 * 2 * sizeof(uint32_t));
++	}
++}
++
++Dictionary ClusterStreaming::get_stats() const {
++	Dictionary stats;
++	uint32_t resident = 0;
++	uint32_t alive = 0;
++	for (const Page &page : pages) {
++		alive += page.alive ? 1 : 0;
++		resident += page.pool_offset != NO_PAGE ? 1 : 0;
++	}
++	stats["enabled"] = is_enabled();
++	stats["pool_indices"] = pool_capacity;
++	stats["pool_used_indices"] = pool_used;
++	stats["pages"] = alive;
++	stats["resident_pages"] = resident;
++	stats["pages_loaded"] = pages_loaded;
++	stats["pages_evicted"] = pages_evicted;
++	stats["requests"] = requests_last;
++	stats["loads_failed"] = loads_failed;
++	return stats;
++}
++
++ClusterStreaming::ClusterStreaming(uint32_t p_pool_mb) {
++	singleton = this;
++	if (p_pool_mb == 0) {
++		return;
++	}
++	pool_capacity = uint32_t(MIN(uint64_t(p_pool_mb), uint64_t(2047)) * 1024 * 1024 / sizeof(uint32_t));
++	pool = RD::get_singleton()->storage_buffer_create(pool_capacity * sizeof(uint32_t));
++	free_ranges.push_back({ 0, pool_capacity });
++	_grow_pages(1024);
++}
++
++ClusterStreaming::~ClusterStreaming() {
++	RD *rd = RD::get_singleton();
++	for (Surface &surface : surfaces) {
++		if (surface.stream_buffer.is_valid()) {
++			rd->free_rid(surface.stream_buffer);
++		}
++	}
++	for (RID rid : { pool, residency, feedback }) {
++		if (rid.is_valid()) {
++			rd->free_rid(rid);
++		}
++	}
++	singleton = nullptr;
++}
+diff --git a/servers/rendering/renderer_rd/storage_rd/cluster_streaming.h b/servers/rendering/renderer_rd/storage_rd/cluster_streaming.h
+new file mode 100644
+index 0000000000..669ed0099e
+--- /dev/null
++++ b/servers/rendering/renderer_rd/storage_rd/cluster_streaming.h
+@@ -0,0 +1,136 @@
++/**************************************************************************/
++/*  cluster_streaming.h                                                   */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++
++#pragma once
++
++// Mariner V4: streaming of the cluster LOD (V1-V3) of surfaces from memory into one index pool on the GPU, within the
++// budget of rendering/mesh_lod/cluster_streaming/pool_size_mb (0: off, every surface's clusters stay resident).
++//
++// A page is the set of clusters one DAG group consumes (replaces with its coarser clusters); the roots are one page per
++// surface, always resident. A resident page needs the pages of its group's coarser clusters resident (they cover the
++// same surface when the error allows): loading a page loads them first, a page is evicted only when no finer resident
++// page needs it. On the GPU (cluster_select.glsl) a cluster is drawn when its page is resident and its error fits - or
++// when it is too coarse but the page that refines it is not resident: then that page is requested. The selection marks
++// the pages it drew (used) and requested; update() reads these marks back (asynchronously, a frame or two late), loads
++// requested pages within a per frame budget and evicts the least recently used.
++
++#include "core/templates/local_vector.h"
++#include "core/variant/dictionary.h"
++#include "servers/rendering/rendering_device.h"
++
++namespace RendererRD {
++
++class ClusterStreaming {
++public:
++	static constexpr uint32_t NO_PAGE = 0xFFFFFFFF;
++	static constexpr uint32_t CLUSTER_SIZE = 64; // Bytes of a ClusterLOD record.
++
++private:
++	static ClusterStreaming *singleton;
++
++	struct Page {
++		uint32_t surface = 0;
++		uint32_t data_offset = 0; // Into its surface's page data (indices).
++		uint32_t index_count = 0;
++		LocalVector<uint32_t> needs; // Coarser pages that must be resident with it.
++		uint32_t resident_dependents = 0; // Resident finer pages needing it.
++		uint32_t pool_offset = NO_PAGE;
++		uint64_t last_used = 0;
++		bool root = false;
++		bool alive = true;
++	};
++	struct Surface {
++		LocalVector<uint32_t> page_data; // The indices of its pages, page by page.
++		LocalVector<uint32_t> pages; // Global page ids.
++		RID stream_buffer; // Per cluster: uvec4(own page, refining page, offset in the own page, 0).
++		bool alive = true;
++	};
++
++	LocalVector<Page> pages;
++	LocalVector<Surface> surfaces;
++
++	RID pool; // Indices of the resident pages.
++	uint32_t pool_capacity = 0; // Indices.
++	struct FreeRange {
++		uint32_t offset;
++		uint32_t size;
++	};
++	LocalVector<FreeRange> free_ranges; // Sorted by offset.
++	uint32_t pool_used = 0;
++
++	RID residency; // Per page: its pool offset, NO_PAGE if not resident.
++	RID feedback; // Requested pages (bits), then used pages (bits).
++	uint32_t page_capacity = 0;
++	bool residency_dirty = false;
++	LocalVector<uint32_t> residency_cpu;
++
++	bool readback_pending = false;
++	PackedByteArray received; // The latest feedback read back.
++	bool received_new = false;
++	uint64_t last_update_frame = 0;
++
++	// Stats.
++	uint64_t pages_loaded = 0;
++	uint64_t pages_evicted = 0;
++	uint32_t requests_last = 0;
++	uint32_t loads_failed = 0;
++
++	uint32_t _alloc(uint32_t p_size);
++	void _free(uint32_t p_offset, uint32_t p_size);
++	void _grow_pages(uint32_t p_count);
++	bool _load(uint32_t p_page, uint64_t p_frame, uint64_t &r_budget, uint32_t p_depth = 0);
++	void _evict(uint32_t p_page);
++	bool _make_room(uint32_t p_size, uint64_t p_frame);
++	static void _feedback_received(const PackedByteArray &p_data);
++
++public:
++	static ClusterStreaming *get_singleton() { return singleton; }
++
++	bool is_enabled() const { return pool_capacity > 0; }
++	// A surface's clusters (ClusterLOD records) and their indices: its handle (NO_PAGE if it can't be streamed - the
++	// caller keeps it resident as before) and the per cluster stream records.
++	uint32_t surface_register(const Vector<uint8_t> &p_clusters, const Vector<uint8_t> &p_indices, RID &r_stream_buffer);
++	void surface_unregister(uint32_t p_surface);
++
++	// Once a frame, before the cluster selection: feedback, loads, evictions, residency.
++	void update(uint64_t p_frame);
++
++	RID get_pool() const { return pool; }
++	RID get_residency() const { return residency; }
++	RID get_feedback() const { return feedback; }
++	uint32_t get_feedback_words() const { return page_capacity / 32; }
++	Dictionary get_stats() const;
++
++	ClusterStreaming(uint32_t p_pool_mb);
++	~ClusterStreaming();
++};
++
++} // namespace RendererRD
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+index eb1ac6792f..b55abb1162 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+@@ -76,6 +76,9 @@ MeshStorage::MeshStorage() {
+ 
+ 	default_rd_storage_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * 4);
+ 
++	// Mariner V4: streaming of the cluster LOD (0: off).
++	cluster_streaming = memnew(ClusterStreaming(uint32_t(MAX(0, int(ProjectSettings::get_singleton()->get_setting("rendering/mesh_lod/cluster_streaming/pool_size_mb", 0))))));
++
+ 	//default rd buffers
+ 	{
+ 		Vector<uint8_t> buffer;
+@@ -216,7 +219,15 @@ MeshStorage::MeshStorage() {
+ 	}
+ }
+ 
++Dictionary MeshStorage::cluster_streaming_get_stats() const {
++	return cluster_streaming ? cluster_streaming->get_stats() : Dictionary();
++}
++
+ MeshStorage::~MeshStorage() {
++	if (cluster_streaming) {
++		memdelete(cluster_streaming); // Mariner V4.
++		cluster_streaming = nullptr;
++	}
+ 	//def buffers
+ 	for (int i = 0; i < DEFAULT_RD_BUFFER_MAX; i++) {
+ 		RD::get_singleton()->free_rid(mesh_default_rd_buffers[i]);
+@@ -483,7 +494,15 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
+ 
+ 	// Mariner V1: the cluster LOD of the surface, for the GPU cluster selection.
+ 	if (new_surface.cluster_data.size() >= 64 && new_surface.cluster_index_data.size() >= 12) {
+-		s->cluster_index_buffer = RD::get_singleton()->storage_buffer_create(new_surface.cluster_index_data.size(), new_surface.cluster_index_data);
++		// Mariner V4: streamed when the pool is on (else, or when it can't hold the roots, all resident).
++		if (cluster_streaming && cluster_streaming->is_enabled()) {
++			s->cluster_stream = cluster_streaming->surface_register(new_surface.cluster_data, new_surface.cluster_index_data, s->cluster_stream_buffer);
++		}
++		if (s->cluster_stream != ClusterStreaming::NO_PAGE) {
++			s->cluster_index_cpu = new_surface.cluster_index_data;
++		} else {
++			s->cluster_index_buffer = RD::get_singleton()->storage_buffer_create(new_surface.cluster_index_data.size(), new_surface.cluster_index_data);
++		}
+ 		s->cluster_buffer = RD::get_singleton()->storage_buffer_create(new_surface.cluster_data.size(), new_surface.cluster_data);
+ 		s->cluster_count = new_surface.cluster_data.size() / 64;
+ 		s->cluster_index_count = new_surface.cluster_index_data.size() / 4;
+@@ -593,8 +612,13 @@ void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
+ 	}
+ 	if (s.cluster_index_buffer.is_valid()) { // Mariner V1.
+ 		RD::get_singleton()->free_rid(s.cluster_index_buffer);
++	}
++	if (s.cluster_buffer.is_valid()) {
+ 		RD::get_singleton()->free_rid(s.cluster_buffer);
+ 	}
++	if (s.cluster_stream != ClusterStreaming::NO_PAGE) { // Mariner V4.
++		cluster_streaming->surface_unregister(s.cluster_stream);
++	}
+ 
+ 	memdelete(p_mesh->surfaces[p_surface]);
+ }
+@@ -753,7 +777,7 @@ RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int
+ 	sd.uv_scale = s.uv_scale;
+ 	sd.uv_density = s.uv_density;
+ 	if (s.cluster_buffer.is_valid()) { // Mariner V1.
+-		sd.cluster_index_data = RD::get_singleton()->buffer_get_data(s.cluster_index_buffer);
++		sd.cluster_index_data = s.cluster_index_buffer.is_valid() ? RD::get_singleton()->buffer_get_data(s.cluster_index_buffer) : s.cluster_index_cpu;
+ 		sd.cluster_data = RD::get_singleton()->buffer_get_data(s.cluster_buffer);
+ 	}
+ 	for (uint32_t i = 0; i < s.lod_count; i++) {
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+index 8900d5ef29..507da51598 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+@@ -34,6 +34,7 @@
+ #include "core/templates/rid_owner.h"
+ #include "core/templates/self_list.h"
+ #include "servers/rendering/renderer_compositor.h"
++#include "servers/rendering/renderer_rd/storage_rd/cluster_streaming.h"
+ #include "servers/rendering/renderer_rd/shaders/skeleton.glsl.gen.h"
+ #include "servers/rendering/rendering_server_globals.h"
+ #include "servers/rendering/storage/mesh_storage.h"
+@@ -66,6 +67,8 @@ public:
+ private:
+ 	static MeshStorage *singleton;
+ 
++	ClusterStreaming *cluster_streaming = nullptr; // Mariner V4.
++
+ 	RID default_rd_storage_buffer;
+ 
+ 	// Raytracing scene: mesh / multimesh / skinned buffers get device addresses and acceleration structure
+@@ -146,6 +149,11 @@ private:
+ 			RID cluster_buffer;
+ 			uint32_t cluster_count = 0;
+ 			uint32_t cluster_index_count = 0;
++			// Mariner V4: streamed (cluster_index_buffer null, the indices in the streaming pool): its handle, per
++			// cluster stream records, the indices kept here (mesh_get_surface()).
++			uint32_t cluster_stream = ClusterStreaming::NO_PAGE;
++			RID cluster_stream_buffer;
++			Vector<uint8_t> cluster_index_cpu;
+ 
+ 			RID blend_shape_buffer;
+ 			uint32_t blend_shape_buffer_size = 0;
+@@ -527,16 +535,23 @@ public:
+ 	}
+ 
+ 	// Mariner V2: the cluster DAG of a surface (V1): ClusterLOD records, their uint32 indices; false if none.
++	// Mariner V4: the per cluster stream records of a streamed surface (null if all its clusters are resident).
++	_FORCE_INLINE_ RID mesh_surface_get_cluster_stream(void *p_surface) const {
++		return reinterpret_cast<const Mesh::Surface *>(p_surface)->cluster_stream_buffer;
++	}
++	ClusterStreaming *get_cluster_streaming() const { return cluster_streaming; }
++	virtual Dictionary cluster_streaming_get_stats() const override;
++
+ 	_FORCE_INLINE_ bool mesh_surface_has_cluster_lod(void *p_surface) const {
+ 		return reinterpret_cast<const Mesh::Surface *>(p_surface)->cluster_count > 0;
+ 	}
+ 	_FORCE_INLINE_ bool mesh_surface_get_cluster_lod(void *p_surface, RID &r_clusters, RID &r_indices, uint32_t &r_cluster_count, uint32_t &r_index_count) const {
+ 		const Mesh::Surface *s = reinterpret_cast<const Mesh::Surface *>(p_surface);
+ 		r_clusters = s->cluster_buffer;
+-		r_indices = s->cluster_index_buffer;
++		r_indices = s->cluster_stream_buffer.is_valid() ? cluster_streaming->get_pool() : s->cluster_index_buffer;
+ 		r_cluster_count = s->cluster_count;
+ 		r_index_count = s->cluster_index_count;
+-		return s->cluster_count > 0 && s->cluster_buffer.is_valid() && s->cluster_index_buffer.is_valid();
++		return s->cluster_count > 0 && s->cluster_buffer.is_valid() && r_indices.is_valid();
+ 	}
+ 	_FORCE_INLINE_ RID mesh_surface_get_attribute_buffer(void *p_surface) const {
+ 		return reinterpret_cast<Mesh::Surface *>(p_surface)->attribute_buffer;
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index 43c5116575..a7f3d6a7b4 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -2520,6 +2520,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("multimesh_set_indirect_view_culling", "multimesh", "enable"), &RenderingServer::multimesh_set_indirect_view_culling);
+ 	ClassDB::bind_method(D_METHOD("multimesh_set_software_raster", "multimesh", "enable"), &RenderingServer::multimesh_set_software_raster);
+ 	ClassDB::bind_method(D_METHOD("multimesh_get_software_raster", "multimesh"), &RenderingServer::multimesh_get_software_raster);
++	ClassDB::bind_method(D_METHOD("cluster_streaming_get_stats"), &RenderingServer::cluster_streaming_get_stats); // Mariner V4.
+ 	ClassDB::bind_method(D_METHOD("multimesh_get_view_command_buffer_rd_rid", "multimesh"), &RenderingServer::multimesh_get_view_command_buffer_rd_rid);
+ 	ClassDB::bind_method(D_METHOD("multimesh_get_buffer_rd_rid", "multimesh"), &RenderingServer::multimesh_get_buffer_rd_rid);
+ 	ClassDB::bind_method(D_METHOD("multimesh_get_buffer", "multimesh"), &RenderingServer::multimesh_get_buffer);
+@@ -3915,6 +3916,7 @@ void RenderingServer::init() {
+ 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/occlusion_culling/occlusion_rays_per_thread", PROPERTY_HINT_RANGE, "1,2048,1,or_greater"), 512);
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/camera/motion_blur/samples", PROPERTY_HINT_RANGE, "4,32,1"), 12); // Mariner E15a.
+ 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/occlusion_culling/hiz_buffer_width", PROPERTY_HINT_RANGE, "32,1024,1"), 256); // Mariner E13.
++	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/mesh_lod/cluster_streaming/pool_size_mb", PROPERTY_HINT_RANGE, "0,2047,1,or_greater"), 0); // Mariner V4.
+ 
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/environment/glow/upscale_mode", PROPERTY_HINT_ENUM, "Linear (Fast),Bicubic (Slow)"), 1);
+ 	GLOBAL_DEF("rendering/environment/glow/upscale_mode.mobile", 0);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 18cf2e141c..089671a526 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -293,6 +293,7 @@ public:
+ 	virtual void multimesh_set_indirect_view_culling(RID p_multimesh, bool p_enable) = 0; // Mariner E25a.
+ 	virtual void multimesh_set_software_raster(RID p_multimesh, bool p_enable) = 0; // Mariner V5.
+ 	virtual bool multimesh_get_software_raster(RID p_multimesh) const = 0;
++	virtual Dictionary cluster_streaming_get_stats() const = 0; // Mariner V4.
+ 	virtual RID multimesh_get_view_command_buffer_rd_rid(RID p_multimesh) const = 0;
+ 	virtual RID multimesh_get_buffer_rd_rid(RID p_multimesh) const = 0;
+ 	virtual Vector<float> multimesh_get_buffer(RID p_multimesh) const = 0;
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 62db4c439c..804b653f6f 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -464,6 +464,7 @@ public:
+ 	FUNC2(multimesh_set_indirect_view_culling, RID, bool)
+ 	FUNC2(multimesh_set_software_raster, RID, bool) // Mariner V5.
+ 	FUNC1RC(bool, multimesh_get_software_raster, RID)
++	FUNC0RC(Dictionary, cluster_streaming_get_stats) // Mariner V4.
+ 	FUNC1RC(RID, multimesh_get_view_command_buffer_rd_rid, RID)
+ 	FUNC1RC(RID, multimesh_get_buffer_rd_rid, RID)
+ 	FUNC1RC(Vector<float>, multimesh_get_buffer, RID)
+diff --git a/servers/rendering/storage/mesh_storage.h b/servers/rendering/storage/mesh_storage.h
+index 5201f62c32..4f9b57984b 100644
+--- a/servers/rendering/storage/mesh_storage.h
++++ b/servers/rendering/storage/mesh_storage.h
+@@ -33,6 +33,7 @@
+ #include "core/math/color.h"
+ #include "core/math/transform_2d.h"
+ #include "core/templates/local_vector.h"
++#include "core/variant/dictionary.h"
+ #include "servers/rendering/rendering_server_enums.h"
+ #include "servers/rendering/rendering_server_types.h"
+ #include "servers/rendering/storage/utilities.h"
+@@ -168,6 +169,8 @@ public:
+ 	// Mariner V5: drawn by the software rasterizer of the renderer (Forward+), not by the GPU's rasterizer.
+ 	virtual void multimesh_set_software_raster(RID p_multimesh, bool p_enable) {}
+ 	virtual bool multimesh_get_software_raster(RID p_multimesh) const { return false; }
++	// Mariner V4: the state of the cluster LOD streaming (empty without it).
++	virtual Dictionary cluster_streaming_get_stats() const { return Dictionary(); }
+ 	virtual RID multimesh_get_view_command_buffer_rd_rid(RID p_multimesh) const { return RID(); }
+ 	virtual RID multimesh_get_buffer_rd_rid(RID p_multimesh) const;
+ 	virtual Vector<float> multimesh_get_buffer(RID p_multimesh) const;
+diff --git a/tests/mariner/test_mariner_v4.cpp b/tests/mariner/test_mariner_v4.cpp
+new file mode 100644
+index 0000000000..caba3e1e1e
+--- /dev/null
++++ b/tests/mariner/test_mariner_v4.cpp
+@@ -0,0 +1,56 @@
++/**************************************************************************/
++/*  test_mariner_v4.cpp                                                   */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_v4)
++
++#include "core/config/project_settings.h"
++#include "core/object/class_db.h"
++#include "core/object/method_bind.h"
++#include "servers/rendering/rendering_server.h"
++
++// Mariner engine patch V4: streaming of the cluster LOD into a GPU pool. Here: the project setting and the stats
++// method. Streaming itself (convergence to the full mesh, the pool budget, eviction) is checked on lavapipe by
++// engine/tests/v4/cluster_stream.gd.
++
++namespace TestMarinerV4 {
++
++TEST_CASE("[Mariner][V4] cluster streaming setting and stats") {
++	CHECK(ProjectSettings::get_singleton()->has_setting("rendering/mesh_lod/cluster_streaming/pool_size_mb"));
++	CHECK(int(ProjectSettings::get_singleton()->get_setting("rendering/mesh_lod/cluster_streaming/pool_size_mb")) == 0); // Off by default.
++	MethodBind *method = ClassDB::get_method("RenderingServer", "cluster_streaming_get_stats");
++	REQUIRE(method != nullptr);
++	CHECK(method->get_argument_count() == 0);
++	CHECK(method->is_const());
++}
++
++} // namespace TestMarinerV4

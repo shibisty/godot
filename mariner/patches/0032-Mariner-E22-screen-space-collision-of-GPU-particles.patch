@@ -1,0 +1,804 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 4 Nov 2026 19:56:00 +0000
+Subject: [PATCH 032/119] Mariner E22: screen space collision of GPU particles
+
+GPUParticles3D.collision_screen_space makes world-space particles collide
+with the depth buffer of the 3D view: a half-resolution pass after the
+depth prepass stores world normals and view distances, and the particle
+shader treats it as one more collider. Particles behind nearer geometry
+or off screen keep their usual behaviour. Own code after the idea of the
+depth buffer collision in Spartan Engine.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/GPUParticles3D.xml                |  4 +
+ doc/classes/RenderingServer.xml               |  8 ++
+ scene/3d/gpu_particles_3d.cpp                 | 12 +++
+ scene/3d/gpu_particles_3d.h                   |  3 +
+ .../effects/particles_screen_collision.cpp    | 81 +++++++++++++++++++
+ .../effects/particles_screen_collision.h      | 65 +++++++++++++++
+ .../render_forward_clustered.cpp              | 23 +++++-
+ .../render_forward_clustered.h                |  2 +
+ .../effects/particles_screen_collision.glsl   | 71 ++++++++++++++++
+ .../renderer_rd/shaders/particles.glsl        | 42 ++++++++++
+ .../storage_rd/particles_storage.cpp          | 77 ++++++++++++++++++
+ .../storage_rd/particles_storage.h            | 26 ++++++
+ servers/rendering/rendering_server.cpp        |  1 +
+ servers/rendering/rendering_server.h          |  1 +
+ servers/rendering/rendering_server_default.h  |  1 +
+ servers/rendering/storage/particles_storage.h |  2 +
+ tests/mariner/test_mariner_e22.cpp            | 57 +++++++++++++
+ 17 files changed, 475 insertions(+), 1 deletion(-)
+ create mode 100644 servers/rendering/renderer_rd/effects/particles_screen_collision.cpp
+ create mode 100644 servers/rendering/renderer_rd/effects/particles_screen_collision.h
+ create mode 100644 servers/rendering/renderer_rd/shaders/effects/particles_screen_collision.glsl
+ create mode 100644 tests/mariner/test_mariner_e22.cpp
+
+diff --git a/doc/classes/GPUParticles3D.xml b/doc/classes/GPUParticles3D.xml
+index 028bd8db4b..cadd8b95d1 100644
+--- a/doc/classes/GPUParticles3D.xml
++++ b/doc/classes/GPUParticles3D.xml
+@@ -87,6 +87,10 @@
+ 			The base diameter for particle collision in meters. If particles appear to sink into the ground when colliding, increase this value. If particles appear to float when colliding, decrease this value. Only effective if [member ParticleProcessMaterial.collision_mode] is [constant ParticleProcessMaterial.COLLISION_RIGID] or [constant ParticleProcessMaterial.COLLISION_HIDE_ON_CONTACT].
+ 			[b]Note:[/b] Particles always have a spherical collision shape.
+ 		</member>
++		<member name="collision_screen_space" type="bool" setter="set_screen_space_collision" getter="is_screen_space_collision" default="false">
++			If [code]true[/code], particles also collide with what the camera sees, using the depth buffer of the 3D view: rain lands on the deck, sparks bounce off a hull without any [GPUParticlesCollision3D] node. Works only with [member local_coords] disabled and with [member ParticleProcessMaterial.collision_mode] set to rigid or hide on contact. Surfaces outside the view or hidden behind nearer geometry are unknown, so particles there keep falling.
++			[b]Note:[/b] Draw such particles with a material that does not write depth (for example a transparent one), otherwise they collide with themselves. Only supported by the Forward+ renderer.
++		</member>
+ 		<member name="draw_order" type="int" setter="set_draw_order" getter="get_draw_order" enum="GPUParticles3D.DrawOrder" default="0">
+ 			Particle draw order.
+ 			[b]Note:[/b] [constant DRAW_ORDER_INDEX] is the only option that supports motion vectors for effects like TAA. It is suggested to use this draw order if the particles are opaque to fix ghosting artifacts.
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index 0755f80a5d..56c6fcbec6 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -3563,6 +3563,14 @@
+ 				Sets the emission randomness ratio. This randomizes the emission of particles within their phase. Equivalent to [member GPUParticles3D.randomness].
+ 			</description>
+ 		</method>
++		<method name="particles_set_screen_space_collision">
++			<return type="void" />
++			<param index="0" name="particles" type="RID" />
++			<param index="1" name="enable" type="bool" />
++			<description>
++				If [param enable] is [code]true[/code], the particles collide with the depth buffer of the 3D view (screen space collision). Equivalent to [member GPUParticles3D.collision_screen_space].
++			</description>
++		</method>
+ 		<method name="particles_set_speed_scale">
+ 			<return type="void" />
+ 			<param index="0" name="particles" type="RID" />
+diff --git a/scene/3d/gpu_particles_3d.cpp b/scene/3d/gpu_particles_3d.cpp
+index 5f49a3d326..c6381165cf 100644
+--- a/scene/3d/gpu_particles_3d.cpp
++++ b/scene/3d/gpu_particles_3d.cpp
+@@ -238,6 +238,15 @@ real_t GPUParticles3D::get_collision_base_size() const {
+ 	return collision_base_size;
+ }
+ 
++void GPUParticles3D::set_screen_space_collision(bool p_enable) {
++	screen_space_collision = p_enable;
++	RS::get_singleton()->particles_set_screen_space_collision(particles, p_enable);
++}
++
++bool GPUParticles3D::is_screen_space_collision() const {
++	return screen_space_collision;
++}
++
+ void GPUParticles3D::set_draw_order(DrawOrder p_order) {
+ 	draw_order = p_order;
+ 	RS::get_singleton()->particles_set_draw_order(particles, RSE::ParticlesDrawOrder(p_order));
+@@ -813,6 +822,8 @@ void GPUParticles3D::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_process_material"), &GPUParticles3D::get_process_material);
+ 	ClassDB::bind_method(D_METHOD("get_speed_scale"), &GPUParticles3D::get_speed_scale);
+ 	ClassDB::bind_method(D_METHOD("get_collision_base_size"), &GPUParticles3D::get_collision_base_size);
++	ClassDB::bind_method(D_METHOD("set_screen_space_collision", "enable"), &GPUParticles3D::set_screen_space_collision);
++	ClassDB::bind_method(D_METHOD("is_screen_space_collision"), &GPUParticles3D::is_screen_space_collision);
+ 	ClassDB::bind_method(D_METHOD("get_interp_to_end"), &GPUParticles3D::get_interp_to_end);
+ 
+ 	ClassDB::bind_method(D_METHOD("set_use_fixed_seed", "use_fixed_seed"), &GPUParticles3D::set_use_fixed_seed);
+@@ -887,6 +898,7 @@ void GPUParticles3D::_bind_methods() {
+ 
+ 	ADD_GROUP("Collision", "collision_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "collision_base_size", PROPERTY_HINT_RANGE, "0,128,0.01,or_greater,suffix:m"), "set_collision_base_size", "get_collision_base_size");
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "collision_screen_space"), "set_screen_space_collision", "is_screen_space_collision");
+ 	ADD_GROUP("Drawing", "");
+ 	ADD_PROPERTY(PropertyInfo(Variant::AABB, "visibility_aabb", PROPERTY_HINT_NONE, "suffix:m"), "set_visibility_aabb", "get_visibility_aabb");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "local_coords"), "set_use_local_coordinates", "get_use_local_coordinates");
+diff --git a/scene/3d/gpu_particles_3d.h b/scene/3d/gpu_particles_3d.h
+index 12940fa98f..2b4c4dd8a5 100644
+--- a/scene/3d/gpu_particles_3d.h
++++ b/scene/3d/gpu_particles_3d.h
+@@ -80,6 +80,7 @@ private:
+ 	bool interpolate = true;
+ 	NodePath sub_emitter;
+ 	real_t collision_base_size = 0.01;
++	bool screen_space_collision = false; // Mariner E22.
+ 	uint32_t seed = 0;
+ 	bool use_fixed_seed = false;
+ 
+@@ -135,6 +136,8 @@ public:
+ 	void set_process_material(const Ref<Material> &p_material);
+ 	void set_speed_scale(double p_scale);
+ 	void set_collision_base_size(real_t p_ratio);
++	void set_screen_space_collision(bool p_enable);
++	bool is_screen_space_collision() const;
+ 	void set_trail_enabled(bool p_enabled);
+ 	void set_trail_lifetime(double p_seconds);
+ 	void set_interp_to_end(float p_interp);
+diff --git a/servers/rendering/renderer_rd/effects/particles_screen_collision.cpp b/servers/rendering/renderer_rd/effects/particles_screen_collision.cpp
+new file mode 100644
+index 0000000000..98099914ee
+--- /dev/null
++++ b/servers/rendering/renderer_rd/effects/particles_screen_collision.cpp
+@@ -0,0 +1,81 @@
++/**************************************************************************/
++/*  particles_screen_collision.cpp                                        */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++
++#pragma once
++
++#include "particles_screen_collision.h"
++
++#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
++#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
++
++using namespace RendererRD;
++
++ParticlesScreenCollision::ParticlesScreenCollision() {
++	Vector<String> modes;
++	modes.push_back("");
++	shader.initialize(modes);
++	shader_version = shader.version_create();
++	pipeline = RD::get_singleton()->compute_pipeline_create(shader.version_get_shader(shader_version, 0));
++	params_buffer = RD::get_singleton()->uniform_buffer_create(sizeof(Params));
++}
++
++ParticlesScreenCollision::~ParticlesScreenCollision() {
++	RD::get_singleton()->free_rid(params_buffer);
++	shader.version_free(shader_version);
++}
++
++void ParticlesScreenCollision::process(RID p_depth, const Size2i &p_size, const Projection &p_projection, const Basis &p_view_to_world, RID p_dest, const Size2i &p_dest_size) {
++	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
++	ERR_FAIL_NULL(uniform_set_cache);
++	MaterialStorage *material_storage = MaterialStorage::get_singleton();
++	ERR_FAIL_NULL(material_storage);
++
++	Params params = {};
++	MaterialStorage::store_camera(p_projection.inverse(), params.inv_projection);
++	MaterialStorage::store_transform(Transform3D(p_view_to_world, Vector3()), params.view_to_world);
++	params.source_size[0] = p_size.width;
++	params.source_size[1] = p_size.height;
++	params.dest_size[0] = p_dest_size.width;
++	params.dest_size[1] = p_dest_size.height;
++	RD::get_singleton()->buffer_update(params_buffer, 0, sizeof(Params), &params);
++
++	const RID shader_rd = shader.version_get_shader(shader_version, 0);
++	ERR_FAIL_COND(shader_rd.is_null());
++	const RID nearest = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
++	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_depth }));
++	RD::Uniform u_dest(RD::UNIFORM_TYPE_IMAGE, 1, p_dest);
++	RD::Uniform u_params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, params_buffer);
++	RID uniform_set = uniform_set_cache->get_cache(shader_rd, 0, u_depth, u_dest, u_params);
++
++	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
++	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, pipeline);
++	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
++	RD::get_singleton()->compute_list_dispatch_threads(compute_list, p_dest_size.width, p_dest_size.height, 1);
++	RD::get_singleton()->compute_list_end();
++}
+diff --git a/servers/rendering/renderer_rd/effects/particles_screen_collision.h b/servers/rendering/renderer_rd/effects/particles_screen_collision.h
+new file mode 100644
+index 0000000000..486c419638
+--- /dev/null
++++ b/servers/rendering/renderer_rd/effects/particles_screen_collision.h
+@@ -0,0 +1,65 @@
++/**************************************************************************/
++/*  particles_screen_collision.h                                          */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++
++#pragma once
++
++#pragma once
++
++#include "core/math/basis.h"
++#include "core/math/projection.h"
++#include "servers/rendering/renderer_rd/shaders/effects/particles_screen_collision.glsl.gen.h"
++#include "servers/rendering/rendering_device.h"
++
++namespace RendererRD {
++
++// Mariner E22: the depth and surface normal of a view at half resolution, for the screen space collision of GPU
++// particles (read in the next frame by the particles' collision step).
++class ParticlesScreenCollision {
++	struct Params {
++		float inv_projection[16];
++		float view_to_world[16];
++		float source_size[2];
++		float dest_size[2];
++	};
++	static_assert(sizeof(Params) == 144);
++
++	ParticlesScreenCollisionShaderRD shader;
++	RID shader_version;
++	RID pipeline;
++	RID params_buffer;
++
++public:
++	ParticlesScreenCollision();
++	~ParticlesScreenCollision();
++
++	// p_depth: the depth buffer (reverse Z) of p_size; p_dest: RGBA32F storage image, half of p_size (rounded up).
++	void process(RID p_depth, const Size2i &p_size, const Projection &p_projection, const Basis &p_view_to_world, RID p_dest, const Size2i &p_dest_size);
++};
++
++} // namespace RendererRD
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 88d12b6286..ac53e0acfb 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -2371,6 +2371,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 	contact_shadow_mask = RID();
+ 
+ 	// Mariner E13: the depth reduced for occlusion culling of the next frames (Viewport.use_hiz_occlusion_culling).
++	// Mariner E22: the depth of the largest perspective view of the frame feeds the screen space collision of particles.
++	const bool using_particles_collision = depth_pre_pass && rb.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && RendererRD::ParticlesStorage::get_singleton()->screen_collision_wanted() && !p_render_data->scene_data->cam_projection.is_orthogonal();
+ 	const bool using_hiz_occlusion = depth_pre_pass && rb.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && rb->hiz_occlusion.enabled && hiz_occlusion_depth && !p_render_data->scene_data->cam_projection.is_orthogonal();
+ 
+ 	if (depth_pre_pass) { //depth pre pass
+@@ -2392,7 +2394,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 
+ 		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, nullptr, is_multiview, RID(), samplers, depth_prepass_uniform_buffer_index);
+ 
+-		bool finish_depth = using_ssao || using_ssil || using_sdfgi || using_voxelgi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth || using_contact_shadows || using_hiz_occlusion;
++		bool finish_depth = using_ssao || using_ssil || using_sdfgi || using_voxelgi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth || using_contact_shadows || using_hiz_occlusion || using_particles_collision;
+ 		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
+ 		_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
+ 
+@@ -2446,6 +2448,20 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 	}
+ 	_pre_opaque_render(p_render_data, using_ssao, using_ssil, using_ssr, using_sscs, using_sdfgi || using_voxelgi, normal_roughness_views, voxel_gi_views);
+ 
++	if (using_particles_collision) {
++		const Size2i size = rb->get_internal_size();
++		const Size2i half((size.width + 1) / 2, (size.height + 1) / 2);
++		RendererRD::ParticlesStorage *particles = RendererRD::ParticlesStorage::get_singleton();
++		const RID dest = particles->screen_collision_begin(RSG::rasterizer->get_frame_number(), uint64_t(size.width) * uint64_t(size.height), half);
++		if (dest.is_valid()) {
++			RENDER_TIMESTAMP("Particles Screen Collision");
++			const Projection projection = p_render_data->scene_data->get_cam_projection();
++			const Transform3D &cam = p_render_data->scene_data->cam_transform;
++			particles_screen_collision->process(rb->get_depth_texture(0), size, projection, cam.basis, dest, half);
++			particles->screen_collision_end(projection * Projection(cam.affine_inverse()), cam.origin);
++		}
++	}
++
+ 	if (using_hiz_occlusion) {
+ 		RENDER_TIMESTAMP("Hi-Z Occlusion Depth");
+ 		RD::get_singleton()->draw_command_begin_label("Hi-Z Occlusion Depth");
+@@ -6105,6 +6121,7 @@ RenderForwardClustered::RenderForwardClustered() {
+ 	ss_effects = memnew(RendererRD::SSEffects);
+ 	contact_shadows = memnew(RendererRD::ContactShadows); // Mariner E11.
+ 	hiz_occlusion_depth = memnew(RendererRD::HiZOcclusionDepth); // Mariner E13.
++	particles_screen_collision = memnew(RendererRD::ParticlesScreenCollision); // Mariner E22.
+ 	multimesh_shadow_cull = memnew(RendererRD::MultiMeshShadowCull); // Mariner E14b.
+ 	ddgi = memnew(RenderDDGI); // Mariner E12 (shaders are created on first use).
+ #ifdef METAL_MFXTEMPORAL_ENABLED
+@@ -6135,6 +6152,10 @@ RenderForwardClustered::~RenderForwardClustered() {
+ 		memdelete(hiz_occlusion_depth); // Mariner E13.
+ 		hiz_occlusion_depth = nullptr;
+ 	}
++	if (particles_screen_collision) {
++		memdelete(particles_screen_collision); // Mariner E22.
++		particles_screen_collision = nullptr;
++	}
+ 	if (pathtracer) {
+ 		memdelete(pathtracer);
+ 		pathtracer = nullptr;
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index 8883731f72..7be5ff040a 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -39,6 +39,7 @@
+ #include "servers/rendering/renderer_rd/effects/hiz_occlusion_depth.h"
+ #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
+ #include "servers/rendering/renderer_rd/effects/multimesh_shadow_cull.h"
++#include "servers/rendering/renderer_rd/effects/particles_screen_collision.h"
+ #include "servers/rendering/renderer_rd/effects/ss_effects.h"
+ #include "servers/rendering/renderer_rd/effects/taa.h"
+ #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
+@@ -804,6 +805,7 @@ private:
+ 	void _process_gtao(Ref<RenderSceneBuffersRD> p_render_buffers, const RenderDataRD *p_render_data, RID p_normal_roughness);
+ 	RendererRD::ContactShadows *contact_shadows = nullptr; // Mariner E11.
+ 	RendererRD::HiZOcclusionDepth *hiz_occlusion_depth = nullptr; // Mariner E13.
++	RendererRD::ParticlesScreenCollision *particles_screen_collision = nullptr; // Mariner E22.
+ 	RendererRD::MultiMeshShadowCull *multimesh_shadow_cull = nullptr; // Mariner E14b.
+ 	RID contact_shadow_mask; // Mariner E11: the mask of the frame being drawn (for the opaque pass), else null.
+ 	// Mariner E21: the translucent shadow map of this frame, drawn after the shadow passes.
+diff --git a/servers/rendering/renderer_rd/shaders/effects/particles_screen_collision.glsl b/servers/rendering/renderer_rd/shaders/effects/particles_screen_collision.glsl
+new file mode 100644
+index 0000000000..0fb7af14f8
+--- /dev/null
++++ b/servers/rendering/renderer_rd/shaders/effects/particles_screen_collision.glsl
+@@ -0,0 +1,71 @@
++#[compute]
++
++#version 450
++
++#VERSION_DEFINES
++
++// Mariner E22: depth and normal of a view at half resolution for the screen space collision of GPU particles. Each
++// texel keeps the nearest of its 2x2 source pixels (a thin rail is not lost); the normal comes from the depth
++// differences towards the neighbours, the smaller side on each axis (no normals across silhouette edges).
++
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++layout(set = 0, binding = 0) uniform sampler2D depth_buffer; // Reverse Z.
++layout(rgba32f, set = 0, binding = 1) uniform restrict writeonly image2D dest; // xyz: world normal, w: view distance (0: none).
++
++layout(set = 0, binding = 2, std140) uniform Params {
++	mat4 inv_projection;
++	mat4 view_to_world;
++	vec2 source_size;
++	vec2 dest_size;
++}
++params;
++
++vec3 view_position(ivec2 p, float depth) {
++	vec2 uv = (vec2(p) + 0.5) / params.source_size;
++	vec4 v = params.inv_projection * vec4(uv * 2.0 - 1.0, depth, 1.0);
++	return v.xyz / v.w;
++}
++
++float fetch_depth(ivec2 p) {
++	return texelFetch(depth_buffer, clamp(p, ivec2(0), ivec2(params.source_size) - 1), 0).r;
++}
++
++void main() {
++	ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
++	if (any(greaterThanEqual(pos, ivec2(params.dest_size)))) {
++		return;
++	}
++	// The nearest of the 2x2 source pixels (reverse Z: the largest depth).
++	ivec2 best = pos * 2;
++	float best_depth = fetch_depth(best);
++	for (int i = 1; i < 4; i++) {
++		ivec2 p = pos * 2 + ivec2(i & 1, i >> 1);
++		float d = fetch_depth(p);
++		if (d > best_depth) {
++			best_depth = d;
++			best = p;
++		}
++	}
++	if (best_depth <= 0.0) {
++		imageStore(dest, pos, vec4(0.0));
++		return;
++	}
++	vec3 c = view_position(best, best_depth);
++	vec3 r = view_position(best + ivec2(1, 0), fetch_depth(best + ivec2(1, 0)));
++	vec3 l = view_position(best - ivec2(1, 0), fetch_depth(best - ivec2(1, 0)));
++	vec3 d = view_position(best + ivec2(0, 1), fetch_depth(best + ivec2(0, 1)));
++	vec3 u = view_position(best - ivec2(0, 1), fetch_depth(best - ivec2(0, 1)));
++	vec3 dx = abs(r.z - c.z) < abs(c.z - l.z) ? r - c : c - l;
++	vec3 dy = abs(d.z - c.z) < abs(c.z - u.z) ? d - c : c - u;
++	vec3 n = cross(dy, dx);
++	if (dot(n, n) < 1e-12) {
++		imageStore(dest, pos, vec4(0.0, 0.0, 0.0, -c.z));
++		return;
++	}
++	n = normalize(n);
++	if (dot(n, -c) < 0.0) {
++		n = -n; // Towards the camera.
++	}
++	imageStore(dest, pos, vec4(normalize(mat3(params.view_to_world) * n), -c.z));
++}
+diff --git a/servers/rendering/renderer_rd/shaders/particles.glsl b/servers/rendering/renderer_rd/shaders/particles.glsl
+index 20aa6c2084..0e35f3df4c 100644
+--- a/servers/rendering/renderer_rd/shaders/particles.glsl
++++ b/servers/rendering/renderer_rd/shaders/particles.glsl
+@@ -44,6 +44,7 @@ struct Attractor {
+ #define COLLIDER_TYPE_SDF 2
+ #define COLLIDER_TYPE_HEIGHT_FIELD 3
+ #define COLLIDER_TYPE_2D_SDF 4
++#define COLLIDER_TYPE_SCREEN_DEPTH 5 // Mariner E22: transform = world -> clip of the view, extents = camera position.
+ 
+ struct Collider {
+ 	mat4 transform;
+@@ -164,6 +165,7 @@ dst_particles;
+ 
+ layout(set = 2, binding = 0) uniform texture3D sdf_vec_textures[MAX_3D_TEXTURES];
+ layout(set = 2, binding = 1) uniform texture2D height_field_texture;
++layout(set = 2, binding = 2) uniform texture2D screen_collision_texture; // Mariner E22: xyz world normal, w view distance.
+ 
+ /* SET 3: MATERIAL */
+ 
+@@ -649,6 +651,46 @@ void main() {
+ 						}
+ 
+ 					} break;
++					case COLLIDER_TYPE_SCREEN_DEPTH: {
++						// Mariner E22: the depth of the previous frame's view (after Spartan Engine's particle depth
++						// collision, MIT, commit cb258a150: a particle that went behind the surface seen at its pixel by
++						// less than its own travel and a band is pushed back out along the surface normal).
++						vec3 pos = PARTICLE.xform[3].xyz;
++						vec4 clip = FRAME.colliders[i].transform * vec4(pos, 1.0);
++						if (clip.w <= 0.0) {
++							continue;
++						}
++						vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
++						if (any(lessThanEqual(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) {
++							continue;
++						}
++						vec4 surface = textureLod(sampler2D(screen_collision_texture, SAMPLER_NEAREST_CLAMP), uv, 0.0);
++						if (surface.w <= 0.0) {
++							continue; // Sky.
++						}
++						// For a perspective view clip.w is the view distance of the particle.
++						float penetration = clip.w - surface.w + particle_size;
++						float band = max(particle_size * 0.75, 0.18);
++						float thickness = length(PARTICLE.velocity) * FRAME.delta + band + 0.35;
++						if (penetration <= 0.0 || penetration >= thickness) {
++							continue;
++						}
++						vec3 n = surface.xyz;
++						if (dot(n, n) < 0.01) {
++							continue;
++						}
++						n = normalize(n);
++						vec3 ray = pos - FRAME.colliders[i].extents;
++						float ray_length = length(ray);
++						if (dot(n, ray) > 0.0) {
++							n = -n; // Facing the camera.
++						}
++						// The penetration is along the view axis; along the normal it is shorter by the slant of the ray.
++						float along_ray = penetration * ray_length / clip.w;
++						col = true;
++						normal = n;
++						depth = max(along_ray * abs(dot(ray / max(ray_length, 1e-6), n)), EPSILON);
++					} break;
+ 				}
+ 
+ 				if (col) {
+diff --git a/servers/rendering/renderer_rd/storage_rd/particles_storage.cpp b/servers/rendering/renderer_rd/storage_rd/particles_storage.cpp
+index 7a401bfec9..d2fccf3e97 100644
+--- a/servers/rendering/renderer_rd/storage_rd/particles_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/particles_storage.cpp
+@@ -189,6 +189,9 @@ void process() {
+ }
+ 
+ ParticlesStorage::~ParticlesStorage() {
++	if (screen_collision.texture.is_valid()) {
++		RD::get_singleton()->free_rid(screen_collision.texture); // Mariner E22.
++	}
+ 	for (int i = 0; i <= ParticlesShader::MAX_USERDATAS; i++) {
+ 		for (int j = 0; j < ParticlesShader::COPY_MODE_MAX; j++) {
+ 			particles_shader.copy_pipelines[i][j].free();
+@@ -240,6 +243,9 @@ void ParticlesStorage::particles_free(RID p_rid) {
+ 	particles->dependency.deleted_notify(p_rid);
+ 	particles->update_list.remove_from_list();
+ 
++	if (particles->screen_space_collision && screen_collision_users > 0) {
++		screen_collision_users--; // Mariner E22.
++	}
+ 	_particles_free_data(particles);
+ 	particles_owner.free(p_rid);
+ }
+@@ -487,6 +493,50 @@ void ParticlesStorage::particles_set_collision_base_size(RID p_particles, real_t
+ 	particles->collision_base_size = p_size;
+ }
+ 
++void ParticlesStorage::particles_set_screen_space_collision(RID p_particles, bool p_enable) {
++	Particles *particles = particles_owner.get_or_null(p_particles);
++	ERR_FAIL_NULL(particles);
++	if (particles->screen_space_collision == p_enable) {
++		return;
++	}
++	particles->screen_space_collision = p_enable;
++	if (p_enable) {
++		screen_collision_users++;
++	} else if (screen_collision_users > 0) {
++		screen_collision_users--;
++	}
++}
++
++RID ParticlesStorage::screen_collision_begin(uint64_t p_frame, uint64_t p_area, const Size2i &p_size) {
++	// Mariner E22: within a frame, a larger view replaces a smaller one (the game view over a minimap).
++	if (screen_collision.frame == p_frame && p_area <= screen_collision.area) {
++		return RID();
++	}
++	if (screen_collision.texture.is_null() || screen_collision.size != p_size) {
++		if (screen_collision.texture.is_valid()) {
++			RD::get_singleton()->free_rid(screen_collision.texture);
++		}
++		RD::TextureFormat tf;
++		tf.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
++		tf.width = MAX(p_size.width, 1);
++		tf.height = MAX(p_size.height, 1);
++		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
++		screen_collision.texture = RD::get_singleton()->texture_create(tf, RD::TextureView());
++		RD::get_singleton()->set_resource_name(screen_collision.texture, "Particles screen collision");
++		screen_collision.size = p_size;
++		screen_collision.valid = false;
++	}
++	screen_collision.frame = p_frame;
++	screen_collision.area = p_area;
++	return screen_collision.texture;
++}
++
++void ParticlesStorage::screen_collision_end(const Projection &p_view_projection, const Vector3 &p_camera_position) {
++	screen_collision.view_projection = p_view_projection;
++	screen_collision.camera_position = p_camera_position;
++	screen_collision.valid = true;
++}
++
+ void ParticlesStorage::particles_set_transform_align(RID p_particles, RSE::ParticlesTransformAlign p_transform_align) {
+ 	Particles *particles = particles_owner.get_or_null(p_particles);
+ 	ERR_FAIL_NULL(particles);
+@@ -1073,7 +1123,26 @@ void ParticlesStorage::_particles_process(Particles *p_particles, double p_delta
+ 			}
+ 		}
+ 
++		// Mariner E22: the depth of the frame as one more collider (world space particles only: the texture's normals
++		// and the camera are in world space).
++		RID collision_screen_texture;
++		if (p_particles->screen_space_collision && screen_collision.valid && !p_particles->use_local_coords && frame_params.collider_count < ParticlesFrameParams::MAX_COLLIDERS) {
++			ParticlesFrameParams::Collider &col = frame_params.colliders[frame_params.collider_count];
++			RendererRD::MaterialStorage::store_camera(screen_collision.view_projection, col.transform);
++			col.type = ParticlesFrameParams::COLLISION_TYPE_SCREEN_DEPTH;
++			col.extents[0] = screen_collision.camera_position.x;
++			col.extents[1] = screen_collision.camera_position.y;
++			col.extents[2] = screen_collision.camera_position.z;
++			col.texture_index = 0;
++			col.scale = 1.0;
++			frame_params.collider_count++;
++			collision_screen_texture = screen_collision.texture;
++		}
++
+ 		bool different = false;
++		if (collision_screen_texture != p_particles->collision_screen_texture) {
++			different = true;
++		}
+ 		if (collision_3d_textures_used == p_particles->collision_3d_textures_used) {
+ 			for (int i = 0; i < ParticlesFrameParams::MAX_3D_TEXTURES; i++) {
+ 				if (p_particles->collision_3d_textures[i] != collision_3d_textures[i]) {
+@@ -1127,8 +1196,16 @@ void ParticlesStorage::_particles_process(Particles *p_particles, double p_delta
+ 				}
+ 				uniforms.push_back(u);
+ 			}
++			{
++				RD::Uniform u;
++				u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
++				u.binding = 2;
++				u.append_id(collision_screen_texture.is_valid() ? collision_screen_texture : texture_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
++				uniforms.push_back(u);
++			}
+ 			p_particles->collision_textures_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, particles_shader.default_shader_rd, 2);
+ 			p_particles->collision_heightmap_texture = collision_heightmap_texture;
++			p_particles->collision_screen_texture = collision_screen_texture;
+ 		}
+ 	}
+ 
+diff --git a/servers/rendering/renderer_rd/storage_rd/particles_storage.h b/servers/rendering/renderer_rd/storage_rd/particles_storage.h
+index b95b756af5..eede78d394 100644
+--- a/servers/rendering/renderer_rd/storage_rd/particles_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/particles_storage.h
+@@ -101,6 +101,7 @@ private:
+ 			COLLISION_TYPE_SDF,
+ 			COLLISION_TYPE_HEIGHT_FIELD,
+ 			COLLISION_TYPE_2D_SDF,
++			COLLISION_TYPE_SCREEN_DEPTH, // Mariner E22.
+ 
+ 		};
+ 
+@@ -176,6 +177,7 @@ private:
+ 		AABB custom_aabb = AABB(Vector3(-4, -4, -4), Vector3(8, 8, 8));
+ 		bool use_local_coords = false;
+ 		bool has_collision_cache = false;
++		bool screen_space_collision = false; // Mariner E22.
+ 
+ 		bool has_sdf_collision = false;
+ 		Transform2D sdf_collision_transform;
+@@ -211,6 +213,7 @@ private:
+ 		RID collision_3d_textures[ParticlesFrameParams::MAX_3D_TEXTURES];
+ 		uint32_t collision_3d_textures_used = 0;
+ 		RID collision_heightmap_texture;
++		RID collision_screen_texture; // Mariner E22.
+ 
+ 		RID particles_sort_buffer;
+ 		RID particles_sort_uniform_set;
+@@ -469,7 +472,30 @@ public:
+ 	virtual void particles_set_interpolate(RID p_particles, bool p_enable) override;
+ 	virtual void particles_set_fractional_delta(RID p_particles, bool p_enable) override;
+ 	virtual void particles_set_collision_base_size(RID p_particles, real_t p_size) override;
++	virtual void particles_set_screen_space_collision(RID p_particles, bool p_enable) override;
++
++	// Mariner E22: the depth and normal of the largest perspective camera view drawn in a frame, read by the
++	// particles of the next frame. The renderer asks whether a view should write it and gives what it wrote with.
++	struct ScreenCollision {
++		RID texture; // RGBA32F, half the view size: xyz world normal, w view distance (0: sky / nothing).
++		Size2i size;
++		Projection view_projection; // World -> clip of the view, as rasterized.
++		Vector3 camera_position;
++		uint64_t frame = 0;
++		uint64_t area = 0;
++		bool valid = false;
++	};
++	bool screen_collision_wanted() const { return screen_collision_users > 0; }
++	// Returns the texture to write (allocated at p_size) if a view of p_area pixels should provide this frame's data.
++	RID screen_collision_begin(uint64_t p_frame, uint64_t p_area, const Size2i &p_size);
++	void screen_collision_end(const Projection &p_view_projection, const Vector3 &p_camera_position);
++	const ScreenCollision &screen_collision_get() const { return screen_collision; }
+ 
++private:
++	ScreenCollision screen_collision; // Mariner E22.
++	uint32_t screen_collision_users = 0;
++
++public:
+ 	virtual void particles_set_transform_align(RID p_particles, RSE::ParticlesTransformAlign p_transform_align) override;
+ 	virtual void particles_set_transform_align_channel_filter(RID p_particles, RSE::ParticlesTransformAlignCustomSrc p_transform_align_channel_filter) override;
+ 	virtual void particles_set_transform_align_axis(RID p_particles, RSE::ParticlesTransformAlignAxis p_rotation_axis) override;
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index 84126407b6..8a2a534d9a 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -2758,6 +2758,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("particles_set_interpolate", "particles", "enable"), &RenderingServer::particles_set_interpolate);
+ 	ClassDB::bind_method(D_METHOD("particles_set_fractional_delta", "particles", "enable"), &RenderingServer::particles_set_fractional_delta);
+ 	ClassDB::bind_method(D_METHOD("particles_set_collision_base_size", "particles", "size"), &RenderingServer::particles_set_collision_base_size);
++	ClassDB::bind_method(D_METHOD("particles_set_screen_space_collision", "particles", "enable"), &RenderingServer::particles_set_screen_space_collision);
+ 	ClassDB::bind_method(D_METHOD("particles_set_transform_align", "particles", "align"), &RenderingServer::particles_set_transform_align);
+ 	ClassDB::bind_method(D_METHOD("particles_set_transform_align_channel_filter", "particles", "channel_filter"), &RenderingServer::particles_set_transform_align_channel_filter);
+ 	ClassDB::bind_method(D_METHOD("particles_set_transform_align_axis", "particles", "rotation_axis"), &RenderingServer::particles_set_transform_align_axis);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 88048653e5..4f439d70cf 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -468,6 +468,7 @@ public:
+ 	virtual void particles_set_interpolate(RID p_particles, bool p_enable) = 0;
+ 	virtual void particles_set_fractional_delta(RID p_particles, bool p_enable) = 0;
+ 	virtual void particles_set_collision_base_size(RID p_particles, float p_size) = 0;
++	virtual void particles_set_screen_space_collision(RID p_particles, bool p_enable) = 0; // Mariner E22.
+ 	virtual void particles_set_seed(RID p_particles, uint32_t p_seed) = 0;
+ 
+ 	virtual void particles_set_transform_align(RID p_particles, RSE::ParticlesTransformAlign p_transform_align) = 0;
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 5664e4d72b..4c7bc3a3ca 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -656,6 +656,7 @@ public:
+ 	FUNC6(particles_emit, RID, const Transform3D &, const Vector3 &, const Color &, const Color &, uint32_t)
+ 	FUNC2(particles_set_subemitter, RID, RID)
+ 	FUNC2(particles_set_collision_base_size, RID, float)
++	FUNC2(particles_set_screen_space_collision, RID, bool)
+ 
+ 	FUNC2(particles_set_transform_align, RID, RSE::ParticlesTransformAlign)
+ 	FUNC2(particles_set_transform_align_channel_filter, RID, RSE::ParticlesTransformAlignCustomSrc)
+diff --git a/servers/rendering/storage/particles_storage.h b/servers/rendering/storage/particles_storage.h
+index 12057e9b75..ac8abff517 100644
+--- a/servers/rendering/storage/particles_storage.h
++++ b/servers/rendering/storage/particles_storage.h
+@@ -74,6 +74,8 @@ public:
+ 	virtual void particles_set_interpolate(RID p_particles, bool p_enable) = 0;
+ 	virtual void particles_set_fractional_delta(RID p_particles, bool p_enable) = 0;
+ 	virtual void particles_set_collision_base_size(RID p_particles, real_t p_size) = 0;
++	// Mariner E22: the particles also collide with the depth of the frame (the largest camera view of the previous frame).
++	virtual void particles_set_screen_space_collision(RID p_particles, bool p_enable) {}
+ 
+ 	virtual void particles_set_transform_align(RID p_particles, RSE::ParticlesTransformAlign p_transform_align) = 0;
+ 	virtual void particles_set_transform_align_channel_filter(RID p_particles, RSE::ParticlesTransformAlignCustomSrc p_channel_filter) = 0;
+diff --git a/tests/mariner/test_mariner_e22.cpp b/tests/mariner/test_mariner_e22.cpp
+new file mode 100644
+index 0000000000..712174379e
+--- /dev/null
++++ b/tests/mariner/test_mariner_e22.cpp
+@@ -0,0 +1,57 @@
++/**************************************************************************/
++/*  test_mariner_e22.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_e22)
++
++#include "core/object/class_db.h"
++#include "scene/3d/gpu_particles_3d.h"
++#include "servers/rendering/rendering_server.h"
++
++// Mariner engine patch E22: screen space collision of GPU particles (GPUParticles3D.collision_screen_space), on the
++// depth of the largest camera view of the previous frame. Here: the property and the server call; the particles
++// (rain on a deck and a box, with and without the flag) on lavapipe by engine/tests/e22/particles_depth.gd.
++
++namespace TestMarinerE22 {
++
++TEST_CASE("[Mariner][E22] GPUParticles3D.collision_screen_space") {
++	GPUParticles3D *p = memnew(GPUParticles3D);
++	CHECK_FALSE(p->is_screen_space_collision());
++	p->set_screen_space_collision(true);
++	CHECK(p->is_screen_space_collision());
++	CHECK(bool(p->get("collision_screen_space")));
++	p->set_screen_space_collision(false);
++	CHECK_FALSE(p->is_screen_space_collision());
++	memdelete(p);
++	CHECK(ClassDB::has_method("RenderingServer", "particles_set_screen_space_collision"));
++}
++
++} // namespace TestMarinerE22

@@ -1,0 +1,494 @@
+From 7d3fe9d284f77f013753bfb59a947f06a3231a06 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 4 Nov 2026 01:09:31 +0000
+Subject: [PATCH 1/2] Mariner E14a: instance uniforms take only the slots they
+ use
+
+Every instance with instance uniforms took 16 slots of the global shader
+uniform buffer (at most 4096 instances with the default 65536), whatever
+it used. Now the highest instance uniform index + 1 (reallocated when the
+materials need more). A failed allocation is no longer recorded, so it
+does not make every later attempt fail on has(p_instance) (one error
+message, then counted). The first-fit search starts at a hint instead of
+walking all blocks from 0 (allocating many instances was quadratic).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ drivers/gles3/storage/material_storage.cpp    |  10 +-
+ drivers/gles3/storage/material_storage.h      |   2 +-
+ .../dummy/storage/material_storage.cpp        |  10 +-
+ .../dummy/storage/material_storage.h          |   4 +-
+ servers/rendering/instance_uniforms.cpp       |  28 ++-
+ servers/rendering/instance_uniforms.h         |   3 +-
+ .../storage_rd/material_storage.cpp           |  56 +++++-
+ .../renderer_rd/storage_rd/material_storage.h |   7 +-
+ servers/rendering/storage/material_storage.h  |   3 +-
+ tests/mariner/test_mariner_e14.cpp            | 167 ++++++++++++++++++
+ 10 files changed, 267 insertions(+), 23 deletions(-)
+ create mode 100644 tests/mariner/test_mariner_e14.cpp
+
+diff --git a/drivers/gles3/storage/material_storage.cpp b/drivers/gles3/storage/material_storage.cpp
+index 2713dcf26..a23986515 100644
+--- a/drivers/gles3/storage/material_storage.cpp
++++ b/drivers/gles3/storage/material_storage.cpp
+@@ -2096,12 +2096,14 @@ GLuint MaterialStorage::global_shader_parameters_get_uniform_buffer() const {
+ 	return global_shader_uniforms.buffer;
+ }
+ 
+-int32_t MaterialStorage::global_shader_parameters_instance_allocate(RID p_instance) {
++int32_t MaterialStorage::global_shader_parameters_instance_allocate(RID p_instance, uint32_t p_elements) {
+ 	ERR_FAIL_COND_V(global_shader_uniforms.instance_buffer_pos.has(p_instance), -1);
+-	int32_t pos = _global_shader_uniform_allocate(ShaderLanguage::MAX_INSTANCE_UNIFORM_INDICES);
+-	global_shader_uniforms.instance_buffer_pos[p_instance] = pos; //save anyway
++	const uint32_t elements = CLAMP(p_elements, 1u, uint32_t(ShaderLanguage::MAX_INSTANCE_UNIFORM_INDICES));
++	int32_t pos = _global_shader_uniform_allocate(elements);
++	// Mariner E14a: a failed allocation is not recorded (it made the next attempt fail on "has(p_instance)").
+ 	ERR_FAIL_COND_V_MSG(pos < 0, -1, vformat("Too many instances using shader instance variables. Consider increasing rendering/limits/global_shader_variables/buffer_size in the Project Settings. Maximum items supported by this hardware is: %d.", Config::get_singleton()->max_uniform_buffer_size / sizeof(GlobalShaderUniforms::Value)));
+-	global_shader_uniforms.buffer_usage[pos].elements = ShaderLanguage::MAX_INSTANCE_UNIFORM_INDICES;
++	global_shader_uniforms.instance_buffer_pos[p_instance] = pos;
++	global_shader_uniforms.buffer_usage[pos].elements = elements;
+ 	return pos;
+ }
+ 
+diff --git a/drivers/gles3/storage/material_storage.h b/drivers/gles3/storage/material_storage.h
+index 982e7b284..9ede9a3b5 100644
+--- a/drivers/gles3/storage/material_storage.h
++++ b/drivers/gles3/storage/material_storage.h
+@@ -635,7 +635,7 @@ public:
+ 	virtual void global_shader_parameters_load_settings(bool p_load_textures = true) override;
+ 	virtual void global_shader_parameters_clear() override;
+ 
+-	virtual int32_t global_shader_parameters_instance_allocate(RID p_instance) override;
++	virtual int32_t global_shader_parameters_instance_allocate(RID p_instance, uint32_t p_elements) override;
+ 	virtual void global_shader_parameters_instance_free(RID p_instance) override;
+ 	virtual void global_shader_parameters_instance_update(RID p_instance, int p_index, const Variant &p_value, int p_flags_count = 0) override;
+ 
+diff --git a/servers/rendering/dummy/storage/material_storage.cpp b/servers/rendering/dummy/storage/material_storage.cpp
+index 88dbe4109..b5d374d22 100644
+--- a/servers/rendering/dummy/storage/material_storage.cpp
++++ b/servers/rendering/dummy/storage/material_storage.cpp
+@@ -36,14 +36,18 @@ using namespace RendererDummy;
+ 
+ MaterialStorage *MaterialStorage::singleton = nullptr;
+ 
+-MaterialStorage::MaterialStorage() {
+-	singleton = this;
++MaterialStorage::MaterialStorage(bool p_singleton) {
++	if (p_singleton) {
++		singleton = this;
++	}
+ 	ShaderCompiler::DefaultIdentifierActions actions;
+ 	dummy_compiler.initialize(actions);
+ }
+ 
+ MaterialStorage::~MaterialStorage() {
+-	singleton = nullptr;
++	if (singleton == this) {
++		singleton = nullptr;
++	}
+ 	global_shader_variables.clear();
+ }
+ 
+diff --git a/servers/rendering/dummy/storage/material_storage.h b/servers/rendering/dummy/storage/material_storage.h
+index 3d7e5a9cc..56c5f3c5f 100644
+--- a/servers/rendering/dummy/storage/material_storage.h
++++ b/servers/rendering/dummy/storage/material_storage.h
+@@ -65,7 +65,7 @@ private:
+ public:
+ 	static MaterialStorage *get_singleton() { return singleton; }
+ 
+-	MaterialStorage();
++	MaterialStorage(bool p_singleton = true); // Mariner E14a: false for test doubles (they must not replace the singleton).
+ 	~MaterialStorage();
+ 
+ 	/* GLOBAL SHADER UNIFORM API */
+@@ -82,7 +82,7 @@ public:
+ 	virtual void global_shader_parameters_load_settings(bool p_load_textures = true) override;
+ 	virtual void global_shader_parameters_clear() override {}
+ 
+-	virtual int32_t global_shader_parameters_instance_allocate(RID p_instance) override { return 0; }
++	virtual int32_t global_shader_parameters_instance_allocate(RID p_instance, uint32_t p_elements) override { return 0; }
+ 	virtual void global_shader_parameters_instance_free(RID p_instance) override {}
+ 	virtual void global_shader_parameters_instance_update(RID p_instance, int p_index, const Variant &p_value, int p_flags_count = 0) override {}
+ 
+diff --git a/servers/rendering/instance_uniforms.cpp b/servers/rendering/instance_uniforms.cpp
+index 425e35992..0467b673d 100644
+--- a/servers/rendering/instance_uniforms.cpp
++++ b/servers/rendering/instance_uniforms.cpp
+@@ -38,6 +38,7 @@ void InstanceUniforms::free(RID p_self) {
+ 	if (is_allocated()) {
+ 		RSG::material_storage->global_shader_parameters_instance_free(p_self);
+ 		_location = -1;
++		_elements = 0;
+ 	}
+ 
+ 	_invalidate_items();
+@@ -84,10 +85,33 @@ bool InstanceUniforms::materials_finish(RID p_self) {
+ 		return false;
+ 	}
+ 
+-	const bool should_alloc = !is_allocated();
++	// Mariner E14a: allocate the slots the materials use (highest instance uniform index + 1), not always 16; more
++	// slots if the materials changed and need them.
++	uint32_t needed = 0;
++	for (const KeyValue<StringName, Item> &kv : _parameters) {
++		if (kv.value.is_valid()) {
++			needed = MAX(needed, uint32_t(kv.value.index) + 1);
++		}
++	}
++	if (needed == 0) {
++		if (is_allocated()) {
++			free(p_self);
++			return true;
++		}
++		return false;
++	}
++
++	bool should_alloc = !is_allocated();
++	if (is_allocated() && _elements < needed) {
++		RSG::material_storage->global_shader_parameters_instance_free(p_self);
++		_location = -1;
++		_elements = 0;
++		should_alloc = true;
++	}
+ 
+ 	if (should_alloc) {
+-		_location = RSG::material_storage->global_shader_parameters_instance_allocate(p_self);
++		_location = RSG::material_storage->global_shader_parameters_instance_allocate(p_self, needed);
++		_elements = _location >= 0 ? needed : 0;
+ 	}
+ 
+ 	for (KeyValue<StringName, Item> &kv : _parameters) {
+diff --git a/servers/rendering/instance_uniforms.h b/servers/rendering/instance_uniforms.h
+index 4682c311b..98716db60 100644
+--- a/servers/rendering/instance_uniforms.h
++++ b/servers/rendering/instance_uniforms.h
+@@ -40,7 +40,7 @@ public:
+ 	void materials_start();
+ 	void materials_append(RID p_material);
+ 
+-	// Assign location() to instance offset if materials_finish returns true.
++	// Assign location() to instance offset if materials_finish returns true (the location changed).
+ 	bool materials_finish(RID p_self);
+ 
+ 	Variant get(const StringName &p_name) const;
+@@ -63,6 +63,7 @@ private:
+ 		inline bool is_valid() const { return index != -1; }
+ 	};
+ 	int32_t _location = -1;
++	uint32_t _elements = 0; // Mariner E14a: slots allocated at _location.
+ 	HashMap<StringName, Item> _parameters;
+ 
+ 	void _init_param(Item &r_item, const RendererMaterialStorage::InstanceShaderParam &p_param) const;
+diff --git a/servers/rendering/renderer_rd/storage_rd/material_storage.cpp b/servers/rendering/renderer_rd/storage_rd/material_storage.cpp
+index 1e2fdb753..06a902906 100644
+--- a/servers/rendering/renderer_rd/storage_rd/material_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/material_storage.cpp
+@@ -1538,8 +1538,24 @@ bool MaterialStorage::free(RID p_rid) {
+ /* GLOBAL SHADER UNIFORM API */
+ 
+ int32_t MaterialStorage::_global_shader_uniform_allocate(uint32_t p_elements) {
+-	int32_t idx = 0;
+-	while (idx + p_elements <= global_shader_uniforms.buffer_size) {
++	// Mariner E14a: first fit from a hint (just past the last allocation, or the lowest freed instance block), then from
++	// the start: allocating many instances was quadratic (each search walked all the blocks before it).
++	const uint32_t hint = MIN(global_shader_uniforms.allocate_hint, global_shader_uniforms.buffer_size);
++	int32_t found = _global_shader_uniform_find(hint, global_shader_uniforms.buffer_size, p_elements);
++	if (found < 0 && hint > 0) {
++		found = _global_shader_uniform_find(0, MIN(global_shader_uniforms.buffer_size, hint + p_elements), p_elements);
++	}
++	if (found >= 0) {
++		global_shader_uniforms.allocate_hint = found + p_elements;
++	}
++	return found;
++}
++
++int32_t MaterialStorage::_global_shader_uniform_find(uint32_t p_from, uint32_t p_to, uint32_t p_elements) {
++	// p_from is a block boundary: the hint is always the start of a freed block or the end of an allocated one, and no
++	// block allocated later can cover it without moving it to its own end.
++	int32_t idx = p_from;
++	while (idx + p_elements <= p_to) {
+ 		if (global_shader_uniforms.buffer_usage[idx].elements == 0) {
+ 			bool valid = true;
+ 			for (uint32_t i = 1; i < p_elements; i++) {
+@@ -2024,12 +2040,21 @@ RID MaterialStorage::global_shader_uniforms_get_storage_buffer() const {
+ 	return global_shader_uniforms.buffer;
+ }
+ 
+-int32_t MaterialStorage::global_shader_parameters_instance_allocate(RID p_instance) {
++int32_t MaterialStorage::global_shader_parameters_instance_allocate(RID p_instance, uint32_t p_elements) {
+ 	ERR_FAIL_COND_V(global_shader_uniforms.instance_buffer_pos.has(p_instance), -1);
+-	int32_t pos = _global_shader_uniform_allocate(ShaderLanguage::MAX_INSTANCE_UNIFORM_INDICES);
+-	global_shader_uniforms.instance_buffer_pos[p_instance] = pos; //save anyway
+-	ERR_FAIL_COND_V_MSG(pos < 0, -1, "Too many instances using shader instance variables. Increase buffer size in Project Settings.");
+-	global_shader_uniforms.buffer_usage[pos].elements = ShaderLanguage::MAX_INSTANCE_UNIFORM_INDICES;
++	// Mariner E14a: only the slots the instance's materials use (was always 16: at most buffer_size / 16 instances).
++	const uint32_t elements = CLAMP(p_elements, 1u, uint32_t(ShaderLanguage::MAX_INSTANCE_UNIFORM_INDICES));
++	int32_t pos = _global_shader_uniform_allocate(elements);
++	if (pos < 0) {
++		// Not recorded: a later attempt (when the materials change) may succeed. Before, the failure was recorded and
++		// every later attempt failed with "has(p_instance)".
++		if (global_shader_uniforms.failed_instances++ == 0) {
++			ERR_PRINT(vformat("Too many instances using shader instance variables (%d slots in use of %d). Increase rendering/limits/global_shader_variables/buffer_size in the Project Settings. Further failures are counted, not printed.", int64_t(global_shader_parameters_instance_slots_used()), int64_t(global_shader_uniforms.buffer_size)));
++		}
++		return -1;
++	}
++	global_shader_uniforms.instance_buffer_pos[p_instance] = pos;
++	global_shader_uniforms.buffer_usage[pos].elements = elements;
+ 	return pos;
+ }
+ 
+@@ -2038,10 +2063,25 @@ void MaterialStorage::global_shader_parameters_instance_free(RID p_instance) {
+ 	int32_t pos = global_shader_uniforms.instance_buffer_pos[p_instance];
+ 	if (pos >= 0) {
+ 		global_shader_uniforms.buffer_usage[pos].elements = 0;
++		global_shader_uniforms.allocate_hint = MIN(global_shader_uniforms.allocate_hint, uint32_t(pos));
+ 	}
+ 	global_shader_uniforms.instance_buffer_pos.erase(p_instance);
+ }
+ 
++uint32_t MaterialStorage::global_shader_parameters_instance_slots_used() const {
++	uint32_t used = 0;
++	for (const KeyValue<RID, int32_t> &E : global_shader_uniforms.instance_buffer_pos) {
++		if (E.value >= 0) {
++			used += global_shader_uniforms.buffer_usage[E.value].elements;
++		}
++	}
++	return used;
++}
++
++uint32_t MaterialStorage::global_shader_parameters_instance_failed_count() const {
++	return global_shader_uniforms.failed_instances;
++}
++
+ void MaterialStorage::global_shader_parameters_instance_update(RID p_instance, int p_index, const Variant &p_value, int p_flags_count) {
+ 	if (!global_shader_uniforms.instance_buffer_pos.has(p_instance)) {
+ 		return; //just not allocated, ignore
+@@ -2051,7 +2091,7 @@ void MaterialStorage::global_shader_parameters_instance_update(RID p_instance, i
+ 	if (pos < 0) {
+ 		return; //again, not allocated, ignore
+ 	}
+-	ERR_FAIL_INDEX(p_index, ShaderLanguage::MAX_INSTANCE_UNIFORM_INDICES);
++	ERR_FAIL_INDEX(p_index, int(global_shader_uniforms.buffer_usage[pos].elements)); // Mariner E14a: the slots allocated.
+ 
+ 	Variant::Type value_type = p_value.get_type();
+ 	ERR_FAIL_COND_MSG(p_value.get_type() > Variant::COLOR, "Unsupported variant type for instance parameter: " + Variant::get_type_name(value_type)); //anything greater not supported
+diff --git a/servers/rendering/renderer_rd/storage_rd/material_storage.h b/servers/rendering/renderer_rd/storage_rd/material_storage.h
+index 72fa5843c..3dc051ac0 100644
+--- a/servers/rendering/renderer_rd/storage_rd/material_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/material_storage.h
+@@ -254,9 +254,12 @@ private:
+ 		bool must_update_buffer_materials = false;
+ 
+ 		HashMap<RID, int32_t> instance_buffer_pos;
++		uint32_t allocate_hint = 0; // Mariner E14a: where the next free search starts.
++		uint32_t failed_instances = 0; // Mariner E14a: instances that found no room (reported once).
+ 	} global_shader_uniforms;
+ 
+ 	int32_t _global_shader_uniform_allocate(uint32_t p_elements);
++	int32_t _global_shader_uniform_find(uint32_t p_from, uint32_t p_to, uint32_t p_elements);
+ 	void _global_shader_uniform_store_in_buffer(int32_t p_index, RSE::GlobalShaderParameterType p_type, const Variant &p_value);
+ 	void _global_shader_uniform_mark_buffer_dirty(int32_t p_index, int32_t p_elements);
+ 
+@@ -452,7 +455,9 @@ public:
+ 	virtual void global_shader_parameters_load_settings(bool p_load_textures = true) override;
+ 	virtual void global_shader_parameters_clear() override;
+ 
+-	virtual int32_t global_shader_parameters_instance_allocate(RID p_instance) override;
++	virtual int32_t global_shader_parameters_instance_allocate(RID p_instance, uint32_t p_elements) override;
++	uint32_t global_shader_parameters_instance_slots_used() const; // Mariner E14a (tests, diagnostics).
++	uint32_t global_shader_parameters_instance_failed_count() const;
+ 	virtual void global_shader_parameters_instance_free(RID p_instance) override;
+ 	virtual void global_shader_parameters_instance_update(RID p_instance, int p_index, const Variant &p_value, int p_flags_count = 0) override;
+ 
+diff --git a/servers/rendering/storage/material_storage.h b/servers/rendering/storage/material_storage.h
+index 2c30cade4..4b28e35bc 100644
+--- a/servers/rendering/storage/material_storage.h
++++ b/servers/rendering/storage/material_storage.h
+@@ -51,7 +51,8 @@ public:
+ 	virtual void global_shader_parameters_load_settings(bool p_load_textures = true) = 0;
+ 	virtual void global_shader_parameters_clear() = 0;
+ 
+-	virtual int32_t global_shader_parameters_instance_allocate(RID p_instance) = 0;
++	// Mariner E14a: p_elements (1..16) — the slots the instance needs (highest instance uniform index + 1).
++	virtual int32_t global_shader_parameters_instance_allocate(RID p_instance, uint32_t p_elements) = 0;
+ 	virtual void global_shader_parameters_instance_free(RID p_instance) = 0;
+ 	virtual void global_shader_parameters_instance_update(RID p_instance, int p_index, const Variant &p_value, int p_flags_count = 0) = 0;
+ 
+diff --git a/tests/mariner/test_mariner_e14.cpp b/tests/mariner/test_mariner_e14.cpp
+new file mode 100644
+index 000000000..88188d962
+--- /dev/null
++++ b/tests/mariner/test_mariner_e14.cpp
+@@ -0,0 +1,167 @@
++/**************************************************************************/
++/*  test_mariner_e14.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_e14)
++
++#include "servers/rendering/dummy/storage/material_storage.h"
++#include "servers/rendering/instance_uniforms.h"
++#include "servers/rendering/rendering_server_globals.h"
++
++// Mariner engine patch E14a: instance uniforms take only the slots they use, a failed allocation is retried.
++// Here: InstanceUniforms against a recording material storage (the slot counts asked for, reallocation, failure). The
++// allocator of the Forward+ renderer (12 000 instances, colors, reallocation, freeing and adding again) is checked
++// on lavapipe by engine/tests/e14/instance_uniforms.gd.
++
++namespace TestMarinerE14 {
++
++class RecordingMaterialStorage : public RendererDummy::MaterialStorage {
++public:
++	HashMap<RID, List<InstanceShaderParam>> params; // Per material.
++	LocalVector<uint32_t> allocations; // p_elements of each call.
++	uint32_t frees = 0;
++	bool fail = false;
++	int32_t next = 100;
++
++	RecordingMaterialStorage() :
++			RendererDummy::MaterialStorage(false) {}
++
++	virtual void material_get_instance_shader_parameters(RID p_material, List<InstanceShaderParam> *r_parameters) override {
++		if (const List<InstanceShaderParam> *list = params.getptr(p_material)) {
++			for (const InstanceShaderParam &p : *list) {
++				r_parameters->push_back(p);
++			}
++		}
++	}
++	virtual int32_t global_shader_parameters_instance_allocate(RID p_instance, uint32_t p_elements) override {
++		allocations.push_back(p_elements);
++		if (fail) {
++			return -1;
++		}
++		next += 16;
++		return next;
++	}
++	virtual void global_shader_parameters_instance_free(RID p_instance) override { frees++; }
++};
++
++static void add_material(RecordingMaterialStorage &p_storage, RID p_material, const Vector<int> &p_indices) {
++	List<RendererMaterialStorage::InstanceShaderParam> list;
++	for (int index : p_indices) {
++		RendererMaterialStorage::InstanceShaderParam p;
++		p.info = PropertyInfo(Variant::FLOAT, vformat("p%d", index));
++		p.index = index;
++		p.default_value = 0.0;
++		list.push_back(p);
++	}
++	p_storage.params[p_material] = list;
++}
++
++TEST_CASE("[Mariner][E14a] Instance uniforms allocate the slots they use") {
++	RecordingMaterialStorage storage;
++	RendererMaterialStorage *saved = RSG::material_storage;
++	RSG::material_storage = &storage;
++
++	const RID self = RID::from_uint64(1);
++	const RID two = RID::from_uint64(10);
++	const RID sparse = RID::from_uint64(11);
++	const RID four = RID::from_uint64(12);
++	add_material(storage, two, { 0, 1 });
++	add_material(storage, sparse, { 0, 5 });
++	add_material(storage, four, { 0, 1, 2, 3 });
++
++	{
++		InstanceUniforms iu;
++		iu.materials_start();
++		iu.materials_append(two);
++		CHECK(iu.materials_finish(self)); // Allocated: the offset must be set.
++		REQUIRE(storage.allocations.size() == 1);
++		CHECK(storage.allocations[0] == 2); // Was 16.
++		const int32_t first = iu.location();
++		CHECK(first >= 0);
++
++		// Same materials again: nothing to do.
++		iu.materials_start();
++		iu.materials_append(two);
++		CHECK_FALSE(iu.materials_finish(self));
++		CHECK(storage.allocations.size() == 1);
++
++		// More slots needed: freed and allocated again, the new location reported.
++		iu.materials_start();
++		iu.materials_append(four);
++		CHECK(iu.materials_finish(self));
++		CHECK(storage.frees == 1);
++		REQUIRE(storage.allocations.size() == 2);
++		CHECK(storage.allocations[1] == 4);
++		CHECK(iu.location() != first);
++
++		// Fewer slots: the block is kept.
++		iu.materials_start();
++		iu.materials_append(two);
++		CHECK_FALSE(iu.materials_finish(self));
++		CHECK(storage.allocations.size() == 2);
++
++		// No instance uniforms any more: freed.
++		iu.materials_start();
++		CHECK(iu.materials_finish(self));
++		CHECK_FALSE(iu.is_allocated());
++		CHECK(storage.frees == 2);
++	}
++	{
++		// Indices with a gap: up to the highest.
++		InstanceUniforms iu;
++		iu.materials_start();
++		iu.materials_append(sparse);
++		CHECK(iu.materials_finish(self));
++		CHECK(storage.allocations[storage.allocations.size() - 1] == 6);
++		iu.free(self);
++	}
++	{
++		// A failed allocation leaves the instance unallocated and is retried on the next update.
++		storage.fail = true;
++		InstanceUniforms iu;
++		iu.materials_start();
++		iu.materials_append(two);
++		iu.materials_finish(self);
++		CHECK_FALSE(iu.is_allocated());
++		const uint32_t calls = storage.allocations.size();
++		storage.fail = false;
++		iu.materials_start();
++		iu.materials_append(two);
++		CHECK(iu.materials_finish(self));
++		CHECK(iu.is_allocated());
++		CHECK(storage.allocations.size() == calls + 1);
++		iu.free(self);
++	}
++
++	RSG::material_storage = saved;
++}
++
++} // namespace TestMarinerE14
+-- 
+2.43.0
+

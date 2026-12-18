@@ -1,0 +1,36 @@
+From f92d41249c282695726f7dc3c33b4f0436d1675e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 18:16:50 +0000
+Subject: [PATCH] Editor: is_cmdline_mode() without an editor node is
+ command-line mode
+
+Deferred script-doc and file-system updates can arrive after EditorNode
+is freed at the end of --import; this printed 'Parameter singleton is
+null' and started an EditorHelp thread that was never joined.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ editor/editor_node.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/editor/editor_node.cpp b/editor/editor_node.cpp
+index 5bc4649f8..977c72617 100644
+--- a/editor/editor_node.cpp
++++ b/editor/editor_node.cpp
+@@ -6615,7 +6615,11 @@ bool EditorNode::immediate_confirmation_dialog(const String &p_text, const Strin
+ }
+ 
+ bool EditorNode::is_cmdline_mode() {
+-	ERR_FAIL_NULL_V(singleton, false);
++	// Mariner: deferred calls (script docs, file system updates) can arrive after the editor node is gone,
++	// e.g. at the end of `--import`. Without an editor node there is no UI, so treat it as command-line mode.
++	if (!singleton) {
++		return true;
++	}
+ 	return singleton->cmdline_mode;
+ }
+ 
+-- 
+2.43.0
+

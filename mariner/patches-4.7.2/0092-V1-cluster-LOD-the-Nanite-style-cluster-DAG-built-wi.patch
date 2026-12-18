@@ -1,0 +1,781 @@
+From 077621a004cc1951c95455150250ddd5de5e349a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 01:57:16 +0000
+Subject: [PATCH] V1: cluster LOD - the Nanite style cluster DAG built with
+ meshoptimizer
+
+ArrayMesh.build_cluster_lod() / surface_get_cluster_count(). Every indexed
+triangle surface is split into clusters of up to 128 triangles; level by level,
+groups of ~8 neighbouring clusters (meshopt_partitionClusters) are merged,
+simplified to half with the group border locked (simplifyWithAttributes, normals
+as attributes, absolute error) and split again, until one cluster or groups that
+don't simplify are left. Each cluster keeps its cull sphere, its own error and
+LOD sphere and those of the group replacing it (64 byte record), so any error
+threshold cuts the DAG once over the surface. The clusters share the vertex
+arrays; the data lives in RenderingServerTypes::SurfaceData (cluster_index_data,
+cluster_data), is saved with the mesh, uploaded as storage buffers by the RD mesh
+storage (kept on the CPU by GLES3 and the dummy storage) for the GPU selection
+of V2.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/ArrayMesh.xml                     |  13 +
+ drivers/gles3/storage/mesh_storage.cpp        |   4 +
+ drivers/gles3/storage/mesh_storage.h          |   2 +
+ modules/meshoptimizer/register_types.cpp      |   7 +
+ scene/resources/mesh.cpp                      |  42 ++++
+ scene/resources/mesh.h                        |   3 +
+ scene/resources/surface_tool.cpp              | 223 ++++++++++++++++++
+ scene/resources/surface_tool.h                |  37 +++
+ .../rendering/dummy/storage/mesh_storage.h    |   2 +
+ .../renderer_rd/storage_rd/mesh_storage.cpp   |  16 ++
+ .../renderer_rd/storage_rd/mesh_storage.h     |   6 +
+ servers/rendering/rendering_server_types.h    |   6 +
+ tests/mariner/test_mariner_v1.cpp             | 183 ++++++++++++++
+ 13 files changed, 544 insertions(+)
+ create mode 100644 tests/mariner/test_mariner_v1.cpp
+
+diff --git a/doc/classes/ArrayMesh.xml b/doc/classes/ArrayMesh.xml
+index a782a9e49..46a2f4646 100644
+--- a/doc/classes/ArrayMesh.xml
++++ b/doc/classes/ArrayMesh.xml
+@@ -76,6 +76,12 @@
+ 				[b]Note:[/b] When using indices, it is recommended to only use points, lines, or triangles.
+ 			</description>
+ 		</method>
++		<method name="build_cluster_lod">
++			<return type="int" enum="Error" />
++			<description>
++				Builds the cluster LOD of every indexed triangle surface: the triangles split into clusters of up to 128, then level by level groups of about 8 neighbouring clusters merged, simplified to half with their border locked and split again, until one cluster (or a group that doesn't simplify) is left. Every cluster keeps its own geometric error and LOD sphere and those of the group that replaces it, so any screen space error threshold selects one crack-free set of clusters over the surface (Nanite style; the GPU selection is Mariner patch V2). The clusters share the surface's vertices; the data is saved with the mesh. Needs the meshoptimizer module. Mariner engine patch V1.
++			</description>
++		</method>
+ 		<method name="clear_blend_shapes">
+ 			<return type="void" />
+ 			<description>
+@@ -144,6 +150,13 @@
+ 				Returns the length in vertices of the vertex array in the requested surface (see [method add_surface_from_arrays]).
+ 			</description>
+ 		</method>
++		<method name="surface_get_cluster_count" qualifiers="const">
++			<return type="int" />
++			<param index="0" name="surf_idx" type="int" />
++			<description>
++				Number of clusters of the surface's cluster LOD over all detail levels (0 without, see [method build_cluster_lod]).
++			</description>
++		</method>
+ 		<method name="surface_get_format" qualifiers="const">
+ 			<return type="int" enum="Mesh.ArrayFormat" is_bitfield="true" />
+ 			<param index="0" name="surf_idx" type="int" />
+diff --git a/drivers/gles3/storage/mesh_storage.cpp b/drivers/gles3/storage/mesh_storage.cpp
+index 96b9ac16d..2ffb0e25b 100644
+--- a/drivers/gles3/storage/mesh_storage.cpp
++++ b/drivers/gles3/storage/mesh_storage.cpp
+@@ -358,6 +358,8 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
+ 
+ 	s->uv_scale = new_surface.uv_scale;
+ 	s->uv_density = new_surface.uv_density;
++	s->cluster_index_data = new_surface.cluster_index_data; // Mariner V1.
++	s->cluster_data = new_surface.cluster_data;
+ 
+ 	if (new_surface.skin_data.size() || mesh->blend_shape_count > 0) {
+ 		// Size must match the size of the vertex array.
+@@ -677,6 +679,8 @@ RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int
+ 
+ 	sd.uv_scale = s.uv_scale;
+ 	sd.uv_density = s.uv_density;
++	sd.cluster_index_data = s.cluster_index_data; // Mariner V1.
++	sd.cluster_data = s.cluster_data;
+ 
+ 	return sd;
+ }
+diff --git a/drivers/gles3/storage/mesh_storage.h b/drivers/gles3/storage/mesh_storage.h
+index 33aafb8d7..8810ca015 100644
+--- a/drivers/gles3/storage/mesh_storage.h
++++ b/drivers/gles3/storage/mesh_storage.h
+@@ -117,6 +117,8 @@ struct Mesh {
+ 
+ 		Vector4 uv_scale;
+ 		float uv_density = 0.0f; // Mariner E17.
++		Vector<uint8_t> cluster_index_data; // Mariner V1: kept for saving only (no cluster rendering here).
++		Vector<uint8_t> cluster_data;
+ 
+ 		struct BlendShape {
+ 			GLuint vertex_buffer = 0;
+diff --git a/modules/meshoptimizer/register_types.cpp b/modules/meshoptimizer/register_types.cpp
+index a709993a6..7015817ce 100644
+--- a/modules/meshoptimizer/register_types.cpp
++++ b/modules/meshoptimizer/register_types.cpp
+@@ -47,6 +47,10 @@ void initialize_meshoptimizer_module(ModuleInitializationLevel p_level) {
+ 	SurfaceTool::generate_remap_func = meshopt_generateVertexRemap;
+ 	SurfaceTool::remap_vertex_func = meshopt_remapVertexBuffer;
+ 	SurfaceTool::remap_index_func = meshopt_remapIndexBuffer;
++	// Mariner V1: cluster LOD.
++	SurfaceTool::build_meshlets_func = reinterpret_cast<SurfaceTool::BuildMeshletsFunc>(static_cast<size_t (*)(meshopt_Meshlet *, unsigned int *, unsigned char *, const unsigned int *, size_t, const float *, size_t, size_t, size_t, size_t, float)>(meshopt_buildMeshlets));
++	SurfaceTool::build_meshlets_bound_func = meshopt_buildMeshletsBound;
++	SurfaceTool::partition_clusters_func = static_cast<size_t (*)(unsigned int *, const unsigned int *, size_t, const unsigned int *, size_t, const float *, size_t, size_t, size_t)>(meshopt_partitionClusters);
+ }
+ 
+ void uninitialize_meshoptimizer_module(ModuleInitializationLevel p_level) {
+@@ -61,4 +65,7 @@ void uninitialize_meshoptimizer_module(ModuleInitializationLevel p_level) {
+ 	SurfaceTool::generate_remap_func = nullptr;
+ 	SurfaceTool::remap_vertex_func = nullptr;
+ 	SurfaceTool::remap_index_func = nullptr;
++	SurfaceTool::build_meshlets_func = nullptr;
++	SurfaceTool::build_meshlets_bound_func = nullptr;
++	SurfaceTool::partition_clusters_func = nullptr;
+ }
+diff --git a/scene/resources/mesh.cpp b/scene/resources/mesh.cpp
+index cc1557f60..e67c20528 100644
+--- a/scene/resources/mesh.cpp
++++ b/scene/resources/mesh.cpp
+@@ -1534,6 +1534,10 @@ Array ArrayMesh::_get_surfaces() const {
+ 		if (surface.uv_density > 0.0f) {
+ 			data["uv_density"] = surface.uv_density; // Mariner E17.
+ 		}
++		if (surface.cluster_data.size()) {
++			data["cluster_index_data"] = surface.cluster_index_data; // Mariner V1.
++			data["cluster_data"] = surface.cluster_data;
++		}
+ 		if (surface.index_count) {
+ 			data["index_data"] = surface.index_data;
+ 			data["index_count"] = surface.index_count;
+@@ -1646,6 +1650,11 @@ void ArrayMesh::_set_surfaces(const Array &p_surfaces) {
+ 			surface.blend_shape_data = d["blend_shapes"];
+ 		}
+ 
++		if (d.has("cluster_data") && d.has("cluster_index_data")) { // Mariner V1.
++			surface.cluster_data = d["cluster_data"];
++			surface.cluster_index_data = d["cluster_index_data"];
++		}
++
+ 		// Mariner E17: meshes saved before the density was stored get it measured once, when texture streaming is on.
+ 		bool measure_uv_density = false;
+ 		if (d.has("uv_density")) {
+@@ -2064,6 +2073,37 @@ AABB ArrayMesh::get_custom_aabb() const {
+ 	return custom_aabb;
+ }
+ 
++// Mariner V1: cluster LOD.
++Error ArrayMesh::build_cluster_lod() {
++	ERR_FAIL_COND_V(mesh.is_null(), ERR_UNCONFIGURED);
++	Array data = _get_surfaces();
++	bool any = false;
++	for (int i = 0; i < data.size(); i++) {
++		if (surface_get_primitive_type(i) != PRIMITIVE_TRIANGLES || !(surface_get_format(i) & ARRAY_FORMAT_INDEX)) {
++			continue;
++		}
++		Array arrays = surface_get_arrays(i);
++		Vector<uint8_t> index_data;
++		Vector<uint8_t> cluster_data;
++		Error err = SurfaceTool::build_cluster_lod(arrays[ARRAY_VERTEX], arrays[ARRAY_NORMAL], arrays[ARRAY_INDEX], index_data, cluster_data);
++		ERR_FAIL_COND_V(err != OK, err);
++		Dictionary d = data[i];
++		d["cluster_index_data"] = index_data;
++		d["cluster_data"] = cluster_data;
++		any = true;
++	}
++	if (any) {
++		_set_surfaces(data);
++		emit_changed();
++	}
++	return OK;
++}
++
++int ArrayMesh::surface_get_cluster_count(int p_surface) const {
++	ERR_FAIL_INDEX_V(p_surface, surfaces.size(), 0);
++	return RS::get_singleton()->mesh_get_surface(mesh, p_surface).cluster_data.size() / int(sizeof(SurfaceTool::ClusterLOD));
++}
++
+ void ArrayMesh::regen_normal_maps() {
+ 	if (surfaces.is_empty()) {
+ 		return;
+@@ -2338,6 +2378,8 @@ void ArrayMesh::_bind_methods() {
+ #endif // PHYSICS_3D_DISABLED
+ 	ClassDB::bind_method(D_METHOD("create_outline", "margin"), &ArrayMesh::create_outline);
+ 	ClassDB::bind_method(D_METHOD("regen_normal_maps"), &ArrayMesh::regen_normal_maps);
++	ClassDB::bind_method(D_METHOD("build_cluster_lod"), &ArrayMesh::build_cluster_lod); // Mariner V1.
++	ClassDB::bind_method(D_METHOD("surface_get_cluster_count", "surf_idx"), &ArrayMesh::surface_get_cluster_count);
+ 	ClassDB::set_method_flags(get_class_static(), StringName("regen_normal_maps"), METHOD_FLAGS_DEFAULT | METHOD_FLAG_EDITOR);
+ 	ClassDB::bind_method(D_METHOD("lightmap_unwrap", "transform", "texel_size"), &ArrayMesh::lightmap_unwrap);
+ 	ClassDB::set_method_flags(get_class_static(), StringName("lightmap_unwrap"), METHOD_FLAGS_DEFAULT | METHOD_FLAG_EDITOR);
+diff --git a/scene/resources/mesh.h b/scene/resources/mesh.h
+index 4fabf9981..b40ac3eaa 100644
+--- a/scene/resources/mesh.h
++++ b/scene/resources/mesh.h
+@@ -390,6 +390,9 @@ public:
+ 	virtual RID get_rid() const override;
+ 
+ 	void regen_normal_maps();
++	// Mariner V1: builds the cluster LOD of every indexed triangle surface (see SurfaceTool::build_cluster_lod).
++	Error build_cluster_lod();
++	int surface_get_cluster_count(int p_surface) const;
+ 
+ 	Error lightmap_unwrap(const Transform3D &p_base_transform = Transform3D(), float p_texel_size = 0.05);
+ 	Error lightmap_unwrap_cached(const Transform3D &p_base_transform, float p_texel_size, const Vector<uint8_t> &p_src_cache, Vector<uint8_t> &r_dst_cache, bool p_generate_cache = true);
+diff --git a/scene/resources/surface_tool.cpp b/scene/resources/surface_tool.cpp
+index 0f34b2fce..0a31e7d20 100644
+--- a/scene/resources/surface_tool.cpp
++++ b/scene/resources/surface_tool.cpp
+@@ -39,6 +39,9 @@ SurfaceTool::OptimizeVertexCacheFunc SurfaceTool::optimize_vertex_cache_func = n
+ SurfaceTool::OptimizeVertexFetchRemapFunc SurfaceTool::optimize_vertex_fetch_remap_func = nullptr;
+ SurfaceTool::SimplifyFunc SurfaceTool::simplify_func = nullptr;
+ SurfaceTool::SimplifyWithAttribFunc SurfaceTool::simplify_with_attrib_func = nullptr;
++SurfaceTool::BuildMeshletsFunc SurfaceTool::build_meshlets_func = nullptr; // Mariner V1.
++SurfaceTool::BuildMeshletsBoundFunc SurfaceTool::build_meshlets_bound_func = nullptr;
++SurfaceTool::PartitionClustersFunc SurfaceTool::partition_clusters_func = nullptr;
+ SurfaceTool::SimplifyScaleFunc SurfaceTool::simplify_scale_func = nullptr;
+ SurfaceTool::GenerateRemapFunc SurfaceTool::generate_remap_func = nullptr;
+ SurfaceTool::RemapVertexFunc SurfaceTool::remap_vertex_func = nullptr;
+@@ -1403,3 +1406,223 @@ SurfaceTool::SurfaceTool() {
+ 		last_custom_format[i] = CUSTOM_MAX;
+ 	}
+ }
++
++// Mariner V1: cluster LOD (the DAG of Nanite, Karis 2021; as meshoptimizer's clusterlod demo and Nyx, MIT, build it).
++// Level 0: the triangles split into clusters of up to 128. Then, while more than one cluster is left: the clusters
++// of the level are partitioned into groups of ~8 neighbours, each group's triangles merged and simplified to half
++// with the group's border locked (so neighbouring groups still fit), and split into clusters again. A group whose
++// triangles don't simplify (less than 15 %) stops there: its clusters are roots.
++
++namespace {
++
++struct BuildCluster {
++	LocalVector<uint32_t> indices;
++	Vector4 cull; // Center, radius.
++	Vector4 self; // LOD sphere.
++	float self_error = 0.0f;
++	Vector4 parent;
++	float parent_error = FLT_MAX;
++};
++
++Vector4 sphere_of_points(const Vector3 *p_positions, const LocalVector<uint32_t> &p_indices) {
++	// Ritter style: the AABB center, then the farthest point.
++	AABB box;
++	bool first = true;
++	for (uint32_t i : p_indices) {
++		if (first) {
++			box = AABB(p_positions[i], Vector3());
++			first = false;
++		} else {
++			box.expand_to(p_positions[i]);
++		}
++	}
++	const Vector3 c = box.get_center();
++	real_t r2 = 0;
++	for (uint32_t i : p_indices) {
++		r2 = MAX(r2, c.distance_squared_to(p_positions[i]));
++	}
++	return Vector4(c.x, c.y, c.z, Math::sqrt(r2));
++}
++
++// Smallest-ish sphere containing a set of spheres (each fully inside): the bounding box center of the spheres, then
++// the farthest sphere surface. Contains every input sphere, which keeps the DAG's LOD spheres nested.
++Vector4 sphere_of_spheres(const LocalVector<Vector4> &p_spheres) {
++	AABB box;
++	for (uint32_t i = 0; i < p_spheres.size(); i++) {
++		const Vector4 &s = p_spheres[i];
++		AABB b(Vector3(s.x, s.y, s.z) - Vector3(s.w, s.w, s.w), Vector3(s.w, s.w, s.w) * 2.0);
++		box = i == 0 ? b : box.merge(b);
++	}
++	const Vector3 c = box.get_center();
++	real_t r = 0;
++	for (const Vector4 &s : p_spheres) {
++		r = MAX(r, c.distance_to(Vector3(s.x, s.y, s.z)) + s.w);
++	}
++	return Vector4(c.x, c.y, c.z, r);
++}
++
++void clusterize(const LocalVector<uint32_t> &p_indices, const Vector3 *p_positions, uint32_t p_vertex_count, LocalVector<LocalVector<uint32_t>> &r_clusters) {
++	const size_t max_meshlets = SurfaceTool::build_meshlets_bound_func(p_indices.size(), SurfaceTool::CLUSTER_VERTICES, SurfaceTool::CLUSTER_TRIANGLES);
++	LocalVector<SurfaceTool::Meshlet> meshlets;
++	meshlets.resize(max_meshlets);
++	LocalVector<uint32_t> meshlet_vertices;
++	meshlet_vertices.resize(max_meshlets * SurfaceTool::CLUSTER_VERTICES);
++	LocalVector<uint8_t> meshlet_triangles;
++	meshlet_triangles.resize(max_meshlets * SurfaceTool::CLUSTER_TRIANGLES * 3);
++	const size_t count = SurfaceTool::build_meshlets_func(meshlets.ptr(), meshlet_vertices.ptr(), meshlet_triangles.ptr(), p_indices.ptr(), p_indices.size(), (const float *)p_positions, p_vertex_count, sizeof(Vector3), SurfaceTool::CLUSTER_VERTICES, SurfaceTool::CLUSTER_TRIANGLES, 0.0f);
++	for (size_t m = 0; m < count; m++) {
++		const SurfaceTool::Meshlet &ml = meshlets[m];
++		LocalVector<uint32_t> cluster;
++		cluster.resize(ml.triangle_count * 3);
++		for (uint32_t t = 0; t < ml.triangle_count * 3; t++) {
++			cluster[t] = meshlet_vertices[ml.vertex_offset + meshlet_triangles[ml.triangle_offset + t]];
++		}
++		r_clusters.push_back(std::move(cluster));
++	}
++}
++
++} // namespace
++
++Error SurfaceTool::build_cluster_lod(const Vector<Vector3> &p_positions, const Vector<Vector3> &p_normals, const Vector<int> &p_indices, Vector<uint8_t> &r_index_data, Vector<uint8_t> &r_cluster_data, int *r_levels) {
++	ERR_FAIL_COND_V_MSG(!build_meshlets_func || !build_meshlets_bound_func || !partition_clusters_func || !simplify_with_attrib_func, ERR_UNAVAILABLE, "Cluster LOD needs the meshoptimizer module.");
++	ERR_FAIL_COND_V(p_indices.size() < 3 || p_indices.size() % 3 != 0, ERR_INVALID_PARAMETER);
++	const uint32_t vertex_count = p_positions.size();
++	ERR_FAIL_COND_V(vertex_count == 0, ERR_INVALID_PARAMETER);
++	const Vector3 *positions = p_positions.ptr();
++	LocalVector<uint32_t> indices;
++	indices.resize(p_indices.size());
++	for (int i = 0; i < p_indices.size(); i++) {
++		ERR_FAIL_UNSIGNED_INDEX_V(uint32_t(p_indices[i]), vertex_count, ERR_INVALID_PARAMETER);
++		indices[i] = p_indices[i];
++	}
++	// Normals as the simplification's attributes (shading seams stay).
++	LocalVector<float> normals;
++	normals.resize(vertex_count * 3);
++	for (uint32_t v = 0; v < vertex_count; v++) {
++		const Vector3 n = int(v) < p_normals.size() ? p_normals[v] : Vector3();
++		normals[v * 3 + 0] = n.x;
++		normals[v * 3 + 1] = n.y;
++		normals[v * 3 + 2] = n.z;
++	}
++	const float normal_weights[3] = { 0.5f, 0.5f, 0.5f };
++
++	LocalVector<BuildCluster> clusters;
++	LocalVector<uint32_t> pending;
++	{
++		LocalVector<LocalVector<uint32_t>> level0;
++		clusterize(indices, positions, vertex_count, level0);
++		for (LocalVector<uint32_t> &c : level0) {
++			BuildCluster bc;
++			bc.cull = sphere_of_points(positions, c);
++			bc.self = bc.cull;
++			bc.indices = c;
++			pending.push_back(clusters.size());
++			clusters.push_back(std::move(bc));
++		}
++	}
++	int levels = 1;
++	LocalVector<uint32_t> merged;
++	LocalVector<uint32_t> simplified;
++	LocalVector<uint32_t> cluster_counts;
++	LocalVector<uint32_t> partition;
++	while (pending.size() > 1 && levels < 32) {
++		// Groups of neighbouring clusters.
++		merged.clear();
++		cluster_counts.clear();
++		for (uint32_t ci : pending) {
++			for (uint32_t i : clusters[ci].indices) {
++				merged.push_back(i);
++			}
++			cluster_counts.push_back(clusters[ci].indices.size());
++		}
++		partition.resize(pending.size());
++		const size_t group_count = partition_clusters_func(partition.ptr(), merged.ptr(), merged.size(), cluster_counts.ptr(), pending.size(), (const float *)positions, vertex_count, sizeof(Vector3), CLUSTER_GROUP_SIZE);
++		LocalVector<LocalVector<uint32_t>> groups;
++		groups.resize(group_count);
++		for (uint32_t k = 0; k < pending.size(); k++) {
++			groups[partition[k]].push_back(pending[k]);
++		}
++
++		LocalVector<uint32_t> next;
++		for (LocalVector<uint32_t> &group : groups) {
++			if (group.is_empty()) {
++				continue;
++			}
++			merged.clear();
++			LocalVector<Vector4> spheres;
++			float child_error = 0.0f;
++			for (uint32_t ci : group) {
++				for (uint32_t i : clusters[ci].indices) {
++					merged.push_back(i);
++				}
++				spheres.push_back(clusters[ci].self);
++				child_error = MAX(child_error, clusters[ci].self_error);
++			}
++			// Half the triangles; the group's border (open edges of the merged triangles) locked.
++			const size_t target = (merged.size() / 6) * 3;
++			simplified.resize(merged.size());
++			float error = 0.0f;
++			const size_t count = target >= 3 ? simplify_with_attrib_func(simplified.ptr(), merged.ptr(), merged.size(), (const float *)positions, vertex_count, sizeof(Vector3), normals.ptr(), sizeof(float) * 3, normal_weights, 3, nullptr, target, FLT_MAX, SIMPLIFY_LOCK_BORDER | SIMPLIFY_SPARSE | SIMPLIFY_ERROR_ABSOLUTE, &error) : merged.size();
++			if (count == 0 || count > merged.size() * 85 / 100) {
++				continue; // No real simplification: these clusters stay roots.
++			}
++			simplified.resize(count);
++			const Vector4 group_sphere = sphere_of_spheres(spheres);
++			const float group_error = child_error + error;
++			for (uint32_t ci : group) {
++				clusters[ci].parent = group_sphere;
++				clusters[ci].parent_error = group_error;
++			}
++			LocalVector<LocalVector<uint32_t>> parts;
++			clusterize(simplified, positions, vertex_count, parts);
++			for (LocalVector<uint32_t> &c : parts) {
++				BuildCluster bc;
++				bc.cull = sphere_of_points(positions, c);
++				bc.self = group_sphere;
++				bc.self_error = group_error;
++				bc.indices = c;
++				next.push_back(clusters.size());
++				clusters.push_back(std::move(bc));
++			}
++		}
++		if (next.is_empty()) {
++			break;
++		}
++		levels++;
++		pending = next;
++	}
++
++	// Output: indices of all clusters, then the records.
++	uint32_t total = 0;
++	for (const BuildCluster &c : clusters) {
++		total += c.indices.size();
++	}
++	r_index_data.resize(total * 4);
++	r_cluster_data.resize(clusters.size() * sizeof(ClusterLOD));
++	uint32_t *out_indices = (uint32_t *)r_index_data.ptrw();
++	ClusterLOD *out = (ClusterLOD *)r_cluster_data.ptrw();
++	uint32_t offset = 0;
++	for (uint32_t k = 0; k < clusters.size(); k++) {
++		const BuildCluster &c = clusters[k];
++		ClusterLOD &o = out[k];
++		const Vector4 parent = c.parent_error == FLT_MAX ? c.self : c.parent;
++		const Vector4 *src[3] = { &c.cull, &c.self, &parent };
++		float *dst[3] = { o.cull_sphere, o.self_sphere, o.parent_sphere };
++		for (int j = 0; j < 3; j++) {
++			dst[j][0] = src[j]->x;
++			dst[j][1] = src[j]->y;
++			dst[j][2] = src[j]->z;
++			dst[j][3] = src[j]->w;
++		}
++		o.self_error = c.self_error;
++		o.parent_error = c.parent_error;
++		o.index_offset = offset;
++		o.index_count = c.indices.size();
++		memcpy(out_indices + offset, c.indices.ptr(), c.indices.size() * 4);
++		offset += c.indices.size();
++	}
++	if (r_levels) {
++		*r_levels = levels;
++	}
++	return OK;
++}
+diff --git a/scene/resources/surface_tool.h b/scene/resources/surface_tool.h
+index 072c958b2..1ca060a02 100644
+--- a/scene/resources/surface_tool.h
++++ b/scene/resources/surface_tool.h
+@@ -115,6 +115,43 @@ public:
+ 	static RemapIndexFunc remap_index_func;
+ 	static void strip_mesh_arrays(PackedVector3Array &r_vertices, PackedInt32Array &r_indices);
+ 
++	// Mariner V1: cluster LOD. The functions come from the meshoptimizer module (null without it).
++	struct Meshlet { // meshopt_Meshlet.
++		uint32_t vertex_offset;
++		uint32_t triangle_offset;
++		uint32_t vertex_count;
++		uint32_t triangle_count;
++	};
++	typedef size_t (*BuildMeshletsFunc)(Meshlet *meshlets, unsigned int *meshlet_vertices, unsigned char *meshlet_triangles, const unsigned int *indices, size_t index_count, const float *vertex_positions, size_t vertex_count, size_t vertex_positions_stride, size_t max_vertices, size_t max_triangles, float cone_weight);
++	static BuildMeshletsFunc build_meshlets_func;
++	typedef size_t (*BuildMeshletsBoundFunc)(size_t index_count, size_t max_vertices, size_t max_triangles);
++	static BuildMeshletsBoundFunc build_meshlets_bound_func;
++	typedef size_t (*PartitionClustersFunc)(unsigned int *destination, const unsigned int *cluster_indices, size_t total_index_count, const unsigned int *cluster_index_counts, size_t cluster_count, const float *vertex_positions, size_t vertex_count, size_t vertex_positions_stride, size_t target_partition_size);
++	static PartitionClustersFunc partition_clusters_func;
++
++	// One cluster of the DAG (64 bytes, std430 as read by the GPU selection). A cluster is drawn when its own error,
++	// seen from the camera at its own LOD sphere, is small enough and its parent group's error, seen at the parent
++	// sphere, is not: the clusters of a group share the parent's values and the group's simplified clusters take them
++	// as their own, so any threshold cuts the DAG exactly once over the surface, without cracks between groups.
++	struct ClusterLOD {
++		float cull_sphere[4]; // Bounding sphere of the cluster's triangles (center, radius), mesh space.
++		float self_sphere[4]; // LOD sphere of this cluster's level (contains the spheres of the clusters it replaces).
++		float parent_sphere[4]; // LOD sphere of the group that replaces this cluster (the root's: its own).
++		float self_error; // Geometric error of this cluster (mesh units; 0 at full detail).
++		float parent_error; // Error of the replacing group (FLT_MAX: a root, nothing coarser).
++		uint32_t index_offset; // In the cluster index data (uint32 indices).
++		uint32_t index_count; // At most 3 * CLUSTER_TRIANGLES.
++	};
++	static_assert(sizeof(ClusterLOD) == 64);
++	enum {
++		CLUSTER_TRIANGLES = 128,
++		CLUSTER_VERTICES = 128,
++		CLUSTER_GROUP_SIZE = 8,
++	};
++	// Builds the cluster DAG of a triangle list: r_index_data (uint32 indices into p_positions), r_cluster_data
++	// (ClusterLOD records, the full detail level first). p_normals may be empty. r_levels: number of detail levels.
++	static Error build_cluster_lod(const Vector<Vector3> &p_positions, const Vector<Vector3> &p_normals, const Vector<int> &p_indices, Vector<uint8_t> &r_index_data, Vector<uint8_t> &r_cluster_data, int *r_levels = nullptr);
++
+ private:
+ 	struct VertexHasher {
+ 		static _FORCE_INLINE_ uint32_t hash(const Vertex &p_vtx);
+diff --git a/servers/rendering/dummy/storage/mesh_storage.h b/servers/rendering/dummy/storage/mesh_storage.h
+index 66feabf72..9bf4a1da1 100644
+--- a/servers/rendering/dummy/storage/mesh_storage.h
++++ b/servers/rendering/dummy/storage/mesh_storage.h
+@@ -96,6 +96,8 @@ public:
+ 		s->blend_shape_data = p_surface.blend_shape_data;
+ 		s->uv_scale = p_surface.uv_scale;
+ 		s->uv_density = p_surface.uv_density;
++		s->cluster_index_data = p_surface.cluster_index_data; // Mariner V1.
++		s->cluster_data = p_surface.cluster_data;
+ 		s->material = p_surface.material;
+ 		m->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MESH);
+ 	}
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+index 1a9effdd3..3d3b15976 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+@@ -480,6 +480,14 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
+ 	s->uv_scale = new_surface.uv_scale;
+ 	s->uv_density = new_surface.uv_density;
+ 
++	// Mariner V1: the cluster LOD of the surface, for the GPU cluster selection.
++	if (new_surface.cluster_data.size() >= 64 && new_surface.cluster_index_data.size() >= 12) {
++		s->cluster_index_buffer = RD::get_singleton()->storage_buffer_create(new_surface.cluster_index_data.size(), new_surface.cluster_index_data);
++		s->cluster_buffer = RD::get_singleton()->storage_buffer_create(new_surface.cluster_data.size(), new_surface.cluster_data);
++		s->cluster_count = new_surface.cluster_data.size() / 64;
++		s->cluster_index_count = new_surface.cluster_index_data.size() / 4;
++	}
++
+ 	if (mesh->blend_shape_count > 0) {
+ 		s->blend_shape_buffer = RD::get_singleton()->storage_buffer_create(new_surface.blend_shape_data.size(), new_surface.blend_shape_data);
+ 		s->blend_shape_buffer_size = new_surface.blend_shape_data.size();
+@@ -582,6 +590,10 @@ void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
+ 	if (s.blend_shape_buffer.is_valid()) {
+ 		RD::get_singleton()->free_rid(s.blend_shape_buffer);
+ 	}
++	if (s.cluster_index_buffer.is_valid()) { // Mariner V1.
++		RD::get_singleton()->free_rid(s.cluster_index_buffer);
++		RD::get_singleton()->free_rid(s.cluster_buffer);
++	}
+ 
+ 	memdelete(p_mesh->surfaces[p_surface]);
+ }
+@@ -719,6 +731,10 @@ RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int
+ 	sd.aabb = s.aabb;
+ 	sd.uv_scale = s.uv_scale;
+ 	sd.uv_density = s.uv_density;
++	if (s.cluster_buffer.is_valid()) { // Mariner V1.
++		sd.cluster_index_data = RD::get_singleton()->buffer_get_data(s.cluster_index_buffer);
++		sd.cluster_data = RD::get_singleton()->buffer_get_data(s.cluster_buffer);
++	}
+ 	for (uint32_t i = 0; i < s.lod_count; i++) {
+ 		RenderingServerTypes::SurfaceData::LOD lod;
+ 		lod.edge_length = s.lods[i].edge_length;
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+index 4d3637560..abb2721b8 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+@@ -142,6 +142,12 @@ private:
+ 			Vector4 uv_scale;
+ 			float uv_density = 0.0f; // Mariner E17.
+ 
++			// Mariner V1: cluster LOD (storage buffers: uint32 indices of all clusters, ClusterLOD records).
++			RID cluster_index_buffer;
++			RID cluster_buffer;
++			uint32_t cluster_count = 0;
++			uint32_t cluster_index_count = 0;
++
+ 			RID blend_shape_buffer;
+ 			uint32_t blend_shape_buffer_size = 0;
+ 
+diff --git a/servers/rendering/rendering_server_types.h b/servers/rendering/rendering_server_types.h
+index a3484d249..a10a58fe3 100644
+--- a/servers/rendering/rendering_server_types.h
++++ b/servers/rendering/rendering_server_types.h
+@@ -110,6 +110,12 @@ struct SurfaceData {
+ 	// Mariner E17: world units covered by one unit of the first UV channel (0 when unknown). Texture streaming uses it to tell how many texels reach a screen pixel.
+ 	float uv_density = 0.0f;
+ 
++	// Mariner V1: cluster LOD (a DAG of 128 triangle clusters over all detail levels, Nanite style), empty without.
++	// cluster_index_data: uint32 indices into the vertex arrays, all clusters one after the other; cluster_data: one
++	// ClusterLOD (64 bytes, see SurfaceTool::ClusterLOD) per cluster.
++	Vector<uint8_t> cluster_index_data;
++	Vector<uint8_t> cluster_data;
++
+ 	RID material;
+ };
+ 
+diff --git a/tests/mariner/test_mariner_v1.cpp b/tests/mariner/test_mariner_v1.cpp
+new file mode 100644
+index 000000000..56c51279d
+--- /dev/null
++++ b/tests/mariner/test_mariner_v1.cpp
+@@ -0,0 +1,183 @@
++/**************************************************************************/
++/*  test_mariner_v1.cpp                                                   */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_v1)
++
++#include "core/object/class_db.h"
++#include "scene/resources/3d/primitive_meshes.h"
++#include "scene/resources/mesh.h"
++#include "scene/resources/surface_tool.h"
++#include "servers/rendering/rendering_server.h"
++
++// Mariner engine patch V1: cluster LOD (the DAG of Nanite) built with meshoptimizer. Here: the structure of the DAG
++// on a dense sphere (cluster sizes, levels, nested LOD spheres, monotonic errors), cuts at any error threshold that
++// cover the surface once (area, triangle counts), and the data through ArrayMesh (build, save / load).
++
++namespace TestMarinerV1 {
++
++static Array dense_sphere(int p_segments, int p_rings) {
++	Ref<SphereMesh> sphere;
++	sphere.instantiate();
++	sphere->set_radius(1.0);
++	sphere->set_height(2.0);
++	sphere->set_radial_segments(p_segments);
++	sphere->set_rings(p_rings);
++	return sphere->get_mesh_arrays();
++}
++
++static double area_of(const Vector<Vector3> &p_positions, const uint32_t *p_indices, uint32_t p_count) {
++	double a = 0.0;
++	for (uint32_t i = 0; i + 2 < p_count; i += 3) {
++		const Vector3 &p0 = p_positions[p_indices[i]];
++		const Vector3 &p1 = p_positions[p_indices[i + 1]];
++		const Vector3 &p2 = p_positions[p_indices[i + 2]];
++		a += 0.5 * (p1 - p0).cross(p2 - p0).length();
++	}
++	return a;
++}
++
++TEST_CASE("[Mariner][V1] Cluster DAG of a dense sphere: sizes, levels, nested spheres, monotonic errors") {
++	const Array arrays = dense_sphere(128, 64);
++	const Vector<Vector3> positions = arrays[Mesh::ARRAY_VERTEX];
++	const Vector<int> indices = arrays[Mesh::ARRAY_INDEX];
++	Vector<uint8_t> index_data;
++	Vector<uint8_t> cluster_data;
++	int levels = 0;
++	REQUIRE(SurfaceTool::build_cluster_lod(positions, arrays[Mesh::ARRAY_NORMAL], indices, index_data, cluster_data, &levels) == OK);
++	const int count = cluster_data.size() / int(sizeof(SurfaceTool::ClusterLOD));
++	const SurfaceTool::ClusterLOD *c = (const SurfaceTool::ClusterLOD *)cluster_data.ptr();
++	const uint32_t total_indices = index_data.size() / 4;
++	CHECK(levels >= 5);
++	CHECK(count > indices.size() / 3 / SurfaceTool::CLUSTER_TRIANGLES);
++
++	int level0 = 0;
++	int roots = 0;
++	uint32_t level0_indices = 0;
++	bool sizes_ok = true;
++	bool errors_ok = true;
++	bool spheres_ok = true;
++	bool ranges_ok = true;
++	for (int i = 0; i < count; i++) {
++		sizes_ok = sizes_ok && c[i].index_count > 0 && c[i].index_count % 3 == 0 && c[i].index_count <= SurfaceTool::CLUSTER_TRIANGLES * 3;
++		ranges_ok = ranges_ok && c[i].index_offset + c[i].index_count <= total_indices;
++		errors_ok = errors_ok && c[i].self_error <= c[i].parent_error;
++		if (c[i].self_error == 0.0f) {
++			level0++;
++			level0_indices += c[i].index_count;
++		}
++		if (c[i].parent_error == FLT_MAX) {
++			roots++;
++		} else {
++			// The replacing group's sphere contains this cluster's LOD sphere (screen errors stay monotonic).
++			const Vector3 a(c[i].self_sphere[0], c[i].self_sphere[1], c[i].self_sphere[2]);
++			const Vector3 b(c[i].parent_sphere[0], c[i].parent_sphere[1], c[i].parent_sphere[2]);
++			spheres_ok = spheres_ok && a.distance_to(b) + c[i].self_sphere[3] <= c[i].parent_sphere[3] * 1.0001f + 1e-5f;
++		}
++	}
++	CHECK(sizes_ok);
++	CHECK(ranges_ok);
++	CHECK(errors_ok);
++	CHECK(spheres_ok);
++	CHECK(level0_indices == uint32_t(indices.size())); // Full detail: every triangle once.
++	CHECK(roots >= 1);
++	CHECK(roots * 10 < level0);
++}
++
++TEST_CASE("[Mariner][V1] Cuts of the cluster DAG cover the surface once at any error") {
++	const Array arrays = dense_sphere(128, 64);
++	const Vector<Vector3> positions = arrays[Mesh::ARRAY_VERTEX];
++	const Vector<int> indices = arrays[Mesh::ARRAY_INDEX];
++	Vector<uint8_t> index_data;
++	Vector<uint8_t> cluster_data;
++	REQUIRE(SurfaceTool::build_cluster_lod(positions, arrays[Mesh::ARRAY_NORMAL], indices, index_data, cluster_data) == OK);
++	const int count = cluster_data.size() / int(sizeof(SurfaceTool::ClusterLOD));
++	const SurfaceTool::ClusterLOD *c = (const SurfaceTool::ClusterLOD *)cluster_data.ptr();
++	const uint32_t *idx = (const uint32_t *)index_data.ptr();
++
++	LocalVector<uint32_t> full;
++	for (int i : indices) {
++		full.push_back(i);
++	}
++	const double full_area = area_of(positions, full.ptr(), full.size());
++	uint32_t previous_triangles = UINT32_MAX;
++	const float thresholds[] = { 0.0f, 0.001f, 0.004f, 0.01f, 0.03f, 0.1f, 1e6f };
++	for (float t : thresholds) {
++		double area = 0.0;
++		uint32_t triangles = 0;
++		for (int i = 0; i < count; i++) {
++			if (c[i].self_error <= t && t < c[i].parent_error) {
++				area += area_of(positions, idx + c[i].index_offset, c[i].index_count);
++				triangles += c[i].index_count / 3;
++			}
++		}
++		INFO("threshold ", t, ": ", triangles, " triangles, area ", area, " of ", full_area);
++		CHECK(triangles > 0);
++		CHECK(triangles <= previous_triangles); // Coarser with the threshold.
++		// One cover of the sphere: the area of the (simplified, slightly smaller) surface, not twice and not half.
++		CHECK(area > full_area * 0.85);
++		CHECK(area < full_area * 1.01);
++		if (t == 0.0f) {
++			CHECK(triangles == uint32_t(indices.size() / 3));
++			CHECK(area == doctest::Approx(full_area));
++		}
++		previous_triangles = triangles;
++	}
++	CHECK(previous_triangles * 10 < uint32_t(indices.size() / 3)); // The coarsest cut is much smaller.
++}
++
++TEST_CASE("[Mariner][V1] ArrayMesh: build_cluster_lod, save and load") {
++	Ref<ArrayMesh> mesh;
++	mesh.instantiate();
++	mesh->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, dense_sphere(64, 32));
++	Array lines;
++	lines.resize(Mesh::ARRAY_MAX);
++	lines[Mesh::ARRAY_VERTEX] = PackedVector3Array({ Vector3(), Vector3(1, 0, 0) });
++	mesh->add_surface_from_arrays(Mesh::PRIMITIVE_LINES, lines);
++	CHECK(mesh->surface_get_cluster_count(0) == 0);
++	CHECK(mesh->build_cluster_lod() == OK);
++	const int clusters = mesh->surface_get_cluster_count(0);
++	CHECK(clusters > 0);
++	CHECK(mesh->surface_get_cluster_count(1) == 0); // Lines: nothing.
++	CHECK(mesh->get_surface_count() == 2);
++
++	// Through the surfaces property (as saved in a resource).
++	Ref<ArrayMesh> copy = mesh->duplicate();
++	REQUIRE(copy.is_valid());
++	CHECK(copy->surface_get_cluster_count(0) == clusters);
++	const RenderingServerTypes::SurfaceData a = RS::get_singleton()->mesh_get_surface(mesh->get_rid(), 0);
++	const RenderingServerTypes::SurfaceData b = RS::get_singleton()->mesh_get_surface(copy->get_rid(), 0);
++	CHECK(a.cluster_index_data == b.cluster_index_data);
++	CHECK(a.cluster_data == b.cluster_data);
++	CHECK(ClassDB::has_method("ArrayMesh", "build_cluster_lod"));
++}
++
++} // namespace TestMarinerV1
+-- 
+2.43.0
+

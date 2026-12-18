@@ -1,0 +1,524 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 11 Nov 2026 23:03:32 +0000
+Subject: [PATCH 064/119] Mariner G7b: the fork's shader features in
+ VisualShader
+
+Tails of G4, G4b, G6 and G7: what BaseMaterial3D and the shader language got,
+now also as nodes.
+
+* VisualShaderNodeDisplace (vertex): VERTEX + normalize(NORMAL) x (height -
+  midlevel) x scale, the height from a sampler port at the UV (the mesh's if
+  not connected) and a mipmap - true displacement, for MeshTessellator's
+  meshes.
+* VisualShaderNodeHeightNormal (fragment): the normal of the surface raised by
+  a height map per pixel - the surface gradient of the height (Mikkelsen) from
+  the screen derivatives of VERTEX and the UV, the slope over a texel or the
+  pixel's footprint; the back faces see it turned. Bump mapping without
+  tangents too.
+* Output port Reflection (spatial fragment, vec4; appended - resources store
+  the port index): REFLECTION of G6.
+* Inputs wetness (WETNESS, G4) and snow (SNOW, G4b), spatial fragment.
+* Not connected height maps leave the vertex and the normal as they are.
+
+engine/tests/g/displacement.gd: a VisualShader with Displace and HeightNormal
+on the tessellated plane - the bump's silhouette, the slope toward the light
+0.465 / 0.001 (all three renderers).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ .../doc_classes/VisualShaderNodeDisplace.xml  |  11 ++
+ .../VisualShaderNodeHeightNormal.xml          |  11 ++
+ .../editor/visual_shader_editor_plugin.cpp    |   4 +
+ modules/visual_shader/register_types.cpp      |   2 +
+ modules/visual_shader/visual_shader.cpp       |   4 +
+ .../vs_nodes/visual_shader_nodes.cpp          | 158 ++++++++++++++++++
+ .../vs_nodes/visual_shader_nodes.h            |  48 ++++++
+ tests/mariner/test_mariner_g7b.cpp            | 158 ++++++++++++++++++
+ 8 files changed, 396 insertions(+)
+ create mode 100644 modules/visual_shader/doc_classes/VisualShaderNodeDisplace.xml
+ create mode 100644 modules/visual_shader/doc_classes/VisualShaderNodeHeightNormal.xml
+ create mode 100644 tests/mariner/test_mariner_g7b.cpp
+
+diff --git a/modules/visual_shader/doc_classes/VisualShaderNodeDisplace.xml b/modules/visual_shader/doc_classes/VisualShaderNodeDisplace.xml
+new file mode 100644
+index 0000000000..79f39b3e60
+--- /dev/null
++++ b/modules/visual_shader/doc_classes/VisualShaderNodeDisplace.xml
+@@ -0,0 +1,11 @@
++<?xml version="1.0" encoding="UTF-8" ?>
++<class name="VisualShaderNodeDisplace" inherits="VisualShaderNode" api_type="core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../../../doc/class.xsd">
++	<brief_description>
++		Moves the vertex along its normal by a height map (Mariner G7).
++	</brief_description>
++	<description>
++		True displacement in the vertex shader, as [member BaseMaterial3D.displacement_enabled]: outputs [code]VERTEX + normalize(NORMAL) * (height - midlevel) * scale[/code], the height read from the red channel of [code]height_map[/code] (a sampler port: connect a texture parameter) at [code]uv[/code] (the mesh's UV if not connected) and the mipmap [code]lod[/code]. Connect the output to the vertex shader's Vertex. The mesh needs vertices dense enough for the relief: tessellate it with [MeshTessellator], whose LODs follow a [BaseMaterial3D]'s displacement (pass one with the same height map as its [code]material_override[/code]). For the shading normal, use [VisualShaderNodeHeightNormal] in the fragment shader.
++	</description>
++	<tutorials>
++	</tutorials>
++</class>
+diff --git a/modules/visual_shader/doc_classes/VisualShaderNodeHeightNormal.xml b/modules/visual_shader/doc_classes/VisualShaderNodeHeightNormal.xml
+new file mode 100644
+index 0000000000..c3ff5f7f8d
+--- /dev/null
++++ b/modules/visual_shader/doc_classes/VisualShaderNodeHeightNormal.xml
+@@ -0,0 +1,11 @@
++<?xml version="1.0" encoding="UTF-8" ?>
++<class name="VisualShaderNodeHeightNormal" inherits="VisualShaderNode" api_type="core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../../../doc/class.xsd">
++	<brief_description>
++		The normal of the surface raised by a height map, per pixel (Mariner G7).
++	</brief_description>
++	<description>
++		The normal of the drawn surface raised by [code]height_map[/code] (red channel, a sampler port: connect a texture parameter) times [code]scale[/code] (in meters), at [code]uv[/code] (the mesh's UV if not connected): the surface gradient of the height (Mikkelsen) from the screen derivatives of the position and the UV, the height's slope over a texel or the pixel's footprint. Connect it to the fragment shader's Normal: with [VisualShaderNodeDisplace] the relief is shaded at the texture's resolution, finer than the vertices; alone, it is bump mapping without tangents. In view space, as [code]NORMAL[/code]; the back faces of double-sided materials see it turned.
++	</description>
++	<tutorials>
++	</tutorials>
++</class>
+diff --git a/modules/visual_shader/editor/visual_shader_editor_plugin.cpp b/modules/visual_shader/editor/visual_shader_editor_plugin.cpp
+index 28f731f30c..2128256f56 100644
+--- a/modules/visual_shader/editor/visual_shader_editor_plugin.cpp
++++ b/modules/visual_shader/editor/visual_shader_editor_plugin.cpp
+@@ -8511,6 +8511,8 @@ VisualShaderEditor::VisualShaderEditor() {
+ 	add_options.push_back(AddOption("FrontFacing", "Input/Fragment", "VisualShaderNodeInput", vformat(input_param_for_fragment_shader_mode, "front_facing", "FRONT_FACING"), { "front_facing" }, VisualShaderNode::PORT_TYPE_BOOLEAN, TYPE_FLAGS_FRAGMENT, Shader::MODE_SPATIAL));
+ 	add_options.push_back(AddOption("OverheadCover", "Input/Fragment", "VisualShaderNodeInput", vformat(input_param_for_fragment_shader_mode, "overhead_cover", "OVERHEAD_COVER"), { "overhead_cover" }, VisualShaderNode::PORT_TYPE_SCALAR, TYPE_FLAGS_FRAGMENT, Shader::MODE_SPATIAL)); // Mariner G1b.
+ 	add_options.push_back(AddOption("SkyOcclusion", "Input/Fragment", "VisualShaderNodeInput", vformat(input_param_for_fragment_shader_mode, "sky_occlusion", "SKY_OCCLUSION"), { "sky_occlusion" }, VisualShaderNode::PORT_TYPE_SCALAR, TYPE_FLAGS_FRAGMENT, Shader::MODE_SPATIAL));
++	add_options.push_back(AddOption("Wetness", "Input/Fragment", "VisualShaderNodeInput", vformat(input_param_for_fragment_shader_mode, "wetness", "WETNESS"), { "wetness" }, VisualShaderNode::PORT_TYPE_SCALAR, TYPE_FLAGS_FRAGMENT, Shader::MODE_SPATIAL)); // Mariner G4.
++	add_options.push_back(AddOption("Snow", "Input/Fragment", "VisualShaderNodeInput", vformat(input_param_for_fragment_shader_mode, "snow", "SNOW"), { "snow" }, VisualShaderNode::PORT_TYPE_SCALAR, TYPE_FLAGS_FRAGMENT, Shader::MODE_SPATIAL)); // Mariner G4b.
+ 	add_options.push_back(AddOption("NodePositionView", "Input/Fragment", "VisualShaderNodeInput", vformat(input_param_for_vertex_and_fragment_shader_modes, "node_position_view", "NODE_POSITION_VIEW"), { "node_position_view" }, VisualShaderNode::PORT_TYPE_VECTOR_3D, TYPE_FLAGS_FRAGMENT, Shader::MODE_SPATIAL));
+ 	add_options.push_back(AddOption("NodePositionWorld", "Input/Fragment", "VisualShaderNodeInput", vformat(input_param_for_vertex_and_fragment_shader_modes, "node_position_world", "NODE_POSITION_WORLD"), { "node_position_world" }, VisualShaderNode::PORT_TYPE_VECTOR_3D, TYPE_FLAGS_FRAGMENT, Shader::MODE_SPATIAL));
+ 	add_options.push_back(AddOption("PointCoord", "Input/Fragment", "VisualShaderNodeInput", vformat(input_param_for_fragment_shader_mode, "point_coord", "POINT_COORD"), { "point_coord" }, VisualShaderNode::PORT_TYPE_VECTOR_2D, TYPE_FLAGS_FRAGMENT, Shader::MODE_SPATIAL));
+@@ -8824,6 +8826,8 @@ VisualShaderEditor::VisualShaderEditor() {
+ 
+ 	add_options.push_back(AddOption("DistanceFade", "Utility", "VisualShaderNodeDistanceFade", TTR("The distance fade effect fades out each pixel based on its distance to another object."), {}, VisualShaderNode::PORT_TYPE_SCALAR, TYPE_FLAGS_FRAGMENT, Shader::MODE_SPATIAL));
+ 	add_options.push_back(AddOption("ProximityFade", "Utility", "VisualShaderNodeProximityFade", TTR("The proximity fade effect fades out each pixel based on its distance to another object."), {}, VisualShaderNode::PORT_TYPE_SCALAR, TYPE_FLAGS_FRAGMENT, Shader::MODE_SPATIAL));
++	add_options.push_back(AddOption("Displace", "Textures/Functions", "VisualShaderNodeDisplace", TTR("Moves the vertex along its normal by a height map (true displacement; tessellate the mesh with MeshTessellator)."), {}, VisualShaderNode::PORT_TYPE_VECTOR_3D, TYPE_FLAGS_VERTEX, Shader::MODE_SPATIAL)); // Mariner G7.
++	add_options.push_back(AddOption("HeightNormal", "Textures/Functions", "VisualShaderNodeHeightNormal", TTR("The normal of the surface raised by a height map, per pixel (the surface gradient of the height)."), {}, VisualShaderNode::PORT_TYPE_VECTOR_3D, TYPE_FLAGS_FRAGMENT, Shader::MODE_SPATIAL)); // Mariner G7.
+ 	add_options.push_back(AddOption("RandomRange", "Utility", "VisualShaderNodeRandomRange", TTR("Returns a random value between the minimum and maximum input values."), {}, VisualShaderNode::PORT_TYPE_SCALAR));
+ 	add_options.push_back(AddOption("RotationByAxis", "Utility", "VisualShaderNodeRotationByAxis", TTR("Builds a rotation matrix from the given axis and angle, multiplies the input vector by it, and returns both this vector and a matrix."), {}, VisualShaderNode::PORT_TYPE_VECTOR_3D));
+ 
+diff --git a/modules/visual_shader/register_types.cpp b/modules/visual_shader/register_types.cpp
+index a2b3943f00..515f8bcb66 100644
+--- a/modules/visual_shader/register_types.cpp
++++ b/modules/visual_shader/register_types.cpp
+@@ -159,6 +159,8 @@ void initialize_visual_shader_module(ModuleInitializationLevel p_level) {
+ 		GDREGISTER_CLASS(VisualShaderNodeBillboard);
+ 		GDREGISTER_CLASS(VisualShaderNodeDistanceFade);
+ 		GDREGISTER_CLASS(VisualShaderNodeProximityFade);
++		GDREGISTER_CLASS(VisualShaderNodeDisplace); // Mariner G7.
++		GDREGISTER_CLASS(VisualShaderNodeHeightNormal);
+ 		GDREGISTER_CLASS(VisualShaderNodeRandomRange);
+ 		GDREGISTER_CLASS(VisualShaderNodeRemap);
+ 		GDREGISTER_CLASS(VisualShaderNodeRotationByAxis);
+diff --git a/modules/visual_shader/visual_shader.cpp b/modules/visual_shader/visual_shader.cpp
+index 942b039341..c6e01eb9b4 100644
+--- a/modules/visual_shader/visual_shader.cpp
++++ b/modules/visual_shader/visual_shader.cpp
+@@ -2490,10 +2490,12 @@ const VisualShaderNodeInput::Port VisualShaderNodeInput::ports[] = {
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_TRANSFORM, "projection_matrix", "PROJECTION_MATRIX" },
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_VECTOR_2D, "screen_uv", "SCREEN_UV" },
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_SCALAR, "sky_occlusion", "SKY_OCCLUSION" }, // Mariner G1b.
++	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_SCALAR, "snow", "SNOW" }, // Mariner G4b.
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_VECTOR_3D, "tangent", "TANGENT" },
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_SCALAR, "time", "TIME" },
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_VECTOR_2D, "uv", "UV" },
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_VECTOR_2D, "uv2", "UV2" },
++	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_SCALAR, "wetness", "WETNESS" }, // Mariner G4.
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_VECTOR_3D, "vertex", "VERTEX" },
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_VECTOR_3D, "light_vertex", "LIGHT_VERTEX" },
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_VECTOR_3D, "view", "VIEW" },
+@@ -3391,6 +3393,8 @@ const VisualShaderNodeOutput::Port VisualShaderNodeOutput::ports[] = {
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_SCALAR, "Iridescence", "IRIDESCENCE" },
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_SCALAR, "Iridescence IOR", "IRIDESCENCE_IOR" },
+ 	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_SCALAR, "Iridescence Thickness", "IRIDESCENCE_THICKNESS" },
++	// Mariner G6 (appended).
++	{ Shader::MODE_SPATIAL, VisualShader::TYPE_FRAGMENT, VisualShaderNode::PORT_TYPE_VECTOR_4D, "Reflection", "REFLECTION" },
+ 
+ 	////////////////////////////////////////////////////////////////////////
+ 	// Spatial, Light.
+diff --git a/modules/visual_shader/vs_nodes/visual_shader_nodes.cpp b/modules/visual_shader/vs_nodes/visual_shader_nodes.cpp
+index 9205ff5828..6366c86f18 100644
+--- a/modules/visual_shader/vs_nodes/visual_shader_nodes.cpp
++++ b/modules/visual_shader/vs_nodes/visual_shader_nodes.cpp
+@@ -8536,3 +8536,161 @@ void VisualShaderNodeReroute::_bind_methods() {
+ VisualShaderNodeReroute::VisualShaderNodeReroute() {
+ 	set_input_port_default_value(0, 0.0);
+ }
++
++////////////// Displace (Mariner G7)
++
++String VisualShaderNodeDisplace::get_caption() const {
++	return "Displace";
++}
++
++int VisualShaderNodeDisplace::get_input_port_count() const {
++	return 5;
++}
++
++VisualShaderNodeDisplace::PortType VisualShaderNodeDisplace::get_input_port_type(int p_port) const {
++	switch (p_port) {
++		case 0:
++			return PORT_TYPE_SAMPLER;
++		case 1:
++			return PORT_TYPE_VECTOR_2D;
++		default:
++			return PORT_TYPE_SCALAR;
++	}
++}
++
++String VisualShaderNodeDisplace::get_input_port_name(int p_port) const {
++	switch (p_port) {
++		case 0:
++			return "height_map";
++		case 1:
++			return "uv";
++		case 2:
++			return "scale";
++		case 3:
++			return "midlevel";
++		case 4:
++			return "lod";
++	}
++	return "";
++}
++
++bool VisualShaderNodeDisplace::is_input_port_default(int p_port, Shader::Mode p_mode) const {
++	return p_port == 1; // UV.
++}
++
++int VisualShaderNodeDisplace::get_output_port_count() const {
++	return 1;
++}
++
++VisualShaderNodeDisplace::PortType VisualShaderNodeDisplace::get_output_port_type(int p_port) const {
++	return PORT_TYPE_VECTOR_3D;
++}
++
++String VisualShaderNodeDisplace::get_output_port_name(int p_port) const {
++	return "vertex";
++}
++
++bool VisualShaderNodeDisplace::has_output_port_preview(int p_port) const {
++	return false;
++}
++
++String VisualShaderNodeDisplace::generate_code(Shader::Mode p_mode, VisualShader::Type p_type, int p_id, const String *p_input_vars, const String *p_output_vars, bool p_for_preview) const {
++	if (p_input_vars[0].is_empty()) {
++		return vformat("	%s = VERTEX;\n", p_output_vars[0]); // No height map connected.
++	}
++	const String uv = p_input_vars[1].is_empty() ? String("UV") : p_input_vars[1];
++	return vformat("	%s = VERTEX + normalize(NORMAL) * ((textureLod(%s, %s, %s).r - %s) * %s);\n", p_output_vars[0], p_input_vars[0], uv, p_input_vars[4], p_input_vars[3], p_input_vars[2]);
++}
++
++VisualShaderNodeDisplace::VisualShaderNodeDisplace() {
++	set_input_port_default_value(2, 0.1);
++	set_input_port_default_value(3, 0.0);
++	set_input_port_default_value(4, 0.0);
++	simple_decl = false;
++}
++
++////////////// HeightNormal (Mariner G7)
++
++String VisualShaderNodeHeightNormal::get_caption() const {
++	return "HeightNormal";
++}
++
++int VisualShaderNodeHeightNormal::get_input_port_count() const {
++	return 3;
++}
++
++VisualShaderNodeHeightNormal::PortType VisualShaderNodeHeightNormal::get_input_port_type(int p_port) const {
++	switch (p_port) {
++		case 0:
++			return PORT_TYPE_SAMPLER;
++		case 1:
++			return PORT_TYPE_VECTOR_2D;
++		default:
++			return PORT_TYPE_SCALAR;
++	}
++}
++
++String VisualShaderNodeHeightNormal::get_input_port_name(int p_port) const {
++	switch (p_port) {
++		case 0:
++			return "height_map";
++		case 1:
++			return "uv";
++		case 2:
++			return "scale";
++	}
++	return "";
++}
++
++bool VisualShaderNodeHeightNormal::is_input_port_default(int p_port, Shader::Mode p_mode) const {
++	return p_port == 1; // UV.
++}
++
++int VisualShaderNodeHeightNormal::get_output_port_count() const {
++	return 1;
++}
++
++VisualShaderNodeHeightNormal::PortType VisualShaderNodeHeightNormal::get_output_port_type(int p_port) const {
++	return PORT_TYPE_VECTOR_3D;
++}
++
++String VisualShaderNodeHeightNormal::get_output_port_name(int p_port) const {
++	return "normal";
++}
++
++bool VisualShaderNodeHeightNormal::has_output_port_preview(int p_port) const {
++	return false;
++}
++
++String VisualShaderNodeHeightNormal::generate_code(Shader::Mode p_mode, VisualShader::Type p_type, int p_id, const String *p_input_vars, const String *p_output_vars, bool p_for_preview) const {
++	if (p_input_vars[0].is_empty()) {
++		return vformat("	%s = NORMAL;\n", p_output_vars[0]); // No height map connected.
++	}
++	// The surface gradient of the height (Mikkelsen) on the drawn surface, in view space; the height's slope over a
++	// texel or the pixel's footprint, whichever is larger. The front side's normal, turned back for the back faces.
++	const String uv = p_input_vars[1].is_empty() ? String("UV") : p_input_vars[1];
++	const String tex = p_input_vars[0];
++	String code;
++	code += "	{\n";
++	code += vformat("		vec2 __uv = %s;\n", uv);
++	code += "		float __side = FRONT_FACING ? 1.0 : -1.0;\n";
++	code += "		vec3 __n = NORMAL * __side;\n";
++	code += "		vec3 __dp1 = dFdx(VERTEX);\n";
++	code += "		vec3 __dp2 = dFdy(VERTEX);\n";
++	code += "		vec2 __duv1 = dFdx(__uv);\n";
++	code += "		vec2 __duv2 = dFdy(__uv);\n";
++	code += "		vec3 __r1 = cross(__dp2, __n);\n";
++	code += "		vec3 __r2 = cross(__n, __dp1);\n";
++	code += "		float __det = dot(__dp1, __r1);\n";
++	code += vformat("		vec2 __step = max(1.0 / vec2(textureSize(%s, 0)), max(abs(__duv1), abs(__duv2)));\n", tex);
++	code += vformat("		vec2 __slope = vec2(texture(%s, __uv + vec2(__step.x, 0.0)).r - texture(%s, __uv - vec2(__step.x, 0.0)).r, texture(%s, __uv + vec2(0.0, __step.y)).r - texture(%s, __uv - vec2(0.0, __step.y)).r) * (%s * 0.5) / __step;\n", tex, tex, tex, tex, p_input_vars[2]);
++	code += "		vec3 __grad = abs(__det) > 1e-24 ? (__slope.x * (__duv1.x * __r1 + __duv2.x * __r2) + __slope.y * (__duv1.y * __r1 + __duv2.y * __r2)) / __det : vec3(0.0);\n";
++	code += vformat("		%s = normalize(__n - __grad) * __side;\n", p_output_vars[0]);
++	code += "	}\n";
++	return code;
++}
++
++VisualShaderNodeHeightNormal::VisualShaderNodeHeightNormal() {
++	set_input_port_default_value(2, 0.1);
++	simple_decl = false;
++}
+diff --git a/modules/visual_shader/vs_nodes/visual_shader_nodes.h b/modules/visual_shader/vs_nodes/visual_shader_nodes.h
+index b3f2089cd1..566db1cb4b 100644
+--- a/modules/visual_shader/vs_nodes/visual_shader_nodes.h
++++ b/modules/visual_shader/vs_nodes/visual_shader_nodes.h
+@@ -3129,3 +3129,51 @@ public:
+ 
+ 	VisualShaderNodeReroute();
+ };
++
++// Mariner G7: true displacement and the relief's normal in VisualShader (as BaseMaterial3D.displacement_*).
++
++class VisualShaderNodeDisplace : public VisualShaderNode {
++	GDCLASS(VisualShaderNodeDisplace, VisualShaderNode);
++
++public:
++	virtual String get_caption() const override;
++
++	virtual int get_input_port_count() const override;
++	virtual PortType get_input_port_type(int p_port) const override;
++	virtual String get_input_port_name(int p_port) const override;
++	virtual bool is_input_port_default(int p_port, Shader::Mode p_mode) const override;
++
++	virtual int get_output_port_count() const override;
++	virtual PortType get_output_port_type(int p_port) const override;
++	virtual String get_output_port_name(int p_port) const override;
++	virtual bool has_output_port_preview(int p_port) const override;
++
++	virtual String generate_code(Shader::Mode p_mode, VisualShader::Type p_type, int p_id, const String *p_input_vars, const String *p_output_vars, bool p_for_preview = false) const override;
++
++	virtual Category get_category() const override { return CATEGORY_TEXTURES; }
++
++	VisualShaderNodeDisplace();
++};
++
++class VisualShaderNodeHeightNormal : public VisualShaderNode {
++	GDCLASS(VisualShaderNodeHeightNormal, VisualShaderNode);
++
++public:
++	virtual String get_caption() const override;
++
++	virtual int get_input_port_count() const override;
++	virtual PortType get_input_port_type(int p_port) const override;
++	virtual String get_input_port_name(int p_port) const override;
++	virtual bool is_input_port_default(int p_port, Shader::Mode p_mode) const override;
++
++	virtual int get_output_port_count() const override;
++	virtual PortType get_output_port_type(int p_port) const override;
++	virtual String get_output_port_name(int p_port) const override;
++	virtual bool has_output_port_preview(int p_port) const override;
++
++	virtual String generate_code(Shader::Mode p_mode, VisualShader::Type p_type, int p_id, const String *p_input_vars, const String *p_output_vars, bool p_for_preview = false) const override;
++
++	virtual Category get_category() const override { return CATEGORY_TEXTURES; }
++
++	VisualShaderNodeHeightNormal();
++};
+diff --git a/tests/mariner/test_mariner_g7b.cpp b/tests/mariner/test_mariner_g7b.cpp
+new file mode 100644
+index 0000000000..d2eefbcb86
+--- /dev/null
++++ b/tests/mariner/test_mariner_g7b.cpp
+@@ -0,0 +1,158 @@
++/**************************************************************************/
++/*  test_mariner_g7b.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_g7b)
++
++#include "servers/rendering/shader_language.h"
++#include "servers/rendering/shader_types.h"
++
++#include "modules/modules_enabled.gen.h" // For visual_shader.
++
++#ifdef MODULE_VISUAL_SHADER_ENABLED
++#include "modules/visual_shader/visual_shader.h"
++#include "modules/visual_shader/vs_nodes/visual_shader_nodes.h"
++#endif
++
++// Mariner engine patch G7b: the fork's shader features in VisualShader - the Displace (vertex) and HeightNormal
++// (fragment) nodes of G7, the REFLECTION output of G6, the WETNESS (G4) and SNOW (G4b) inputs.
++
++namespace TestMarinerG7b {
++
++#ifdef MODULE_VISUAL_SHADER_ENABLED
++static Error compile_spatial(const String &p_code, String *r_error) {
++	ShaderLanguage sl;
++	ShaderLanguage::ShaderCompileInfo info;
++	info.functions = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL);
++	info.render_modes = ShaderTypes::get_singleton()->get_modes(RSE::SHADER_SPATIAL);
++	info.stencil_modes = ShaderTypes::get_singleton()->get_stencil_modes(RSE::SHADER_SPATIAL);
++	info.shader_types = ShaderTypes::get_singleton()->get_types();
++	ERR_PRINT_OFF;
++	const Error err = sl.compile(p_code, info);
++	ERR_PRINT_ON;
++	*r_error = sl.get_error_text();
++	return err;
++}
++
++static int output_port(VisualShader::Type p_type, const String &p_name) {
++	Ref<VisualShaderNodeOutput> output;
++	output.instantiate();
++	output->shader_mode = Shader::MODE_SPATIAL;
++	output->shader_type = p_type;
++	for (int i = 0; i < output->get_input_port_count(); i++) {
++		if (output->get_input_port_name(i) == p_name) {
++			return i;
++		}
++	}
++	return -1;
++}
++
++TEST_CASE("[Mariner][G7b] VisualShader inputs, REFLECTION output") {
++	Ref<VisualShaderNodeInput> input;
++	input.instantiate();
++	input->set_shader_mode(Shader::MODE_SPATIAL);
++	input->set_shader_type(VisualShader::TYPE_FRAGMENT);
++	input->set_input_name("wetness");
++	CHECK(input->get_input_real_name() == "WETNESS");
++	CHECK(input->get_input_type_by_name("wetness") == VisualShaderNode::PORT_TYPE_SCALAR);
++	input->set_input_name("snow");
++	CHECK(input->get_input_real_name() == "SNOW");
++
++	const int reflection = output_port(VisualShader::TYPE_FRAGMENT, "Reflection");
++	REQUIRE(reflection >= 0);
++	// Appended after the existing ports (resources store the port index).
++	CHECK(reflection > output_port(VisualShader::TYPE_FRAGMENT, "Iridescence Thickness"));
++}
++
++TEST_CASE("[Mariner][G7b] VisualShader Displace and HeightNormal") {
++	Ref<VisualShader> vs;
++	vs.instantiate();
++	vs->set_mode(Shader::MODE_SPATIAL);
++
++	// Vertex: the height map displaces the vertex.
++	Ref<VisualShaderNodeTexture2DParameter> vtex;
++	vtex.instantiate();
++	vtex->set_parameter_name("height_v");
++	Ref<VisualShaderNodeDisplace> displace;
++	displace.instantiate();
++	CHECK(displace->get_input_port_type(0) == VisualShaderNode::PORT_TYPE_SAMPLER);
++	CHECK(displace->is_input_port_default(1, Shader::MODE_SPATIAL));
++	vs->add_node(VisualShader::TYPE_VERTEX, vtex, Vector2(), 2);
++	vs->add_node(VisualShader::TYPE_VERTEX, displace, Vector2(), 3);
++	vs->connect_nodes(VisualShader::TYPE_VERTEX, 2, 0, 3, 0);
++	vs->connect_nodes(VisualShader::TYPE_VERTEX, 3, 0, VisualShader::NODE_ID_OUTPUT, output_port(VisualShader::TYPE_VERTEX, "Vertex"));
++
++	// Fragment: the relief's normal, the world's wetness and snow, a reflection.
++	Ref<VisualShaderNodeTexture2DParameter> ftex;
++	ftex.instantiate();
++	ftex->set_parameter_name("height_f");
++	Ref<VisualShaderNodeHeightNormal> normal;
++	normal.instantiate();
++	vs->add_node(VisualShader::TYPE_FRAGMENT, ftex, Vector2(), 2);
++	vs->add_node(VisualShader::TYPE_FRAGMENT, normal, Vector2(), 3);
++	vs->connect_nodes(VisualShader::TYPE_FRAGMENT, 2, 0, 3, 0);
++	vs->connect_nodes(VisualShader::TYPE_FRAGMENT, 3, 0, VisualShader::NODE_ID_OUTPUT, output_port(VisualShader::TYPE_FRAGMENT, "Normal"));
++	Ref<VisualShaderNodeInput> snow;
++	snow.instantiate();
++	snow->set_input_name("snow");
++	vs->add_node(VisualShader::TYPE_FRAGMENT, snow, Vector2(), 4);
++	vs->connect_nodes(VisualShader::TYPE_FRAGMENT, 4, 0, VisualShader::NODE_ID_OUTPUT, output_port(VisualShader::TYPE_FRAGMENT, "Roughness"));
++	Ref<VisualShaderNodeInput> wetness;
++	wetness.instantiate();
++	wetness->set_input_name("wetness");
++	vs->add_node(VisualShader::TYPE_FRAGMENT, wetness, Vector2(), 5);
++	vs->connect_nodes(VisualShader::TYPE_FRAGMENT, 5, 0, VisualShader::NODE_ID_OUTPUT, output_port(VisualShader::TYPE_FRAGMENT, "Metallic"));
++	Ref<VisualShaderNodeVec4Constant> mirror;
++	mirror.instantiate();
++	mirror->set_constant(Quaternion(1, 0, 0, 0.5));
++	vs->add_node(VisualShader::TYPE_FRAGMENT, mirror, Vector2(), 6);
++	vs->connect_nodes(VisualShader::TYPE_FRAGMENT, 6, 0, VisualShader::NODE_ID_OUTPUT, output_port(VisualShader::TYPE_FRAGMENT, "Reflection"));
++
++	const String code = vs->get_code();
++	CHECK(code.contains("VERTEX + normalize(NORMAL) * ((textureLod(height_v,"));
++	CHECK(code.contains("textureSize(height_f, 0)"));
++	CHECK(code.contains("SNOW"));
++	CHECK(code.contains("WETNESS"));
++	CHECK(code.contains("REFLECTION ="));
++	String error;
++	CHECK_MESSAGE(compile_spatial(code, &error) == OK, String(error + "\n" + code));
++
++	// Nothing connected to the height map: the vertex and the normal as they are.
++	vs->disconnect_nodes(VisualShader::TYPE_VERTEX, 2, 0, 3, 0);
++	vs->disconnect_nodes(VisualShader::TYPE_FRAGMENT, 2, 0, 3, 0);
++	const String bare = vs->get_code();
++	CHECK_FALSE(bare.contains("textureLod(height_v"));
++	CHECK_FALSE(bare.contains("textureSize(height_f"));
++	CHECK_MESSAGE(compile_spatial(bare, &error) == OK, error);
++}
++#endif
++
++} // namespace TestMarinerG7b

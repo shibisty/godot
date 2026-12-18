@@ -1,0 +1,352 @@
+From d52994dc7622677e5903b11c45e4665e0cad123d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 10 Nov 2026 19:44:10 +0000
+Subject: [PATCH] Mariner fixes: directional soft shadows without halo and with
+ contact hardening, EditorDock layout initialized
+
+Directional soft shadows (PCSS) of stock Godot, found against the ray traced
+shadows of E20b (engine/tests/e20/sun_shadow.gd, 4 degree sun, thin pole):
+* the penumbra radius per meter was tan of the whole angular diameter, twice the
+  light's size: now tan of half (LightStorage::directional_penumbra_tan());
+* the blocker search counted every texel of its disk closer to the light, with
+  the perspective divisor (1 - blocker): a dithered halo around thin objects
+  (0.35 m of darkness at the foot of a 0.2 m pole). A texel is now a blocker
+  only if its penumbra cone reaches the point, the fraction is
+  (blocker - z) / (1 - z) (orthographic), plus a center tap;
+* the search radii are log-spaced from one texel to the search radius (it
+  reaches the cascade's near plane, tens of meters, penumbrae are centimeters);
+  the radius is negative there (the light direction points to the light) and
+  the stock-sized search sat on the edge of its disk: no contact hardening;
+* the kernel compared one depth on tilted receivers, which shadowed themselves
+  in half the kernel: the receiver plane depth gradient (from the geometry
+  normal and the cascade matrix, slope at most 8) offsets every sample.
+Maps at the foot 0.198 m of darkness / sigma 0.059 (traced 0.201 / 0.061);
+at the tip 0.175 / 0.084 at 8 samples, 0.192 / 0.098 at 32 (traced 0.198 /
+0.119, physics 0.2 / 0.106; stock 0.159 / 0.061).
+
+EditorDock::current_layout was read uninitialized by the first
+EditorDockManager::_move_dock() of every dock (valgrind, editor start, 25
+reports): DOCK_LAYOUT_NONE (not bound) until docked, as upstream Godot.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ editor/docks/editor_dock.h                    |  3 +-
+ .../scene_forward_clustered.glsl              |  8 +--
+ .../shaders/scene_forward_lights_inc.glsl     | 70 ++++++++++++++++---
+ .../renderer_rd/storage_rd/light_storage.cpp  |  8 ++-
+ .../renderer_rd/storage_rd/light_storage.h    |  4 ++
+ tests/mariner/test_mariner_fixes.cpp          | 19 +++++
+ tests/mariner/test_mariner_fixes_editor.cpp   | 53 ++++++++++++++
+ 7 files changed, 151 insertions(+), 14 deletions(-)
+ create mode 100644 tests/mariner/test_mariner_fixes_editor.cpp
+
+diff --git a/editor/docks/editor_dock.h b/editor/docks/editor_dock.h
+index ad11f7125..737d0e95a 100644
+--- a/editor/docks/editor_dock.h
++++ b/editor/docks/editor_dock.h
+@@ -42,6 +42,7 @@ class EditorDock : public MarginContainer {
+ 
+ public:
+ 	enum DockLayout {
++		DOCK_LAYOUT_NONE = 0, // Mariner fixes (from upstream Godot): not docked yet, not bound.
+ 		DOCK_LAYOUT_VERTICAL = 1,
+ 		DOCK_LAYOUT_HORIZONTAL = 2,
+ 		DOCK_LAYOUT_FLOATING = 4,
+@@ -82,7 +83,7 @@ private:
+ 	bool transient = false;
+ 	bool closable = false;
+ 
+-	DockLayout current_layout;
++	DockLayout current_layout = DOCK_LAYOUT_NONE; // Mariner fixes: was read uninitialized by the first EditorDockManager::_move_dock().
+ 	BitField<DockLayout> available_layouts = DOCK_LAYOUT_VERTICAL | DOCK_LAYOUT_FLOATING;
+ 
+ 	bool is_open = false;
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index 01dfd40ef..9473fe792 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -2477,7 +2477,7 @@ void fragment_shader(in SceneData scene_data) {
+ 							float range_begin = directional_lights.data[i].shadow_range_begin.x;
+ 							float test_radius = (range_pos - range_begin) * directional_lights.data[i].softshadow_angle;
+ 							vec2 tex_scale = directional_lights.data[i].uv_scale1 * test_radius;
+-							shadow = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, scene_data.taa_frame_count);
++							shadow = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, directional_shadow_depth_gradient(directional_lights.data[i].shadow_matrix1, geo_normal, directional_lights.data[i].uv_scale1, directional_lights.data[i].shadow_z_range.x), scene_data.taa_frame_count);
+ 							blend_count++;
+ 						}
+ 
+@@ -2493,7 +2493,7 @@ void fragment_shader(in SceneData scene_data) {
+ 							float range_begin = directional_lights.data[i].shadow_range_begin.y;
+ 							float test_radius = (range_pos - range_begin) * directional_lights.data[i].softshadow_angle;
+ 							vec2 tex_scale = directional_lights.data[i].uv_scale2 * test_radius;
+-							float s = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, scene_data.taa_frame_count);
++							float s = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, directional_shadow_depth_gradient(directional_lights.data[i].shadow_matrix2, geo_normal, directional_lights.data[i].uv_scale2, directional_lights.data[i].shadow_z_range.y), scene_data.taa_frame_count);
+ 
+ 							if (blend_count == 0) {
+ 								shadow = s;
+@@ -2518,7 +2518,7 @@ void fragment_shader(in SceneData scene_data) {
+ 							float range_begin = directional_lights.data[i].shadow_range_begin.z;
+ 							float test_radius = (range_pos - range_begin) * directional_lights.data[i].softshadow_angle;
+ 							vec2 tex_scale = directional_lights.data[i].uv_scale3 * test_radius;
+-							float s = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, scene_data.taa_frame_count);
++							float s = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, directional_shadow_depth_gradient(directional_lights.data[i].shadow_matrix3, geo_normal, directional_lights.data[i].uv_scale3, directional_lights.data[i].shadow_z_range.z), scene_data.taa_frame_count);
+ 
+ 							if (blend_count == 0) {
+ 								shadow = s;
+@@ -2543,7 +2543,7 @@ void fragment_shader(in SceneData scene_data) {
+ 							float range_begin = directional_lights.data[i].shadow_range_begin.w;
+ 							float test_radius = (range_pos - range_begin) * directional_lights.data[i].softshadow_angle;
+ 							vec2 tex_scale = directional_lights.data[i].uv_scale4 * test_radius;
+-							float s = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, scene_data.taa_frame_count);
++							float s = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, directional_shadow_depth_gradient(directional_lights.data[i].shadow_matrix4, geo_normal, directional_lights.data[i].uv_scale4, directional_lights.data[i].shadow_z_range.w), scene_data.taa_frame_count);
+ 
+ 							if (blend_count == 0) {
+ 								shadow = s;
+diff --git a/servers/rendering/renderer_rd/shaders/scene_forward_lights_inc.glsl b/servers/rendering/renderer_rd/shaders/scene_forward_lights_inc.glsl
+index 6d7d4fb0b..1c0a52cb8 100644
+--- a/servers/rendering/renderer_rd/shaders/scene_forward_lights_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/scene_forward_lights_inc.glsl
+@@ -558,7 +558,31 @@ half sample_omni_pcf_shadow(texture2D shadow, float blur_scale, vec2 coord, vec4
+ 	return half(avg * (1.0 / float(sc_soft_shadow_samples())));
+ }
+ 
+-half sample_directional_soft_shadow(texture2D shadow, vec3 pssm_coord, vec2 tex_scale, float taa_frame_count) {
++// Mariner G0a: the depth gradient of the receiver plane in the shadow map (depth per uv), from the geometry normal (view
++// space) and the cascade matrix (orthographic: linear). The soft shadow kernel spans centimeters to tens of centimeters;
++// compared against one depth, a receiver tilted to the light shadowed itself in the half of the kernel closer to the
++// light (a pole's shadow on a floor at 45 degrees got ~35 % more darkness than its width). Clamped to a slope of 8
++// (83 degrees): at grazing angles the normal bias already decides.
++vec2 directional_shadow_depth_gradient(mat4 p_matrix, vec3 p_normal, vec2 p_uv_scale, float p_z_range) {
++	vec3 t1 = normalize(abs(p_normal.z) < 0.9 ? cross(p_normal, vec3(0.0, 0.0, 1.0)) : cross(p_normal, vec3(1.0, 0.0, 0.0)));
++	vec3 t2 = cross(p_normal, t1);
++	vec3 a = (p_matrix * vec4(t1, 0.0)).xyz;
++	vec3 b = (p_matrix * vec4(t2, 0.0)).xyz;
++	float det = a.x * b.y - a.y * b.x;
++	if (abs(det) < 1e-20) {
++		return vec2(0.0);
++	}
++	// uv = M st with M = (a.xy, b.xy), depth = (a.z, b.z) . st, so d depth / d uv = (a.z, b.z) M^-1.
++	vec2 g = vec2(a.z * b.y - b.z * a.y, b.z * a.x - a.z * b.x) / det;
++	float g_max = 8.0 / max(p_z_range * p_uv_scale.x, 1e-9);
++	float l = length(g);
++	if (l > g_max) {
++		g *= g_max / l;
++	}
++	return g;
++}
++
++half sample_directional_soft_shadow(texture2D shadow, vec3 pssm_coord, vec2 tex_scale, vec2 depth_grad, float taa_frame_count) {
+ 	//find blocker
+ 	float blocker_count = 0.0;
+ 	float blocker_average = 0.0;
+@@ -571,28 +595,58 @@ half sample_directional_soft_shadow(texture2D shadow, vec3 pssm_coord, vec2 tex_
+ 		disk_rotation = mat2(vec2(cr, -sr), vec2(sr, cr));
+ 	}
+ 
+-	SPEC_CONSTANT_LOOP_ANNOTATION
+-	for (uint i = 0; i < sc_directional_penumbra_shadow_samples(); i++) {
+-		vec2 suv = pssm_coord.xy + (disk_rotation * scene_data_block.data.directional_penumbra_shadow_kernel[i].xy) * tex_scale;
+-		float d = textureLod(sampler2D(shadow, SAMPLER_LINEAR_CLAMP), suv, 0.0).r;
++	// Mariner G0a: a texel is a blocker of this point only if its own penumbra cone reaches it: its depth gap to the
++	// receiver, as a fraction of the search radius ((d - z) / (1 - z), see below), must cover the sample's distance from
++	// the center (also as a fraction of the search radius). Otherwise every texel of the search disk counted — e.g. the
++	// whole height of a pole for a point at its foot — the average blocker was far, the penumbra too wide: a halo
++	// around the shadows of thin objects. Stock: every texel closer to the light than the receiver.
++	// The search radius reaches the near plane of the cascade (tens of meters) while penumbrae are often centimeters,
++	// so the search samples spread over all scales, from one texel to the whole radius (log-spaced radii, golden
++	// angle), plus the point itself (the umbra).
++	float receiver_span = max(1.0 - pssm_coord.z, 1e-6);
++	// (tex_scale is negative: the light direction points to the light, so range_pos - range_begin < 0.)
++	float radius_min = clamp((1.0 / float(textureSize(sampler2D(shadow, SAMPLER_LINEAR_CLAMP), 0).x)) / max(abs(tex_scale.x), 1e-9), 1e-5, 1.0);
++	{
++		float d = textureLod(sampler2D(shadow, SAMPLER_LINEAR_CLAMP), pssm_coord.xy, 0.0).r;
+ 		if (d > pssm_coord.z) {
+ 			blocker_average += d;
+ 			blocker_count += 1.0;
+ 		}
+ 	}
++	uint search_samples = sc_directional_penumbra_shadow_samples();
++	SPEC_CONSTANT_LOOP_ANNOTATION
++	for (uint i = 0; i < search_samples; i++) {
++		float t = (float(i) + 0.5) / float(search_samples);
++		float r = pow(radius_min, 1.0 - t);
++		float a = float(i) * 2.39996323;
++		vec2 k = vec2(cos(a), sin(a)) * r;
++		vec2 off = (disk_rotation * k) * tex_scale;
++		float z = pssm_coord.z + dot(depth_grad, off); // The receiver plane under the sample.
++		float d = textureLod(sampler2D(shadow, SAMPLER_LINEAR_CLAMP), pssm_coord.xy + off, 0.0).r;
++		if (d > z && (d - z) / receiver_span >= r) {
++			blocker_average += d;
++			blocker_count += 1.0;
++		}
++	}
+ 
+ 	if (blocker_count > 0.0) {
+ 		//blockers found, do soft shadow
+ 		blocker_average /= blocker_count;
+-		float penumbra = (-pssm_coord.z + blocker_average) / (1.0 - blocker_average);
++		// Mariner G0a: the light is orthographic, the penumbra is (receiver - blocker distance) x the light's angular
++		// radius, and tex_scale is the search radius: (receiver - near plane distance) x the angular radius. So the
++		// fraction is (blocker - receiver depth) / (1 - receiver depth) (reverse-Z: 1 at the near plane), at most 1.
++		// The stock divisor (1 - blocker_average) is the perspective formula: blockers near the near plane — the
++		// cascade is fitted to the casters, so the tallest one — blew the penumbra up to the whole search radius, a
++		// noisy half-shadow halo around thin objects (a pole's shadow got ~0.35 m of darkness instead of 0.2).
++		float penumbra = clamp((blocker_average - pssm_coord.z) / receiver_span, 0.0, 1.0);
+ 		tex_scale *= penumbra;
+ 
+ 		float s = 0.0;
+ 
+ 		SPEC_CONSTANT_LOOP_ANNOTATION
+ 		for (uint i = 0; i < sc_directional_penumbra_shadow_samples(); i++) {
+-			vec2 suv = pssm_coord.xy + (disk_rotation * scene_data_block.data.directional_penumbra_shadow_kernel[i].xy) * tex_scale;
+-			s += textureProj(sampler2DShadow(shadow, shadow_sampler), vec4(suv, pssm_coord.z, 1.0));
++			vec2 off = (disk_rotation * scene_data_block.data.directional_penumbra_shadow_kernel[i].xy) * tex_scale;
++			s += textureProj(sampler2DShadow(shadow, shadow_sampler), vec4(pssm_coord.xy + off, pssm_coord.z + dot(depth_grad, off), 1.0));
+ 		}
+ 
+ 		return half(s / float(sc_directional_penumbra_shadow_samples()));
+diff --git a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+index a0a48b389..262f88429 100644
+--- a/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/light_storage.cpp
+@@ -45,6 +45,10 @@ LightStorage *LightStorage::get_singleton() {
+ 	return singleton;
+ }
+ 
++float LightStorage::directional_penumbra_tan(float p_angular_diameter) {
++	return Math::tan(Math::deg_to_rad(p_angular_diameter) * 0.5f);
++}
++
+ LightStorage::LightStorage() {
+ 	singleton = this;
+ 
+@@ -970,7 +974,9 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
+ 					// I know tan(0) is 0, but let's not risk it with numerical precision.
+ 					// technically this will keep expanding until reaching the sun, but all we care
+ 					// is expand until we reach the radius of the near plane (there can't be more occluders than that)
+-					angular_diameter = Math::tan(Math::deg_to_rad(angular_diameter));
++					// Mariner G0a: the penumbra radius per unit of distance is tan of half the angular diameter
++					// (the stock tan of the whole diameter made sun shadows twice as soft as the light's size).
++					angular_diameter = directional_penumbra_tan(angular_diameter);
+ 					if (light->shadow && light->param[RSE::LIGHT_PARAM_SHADOW_BLUR] > 0.0) {
+ 						// Only enable PCSS-like soft shadows if blurring is enabled.
+ 						// Otherwise, performance would decrease with no visual difference.
+diff --git a/servers/rendering/renderer_rd/storage_rd/light_storage.h b/servers/rendering/renderer_rd/storage_rd/light_storage.h
+index 7bb28c309..b40078be6 100644
+--- a/servers/rendering/renderer_rd/storage_rd/light_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/light_storage.h
+@@ -487,6 +487,10 @@ private:
+ public:
+ 	static LightStorage *get_singleton();
+ 
++	// Mariner G0a: the soft shadow radius of a directional light per unit of distance to the occluder: tan of half the
++	// angular diameter (degrees).
++	static float directional_penumbra_tan(float p_angular_diameter);
++
+ 	LightStorage();
+ 	virtual ~LightStorage();
+ 
+diff --git a/tests/mariner/test_mariner_fixes.cpp b/tests/mariner/test_mariner_fixes.cpp
+index d2808ba0a..90c740c9f 100644
+--- a/tests/mariner/test_mariner_fixes.cpp
++++ b/tests/mariner/test_mariner_fixes.cpp
+@@ -34,6 +34,7 @@ TEST_FORCE_LINK(test_mariner_fixes)
+ 
+ #include "core/object/callable_mp.h"
+ #include "core/os/os.h"
++#include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
+ #include "servers/rendering/rendering_device.h"
+ 
+ #ifdef VULKAN_ENABLED
+@@ -49,6 +50,14 @@ TEST_FORCE_LINK(test_mariner_fixes)
+ //    without freeing it) and lost it until the mesh was set again. The MeshStorage path needs a full renderer; it is
+ //    checked by the exit leak report of RenderingDevice::finalize() (engine/README.md, "Engine fixes"), here only the new
+ //    RenderingDevice::buffer_is_valid() it relies on.
++// 3. Directional soft shadows (PCSS, G0a in docs/engine_gap_g.md): the penumbra came from tan of the whole angular
++//    diameter (twice the light's size), the blocker search counted every texel of its disk (a halo around thin objects:
++//    the whole pole for a point at its foot) with the perspective divisor, its radii were all at the edge of the disk
++//    (the search radius is negative there, the light direction points to the light) and the kernel compared one depth
++//    on tilted receivers (self-shadowing). The shaders are checked by engine/tests/e20/sun_shadow.gd (maps against ray
++//    traced shadows and the physics), here only the radius per unit of distance.
++// 4. EditorDock::current_layout was uninitialized: test_mariner_fixes_editor.cpp (volk's X11 Window clashes with
++//    Godot's Window in this file).
+ // The Vulkan cases run on any Vulkan driver (on the build server Mesa lavapipe); GODOT_MARINER_TEST_NO_VULKAN=1 skips them.
+ 
+ namespace TestMarinerFixes {
+@@ -173,4 +182,14 @@ TEST_CASE("[Mariner][fixes] RenderingDevice::buffer_is_valid()") {
+ 
+ #endif // VULKAN_ENABLED
+ 
++TEST_CASE("[Mariner][fixes] Directional soft shadows: penumbra radius from half the angular diameter") {
++	using RendererRD::LightStorage;
++	CHECK(LightStorage::directional_penumbra_tan(0.0f) == 0.0f);
++	// The sun (0.53 deg): 4.6 mm of penumbra radius per meter to the occluder.
++	CHECK(LightStorage::directional_penumbra_tan(0.53f) == doctest::Approx(0.004625).epsilon(0.001));
++	// 4 deg (engine/tests/e20/sun_shadow.gd): tan 2 deg.
++	CHECK(LightStorage::directional_penumbra_tan(4.0f) == doctest::Approx(Math::tan(Math::deg_to_rad(2.0))).epsilon(1e-6));
++	CHECK(LightStorage::directional_penumbra_tan(4.0f) < 0.5f * Math::tan(Math::deg_to_rad(4.0)) + 1e-4f);
++}
++
+ } // namespace TestMarinerFixes
+diff --git a/tests/mariner/test_mariner_fixes_editor.cpp b/tests/mariner/test_mariner_fixes_editor.cpp
+new file mode 100644
+index 000000000..abcee448f
+--- /dev/null
++++ b/tests/mariner/test_mariner_fixes_editor.cpp
+@@ -0,0 +1,53 @@
++/**************************************************************************/
++/*  test_mariner_fixes_editor.cpp                                         */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_fixes_editor)
++
++#ifdef TOOLS_ENABLED
++
++#include "editor/docks/editor_dock.h"
++
++// Mariner engine fixes in the editor:
++// 1. EditorDock::current_layout was uninitialized and read by the first EditorDockManager::_move_dock() of every dock
++//    (valgrind, editor start): now DOCK_LAYOUT_NONE until docked (as upstream Godot).
++
++namespace TestMarinerFixesEditor {
++
++TEST_CASE("[Mariner][fixes][SceneTree] EditorDock: no layout until docked") {
++	EditorDock *dock = memnew(EditorDock);
++	CHECK(dock->get_current_layout() == EditorDock::DOCK_LAYOUT_NONE);
++	memdelete(dock);
++}
++
++} // namespace TestMarinerFixesEditor
++
++#endif // TOOLS_ENABLED
+-- 
+2.43.0
+

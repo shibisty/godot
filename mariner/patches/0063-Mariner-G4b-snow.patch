@@ -1,0 +1,875 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 11 Nov 2026 22:27:56 +0000
+Subject: [PATCH 063/119] Mariner G4b: snow
+
+The snow tail of G4 (CryEngine's Snow stage; own implementation), and the
+wetness in the Compatibility renderer.
+
+* Environment.snow (RS.environment_set_snow): the snow on the world, 0 none ..
+  1 deep, set by the game's weather; the fragment built-in SNOW (the scene
+  data's weather.y).
+* BaseMaterial3D.snow_enabled / _amount / _color / _roughness / _max_slope /
+  _relief: snow = SNOW x amount x (1 - OVERHEAD_COVER) on what faces up - the
+  normal with the normal map's detail (the upper sides of planks and bricks
+  first), full on flat ground, none past the steepest slope it rests on (55
+  degrees); with a height map the low places fill first. The snow's color and
+  roughness, not metallic, the normal map smoothed. After the wetness (it
+  covers the wet surface); unshaded materials whiten too.
+* Compatibility: the scene UBO gets the weather vector - WETNESS (0 there
+  before) and SNOW work in all three renderers. Into an 8-bit viewport that
+  renderer lights in sRGB space (stock), so its ratios are of the image's own
+  values.
+* MeshTessellator.xml: the doc tool's escaping of ">".
+
+engine/tests/g/snow.gd (new, all three renderers): unshaded dark surfaces -
+snow 0 bare; snow 1 the floor and a 45 degree slope white (cover 0.997), a 70
+degree slope bare, under a canopy bare (Forward+; no overhead map elsewhere);
+snow 0.15 a dusting (0.45); snow 0.25 on a height map the low half 0.975, the
+high half 0.622. engine/tests/g/wetness.gd now also in Compatibility (open
+0.725, puddle 0.614).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ doc/classes/BaseMaterial3D.xml                |  23 ++-
+ doc/classes/Environment.xml                   |   5 +-
+ doc/classes/MeshTessellator.xml               |   2 +-
+ doc/classes/RenderingServer.xml               |   8 ++
+ drivers/gles3/rasterizer_scene_gles3.cpp      |   7 +
+ drivers/gles3/rasterizer_scene_gles3.h        |   1 +
+ drivers/gles3/shaders/scene.glsl              |   2 +
+ drivers/gles3/storage/material_storage.cpp    |   3 +-
+ scene/resources/environment.cpp               |  14 ++
+ scene/resources/environment.h                 |   3 +
+ scene/resources/material.cpp                  | 121 +++++++++++++++-
+ scene/resources/material.h                    |  23 +++
+ .../scene_shader_forward_clustered.cpp        |   1 +
+ .../scene_shader_forward_mobile.cpp           |   1 +
+ .../renderer_rd/shaders/scene_data_inc.glsl   |   2 +-
+ .../storage_rd/render_scene_data_rd.cpp       |   4 +-
+ .../storage_rd/render_scene_data_rd.h         |   2 +-
+ servers/rendering/renderer_scene_cull.h       |   1 +
+ servers/rendering/renderer_scene_render.cpp   |   9 ++
+ servers/rendering/renderer_scene_render.h     |   2 +
+ servers/rendering/rendering_method.h          |   1 +
+ servers/rendering/rendering_server.cpp        |   1 +
+ servers/rendering/rendering_server.h          |   1 +
+ servers/rendering/rendering_server_default.h  |   1 +
+ servers/rendering/shader_types.cpp            |   2 +
+ .../rendering/storage/environment_storage.cpp |  14 ++
+ .../rendering/storage/environment_storage.h   |   3 +
+ tests/mariner/test_mariner_g4b.cpp            | 134 ++++++++++++++++++
+ 28 files changed, 382 insertions(+), 9 deletions(-)
+ create mode 100644 tests/mariner/test_mariner_g4b.cpp
+
+diff --git a/doc/classes/BaseMaterial3D.xml b/doc/classes/BaseMaterial3D.xml
+index ed6aa5600f..6dd4914895 100644
+--- a/doc/classes/BaseMaterial3D.xml
++++ b/doc/classes/BaseMaterial3D.xml
+@@ -515,6 +515,24 @@
+ 		<member name="sheen_texture" type="Texture2D" setter="set_texture" getter="get_texture">
+ 			Texture for the sheen: RGB multiplies [member sheen_color], alpha multiplies [member sheen_roughness].
+ 		</member>
++		<member name="snow_amount" type="float" setter="set_snow_amount" getter="get_snow_amount" default="1.0">
++			How much of the world's snow ([member Environment.snow]) this material takes: [code]0.0[/code] none (a warm roof, a hull in the spray), [code]1.0[/code] all.
++		</member>
++		<member name="snow_color" type="Color" setter="set_snow_color" getter="get_snow_color" default="Color(0.9, 0.92, 0.95, 1)">
++			The color of the snow.
++		</member>
++		<member name="snow_enabled" type="bool" setter="set_feature" getter="get_feature" default="false">
++			If [code]true[/code], snow lies on the material as [member Environment.snow] says: on what faces up (with the normal map's detail, so the upper sides of planks and bricks hold it first), up to [member snow_max_slope], and nowhere under cover from above (the overhead map, [member Environment.overhead_map_enabled]). Snow takes [member snow_color] and [member snow_roughness], is not metallic and smooths the normal map. With a height map, the low places fill first ([member snow_relief]). All three renderers.
++		</member>
++		<member name="snow_max_slope" type="float" setter="set_snow_max_slope" getter="get_snow_max_slope" default="55.0">
++			The steepest slope, in degrees from the horizontal, that holds snow when the world's snow is deep; steeper faces stay bare. Less snow lies on less steep faces only.
++		</member>
++		<member name="snow_relief" type="float" setter="set_snow_relief" getter="get_snow_relief" default="0.5">
++			With height mapping on: how much the low places of [member heightmap_texture] fill before the high ones (between planks, in the joints of a pavement).
++		</member>
++		<member name="snow_roughness" type="float" setter="set_snow_roughness" getter="get_snow_roughness" default="0.8">
++			The roughness of the snow.
++		</member>
+ 		<member name="specular_mode" type="int" setter="set_specular_mode" getter="get_specular_mode" enum="BaseMaterial3D.SpecularMode" default="0">
+ 			The method for rendering the specular blob.
+ 			[b]Note:[/b] [member specular_mode] only applies to the specular blob. It does not affect specular reflections from the sky, screen-space reflections, [VoxelGI], SDFGI or [ReflectionProbe]s. To disable reflections from these sources as well, set [member metallic_specular] to [code]0.0[/code] instead.
+@@ -836,7 +854,10 @@
+ 		<constant name="FEATURE_DISPLACEMENT" value="18" enum="Feature">
+ 			Constant for setting [member displacement_enabled].
+ 		</constant>
+-		<constant name="FEATURE_MAX" value="19" enum="Feature">
++		<constant name="FEATURE_SNOW" value="19" enum="Feature">
++			Constant for setting [member snow_enabled].
++		</constant>
++		<constant name="FEATURE_MAX" value="20" enum="Feature">
+ 			Represents the size of the [enum Feature] enum.
+ 		</constant>
+ 		<constant name="METAL_ALUMINUM" value="0" enum="Metal">
+diff --git a/doc/classes/Environment.xml b/doc/classes/Environment.xml
+index 5be6695259..ef44d6d3f2 100644
+--- a/doc/classes/Environment.xml
++++ b/doc/classes/Environment.xml
+@@ -442,6 +442,9 @@
+ 		<member name="sky_rotation" type="Vector3" setter="set_sky_rotation" getter="get_sky_rotation" default="Vector3(0, 0, 0)">
+ 			The rotation to use for sky rendering.
+ 		</member>
++		<member name="snow" type="float" setter="set_snow" getter="get_snow" default="0.0">
++			The snow on the world, from [code]0.0[/code] (none) to [code]1.0[/code] (deep) - set by the game's weather. Read by materials with [member BaseMaterial3D.snow_enabled] and by spatial shaders through the fragment built-in [code]SNOW[/code] (Mariner G4b). Under cover from above (the overhead map, [member overhead_map_enabled]) materials stay bare. All three renderers.
++		</member>
+ 		<member name="ssao_ao_channel_affect" type="float" setter="set_ssao_ao_channel_affect" getter="get_ssao_ao_channel_affect" default="0.0">
+ 			The screen-space ambient occlusion intensity on materials that have an AO texture defined. Values higher than [code]0[/code] will make the SSAO effect visible in areas darkened by AO textures.
+ 		</member>
+@@ -578,7 +581,7 @@
+ 			Enables temporal reprojection in the volumetric fog. Temporal reprojection blends the current frame's volumetric fog with the last frame's volumetric fog to smooth out jagged edges. The performance cost is minimal; however, it leads to moving [FogVolume]s and [Light3D]s "ghosting" and leaving a trail behind them. When temporal reprojection is enabled, try to avoid moving [FogVolume]s or [Light3D]s too fast. Short-lived dynamic lighting effects should have [member Light3D.light_volumetric_fog_energy] set to [code]0.0[/code] to avoid ghosting.
+ 		</member>
+ 		<member name="wetness" type="float" setter="set_wetness" getter="get_wetness" default="0.0">
+-			The wetness of the world, from [code]0.0[/code] (dry) to [code]1.0[/code] (soaked) - set by the game's weather (rain raises it, drying lowers it over time). Read by materials with [member BaseMaterial3D.wetness_enabled] and by spatial shaders through the fragment built-in [code]WETNESS[/code] (Mariner G4). Under cover from above (the overhead map, [member overhead_map_enabled]) materials stay dry. Forward+ and Mobile; [code]WETNESS[/code] is [code]0.0[/code] in the Compatibility renderer.
++			The wetness of the world, from [code]0.0[/code] (dry) to [code]1.0[/code] (soaked) - set by the game's weather (rain raises it, drying lowers it over time). Read by materials with [member BaseMaterial3D.wetness_enabled] and by spatial shaders through the fragment built-in [code]WETNESS[/code] (Mariner G4). Under cover from above (the overhead map, [member overhead_map_enabled]) materials stay dry. All three renderers.
+ 		</member>
+ 	</members>
+ 	<constants>
+diff --git a/doc/classes/MeshTessellator.xml b/doc/classes/MeshTessellator.xml
+index cd18d797ac..c87bbc4dab 100644
+--- a/doc/classes/MeshTessellator.xml
++++ b/doc/classes/MeshTessellator.xml
+@@ -4,7 +4,7 @@
+ 		Splits a mesh's triangles to a target edge length, for displacement (Mariner G7).
+ 	</brief_description>
+ 	<description>
+-		Tessellation as a mesh operation, for all renderers and graphics APIs: [method tessellate] splits the triangles until no edge is longer than [member target_edge_length], optionally rounding them out by Phong tessellation, and builds the LODs on the shape the material's displacement ([member BaseMaterial3D.displacement_enabled]) gives the mesh - the GPU's LOD selection then coarsens the mesh with the distance without flattening the relief. In the editor: [b]Mesh > Tessellate Mesh...[/b] on a [MeshInstance3D].
++		Tessellation as a mesh operation, for all renderers and graphics APIs: [method tessellate] splits the triangles until no edge is longer than [member target_edge_length], optionally rounding them out by Phong tessellation, and builds the LODs on the shape the material's displacement ([member BaseMaterial3D.displacement_enabled]) gives the mesh - the GPU's LOD selection then coarsens the mesh with the distance without flattening the relief. In the editor: [b]Mesh &gt; Tessellate Mesh...[/b] on a [MeshInstance3D].
+ 		[codeblock]
+ 		var tessellator = MeshTessellator.new()
+ 		tessellator.target_edge_length = 0.05
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index c7b916dfc9..d8ecf1b080 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -1715,6 +1715,14 @@
+ 				Sets the rotation of the background [Sky] expressed as a [Basis]. Equivalent to [member Environment.sky_rotation], where the rotation vector is used to construct the [Basis].
+ 			</description>
+ 		</method>
++		<method name="environment_set_snow">
++			<return type="void" />
++			<param index="0" name="env" type="RID" />
++			<param index="1" name="snow" type="float" />
++			<description>
++				Sets the snow on the world, from [code]0.0[/code] to [code]1.0[/code]. See [member Environment.snow].
++			</description>
++		</method>
+ 		<method name="environment_set_ssao">
+ 			<return type="void" />
+ 			<param index="0" name="env" type="RID" />
+diff --git a/drivers/gles3/rasterizer_scene_gles3.cpp b/drivers/gles3/rasterizer_scene_gles3.cpp
+index 03cb59db91..9e049cc017 100644
+--- a/drivers/gles3/rasterizer_scene_gles3.cpp
++++ b/drivers/gles3/rasterizer_scene_gles3.cpp
+@@ -1613,6 +1613,13 @@ void RasterizerSceneGLES3::_setup_environment(const RenderDataGLES3 *p_render_da
+ 		scene_state.data.clip_plane[3] = 1.0;
+ 	}
+ 
++	// Mariner G4 / G4b: the weather (WETNESS, SNOW).
++	const bool has_env = is_environment(p_render_data->environment);
++	scene_state.data.weather[0] = has_env ? environment_get_wetness(p_render_data->environment) : 0.0f;
++	scene_state.data.weather[1] = has_env ? environment_get_snow(p_render_data->environment) : 0.0f;
++	scene_state.data.weather[2] = 0.0f;
++	scene_state.data.weather[3] = 0.0f;
++
+ 	if (p_render_data->view_count > 1) {
+ 		scene_state.multiview_data.view_index = 0;
+ 		for (uint32_t v = 0; v < p_render_data->view_count; v++) {
+diff --git a/drivers/gles3/rasterizer_scene_gles3.h b/drivers/gles3/rasterizer_scene_gles3.h
+index 50fcfa43f5..519d52250c 100644
+--- a/drivers/gles3/rasterizer_scene_gles3.h
++++ b/drivers/gles3/rasterizer_scene_gles3.h
+@@ -467,6 +467,7 @@ private:
+ 			bool pancake_shadows;
+ 
+ 			float clip_plane[4]; // Mariner G6: clip space; (0, 0, 0, 1) - none.
++			float weather[4]; // Mariner G4 / G4b: x the wetness, y the snow; zw reserved.
+ 		};
+ 		static_assert(sizeof(UBO) % 16 == 0, "Scene UBO size must be a multiple of 16 bytes");
+ 		static_assert(sizeof(UBO) < 16384, "Scene UBO size must be 16384 bytes or smaller");
+diff --git a/drivers/gles3/shaders/scene.glsl b/drivers/gles3/shaders/scene.glsl
+index 0f87cd4b1a..3938a1e736 100644
+--- a/drivers/gles3/shaders/scene.glsl
++++ b/drivers/gles3/shaders/scene.glsl
+@@ -237,6 +237,7 @@ struct SceneData {
+ 	bool pancake_shadows;
+ 
+ 	vec4 clip_plane; // Mariner G6: clip space; (0, 0, 0, 1) - none.
++	vec4 weather; // Mariner G4 / G4b: x the wetness (Environment.wetness), y the snow (Environment.snow); zw reserved.
+ };
+ 
+ // The containing data block is for historic reasons.
+@@ -1253,6 +1254,7 @@ struct SceneData {
+ 	bool pancake_shadows;
+ 
+ 	vec4 clip_plane; // Mariner G6: clip space; (0, 0, 0, 1) - none.
++	vec4 weather; // Mariner G4 / G4b: x the wetness (Environment.wetness), y the snow (Environment.snow); zw reserved.
+ };
+ 
+ layout(std140) uniform SceneDataBlock { // ubo:2
+diff --git a/drivers/gles3/storage/material_storage.cpp b/drivers/gles3/storage/material_storage.cpp
+index 257b2c146a..f2abb12573 100644
+--- a/drivers/gles3/storage/material_storage.cpp
++++ b/drivers/gles3/storage/material_storage.cpp
+@@ -1341,7 +1341,8 @@ MaterialStorage::MaterialStorage() {
+ 		actions.renames["MAIN_LIGHT_SHADOW"] = "main_light_shadow";
+ 		actions.renames["SKY_OCCLUSION"] = "sky_occlusion_builtin"; // Mariner G1b.
+ 		actions.renames["OVERHEAD_COVER"] = "overhead_cover_builtin";
+-		actions.renames["WETNESS"] = "0.0"; // Mariner G4.
++		actions.renames["WETNESS"] = "scene_data_block.data.weather.x"; // Mariner G4.
++		actions.renames["SNOW"] = "scene_data_block.data.weather.y"; // Mariner G4b.
+ 		actions.renames["AO"] = "ao";
+ 		actions.renames["AO_LIGHT_AFFECT"] = "ao_light_affect";
+ 		actions.renames["EMISSION"] = "emission";
+diff --git a/scene/resources/environment.cpp b/scene/resources/environment.cpp
+index 1c298b93e6..39c90b1551 100644
+--- a/scene/resources/environment.cpp
++++ b/scene/resources/environment.cpp
+@@ -1645,6 +1645,17 @@ float Environment::get_wetness() const {
+ 	return wetness;
+ }
+ 
++// Snow on the world (Mariner G4b).
++
++void Environment::set_snow(float p_snow) {
++	snow = CLAMP(p_snow, 0.0f, 1.0f);
++	RS::get_singleton()->environment_set_snow(environment, snow);
++}
++
++float Environment::get_snow() const {
++	return snow;
++}
++
+ // Overhead map (Mariner G1a).
+ 
+ void Environment::set_overhead_map_enabled(bool p_enabled) {
+@@ -2421,8 +2432,11 @@ void Environment::_bind_methods() {
+ 	// Mariner G4.
+ 	ClassDB::bind_method(D_METHOD("set_wetness", "wetness"), &Environment::set_wetness);
+ 	ClassDB::bind_method(D_METHOD("get_wetness"), &Environment::get_wetness);
++	ClassDB::bind_method(D_METHOD("set_snow", "snow"), &Environment::set_snow); // Mariner G4b.
++	ClassDB::bind_method(D_METHOD("get_snow"), &Environment::get_snow);
+ 	ADD_GROUP("Weather", "");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wetness", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_wetness", "get_wetness");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "snow", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_snow", "get_snow"); // Mariner G4b.
+ 
+ 	ADD_GROUP("Overhead Map", "overhead_map_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "overhead_map_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_overhead_map_enabled", "is_overhead_map_enabled");
+diff --git a/scene/resources/environment.h b/scene/resources/environment.h
+index 44a8a19766..38c67454ac 100644
+--- a/scene/resources/environment.h
++++ b/scene/resources/environment.h
+@@ -334,6 +334,7 @@ private:
+ 	void _update_overhead_map();
+ 
+ 	float wetness = 0.0; // Mariner G4.
++	float snow = 0.0; // Mariner G4b.
+ 
+ protected:
+ 	static void _bind_methods();
+@@ -682,6 +683,8 @@ public:
+ 	// Wetness of the world (Mariner G4).
+ 	void set_wetness(float p_wetness);
+ 	float get_wetness() const;
++	void set_snow(float p_snow); // Mariner G4b.
++	float get_snow() const;
+ 
+ 	// Overhead map (Mariner G1a).
+ 	void set_overhead_map_enabled(bool p_enabled);
+diff --git a/scene/resources/material.cpp b/scene/resources/material.cpp
+index d45b160624..2a3e4d0a70 100644
+--- a/scene/resources/material.cpp
++++ b/scene/resources/material.cpp
+@@ -599,6 +599,11 @@ void BaseMaterial3D::init_shaders() {
+ 	shader_names->wetness_amount = "wetness_amount"; // Mariner G4.
+ 	shader_names->wetness_porosity = "wetness_porosity";
+ 	shader_names->wetness_puddles = "wetness_puddles";
++	shader_names->snow_amount = "snow_amount"; // Mariner G4b.
++	shader_names->snow_color = "snow_color";
++	shader_names->snow_roughness = "snow_roughness";
++	shader_names->snow_max_slope = "snow_max_slope";
++	shader_names->snow_relief = "snow_relief";
+ 	shader_names->impostor_faces = "impostor_faces"; // Mariner G5c.
+ 	shader_names->planar_reflection_amount = "planar_reflection_amount"; // Mariner G6.
+ 	shader_names->planar_reflection_distortion = "planar_reflection_distortion";
+@@ -1151,6 +1156,15 @@ uniform sampler2D texture_clearcoat : hint_default_white, %s;
+ uniform float wetness_amount : hint_range(0.0, 1.0, 0.01);
+ uniform float wetness_porosity : hint_range(0.0, 1.0, 0.01);
+ uniform float wetness_puddles : hint_range(0.0, 1.0, 0.01);
++)";
++	}
++	if (features[FEATURE_SNOW]) {
++		code += R"(
++uniform float snow_amount : hint_range(0.0, 1.0, 0.01);
++uniform vec4 snow_color : source_color;
++uniform float snow_roughness : hint_range(0.0, 1.0, 0.01);
++uniform float snow_max_slope : hint_range(0.0, 90.0, 0.1);
++uniform float snow_relief : hint_range(0.0, 1.0, 0.01);
+ )";
+ 	}
+ 	if (features[FEATURE_PLANAR_REFLECTION] && shading_mode != SHADING_MODE_UNSHADED) {
+@@ -2615,6 +2629,42 @@ void fragment() {)";
+ 		code += "	}\n";
+ 	}
+ 
++	if (features[FEATURE_SNOW]) {
++		// Mariner G4b: snow on what faces up - the normal with the normal map's detail (the up-facing sides of bricks
++		// and planks hold it first), up to the steepest slope it rests on; with a height map, the low places fill
++		// first. Under cover (OVERHEAD_COVER) none. Snow is white, rough, not metallic and smooths the detail.
++		code += R"(
++	// Snow: Enabled (Mariner G4b)
++	{
++		float snow_level = clamp(SNOW * snow_amount * (1.0 - OVERHEAD_COVER), 0.0, 1.0);
++		vec3 snow_n = NORMAL;
++)";
++		if (features[FEATURE_NORMAL_MAPPING] && !impostor_hull) {
++			code += R"(		vec3 snow_nm = NORMAL_MAP * 2.0 - 1.0;
++		snow_nm.z = sqrt(max(0.0, 1.0 - dot(snow_nm.xy, snow_nm.xy)));
++		snow_n = normalize(mix(NORMAL, TANGENT * snow_nm.x + BINORMAL * snow_nm.y + NORMAL * snow_nm.z, NORMAL_MAP_DEPTH));
++)";
++		}
++		code += R"(		float snow_up = (INV_VIEW_MATRIX * vec4(snow_n, 0.0)).y;
++		float snow_steepest = cos(radians(snow_max_slope));
++		float snow_hold = smoothstep(snow_steepest, mix(snow_steepest, 1.0, 0.35), snow_up);
++		float snow_depth = snow_level * snow_hold;
++)";
++		if (features[FEATURE_HEIGHT_MAPPING] && !flags[FLAG_UV1_USE_TRIPLANAR] && !impostor_hull) {
++			code += flags[FLAG_INVERT_HEIGHTMAP] ? "		float snow_height = 1.0 - texture(texture_heightmap, base_uv).r;\n" : "		float snow_height = texture(texture_heightmap, base_uv).r;\n";
++			code += "		snow_depth += (0.5 - snow_height) * snow_relief * snow_level * snow_hold;\n";
++		}
++		code += R"(		float snow_cover = smoothstep(0.05, 0.35, snow_depth);
++		ALBEDO = mix(ALBEDO, snow_color.rgb, snow_cover);
++		ROUGHNESS = mix(ROUGHNESS, snow_roughness, snow_cover);
++		METALLIC = mix(METALLIC, 0.0, snow_cover);
++)";
++		if (features[FEATURE_NORMAL_MAPPING] && !impostor_hull) {
++			code += "		NORMAL_MAP = mix(NORMAL_MAP, vec3(0.5, 0.5, 1.0), snow_cover * 0.7);\n";
++		}
++		code += "	}\n";
++	}
++
+ 	if (features[FEATURE_PLANAR_REFLECTION] && shading_mode != SHADING_MODE_UNSHADED) {
+ 		// Mariner G6: the reflection camera's image is mirrored along X (its basis kept right-handed), so the mirror's
+ 		// point of the screen is at (1 - u, v). Tilted by the normal map, blurred by the roughness (8 taps on a disc).
+@@ -3337,7 +3387,7 @@ void BaseMaterial3D::_validate_property(PropertyInfo &p_property) const {
+ 		}
+ 
+ 		if (p_property.name.begins_with("sheen") || p_property.name.begins_with("iridescence") || p_property.name.begins_with("wetness")) {
+-			p_property.usage = PROPERTY_USAGE_NONE; // Mariner M6, F5, G4.
++			p_property.usage = PROPERTY_USAGE_NONE; // Mariner M6, F5, G4 (snow stays: an unshaded surface is white with it too).
+ 		}
+ 
+ 		if (p_property.name.begins_with("normal")) {
+@@ -3514,6 +3564,51 @@ float BaseMaterial3D::get_wetness_puddles() const {
+ 	return wetness_puddles;
+ }
+ 
++void BaseMaterial3D::set_snow_amount(float p_value) {
++	snow_amount = CLAMP(p_value, 0.0f, 1.0f);
++	_material_set_param(shader_names->snow_amount, snow_amount);
++}
++
++float BaseMaterial3D::get_snow_amount() const {
++	return snow_amount;
++}
++
++void BaseMaterial3D::set_snow_color(const Color &p_color) {
++	snow_color = p_color;
++	_material_set_param(shader_names->snow_color, snow_color);
++}
++
++Color BaseMaterial3D::get_snow_color() const {
++	return snow_color;
++}
++
++void BaseMaterial3D::set_snow_roughness(float p_value) {
++	snow_roughness = CLAMP(p_value, 0.0f, 1.0f);
++	_material_set_param(shader_names->snow_roughness, snow_roughness);
++}
++
++float BaseMaterial3D::get_snow_roughness() const {
++	return snow_roughness;
++}
++
++void BaseMaterial3D::set_snow_max_slope(float p_degrees) {
++	snow_max_slope = CLAMP(p_degrees, 0.0f, 90.0f);
++	_material_set_param(shader_names->snow_max_slope, snow_max_slope);
++}
++
++float BaseMaterial3D::get_snow_max_slope() const {
++	return snow_max_slope;
++}
++
++void BaseMaterial3D::set_snow_relief(float p_value) {
++	snow_relief = CLAMP(p_value, 0.0f, 1.0f);
++	_material_set_param(shader_names->snow_relief, snow_relief);
++}
++
++float BaseMaterial3D::get_snow_relief() const {
++	return snow_relief;
++}
++
+ // Mariner G5a.
+ void BaseMaterial3D::set_interior_rooms(const Vector2 &p_value) {
+ 	interior_rooms = p_value.maxf(0.001);
+@@ -4455,6 +4550,16 @@ void BaseMaterial3D::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_wetness_porosity"), &BaseMaterial3D::get_wetness_porosity);
+ 	ClassDB::bind_method(D_METHOD("set_wetness_puddles", "value"), &BaseMaterial3D::set_wetness_puddles);
+ 	ClassDB::bind_method(D_METHOD("get_wetness_puddles"), &BaseMaterial3D::get_wetness_puddles);
++	ClassDB::bind_method(D_METHOD("set_snow_amount", "value"), &BaseMaterial3D::set_snow_amount); // Mariner G4b.
++	ClassDB::bind_method(D_METHOD("get_snow_amount"), &BaseMaterial3D::get_snow_amount);
++	ClassDB::bind_method(D_METHOD("set_snow_color", "color"), &BaseMaterial3D::set_snow_color);
++	ClassDB::bind_method(D_METHOD("get_snow_color"), &BaseMaterial3D::get_snow_color);
++	ClassDB::bind_method(D_METHOD("set_snow_roughness", "value"), &BaseMaterial3D::set_snow_roughness);
++	ClassDB::bind_method(D_METHOD("get_snow_roughness"), &BaseMaterial3D::get_snow_roughness);
++	ClassDB::bind_method(D_METHOD("set_snow_max_slope", "degrees"), &BaseMaterial3D::set_snow_max_slope);
++	ClassDB::bind_method(D_METHOD("get_snow_max_slope"), &BaseMaterial3D::get_snow_max_slope);
++	ClassDB::bind_method(D_METHOD("set_snow_relief", "value"), &BaseMaterial3D::set_snow_relief);
++	ClassDB::bind_method(D_METHOD("get_snow_relief"), &BaseMaterial3D::get_snow_relief);
+ 	ClassDB::bind_method(D_METHOD("set_interior_rooms", "value"), &BaseMaterial3D::set_interior_rooms); // Mariner G5a.
+ 	ClassDB::bind_method(D_METHOD("get_interior_rooms"), &BaseMaterial3D::get_interior_rooms);
+ 	ClassDB::bind_method(D_METHOD("set_interior_room_size", "value"), &BaseMaterial3D::set_interior_room_size);
+@@ -4686,6 +4791,14 @@ void BaseMaterial3D::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wetness_porosity", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_wetness_porosity", "get_wetness_porosity");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wetness_puddles", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_wetness_puddles", "get_wetness_puddles");
+ 
++	ADD_GROUP("Snow", "snow_"); // Mariner G4b.
++	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "snow_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_SNOW);
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "snow_amount", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_snow_amount", "get_snow_amount");
++	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "snow_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_snow_color", "get_snow_color");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "snow_roughness", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_snow_roughness", "get_snow_roughness");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "snow_max_slope", PROPERTY_HINT_RANGE, "0,90,0.1,degrees"), "set_snow_max_slope", "get_snow_max_slope");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "snow_relief", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_snow_relief", "get_snow_relief");
++
+ 	// Mariner G5a.
+ 	ADD_GROUP("Interior", "interior_");
+ 	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "interior_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_INTERIOR);
+@@ -4934,6 +5047,7 @@ void BaseMaterial3D::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(FEATURE_INTERIOR); // Mariner G5a.
+ 	BIND_ENUM_CONSTANT(FEATURE_PLANAR_REFLECTION); // Mariner G6.
+ 	BIND_ENUM_CONSTANT(FEATURE_DISPLACEMENT); // Mariner G7.
++	BIND_ENUM_CONSTANT(FEATURE_SNOW); // Mariner G4b.
+ 	BIND_ENUM_CONSTANT(FEATURE_MAX);
+ 
+ 	BIND_ENUM_CONSTANT(METAL_ALUMINUM);
+@@ -5072,6 +5186,11 @@ BaseMaterial3D::BaseMaterial3D(bool p_orm) :
+ 	set_wetness_amount(1.0); // Mariner G4.
+ 	set_wetness_porosity(0.5);
+ 	set_wetness_puddles(0.0);
++	set_snow_amount(1.0); // Mariner G4b.
++	set_snow_color(Color(0.9, 0.92, 0.95));
++	set_snow_roughness(0.8);
++	set_snow_max_slope(55.0);
++	set_snow_relief(0.5);
+ 	set_interior_rooms(Vector2(1, 1)); // Mariner G5a.
+ 	set_interior_room_size(Vector3(4, 3, 4));
+ 	set_interior_atlas_size(Vector2i(1, 1));
+diff --git a/scene/resources/material.h b/scene/resources/material.h
+index 0b8ae0ecae..5474020fcd 100644
+--- a/scene/resources/material.h
++++ b/scene/resources/material.h
+@@ -250,6 +250,7 @@ public:
+ 		FEATURE_INTERIOR, // Mariner G5a.
+ 		FEATURE_PLANAR_REFLECTION, // Mariner G6.
+ 		FEATURE_DISPLACEMENT, // Mariner G7.
++		FEATURE_SNOW, // Mariner G4b.
+ 		FEATURE_MAX
+ 	};
+ 
+@@ -543,6 +544,11 @@ private:
+ 		StringName wetness_amount; // Mariner G4.
+ 		StringName wetness_porosity;
+ 		StringName wetness_puddles;
++		StringName snow_amount; // Mariner G4b.
++		StringName snow_color;
++		StringName snow_roughness;
++		StringName snow_max_slope;
++		StringName snow_relief;
+ 		StringName impostor_faces; // Mariner G5c.
+ 		StringName planar_reflection_amount; // Mariner G6.
+ 		StringName planar_reflection_distortion;
+@@ -677,6 +683,11 @@ private:
+ 	float wetness_amount = 1.0; // Mariner G4.
+ 	float wetness_porosity = 0.5;
+ 	float wetness_puddles = 0.0;
++	float snow_amount = 1.0; // Mariner G4b.
++	Color snow_color = Color(0.9, 0.92, 0.95);
++	float snow_roughness = 0.8;
++	float snow_max_slope = 55.0;
++	float snow_relief = 0.5;
+ 	Vector2 interior_rooms = Vector2(1, 1); // Mariner G5a.
+ 	Vector3 interior_room_size = Vector3(4, 3, 4);
+ 	Vector2i interior_atlas_size = Vector2i(1, 1);
+@@ -829,6 +840,18 @@ public:
+ 	void set_wetness_puddles(float p_value);
+ 	float get_wetness_puddles() const;
+ 
++	// Mariner G4b: how snow lies on the material with Environment.snow (SNOW) outside cover (OVERHEAD_COVER).
++	void set_snow_amount(float p_value);
++	float get_snow_amount() const;
++	void set_snow_color(const Color &p_color);
++	Color get_snow_color() const;
++	void set_snow_roughness(float p_value);
++	float get_snow_roughness() const;
++	void set_snow_max_slope(float p_degrees);
++	float get_snow_max_slope() const;
++	void set_snow_relief(float p_value);
++	float get_snow_relief() const;
++
+ 	// Mariner G5a: fake interiors behind the windows (interior mapping): rooms of an atlas seen through the glass.
+ 	void set_interior_rooms(const Vector2 &p_value);
+ 	Vector2 get_interior_rooms() const;
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+index 58640cc8df..0734e1253d 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+@@ -798,6 +798,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
+ 		actions.renames["SKY_OCCLUSION"] = "sky_occlusion_builtin"; // Mariner G1b.
+ 		actions.renames["OVERHEAD_COVER"] = "overhead_cover_builtin";
+ 		actions.renames["WETNESS"] = "scene_data_block.data.weather.x"; // Mariner G4.
++		actions.renames["SNOW"] = "scene_data_block.data.weather.y"; // Mariner G4b.
+ 		actions.renames["AO"] = "ao";
+ 		actions.renames["AO_LIGHT_AFFECT"] = "ao_light_affect";
+ 		actions.renames["EMISSION"] = "emission";
+diff --git a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+index 64e8184ec1..1cd51c5050 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
++++ b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+@@ -720,6 +720,7 @@ void SceneShaderForwardMobile::init(const String p_defines) {
+ 		actions.renames["SKY_OCCLUSION"] = "sky_occlusion_builtin"; // Mariner G1b.
+ 		actions.renames["OVERHEAD_COVER"] = "overhead_cover_builtin";
+ 		actions.renames["WETNESS"] = "scene_data_block.data.weather.x"; // Mariner G4.
++		actions.renames["SNOW"] = "scene_data_block.data.weather.y"; // Mariner G4b.
+ 		actions.renames["AO"] = "ao_highp";
+ 		actions.renames["AO_LIGHT_AFFECT"] = "ao_light_affect_highp";
+ 		actions.renames["EMISSION"] = "emission_highp";
+diff --git a/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl b/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl
+index f053d143ee..680d6cb80c 100644
+--- a/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/scene_data_inc.glsl
+@@ -86,6 +86,6 @@ struct SceneData {
+ 	uint camera_visible_layers;
+ 	float pass_alpha_multiplier;
+ 
+-	vec4 weather; // Mariner G4: x the wetness of the world (Environment.wetness), yzw reserved.
++	vec4 weather; // Mariner G4: x the wetness of the world (Environment.wetness); G4b: y the snow (Environment.snow); zw reserved.
+ 	vec4 clip_plane; // Mariner G6: view space; (0, 0, 0, 1) - none.
+ };
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
+index 8ab0887790..8b199be950 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
+@@ -269,9 +269,9 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw
+ 		ubo.IBL_exposure_normalization = 1.0;
+ 	}
+ 
+-	// Mariner G4: the wetness of the world (WETNESS in shaders).
++	// Mariner G4: the wetness of the world (WETNESS in shaders); G4b: the snow on it (SNOW).
+ 	ubo.weather[0] = render_scene_render->is_environment(p_env) ? render_scene_render->environment_get_wetness(p_env) : 0.0f;
+-	ubo.weather[1] = 0.0f;
++	ubo.weather[1] = render_scene_render->is_environment(p_env) ? render_scene_render->environment_get_snow(p_env) : 0.0f;
+ 	ubo.weather[2] = 0.0f;
+ 	ubo.weather[3] = 0.0f;
+ 
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
+index e49b953395..5e7811a50b 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
+@@ -193,7 +193,7 @@ private:
+ 		uint32_t camera_visible_layers;
+ 		float pass_alpha_multiplier;
+ 
+-		float weather[4]; // Mariner G4: x the wetness of the world (Environment.wetness), yzw reserved.
++		float weather[4]; // Mariner G4: x the wetness of the world (Environment.wetness); G4b: y the snow (Environment.snow); zw reserved.
+ 		float clip_plane[4]; // Mariner G6: view space; (0, 0, 0, 1) - none.
+ 	};
+ 
+diff --git a/servers/rendering/renderer_scene_cull.h b/servers/rendering/renderer_scene_cull.h
+index 5306c8b3ad..e08bcd844a 100644
+--- a/servers/rendering/renderer_scene_cull.h
++++ b/servers/rendering/renderer_scene_cull.h
+@@ -1577,6 +1577,7 @@ public:
+ 	PASS4(environment_set_ddgi_sea, RID, bool, float, const Color &)
+ 	PASS9(environment_set_overhead_map, RID, bool, float, float, int, uint32_t, float, float, float) // Mariner G1a.
+ 	PASS2(environment_set_wetness, RID, float) // Mariner G4.
++	PASS2(environment_set_snow, RID, float) // Mariner G4b.
+ 	PASS4(environment_set_ssao_gtao, RID, bool, bool, float)
+ 	PASS13(environment_set_color_grading, RID, bool, float, float, const Color &, const Color &, const Color &, const Vector4 &, const Vector3 &, const Vector3 &, const Vector3 &, float, bool)
+ 	PASS5(environment_set_color_grading_night_vision, RID, float, const Color &, float, float)
+diff --git a/servers/rendering/renderer_scene_render.cpp b/servers/rendering/renderer_scene_render.cpp
+index c17ab3c86b..48a7e8c10a 100644
+--- a/servers/rendering/renderer_scene_render.cpp
++++ b/servers/rendering/renderer_scene_render.cpp
+@@ -698,6 +698,15 @@ float RendererSceneRender::environment_get_wetness(RID p_env) const {
+ 	return environment_storage.environment_get_wetness(p_env);
+ }
+ 
++// Mariner G4b.
++void RendererSceneRender::environment_set_snow(RID p_env, float p_snow) {
++	environment_storage.environment_set_snow(p_env, p_snow);
++}
++
++float RendererSceneRender::environment_get_snow(RID p_env) const {
++	return environment_storage.environment_get_snow(p_env);
++}
++
+ bool RendererSceneRender::environment_get_ddgi_enabled(RID p_env) const {
+ 	return environment_storage.environment_get_ddgi_enabled(p_env);
+ }
+diff --git a/servers/rendering/renderer_scene_render.h b/servers/rendering/renderer_scene_render.h
+index 8924cca8ce..8ec24555f7 100644
+--- a/servers/rendering/renderer_scene_render.h
++++ b/servers/rendering/renderer_scene_render.h
+@@ -274,6 +274,8 @@ public:
+ 	RendererEnvironmentStorage::OverheadMapSettings environment_get_overhead_map(RID p_env) const;
+ 	void environment_set_wetness(RID p_env, float p_wetness); // Mariner G4.
+ 	float environment_get_wetness(RID p_env) const;
++	void environment_set_snow(RID p_env, float p_snow); // Mariner G4b.
++	float environment_get_snow(RID p_env) const;
+ 	void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness);
+ 	void environment_set_restir(RID p_env, bool p_enable, int p_candidates, int p_spatial_samples, bool p_temporal, bool p_denoise); // Mariner E20.
+ 	bool environment_get_ssao_gtao(RID p_env) const;
+diff --git a/servers/rendering/rendering_method.h b/servers/rendering/rendering_method.h
+index 051b486af3..5f91fce3b9 100644
+--- a/servers/rendering/rendering_method.h
++++ b/servers/rendering/rendering_method.h
+@@ -346,6 +346,7 @@ public:
+ 	virtual void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) = 0;
+ 	virtual void environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias) = 0; // Mariner G1a.
+ 	virtual void environment_set_wetness(RID p_env, float p_wetness) = 0; // Mariner G4.
++	virtual void environment_set_snow(RID p_env, float p_snow) = 0; // Mariner G4b.
+ 	virtual void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness = 0.5) = 0;
+ 	virtual void environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping) = 0; // Mariner F3.
+ 	virtual void environment_set_color_grading_night_vision(RID p_env, float p_amount, const Color &p_tint, float p_start, float p_end) = 0; // Mariner F3b.
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index 2615fff320..7c0d51b751 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -3133,6 +3133,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("environment_set_ddgi_sea", "env", "enable", "level", "color"), &RenderingServer::environment_set_ddgi_sea);
+ 	ClassDB::bind_method(D_METHOD("environment_set_overhead_map", "env", "enable", "size", "height", "resolution", "cull_mask", "sky_occlusion", "sky_occlusion_radius", "bias"), &RenderingServer::environment_set_overhead_map); // Mariner G1a.
+ 	ClassDB::bind_method(D_METHOD("environment_set_wetness", "env", "wetness"), &RenderingServer::environment_set_wetness); // Mariner G4.
++	ClassDB::bind_method(D_METHOD("environment_set_snow", "env", "snow"), &RenderingServer::environment_set_snow); // Mariner G4b.
+ 	ClassDB::bind_method(D_METHOD("environment_set_ssao_gtao", "env", "enable", "bent_normals", "thickness"), &RenderingServer::environment_set_ssao_gtao, DEFVAL(0.5));
+ 	ClassDB::bind_method(D_METHOD("environment_set_color_grading", "env", "enable", "temperature", "tint", "shadows", "midtones", "highlights", "tonal_ranges", "slope", "offset", "power", "saturation", "gamut_mapping"), &RenderingServer::environment_set_color_grading);
+ 	ClassDB::bind_method(D_METHOD("environment_set_color_grading_night_vision", "env", "amount", "tint", "start", "end"), &RenderingServer::environment_set_color_grading_night_vision);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index debdb2465c..3f6f09677c 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -714,6 +714,7 @@ public:
+ 	virtual void environment_set_ddgi_sea(RID p_env, bool p_enable, float p_level, const Color &p_color) = 0;
+ 	virtual void environment_set_overhead_map(RID p_env, bool p_enable, float p_size, float p_height, int p_resolution, uint32_t p_cull_mask, float p_sky_occlusion, float p_sky_occlusion_radius, float p_bias) = 0; // Mariner G1a.
+ 	virtual void environment_set_wetness(RID p_env, float p_wetness) = 0; // Mariner G4.
++	virtual void environment_set_snow(RID p_env, float p_snow) = 0; // Mariner G4b.
+ 	// Mariner E18: ground truth ambient occlusion with bent normals in place of the stock SSAO.
+ 	virtual void environment_set_ssao_gtao(RID p_env, bool p_enable, bool p_bent_normals, float p_thickness = 0.5) = 0;
+ 	virtual void environment_set_color_grading(RID p_env, bool p_enable, float p_temperature, float p_tint, const Color &p_shadows, const Color &p_midtones, const Color &p_highlights, const Vector4 &p_tonal_ranges, const Vector3 &p_slope, const Vector3 &p_offset, const Vector3 &p_power, float p_saturation, bool p_gamut_mapping) = 0; // Mariner F3.
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 6c8c0eb03b..b09182945f 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -914,6 +914,7 @@ public:
+ 	FUNC4(environment_set_ddgi_sea, RID, bool, float, const Color &)
+ 	FUNC9(environment_set_overhead_map, RID, bool, float, float, int, uint32_t, float, float, float) // Mariner G1a.
+ 	FUNC2(environment_set_wetness, RID, float) // Mariner G4.
++	FUNC2(environment_set_snow, RID, float) // Mariner G4b.
+ 	FUNC4(environment_set_ssao_gtao, RID, bool, bool, float)
+ 	FUNC13(environment_set_color_grading, RID, bool, float, float, const Color &, const Color &, const Color &, const Vector4 &, const Vector3 &, const Vector3 &, const Vector3 &, float, bool)
+ 	FUNC5(environment_set_color_grading_night_vision, RID, float, const Color &, float, float)
+diff --git a/servers/rendering/shader_types.cpp b/servers/rendering/shader_types.cpp
+index da72dee1fc..900b9bfd05 100644
+--- a/servers/rendering/shader_types.cpp
++++ b/servers/rendering/shader_types.cpp
+@@ -183,6 +183,8 @@ ShaderTypes::ShaderTypes() {
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["OVERHEAD_COVER"] = constt(ShaderLanguage::TYPE_FLOAT);
+ 	// Mariner G4: the wetness of the world (Environment.wetness, 0 dry .. 1 soaked).
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["WETNESS"] = constt(ShaderLanguage::TYPE_FLOAT);
++	// Mariner G4b: the snow on the world (Environment.snow, 0 none .. 1 deep).
++	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["SNOW"] = constt(ShaderLanguage::TYPE_FLOAT);
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["AO"] = ShaderLanguage::TYPE_FLOAT;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["AO_LIGHT_AFFECT"] = ShaderLanguage::TYPE_FLOAT;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["EMISSION"] = ShaderLanguage::TYPE_VEC3;
+diff --git a/servers/rendering/storage/environment_storage.cpp b/servers/rendering/storage/environment_storage.cpp
+index b49c0f47e4..a26a7f1bda 100644
+--- a/servers/rendering/storage/environment_storage.cpp
++++ b/servers/rendering/storage/environment_storage.cpp
+@@ -1347,3 +1347,17 @@ float RendererEnvironmentStorage::environment_get_wetness(RID p_env) const {
+ 	ERR_FAIL_NULL_V(env, 0.0f);
+ 	return env->wetness;
+ }
++
++// Snow on the world (Mariner G4b).
++
++void RendererEnvironmentStorage::environment_set_snow(RID p_env, float p_snow) {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL(env);
++	env->snow = CLAMP(p_snow, 0.0f, 1.0f);
++}
++
++float RendererEnvironmentStorage::environment_get_snow(RID p_env) const {
++	Environment *env = environment_owner.get_or_null(p_env);
++	ERR_FAIL_NULL_V(env, 0.0f);
++	return env->snow;
++}
+diff --git a/servers/rendering/storage/environment_storage.h b/servers/rendering/storage/environment_storage.h
+index c0826134e5..f520f2cabb 100644
+--- a/servers/rendering/storage/environment_storage.h
++++ b/servers/rendering/storage/environment_storage.h
+@@ -287,6 +287,7 @@ private:
+ 		OverheadMapSettings overhead_map;
+ 
+ 		float wetness = 0.0; // Mariner G4.
++		float snow = 0.0; // Mariner G4b.
+ 	};
+ 
+ 	mutable RID_Owner<Environment, true> environment_owner;
+@@ -503,4 +504,6 @@ public:
+ 	// Wetness of the world (Mariner G4).
+ 	void environment_set_wetness(RID p_env, float p_wetness);
+ 	float environment_get_wetness(RID p_env) const;
++	void environment_set_snow(RID p_env, float p_snow);
++	float environment_get_snow(RID p_env) const;
+ };
+diff --git a/tests/mariner/test_mariner_g4b.cpp b/tests/mariner/test_mariner_g4b.cpp
+new file mode 100644
+index 0000000000..a79753ec60
+--- /dev/null
++++ b/tests/mariner/test_mariner_g4b.cpp
+@@ -0,0 +1,134 @@
++/**************************************************************************/
++/*  test_mariner_g4b.cpp                                                  */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_g4b)
++
++#include "core/object/class_db.h"
++#include "scene/resources/environment.h"
++#include "scene/resources/material.h"
++#include "servers/rendering/rendering_server.h"
++#include "servers/rendering/shader_language.h"
++#include "servers/rendering/shader_types.h"
++
++// Mariner engine patch G4b: snow - the snow on the world (Environment.snow, the fragment built-in SNOW) and
++// BaseMaterial3D.snow_*: white, rough snow on what faces up (with the normal map's detail), up to the steepest slope it
++// rests on, the low places of the height map first; nothing under cover (OVERHEAD_COVER, G1b). WETNESS and SNOW also in
++// the Compatibility renderer. Images on lavapipe: engine/tests/g/snow.gd.
++
++namespace TestMarinerG4b {
++
++static Error compile_spatial(const String &p_code, String *r_error) {
++	ShaderLanguage sl;
++	ShaderLanguage::ShaderCompileInfo info;
++	info.functions = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL);
++	info.render_modes = ShaderTypes::get_singleton()->get_modes(RSE::SHADER_SPATIAL);
++	info.stencil_modes = ShaderTypes::get_singleton()->get_stencil_modes(RSE::SHADER_SPATIAL);
++	info.shader_types = ShaderTypes::get_singleton()->get_types();
++	ERR_PRINT_OFF;
++	const Error err = sl.compile(p_code, info);
++	ERR_PRINT_ON;
++	*r_error = sl.get_error_text();
++	return err;
++}
++
++static String material_code(const Ref<BaseMaterial3D> &p_material) {
++	BaseMaterial3D::flush_changes();
++	return RS::get_singleton()->shader_get_code(p_material->get_shader_rid());
++}
++
++TEST_CASE("[Mariner][G4b] Environment.snow and SNOW") {
++	Ref<Environment> env;
++	env.instantiate();
++	CHECK(env->get_snow() == doctest::Approx(0.0));
++	env->set_snow(0.4);
++	CHECK(env->get_snow() == doctest::Approx(0.4));
++	env->set_snow(-1.0);
++	CHECK(env->get_snow() == doctest::Approx(0.0));
++	MethodBind *m = ClassDB::get_method("RenderingServer", "environment_set_snow");
++	REQUIRE(m != nullptr);
++	CHECK(m->get_argument_count() == 2);
++
++	const ShaderLanguage::FunctionInfo &fragment = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL)["fragment"];
++	REQUIRE(fragment.built_ins.has("SNOW"));
++	CHECK(fragment.built_ins["SNOW"].type == ShaderLanguage::TYPE_FLOAT);
++	CHECK(fragment.built_ins["SNOW"].constant);
++	String error;
++	CHECK_MESSAGE(compile_spatial("shader_type spatial;\nvoid fragment() { ALBEDO = vec3(SNOW + WETNESS); }\n", &error) == OK, error);
++	CHECK(compile_spatial("shader_type spatial;\nvoid vertex() { VERTEX.y += SNOW; }\n", &error) != OK); // Fragment only.
++}
++
++TEST_CASE("[Mariner][G4b] BaseMaterial3D snow") {
++	Ref<StandardMaterial3D> material;
++	material.instantiate();
++	CHECK(material->get_snow_amount() == doctest::Approx(1.0));
++	CHECK(material->get_snow_roughness() == doctest::Approx(0.8));
++	CHECK(material->get_snow_max_slope() == doctest::Approx(55.0));
++	CHECK(material->get_snow_relief() == doctest::Approx(0.5));
++	CHECK(material->get_snow_color().is_equal_approx(Color(0.9, 0.92, 0.95)));
++	CHECK_FALSE(material_code(material).contains("SNOW"));
++
++	material->set_feature(BaseMaterial3D::FEATURE_SNOW, true);
++	String code = material_code(material);
++	CHECK(code.contains("SNOW * snow_amount * (1.0 - OVERHEAD_COVER)"));
++	CHECK(code.contains("ALBEDO = mix(ALBEDO, snow_color.rgb, snow_cover);"));
++	CHECK_FALSE(code.contains("snow_nm")); // No normal map: the surface's normal.
++	CHECK_FALSE(code.contains("snow_height")); // No height map.
++	String error;
++	CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
++
++	// With the normal map: its detail decides what faces up, the snow smooths it; with a height map, the relief.
++	material->set_feature(BaseMaterial3D::FEATURE_NORMAL_MAPPING, true);
++	material->set_feature(BaseMaterial3D::FEATURE_HEIGHT_MAPPING, true);
++	code = material_code(material);
++	CHECK(code.contains("TANGENT * snow_nm.x + BINORMAL * snow_nm.y + NORMAL * snow_nm.z"));
++	CHECK(code.contains("NORMAL_MAP = mix(NORMAL_MAP, vec3(0.5, 0.5, 1.0), snow_cover * 0.7);"));
++	CHECK(code.contains("snow_depth += (0.5 - snow_height) * snow_relief"));
++	CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
++	// The snow comes after the normal map is read and after the wetness (it covers the wet surface).
++	material->set_feature(BaseMaterial3D::FEATURE_WETNESS, true);
++	code = material_code(material);
++	CHECK(code.find("NORMAL_MAP = texture(texture_normal") < code.find("// Snow: Enabled"));
++	CHECK(code.find("// Wetness: Enabled") < code.find("// Snow: Enabled"));
++	CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
++
++	// Unshaded: still white (the color is what an unshaded surface shows).
++	material->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
++	code = material_code(material);
++	CHECK(code.contains("ALBEDO = mix(ALBEDO, snow_color.rgb, snow_cover);"));
++	CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
++
++	material->set_snow_max_slope(120.0);
++	CHECK(material->get_snow_max_slope() == doctest::Approx(90.0));
++	CHECK(bool(material->get("snow_enabled")));
++}
++
++} // namespace TestMarinerG4b

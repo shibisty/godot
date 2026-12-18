@@ -1,0 +1,1863 @@
+From cd913419b23455e4ae9bda3c48e4648d1fb5ea79 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 7 Nov 2026 23:27:52 +0000
+Subject: [PATCH] Mariner M4 M5 M6 M8 F4 F5 F6: sheen, thin film, physical
+ refraction
+
+M6, sheen: fragment built-ins SHEEN / SHEEN_ROUGHNESS and BaseMaterial3D
+sheen_* (feature, color, roughness, texture). Charlie distribution
+(Estevez and Kulla 2017) with the Neubelt visibility for every light; the
+base layer is scaled by the sheen's directional albedo (cloth channel of
+the DFG table on Forward+, a fit on Mobile); ambient sheen from the
+irradiance.
+
+F5, thin-film iridescence: IRIDESCENCE / _IOR / _THICKNESS and
+BaseMaterial3D iridescence_*. Airy reflectance of air / film / base with
+the Fourier-space XYZ sensitivity of Belcour and Barla 2017, evaluated
+once per pixel at the view angle; it replaces the Schlick Fresnel of the
+specular lobe and of the ambient specular by the strength.
+
+F6, physical refraction: BaseMaterial3D.refraction_physical with
+refraction_ior, _thickness, _absorption_color, _absorption_distance: the
+view ray bends through a slab, Beer-Lambert absorption, Fresnel of the
+interface, tint by the albedo, specular from the index of refraction.
+
+M4: BaseMaterial3D.detail_normal_rnm, reoriented normal mapping for the
+detail normal.
+M8: BaseMaterial3D.get_metal_albedo(Metal), measured F0 of 13 metals.
+M5: Image.normal_map_to_height() (Poisson integration of the slopes,
+coarse to fine relaxation) and Image.normal_map_to_cavity() (horizons
+of the height field, cos^2 of the elevation).
+F4: the screen-space roughness limiter measures the normal variance in
+output pixels under a temporal upscaler.
+
+Fixes of 0047: on Mobile, the depth and unshaded passes did not compile
+with micro_shadowing on (the M2 variable exists only with the lights).
+E25c: an enum mix in a conditional (compiler warning).
+
+Compatibility exposes the new built-ins without effect. Own code after
+the published methods; Filament (Apache 2.0) read for the feature set
+only.
+
+Tests: tests/mariner/test_mariner_m.cpp (6).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013ErSw1xX91M18r5LoGUrgK
+---
+ core/io/image.cpp                             | 151 ++++++++
+ core/io/image.h                               |   4 +
+ doc/classes/BaseMaterial3D.xml                | 113 +++++-
+ doc/classes/Image.xml                         |  17 +
+ doc/classes/ProjectSettings.xml               |   2 +-
+ drivers/gles3/shaders/scene.glsl              |   6 +
+ drivers/gles3/storage/material_storage.cpp    |  11 +
+ scene/resources/material.cpp                  | 349 +++++++++++++++++-
+ scene/resources/material.h                    |  77 ++++
+ .../render_forward_clustered.cpp              |  10 +-
+ .../scene_shader_forward_clustered.cpp        |  11 +
+ .../forward_mobile/render_forward_mobile.cpp  |   9 +
+ .../scene_shader_forward_mobile.cpp           |  11 +
+ .../scene_forward_clustered.glsl              |  41 ++
+ .../forward_mobile/scene_forward_mobile.glsl  |  44 ++-
+ .../shaders/scene_forward_lights_inc.glsl     | 116 ++++++
+ .../storage_rd/render_scene_data_rd.cpp       |   5 +-
+ .../storage_rd/render_scene_data_rd.h         |   2 +
+ servers/rendering/shader_types.cpp            |   6 +
+ tests/mariner/test_mariner_m.cpp              | 215 +++++++++++
+ 20 files changed, 1186 insertions(+), 14 deletions(-)
+ create mode 100644 tests/mariner/test_mariner_m.cpp
+
+diff --git a/core/io/image.cpp b/core/io/image.cpp
+index 93ba6f0c8..38a723a4b 100644
+--- a/core/io/image.cpp
++++ b/core/io/image.cpp
+@@ -38,6 +38,7 @@
+ #include "core/math/math_funcs.h"
+ #include "core/object/class_db.h"
+ #include "core/templates/hash_map.h"
++#include "core/templates/local_vector.h"
+ #include "core/variant/dictionary.h"
+ 
+ const char *Image::format_names[Image::FORMAT_MAX] = {
+@@ -3908,6 +3909,8 @@ void Image::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("srgb_to_linear"), &Image::srgb_to_linear);
+ 	ClassDB::bind_method(D_METHOD("linear_to_srgb"), &Image::linear_to_srgb);
+ 	ClassDB::bind_method(D_METHOD("normal_map_to_xy"), &Image::normal_map_to_xy);
++	ClassDB::bind_method(D_METHOD("normal_map_to_height", "depth", "invert_green"), &Image::normal_map_to_height, DEFVAL(1.0), DEFVAL(false));
++	ClassDB::bind_method(D_METHOD("normal_map_to_cavity", "depth", "radius", "invert_green"), &Image::normal_map_to_cavity, DEFVAL(1.0), DEFVAL(16), DEFVAL(false));
+ 	ClassDB::bind_method(D_METHOD("rgbe_to_srgb"), &Image::rgbe_to_srgb);
+ 	ClassDB::bind_method(D_METHOD("bump_map_to_normal_map", "bump_scale"), &Image::bump_map_to_normal_map, DEFVAL(1.0));
+ 
+@@ -4033,6 +4036,154 @@ void Image::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(ASTC_FORMAT_8x8);
+ }
+ 
++// Mariner M5. The relief of a normal map, as in "Material Advances in Call of Duty: WWII" (Chan 2018): its slopes are
++// integrated into a heights field by solving the Poisson equation (Laplacian of the heights = divergence of the slopes)
++// with Jacobi relaxation from coarse to fine levels; the texture is taken to tile. The cavity occlusion looks for the
++// horizon of that heights field in 8 directions and takes the cosine-weighted visible part of the sky, cos^2 of the
++// horizon elevation, averaged over the directions.
++
++static void _m5_solve_level(LocalVector<float> &r_h, const LocalVector<float> &p_div, int p_w, int p_h, int p_iterations) {
++	LocalVector<float> next;
++	next.resize(r_h.size());
++	for (int it = 0; it < p_iterations; it++) {
++		for (int y = 0; y < p_h; y++) {
++			const int ym = ((y - 1 + p_h) % p_h) * p_w;
++			const int yp = ((y + 1) % p_h) * p_w;
++			const int yc = y * p_w;
++			for (int x = 0; x < p_w; x++) {
++				const int xm = (x - 1 + p_w) % p_w;
++				const int xp = (x + 1) % p_w;
++				next[yc + x] = 0.25f * (r_h[yc + xm] + r_h[yc + xp] + r_h[ym + x] + r_h[yp + x] - p_div[yc + x]);
++			}
++		}
++		SWAP(r_h, next);
++	}
++}
++
++static void _m5_solve(LocalVector<float> &r_h, const LocalVector<float> &p_div, int p_w, int p_h) {
++	// Coarse level first (2x smaller, divergence summed in 2x2 blocks and scaled for the doubled texel), then refine.
++	if (p_w >= 16 && p_h >= 16 && (p_w % 2) == 0 && (p_h % 2) == 0) {
++		const int cw = p_w / 2;
++		const int ch = p_h / 2;
++		LocalVector<float> cdiv;
++		cdiv.resize(cw * ch);
++		for (int y = 0; y < ch; y++) {
++			for (int x = 0; x < cw; x++) {
++				const int i = (y * 2) * p_w + x * 2;
++				// Average divergence; the Laplacian on a texel twice as large is 4x smaller, heights twice as large: x2.
++				cdiv[y * cw + x] = (p_div[i] + p_div[i + 1] + p_div[i + p_w] + p_div[i + p_w + 1]) * 0.25f * 4.0f * 0.5f;
++			}
++		}
++		LocalVector<float> ch_h;
++		ch_h.resize(cw * ch);
++		for (uint32_t i = 0; i < ch_h.size(); i++) {
++			ch_h[i] = 0.0f;
++		}
++		_m5_solve(ch_h, cdiv, cw, ch);
++		for (int y = 0; y < p_h; y++) {
++			for (int x = 0; x < p_w; x++) {
++				r_h[y * p_w + x] = ch_h[(y / 2) * cw + x / 2] * 2.0f;
++			}
++		}
++		_m5_solve_level(r_h, p_div, p_w, p_h, 40);
++	} else {
++		_m5_solve_level(r_h, p_div, p_w, p_h, MAX(200, p_w * p_h > 4096 ? 400 : 200));
++	}
++}
++
++Ref<Image> Image::normal_map_to_height(float p_depth, bool p_invert_green) const {
++	ERR_FAIL_COND_V_MSG(is_empty(), Ref<Image>(), "Empty image.");
++	ERR_FAIL_COND_V_MSG(is_compressed(), Ref<Image>(), "Decompress the normal map first.");
++	Ref<Image> src = duplicate();
++	src->clear_mipmaps();
++	src->convert(FORMAT_RGBAF);
++	const int w = src->get_width();
++	const int h = src->get_height();
++
++	// Slopes dh/dx and dh/dy in texels; image y grows downward, a normal map's green points up (OpenGL convention).
++	LocalVector<float> sx, sy, div;
++	sx.resize(w * h);
++	sy.resize(w * h);
++	div.resize(w * h);
++	for (int y = 0; y < h; y++) {
++		for (int x = 0; x < w; x++) {
++			const Color c = src->get_pixel(x, y);
++			const float nx = c.r * 2.0f - 1.0f;
++			float ny = c.g * 2.0f - 1.0f;
++			if (p_invert_green) {
++				ny = -ny;
++			}
++			const float nz = MAX(Math::sqrt(MAX(0.0f, 1.0f - nx * nx - ny * ny)), 0.05f);
++			sx[y * w + x] = -nx / nz;
++			sy[y * w + x] = ny / nz; // Height grows upward = toward smaller y.
++		}
++	}
++	for (int y = 0; y < h; y++) {
++		for (int x = 0; x < w; x++) {
++			const int xm = (x - 1 + w) % w;
++			const int xp = (x + 1) % w;
++			const int ym = (y - 1 + h) % h;
++			const int yp = (y + 1) % h;
++			div[y * w + x] = 0.5f * (sx[y * w + xp] - sx[y * w + xm]) + 0.5f * (sy[yp * w + x] - sy[ym * w + x]);
++		}
++	}
++	LocalVector<float> heights;
++	heights.resize(w * h);
++	for (uint32_t i = 0; i < heights.size(); i++) {
++		heights[i] = 0.0f;
++	}
++	_m5_solve(heights, div, w, h);
++
++	float mean = 0.0f;
++	for (uint32_t i = 0; i < heights.size(); i++) {
++		mean += heights[i];
++	}
++	mean /= MAX(1u, heights.size());
++	Ref<Image> out = Image::create_empty(w, h, false, FORMAT_RF);
++	for (int y = 0; y < h; y++) {
++		for (int x = 0; x < w; x++) {
++			out->set_pixel(x, y, Color((heights[y * w + x] - mean) * p_depth, 0, 0));
++		}
++	}
++	return out;
++}
++
++Ref<Image> Image::normal_map_to_cavity(float p_depth, int p_radius, bool p_invert_green) const {
++	Ref<Image> height_image = normal_map_to_height(p_depth, p_invert_green);
++	ERR_FAIL_COND_V(height_image.is_null(), Ref<Image>());
++	const int w = height_image->get_width();
++	const int h = height_image->get_height();
++	const int radius = CLAMP(p_radius, 1, 256);
++	LocalVector<float> heights;
++	heights.resize(w * h);
++	for (int y = 0; y < h; y++) {
++		for (int x = 0; x < w; x++) {
++			heights[y * w + x] = height_image->get_pixel(x, y).r;
++		}
++	}
++	static const int dirs[8][2] = { { 1, 0 }, { 1, 1 }, { 0, 1 }, { -1, 1 }, { -1, 0 }, { -1, -1 }, { 0, -1 }, { 1, -1 } };
++	Ref<Image> out = Image::create_empty(w, h, false, FORMAT_L8);
++	for (int y = 0; y < h; y++) {
++		for (int x = 0; x < w; x++) {
++			const float h0 = heights[y * w + x];
++			float visible = 0.0f;
++			for (int d = 0; d < 8; d++) {
++				const float step_len = (dirs[d][0] != 0 && dirs[d][1] != 0) ? Math::SQRT2 : 1.0f;
++				float max_tan = 0.0f;
++				for (int s = 1; s <= radius; s++) {
++					const int sx = ((x + dirs[d][0] * s) % w + w) % w;
++					const int sy = ((y + dirs[d][1] * s) % h + h) % h;
++					max_tan = MAX(max_tan, (heights[sy * w + sx] - h0) / (s * step_len));
++				}
++				// cos^2 of the horizon elevation: 1 / (1 + tan^2).
++				visible += 1.0f / (1.0f + max_tan * max_tan);
++			}
++			out->set_pixel(x, y, Color(visible / 8.0f, 0, 0));
++		}
++	}
++	return out;
++}
++
+ void Image::normal_map_to_xy() {
+ 	convert(Image::FORMAT_RGBA8);
+ 
+diff --git a/core/io/image.h b/core/io/image.h
+index e6d101b5f..bf72489c0 100644
+--- a/core/io/image.h
++++ b/core/io/image.h
+@@ -418,6 +418,10 @@ public:
+ 	void srgb_to_linear();
+ 	void linear_to_srgb();
+ 	void normal_map_to_xy();
++	// Mariner M5: height of the relief a tangent-space normal map describes (in texels, times p_depth; Poisson
++	// integration of its slopes), and the cavity occlusion of that relief (horizons over p_radius texels).
++	Ref<Image> normal_map_to_height(float p_depth = 1.0, bool p_invert_green = false) const;
++	Ref<Image> normal_map_to_cavity(float p_depth = 1.0, int p_radius = 16, bool p_invert_green = false) const;
+ 	Ref<Image> rgbe_to_srgb();
+ 	Ref<Image> get_image_from_mipmap(int p_mipmap) const;
+ 	void bump_map_to_normal_map(float bump_scale = 1.0);
+diff --git a/doc/classes/BaseMaterial3D.xml b/doc/classes/BaseMaterial3D.xml
+index d3cd74fa7..44f134ac3 100644
+--- a/doc/classes/BaseMaterial3D.xml
++++ b/doc/classes/BaseMaterial3D.xml
+@@ -24,6 +24,13 @@
+ 				Returns [code]true[/code] if the specified [param flag] is enabled.
+ 			</description>
+ 		</method>
++		<method name="get_metal_albedo" qualifiers="static">
++			<return type="Color" />
++			<param index="0" name="metal" type="int" enum="BaseMaterial3D.Metal" />
++			<description>
++				Mariner M8. Returns the measured reflectance at normal incidence (F0) of a pure metal, in sRGB, to use as [member albedo_color] with [member metallic] 1. The values come from spectral optical constants (as tabulated in [i]Real-Time Rendering[/i], 4th ed.). Oxidized, rusty or painted metal is not a metal for shading.
++			</description>
++		</method>
+ 		<method name="get_texture" qualifiers="const">
+ 			<return type="Texture2D" />
+ 			<param index="0" name="param" type="int" enum="BaseMaterial3D.TextureParam" />
+@@ -180,6 +187,9 @@
+ 			Texture that specifies the per-pixel normal of the detail overlay. The [member detail_normal] texture only uses the red and green channels; the blue and alpha channels are ignored. The normal read from [member detail_normal] is oriented around the surface normal provided by the [Mesh].
+ 			[b]Note:[/b] Godot expects the normal map to use X+, Y+, and Z+ coordinates. See [url=http://wiki.polycount.com/wiki/Normal_Map_Technical_Details#Common_Swizzle_Coordinates]this page[/url] for a comparison of normal map coordinates expected by popular engines.
+ 		</member>
++		<member name="detail_normal_rnm" type="bool" setter="set_detail_normal_rnm" getter="is_detail_normal_rnm" default="false">
++			Mariner M4. If [code]true[/code], the [member detail_normal] is combined with the base normal map by reoriented normal mapping (Barre-Brisebois and Hill 2012): the detail is rotated onto the base normal instead of being averaged with it, so the base relief keeps its depth under the detail.
++		</member>
+ 		<member name="detail_uv_layer" type="int" setter="set_detail_uv" getter="get_detail_uv" enum="BaseMaterial3D.DetailUV" default="0">
+ 			Specifies whether to use [code]UV[/code] or [code]UV2[/code] for the detail layer.
+ 		</member>
+@@ -287,6 +297,24 @@
+ 			For best results, the texture should be normalized (with [member heightmap_scale] reduced to compensate). In [url=https://gimp.org]GIMP[/url], this can be done using [b]Colors &gt; Auto &gt; Equalize[/b]. If the texture only uses a small part of its available range, the parallax effect may look strange, especially when the camera moves.
+ 			[b]Note:[/b] To reduce memory usage and improve loading times, you may be able to use a lower-resolution heightmap texture as most heightmaps are only comprised of low-frequency data.
+ 		</member>
++		<member name="iridescence" type="float" setter="set_iridescence" getter="get_iridescence" default="1.0">
++			Strength of the thin-film effect: how much its Fresnel replaces the plain one. The texture's red channel multiplies it.
++		</member>
++		<member name="iridescence_enabled" type="bool" setter="set_feature" getter="get_feature" default="false">
++			Mariner F5. If [code]true[/code], a thin film over the surface colors its specular reflection by interference (Belcour and Barla 2017): oil on water, soap bubbles, heat tint on steel. Sets the [code]IRIDESCENCE[/code], [code]IRIDESCENCE_IOR[/code] and [code]IRIDESCENCE_THICKNESS[/code] fragment built-ins. Forward+ and Mobile.
++		</member>
++		<member name="iridescence_ior" type="float" setter="set_iridescence_ior" getter="get_iridescence_ior" default="1.3">
++			Index of refraction of the film. A film with the same index as the air does nothing.
++		</member>
++		<member name="iridescence_texture" type="Texture2D" setter="set_texture" getter="get_texture">
++			Texture for the thin film: red multiplies [member iridescence], green picks the thickness between [member iridescence_thickness_min] and [member iridescence_thickness_max].
++		</member>
++		<member name="iridescence_thickness_max" type="float" setter="set_iridescence_thickness_max" getter="get_iridescence_thickness_max" default="400.0">
++			Film thickness in nanometers where the texture's green channel is 1 (and everywhere without a texture).
++		</member>
++		<member name="iridescence_thickness_min" type="float" setter="set_iridescence_thickness_min" getter="get_iridescence_thickness_min" default="100.0">
++			Film thickness in nanometers where the texture's green channel is 0. Visible colors come from about 100 to 1200 nm; 0 removes the film.
++		</member>
+ 		<member name="metallic" type="float" setter="set_metallic" getter="get_metallic" default="0.0">
+ 			A high value makes the material appear more like a metal. Non-metals use their albedo as the diffuse color and add diffuse to the specular reflection. With non-metals, the reflection appears on top of the albedo color. Metals use their albedo as a multiplier to the specular reflection and set the diffuse color to black resulting in a tinted reflection. Materials work better when fully metal or fully non-metal, values between [code]0[/code] and [code]1[/code] should only be used for blending between metal and non-metal sections. To alter the amount of reflection use [member roughness].
+ 		</member>
+@@ -342,10 +370,22 @@
+ 		<member name="proximity_fade_enabled" type="bool" setter="set_proximity_fade_enabled" getter="is_proximity_fade_enabled" default="false">
+ 			If [code]true[/code], the proximity fade effect is enabled. The proximity fade effect fades out each pixel based on its distance to another object.
+ 		</member>
++		<member name="refraction_absorption_color" type="Color" setter="set_refraction_absorption_color" getter="get_refraction_absorption_color" default="Color(1, 1, 1, 1)">
++			Color that light keeps after traveling [member refraction_absorption_distance] inside the material, when [member refraction_physical] is on. White: no absorption.
++		</member>
++		<member name="refraction_absorption_distance" type="float" setter="set_refraction_absorption_distance" getter="get_refraction_absorption_distance" default="1.0">
++			Distance in meters at which the light inside has the [member refraction_absorption_color].
++		</member>
+ 		<member name="refraction_enabled" type="bool" setter="set_feature" getter="get_feature" default="false">
+ 			If [code]true[/code], the refraction effect is enabled. Distorts transparency based on light from behind the object.
+ 			[b]Note:[/b] Refraction is implemented using the screen texture. Only opaque materials will appear in the refraction, since transparent materials do not appear in the screen texture.
+ 		</member>
++		<member name="refraction_ior" type="float" setter="set_refraction_ior" getter="get_refraction_ior" default="1.5">
++			Index of refraction of the material when [member refraction_physical] is on (glass 1.5, water 1.33).
++		</member>
++		<member name="refraction_physical" type="bool" setter="set_refraction_physical" getter="is_refraction_physical" default="false">
++			Mariner F6. If [code]true[/code], [member refraction_enabled] refracts physically instead of offsetting the screen by the normal: the view ray bends by [member refraction_ior] through a slab of [member refraction_thickness], the light inside is absorbed by distance ([member refraction_absorption_color] at [member refraction_absorption_distance], as KHR_materials_volume), the transmitted share is reduced by the Fresnel of the interface and tinted by the albedo, and the specular follows the index of refraction. The albedo's alpha still sets how much passes through. For bridge windows, portholes, bottles.
++		</member>
+ 		<member name="refraction_scale" type="float" setter="set_refraction" getter="get_refraction" default="0.05">
+ 			The strength of the refraction effect.
+ 		</member>
+@@ -355,6 +395,9 @@
+ 		<member name="refraction_texture_channel" type="int" setter="set_refraction_texture_channel" getter="get_refraction_texture_channel" enum="BaseMaterial3D.TextureChannel" default="0">
+ 			Specifies the channel of the [member refraction_texture] in which the refraction information is stored. This is useful when you store the information for multiple effects in a single texture. For example if you stored refraction in the red channel, roughness in the blue, and ambient occlusion in the green you could reduce the number of textures you use.
+ 		</member>
++		<member name="refraction_thickness" type="float" setter="set_refraction_thickness" getter="get_refraction_thickness" default="0.05">
++			Thickness in meters the refracted ray travels inside, when [member refraction_physical] is on. [code]0[/code] is a thin pane: no offset and no absorption.
++		</member>
+ 		<member name="rim" type="float" setter="set_rim" getter="get_rim" default="1.0">
+ 			Sets the strength of the rim lighting effect.
+ 		</member>
+@@ -383,6 +426,18 @@
+ 		<member name="shadow_to_opacity" type="bool" setter="set_flag" getter="get_flag" default="false">
+ 			If [code]true[/code], enables the "shadow to opacity" render mode where lighting modifies the alpha so shadowed areas are opaque and non-shadowed areas are transparent. Useful for overlaying shadows onto a camera feed in AR.
+ 		</member>
++		<member name="sheen_color" type="Color" setter="set_sheen_color" getter="get_sheen_color" default="Color(1, 1, 1, 1)">
++			Color of the sheen lobe (its reflectance at grazing angles). The texture's RGB multiplies it.
++		</member>
++		<member name="sheen_enabled" type="bool" setter="set_feature" getter="get_feature" default="false">
++			Mariner M6. If [code]true[/code], a sheen (cloth) lobe is added: the Charlie distribution of Estevez and Kulla 2017 with the Neubelt visibility, strongest at grazing angles, as on velvet, sail canvas, tarpaulin or flags. Energy is taken from the base layer by the sheen's directional albedo. Sets the [code]SHEEN[/code] and [code]SHEEN_ROUGHNESS[/code] fragment built-ins. Forward+ and Mobile.
++		</member>
++		<member name="sheen_roughness" type="float" setter="set_sheen_roughness" getter="get_sheen_roughness" default="0.5">
++			Roughness of the sheen lobe: low values give a thin bright rim, high values a soft haze over the surface. The texture's alpha multiplies it.
++		</member>
++		<member name="sheen_texture" type="Texture2D" setter="set_texture" getter="get_texture">
++			Texture for the sheen: RGB multiplies [member sheen_color], alpha multiplies [member sheen_roughness].
++		</member>
+ 		<member name="specular_mode" type="int" setter="set_specular_mode" getter="get_specular_mode" enum="BaseMaterial3D.SpecularMode" default="0">
+ 			The method for rendering the specular blob.
+ 			[b]Note:[/b] [member specular_mode] only applies to the specular blob. It does not affect specular reflections from the sky, screen-space reflections, [VoxelGI], SDFGI or [ReflectionProbe]s. To disable reflections from these sources as well, set [member metallic_specular] to [code]0.0[/code] instead.
+@@ -518,6 +573,12 @@
+ 		<constant name="TEXTURE_BENT_NORMAL" value="18" enum="TextureParam">
+ 			Texture specifying per-pixel bent normal vector.
+ 		</constant>
++		<constant name="TEXTURE_SHEEN" value="19" enum="TextureParam">
++			Texture specifying the sheen color (RGB) and roughness (alpha).
++		</constant>
++		<constant name="TEXTURE_IRIDESCENCE" value="20" enum="TextureParam">
++			Texture specifying the thin-film strength (red) and thickness (green).
++		</constant>
+ 		<constant name="TEXTURE_RIM" value="5" enum="TextureParam">
+ 			Texture specifying per-pixel rim value.
+ 		</constant>
+@@ -557,7 +618,7 @@
+ 		<constant name="TEXTURE_ORM" value="17" enum="TextureParam">
+ 			Texture holding ambient occlusion, roughness, and metallic.
+ 		</constant>
+-		<constant name="TEXTURE_MAX" value="19" enum="TextureParam">
++		<constant name="TEXTURE_MAX" value="21" enum="TextureParam">
+ 			Represents the size of the [enum TextureParam] enum.
+ 		</constant>
+ 		<constant name="TEXTURE_FILTER_NEAREST" value="0" enum="TextureFilter">
+@@ -656,9 +717,57 @@
+ 		<constant name="FEATURE_BENT_NORMAL_MAPPING" value="12" enum="Feature">
+ 			Constant for setting [member bent_normal_enabled].
+ 		</constant>
+-		<constant name="FEATURE_MAX" value="13" enum="Feature">
++		<constant name="FEATURE_SHEEN" value="13" enum="Feature">
++			Constant for setting [member sheen_enabled].
++		</constant>
++		<constant name="FEATURE_IRIDESCENCE" value="14" enum="Feature">
++			Constant for setting [member iridescence_enabled].
++		</constant>
++		<constant name="FEATURE_MAX" value="15" enum="Feature">
+ 			Represents the size of the [enum Feature] enum.
+ 		</constant>
++		<constant name="METAL_ALUMINUM" value="0" enum="Metal">
++			Aluminum.
++		</constant>
++		<constant name="METAL_BRASS" value="1" enum="Metal">
++			Brass.
++		</constant>
++		<constant name="METAL_CHROMIUM" value="2" enum="Metal">
++			Chromium.
++		</constant>
++		<constant name="METAL_COPPER" value="3" enum="Metal">
++			Copper.
++		</constant>
++		<constant name="METAL_GOLD" value="4" enum="Metal">
++			Gold.
++		</constant>
++		<constant name="METAL_IRON" value="5" enum="Metal">
++			Iron. Steel is close to iron.
++		</constant>
++		<constant name="METAL_MERCURY" value="6" enum="Metal">
++			Mercury.
++		</constant>
++		<constant name="METAL_NICKEL" value="7" enum="Metal">
++			Nickel.
++		</constant>
++		<constant name="METAL_PALLADIUM" value="8" enum="Metal">
++			Palladium.
++		</constant>
++		<constant name="METAL_PLATINUM" value="9" enum="Metal">
++			Platinum.
++		</constant>
++		<constant name="METAL_SILVER" value="10" enum="Metal">
++			Silver.
++		</constant>
++		<constant name="METAL_TITANIUM" value="11" enum="Metal">
++			Titanium.
++		</constant>
++		<constant name="METAL_ZINC" value="12" enum="Metal">
++			Zinc.
++		</constant>
++		<constant name="METAL_MAX" value="13" enum="Metal">
++			Represents the size of the [enum Metal] enum.
++		</constant>
+ 		<constant name="BLEND_MODE_MIX" value="0" enum="BlendMode">
+ 			Default blend mode. The color of the object is blended over the background based on the object's alpha value.
+ 		</constant>
+diff --git a/doc/classes/Image.xml b/doc/classes/Image.xml
+index fed764b8c..0b238d773 100644
+--- a/doc/classes/Image.xml
++++ b/doc/classes/Image.xml
+@@ -427,6 +427,23 @@
+ 				Loads an image from the binary contents of a WebP file.
+ 			</description>
+ 		</method>
++		<method name="normal_map_to_cavity" qualifiers="const">
++			<return type="Image" />
++			<param index="0" name="depth" type="float" default="1.0" />
++			<param index="1" name="radius" type="int" default="16" />
++			<param index="2" name="invert_green" type="bool" default="false" />
++			<description>
++				Mariner M5. Returns the cavity occlusion (format [constant FORMAT_L8], 1 = open) of the relief of this normal map, for materials without an ambient occlusion map, as in "Material Advances in Call of Duty: WWII" (Chan 2018): the height field of [method normal_map_to_height] is searched for its horizon in 8 directions up to [param radius] texels, and the cosine-weighted visible part of the sky is averaged. [param depth] scales the relief.
++			</description>
++		</method>
++		<method name="normal_map_to_height" qualifiers="const">
++			<return type="Image" />
++			<param index="0" name="depth" type="float" default="1.0" />
++			<param index="1" name="invert_green" type="bool" default="false" />
++			<description>
++				Mariner M5. Returns the height field (format [constant FORMAT_RF], zero mean, in texels times [param depth]) of the relief that this tangent-space normal map describes: its slopes are integrated by solving the Poisson equation with relaxation from coarse to fine levels; the texture is taken to tile. [param invert_green] reads a normal map with green pointing down (DirectX convention).
++			</description>
++		</method>
+ 		<method name="normal_map_to_xy">
+ 			<return type="void" />
+ 			<description>
+diff --git a/doc/classes/ProjectSettings.xml b/doc/classes/ProjectSettings.xml
+index 0dfaeee00..9b009ff0f 100644
+--- a/doc/classes/ProjectSettings.xml
++++ b/doc/classes/ProjectSettings.xml
+@@ -2887,7 +2887,7 @@
+ 			[b]Note:[/b] This property is only read when the project starts. To set TAA at runtime, set [member Viewport.use_taa] on the root [Viewport] instead, or use [method RenderingServer.viewport_set_use_taa].
+ 		</member>
+ 		<member name="rendering/anti_aliasing/screen_space_roughness_limiter/amount" type="float" setter="" getter="" default="0.25">
+-			[b]Note:[/b] This property is only read when the project starts. To control the screen-space roughness limiter at runtime, call [method RenderingServer.screen_space_roughness_limiter_set_active] instead.
++			[b]Note:[/b] This property is only read when the project starts. To control the screen-space roughness limiter at runtime, call [method RenderingServer.screen_space_roughness_limiter_set_active] instead. Mariner F4: under a temporal upscaler (FSR 2, FSR 3.1, DLSS, MetalFX temporal) the normal variance is measured in output pixels (internal / output size), since the upscaler resolves the image at the output resolution.
+ 		</member>
+ 		<member name="rendering/anti_aliasing/screen_space_roughness_limiter/enabled" type="bool" setter="" getter="" default="true">
+ 			If [code]true[/code], enables a spatial filter to limit roughness in areas with high-frequency detail. This can help reduce specular aliasing to an extent, though not as much as enabling [member rendering/anti_aliasing/quality/use_taa]. This filter has a small performance cost, so consider disabling it if it doesn't benefit your scene noticeably.
+diff --git a/drivers/gles3/shaders/scene.glsl b/drivers/gles3/shaders/scene.glsl
+index dd48e07b8..d864d5f44 100644
+--- a/drivers/gles3/shaders/scene.glsl
++++ b/drivers/gles3/shaders/scene.glsl
+@@ -2204,6 +2204,12 @@ void main() {
+ 	// Mariner E16: MAIN_LIGHT_DIRECTION / MAIN_LIGHT_SHADOW exist for compatibility (not applied by this renderer).
+ 	vec3 main_light_direction = vec3(0.0, 0.0, 1.0);
+ 	float main_light_shadow = 1.0;
++	// Mariner M6, F5: SHEEN* and IRIDESCENCE* exist for compatibility (not applied by this renderer).
++	vec3 sheen_color = vec3(0.0);
++	float sheen_roughness = 0.5;
++	float iridescence = 0.0;
++	float iridescence_ior = 1.3;
++	float iridescence_thickness = 400.0;
+ 	vec4 transmittance_color = vec4(0.0, 0.0, 0.0, 1.0);
+ 	float transmittance_depth = 0.0;
+ 	float transmittance_boost = 0.0;
+diff --git a/drivers/gles3/storage/material_storage.cpp b/drivers/gles3/storage/material_storage.cpp
+index 607071b96..9579ff16c 100644
+--- a/drivers/gles3/storage/material_storage.cpp
++++ b/drivers/gles3/storage/material_storage.cpp
+@@ -1314,6 +1314,12 @@ MaterialStorage::MaterialStorage() {
+ 		actions.renames["RIM_TINT"] = "rim_tint";
+ 		actions.renames["CLEARCOAT"] = "clearcoat";
+ 		actions.renames["CLEARCOAT_ROUGHNESS"] = "clearcoat_roughness";
++		// Mariner M6, F5.
++		actions.renames["SHEEN"] = "sheen_color";
++		actions.renames["SHEEN_ROUGHNESS"] = "sheen_roughness";
++		actions.renames["IRIDESCENCE"] = "iridescence";
++		actions.renames["IRIDESCENCE_IOR"] = "iridescence_ior";
++		actions.renames["IRIDESCENCE_THICKNESS"] = "iridescence_thickness";
+ 		actions.renames["ANISOTROPY"] = "anisotropy";
+ 		actions.renames["ANISOTROPY_FLOW"] = "anisotropy_flow";
+ 		actions.renames["SSS_STRENGTH"] = "sss_strength";
+@@ -1373,6 +1379,11 @@ MaterialStorage::MaterialStorage() {
+ 		actions.usage_defines["RIM_TINT"] = "@RIM";
+ 		actions.usage_defines["CLEARCOAT"] = "#define LIGHT_CLEARCOAT_USED\n";
+ 		actions.usage_defines["CLEARCOAT_ROUGHNESS"] = "@CLEARCOAT";
++		actions.usage_defines["SHEEN"] = "#define LIGHT_SHEEN_USED\n"; // Mariner M6.
++		actions.usage_defines["SHEEN_ROUGHNESS"] = "@SHEEN";
++		actions.usage_defines["IRIDESCENCE"] = "#define LIGHT_IRIDESCENCE_USED\n"; // Mariner F5.
++		actions.usage_defines["IRIDESCENCE_IOR"] = "@IRIDESCENCE";
++		actions.usage_defines["IRIDESCENCE_THICKNESS"] = "@IRIDESCENCE";
+ 		actions.usage_defines["ANISOTROPY"] = "#define LIGHT_ANISOTROPY_USED\n";
+ 		actions.usage_defines["ANISOTROPY_FLOW"] = "@ANISOTROPY";
+ 		actions.usage_defines["AO"] = "#define AO_USED\n";
+diff --git a/scene/resources/material.cpp b/scene/resources/material.cpp
+index 4ebe424c3..94b314781 100644
+--- a/scene/resources/material.cpp
++++ b/scene/resources/material.cpp
+@@ -591,6 +591,16 @@ void BaseMaterial3D::init_shaders() {
+ 	shader_names->heightmap_max_layers = "heightmap_max_layers";
+ 	shader_names->heightmap_flip = "heightmap_flip";
+ 	shader_names->heightmap_self_shadow_strength = "heightmap_self_shadow_strength";
++	shader_names->sheen_color = "sheen_color";
++	shader_names->sheen_roughness = "sheen_roughness";
++	shader_names->iridescence = "iridescence";
++	shader_names->iridescence_ior = "iridescence_ior";
++	shader_names->iridescence_thickness_min = "iridescence_thickness_min";
++	shader_names->iridescence_thickness_max = "iridescence_thickness_max";
++	shader_names->refraction_ior = "refraction_ior";
++	shader_names->refraction_thickness = "refraction_thickness";
++	shader_names->refraction_absorption_color = "refraction_absorption_color";
++	shader_names->refraction_absorption_distance = "refraction_absorption_distance";
+ 
+ 	shader_names->grow = "grow";
+ 
+@@ -620,6 +630,8 @@ void BaseMaterial3D::init_shaders() {
+ 	shader_names->texture_names[TEXTURE_EMISSION] = "texture_emission";
+ 	shader_names->texture_names[TEXTURE_NORMAL] = "texture_normal";
+ 	shader_names->texture_names[TEXTURE_BENT_NORMAL] = "texture_bent_normal";
++	shader_names->texture_names[TEXTURE_SHEEN] = "texture_sheen";
++	shader_names->texture_names[TEXTURE_IRIDESCENCE] = "texture_iridescence";
+ 	shader_names->texture_names[TEXTURE_RIM] = "texture_rim";
+ 	shader_names->texture_names[TEXTURE_CLEARCOAT] = "texture_clearcoat";
+ 	shader_names->texture_names[TEXTURE_FLOWMAP] = "texture_flowmap";
+@@ -1049,6 +1061,13 @@ uniform float refraction : hint_range(-1.0, 1.0, 0.001);
+ uniform vec4 refraction_texture_channel;
+ )",
+ 				texfilter_str);
++		if (refraction_physical) {
++			code += R"(uniform float refraction_ior : hint_range(1.0, 3.0, 0.01);
++uniform float refraction_thickness : hint_range(0.0, 1.0, 0.001);
++uniform vec4 refraction_absorption_color : source_color;
++uniform float refraction_absorption_distance : hint_range(0.001, 100.0, 0.001);
++)";
++		}
+ 	}
+ 
+ 	if (features[FEATURE_REFRACTION]) {
+@@ -1085,6 +1104,24 @@ uniform sampler2D texture_rim : hint_default_white, %s;
+ uniform float clearcoat : hint_range(0.0, 1.0, 0.01);
+ uniform float clearcoat_roughness : hint_range(0.0, 1.0, 0.01);
+ uniform sampler2D texture_clearcoat : hint_default_white, %s;
++)",
++				texfilter_str);
++	}
++	if (features[FEATURE_SHEEN]) {
++		code += vformat(R"(
++uniform vec4 sheen_color : source_color;
++uniform float sheen_roughness : hint_range(0.0, 1.0, 0.01);
++uniform sampler2D texture_sheen : source_color, hint_default_white, %s;
++)",
++				texfilter_str);
++	}
++	if (features[FEATURE_IRIDESCENCE]) {
++		code += vformat(R"(
++uniform float iridescence : hint_range(0.0, 1.0, 0.01);
++uniform float iridescence_ior : hint_range(1.0, 2.333, 0.01);
++uniform float iridescence_thickness_min : hint_range(0.0, 1200.0, 1.0);
++uniform float iridescence_thickness_max : hint_range(0.0, 1200.0, 1.0);
++uniform sampler2D texture_iridescence : hint_default_white, %s;
+ )",
+ 				texfilter_str);
+ 	}
+@@ -1834,12 +1871,46 @@ void fragment() {)";
+ 	vec3 ref_normal = NORMAL;
+ )";
+ 		}
+-		if (flags[FLAG_UV1_USE_TRIPLANAR]) {
+-			code += "	vec2 ref_ofs = SCREEN_UV - ref_normal.xy * dot(triplanar_texture(texture_refraction, uv1_power_normal, uv1_triplanar_pos), refraction_texture_channel) * refraction;\n";
++		if (refraction_physical) {
++			// Mariner F6: refraction by the index of refraction through a slab of the given thickness (0: a thin pane),
++			// absorption by distance inside (Beer-Lambert, as KHR_materials_volume), Fresnel of the interface, tint by the
++			// albedo, blur by the roughness. Ideas after Filament's screen-space refraction; own code.
++			code += R"(
++	float ref_amount = 1.0 - albedo.a * albedo_tex.a;
++	vec3 ref_view = normalize(-VERTEX);
++	vec3 ref_dir = refract(-ref_view, ref_normal, 1.0 / refraction_ior);
++	float ref_cos = max(dot(-ref_normal, ref_dir), 0.05);
++	float ref_path = refraction_thickness / ref_cos;
++	vec3 ref_exit = VERTEX + ref_dir * ref_path;
++	vec4 ref_clip = PROJECTION_MATRIX * vec4(ref_exit, 1.0);
++	vec2 ref_ofs = clamp(ref_clip.xy / ref_clip.w * 0.5 + 0.5, vec2(0.0), vec2(1.0));
++
++	float refraction_depth_tex = textureLod(depth_texture, ref_ofs, 0.0).r;
++	vec4 ndc = OUTPUT_IS_SRGB ? vec4(vec3(ref_ofs, refraction_depth_tex) * 2.0 - 1.0, 1.0) : vec4(ref_ofs * 2.0 - 1.0, refraction_depth_tex, 1.0);
++	vec4 refraction_view_pos = INV_PROJECTION_MATRIX * ndc;
++	refraction_view_pos.xyz /= refraction_view_pos.w;
++	// Something in front of the surface at the refracted point: use the point behind the pixel instead.
++	ref_ofs = mix(SCREEN_UV, ref_ofs, smoothstep(0.0, 0.05, VERTEX.z - refraction_view_pos.z));
++
++	vec3 ref_sigma = -log(max(refraction_absorption_color.rgb, vec3(1e-4))) / max(refraction_absorption_distance, 1e-4);
++	vec3 ref_transmittance = exp(-ref_sigma * ref_path);
++	float ref_f0 = (refraction_ior - 1.0) / (refraction_ior + 1.0);
++	ref_f0 *= ref_f0;
++	float ref_fresnel = ref_f0 + (1.0 - ref_f0) * pow(1.0 - clamp(dot(ref_normal, ref_view), 0.0, 1.0), 5.0);
++	EMISSION += textureLod(screen_texture, ref_ofs, ROUGHNESS * 8.0).rgb * ref_transmittance * ALBEDO * (1.0 - ref_fresnel) * ref_amount * EXPOSURE;
++	ALBEDO *= 1.0 - ref_amount;
++	// The specular reflection of the interface follows the index of refraction (F0 = 0.16 * specular^2).
++	SPECULAR = mix(SPECULAR, clamp(sqrt(ref_f0 / 0.16), 0.0, 1.0), ref_amount);
++	// Force transparency on the material (required for refraction).
++	ALPHA = 1.0;
++)";
+ 		} else {
+-			code += "	vec2 ref_ofs = SCREEN_UV - ref_normal.xy * dot(texture(texture_refraction, base_uv), refraction_texture_channel) * refraction;\n";
+-		}
+-		code += R"(
++			if (flags[FLAG_UV1_USE_TRIPLANAR]) {
++				code += "	vec2 ref_ofs = SCREEN_UV - ref_normal.xy * dot(triplanar_texture(texture_refraction, uv1_power_normal, uv1_triplanar_pos), refraction_texture_channel) * refraction;\n";
++			} else {
++				code += "	vec2 ref_ofs = SCREEN_UV - ref_normal.xy * dot(texture(texture_refraction, base_uv), refraction_texture_channel) * refraction;\n";
++			}
++			code += R"(
+ 	float ref_amount = 1.0 - albedo.a * albedo_tex.a;
+ 
+ 	float refraction_depth_tex = textureLod(depth_texture, ref_ofs, 0.0).r;
+@@ -1854,6 +1925,7 @@ void fragment() {)";
+ 	// Force transparency on the material (required for refraction).
+ 	ALPHA = 1.0;
+ )";
++		}
+ 
+ 	} else if (transparency != TRANSPARENCY_DISABLED || flags[FLAG_USE_SHADOW_TO_OPACITY] || (distance_fade == DISTANCE_FADE_PIXEL_ALPHA) || proximity_fade_enabled) {
+ 		code += "	ALPHA *= albedo.a * albedo_tex.a;\n";
+@@ -1942,6 +2014,31 @@ void fragment() {)";
+ )";
+ 	}
+ 
++	if (features[FEATURE_SHEEN]) {
++		code += "\n	// Sheen: Enabled (Mariner M6)\n";
++		if (flags[FLAG_UV1_USE_TRIPLANAR]) {
++			code += "	vec4 sheen_tex = triplanar_texture(texture_sheen, uv1_power_normal, uv1_triplanar_pos);\n";
++		} else {
++			code += "	vec4 sheen_tex = texture(texture_sheen, base_uv);\n";
++		}
++		code += R"(	SHEEN = sheen_color.rgb * sheen_tex.rgb;
++	SHEEN_ROUGHNESS = sheen_roughness * sheen_tex.a;
++)";
++	}
++
++	if (features[FEATURE_IRIDESCENCE]) {
++		code += "\n	// Iridescence: Enabled (Mariner F5)\n";
++		if (flags[FLAG_UV1_USE_TRIPLANAR]) {
++			code += "	vec2 iridescence_tex = triplanar_texture(texture_iridescence, uv1_power_normal, uv1_triplanar_pos).rg;\n";
++		} else {
++			code += "	vec2 iridescence_tex = texture(texture_iridescence, base_uv).rg;\n";
++		}
++		code += R"(	IRIDESCENCE = iridescence * iridescence_tex.r;
++	IRIDESCENCE_IOR = iridescence_ior;
++	IRIDESCENCE_THICKNESS = mix(iridescence_thickness_min, iridescence_thickness_max, iridescence_tex.g);
++)";
++	}
++
+ 	if (features[FEATURE_ANISOTROPY]) {
+ 		code += R"(
+ 	// Anisotropy: Enabled
+@@ -2080,8 +2177,21 @@ void fragment() {)";
+ 				break; // Internal value, skip.
+ 		}
+ 
+-		code += R"(	vec3 detail_norm = mix(NORMAL_MAP, detail_norm_tex.rgb, detail_tex.a);
+-	NORMAL_MAP = mix(NORMAL_MAP, detail_norm, detail_mask_tex.r);
++		if (detail_normal_rnm) {
++			// Mariner M4: reoriented normal mapping (Barre-Brisebois and Hill 2012): the detail normal is rotated onto the
++			// base normal instead of being averaged with it, so the base relief keeps its depth under the detail.
++			code += R"(	vec3 rnm_t = vec3(NORMAL_MAP.xy * 2.0 - 1.0, 0.0);
++	rnm_t.z = sqrt(max(0.0, 1.0 - dot(rnm_t.xy, rnm_t.xy))) + 1.0;
++	vec3 rnm_u = vec3(detail_norm_tex.xy * 2.0 - 1.0, 0.0);
++	rnm_u.z = sqrt(max(0.0, 1.0 - dot(rnm_u.xy, rnm_u.xy)));
++	rnm_u.xy = -rnm_u.xy;
++	vec3 rnm = normalize(rnm_t * dot(rnm_t, rnm_u) / rnm_t.z - rnm_u);
++	vec3 detail_norm = mix(NORMAL_MAP, rnm * 0.5 + 0.5, detail_tex.a);
++)";
++		} else {
++			code += "	vec3 detail_norm = mix(NORMAL_MAP, detail_norm_tex.rgb, detail_tex.a);\n";
++		}
++		code += R"(	NORMAL_MAP = mix(NORMAL_MAP, detail_norm, detail_mask_tex.r);
+ 	ALBEDO.rgb = mix(ALBEDO.rgb, detail, detail_mask_tex.r);
+ )";
+ 	}
+@@ -2686,6 +2796,13 @@ void BaseMaterial3D::_validate_property(PropertyInfo &p_property) const {
+ 		p_property.usage = PROPERTY_USAGE_NO_EDITOR;
+ 	}
+ 
++	if ((p_property.name == "refraction_ior" || p_property.name == "refraction_thickness" || p_property.name.begins_with("refraction_absorption")) && !refraction_physical) {
++		p_property.usage = PROPERTY_USAGE_NO_EDITOR; // Mariner F6.
++	}
++	if ((p_property.name == "refraction_scale" || p_property.name == "refraction_texture" || p_property.name == "refraction_texture_channel") && refraction_physical) {
++		p_property.usage = PROPERTY_USAGE_NO_EDITOR;
++	}
++
+ 	if (Engine::get_singleton()->is_editor_hint()) {
+ 		if (p_property.name == "depth_test" && flags[FLAG_DISABLE_DEPTH_TEST]) {
+ 			p_property.usage = PROPERTY_USAGE_NO_EDITOR;
+@@ -2762,6 +2879,10 @@ void BaseMaterial3D::_validate_property(PropertyInfo &p_property) const {
+ 			p_property.usage = PROPERTY_USAGE_NONE;
+ 		}
+ 
++		if (p_property.name.begins_with("sheen") || p_property.name.begins_with("iridescence")) {
++			p_property.usage = PROPERTY_USAGE_NONE; // Mariner M6, F5.
++		}
++
+ 		if (p_property.name.begins_with("normal")) {
+ 			p_property.usage = PROPERTY_USAGE_NONE;
+ 		}
+@@ -2901,6 +3022,141 @@ float BaseMaterial3D::get_heightmap_self_shadow_strength() const {
+ 	return heightmap_self_shadow_strength;
+ }
+ 
++// Mariner M6, F5, F6, M4.
++
++void BaseMaterial3D::set_sheen_color(const Color &p_value) {
++	sheen_color = p_value;
++	_material_set_param(shader_names->sheen_color, sheen_color);
++}
++
++Color BaseMaterial3D::get_sheen_color() const {
++	return sheen_color;
++}
++
++void BaseMaterial3D::set_sheen_roughness(float p_value) {
++	sheen_roughness = CLAMP(p_value, float(0), float(1));
++	_material_set_param(shader_names->sheen_roughness, sheen_roughness);
++}
++
++float BaseMaterial3D::get_sheen_roughness() const {
++	return sheen_roughness;
++}
++
++void BaseMaterial3D::set_iridescence(float p_value) {
++	iridescence = CLAMP(p_value, float(0), float(1));
++	_material_set_param(shader_names->iridescence, iridescence);
++}
++
++float BaseMaterial3D::get_iridescence() const {
++	return iridescence;
++}
++
++void BaseMaterial3D::set_iridescence_ior(float p_value) {
++	iridescence_ior = CLAMP(p_value, float(1.0), float(2.333));
++	_material_set_param(shader_names->iridescence_ior, iridescence_ior);
++}
++
++float BaseMaterial3D::get_iridescence_ior() const {
++	return iridescence_ior;
++}
++
++void BaseMaterial3D::set_iridescence_thickness_min(float p_value) {
++	iridescence_thickness_min = CLAMP(p_value, float(0), float(1200));
++	_material_set_param(shader_names->iridescence_thickness_min, iridescence_thickness_min);
++}
++
++float BaseMaterial3D::get_iridescence_thickness_min() const {
++	return iridescence_thickness_min;
++}
++
++void BaseMaterial3D::set_iridescence_thickness_max(float p_value) {
++	iridescence_thickness_max = CLAMP(p_value, float(0), float(1200));
++	_material_set_param(shader_names->iridescence_thickness_max, iridescence_thickness_max);
++}
++
++float BaseMaterial3D::get_iridescence_thickness_max() const {
++	return iridescence_thickness_max;
++}
++
++void BaseMaterial3D::set_refraction_ior(float p_value) {
++	refraction_ior = CLAMP(p_value, float(1.0), float(3.0));
++	_material_set_param(shader_names->refraction_ior, refraction_ior);
++}
++
++float BaseMaterial3D::get_refraction_ior() const {
++	return refraction_ior;
++}
++
++void BaseMaterial3D::set_refraction_thickness(float p_value) {
++	refraction_thickness = CLAMP(p_value, float(0), float(1000));
++	_material_set_param(shader_names->refraction_thickness, refraction_thickness);
++}
++
++float BaseMaterial3D::get_refraction_thickness() const {
++	return refraction_thickness;
++}
++
++void BaseMaterial3D::set_refraction_absorption_color(const Color &p_value) {
++	refraction_absorption_color = p_value;
++	_material_set_param(shader_names->refraction_absorption_color, refraction_absorption_color);
++}
++
++Color BaseMaterial3D::get_refraction_absorption_color() const {
++	return refraction_absorption_color;
++}
++
++void BaseMaterial3D::set_refraction_absorption_distance(float p_value) {
++	refraction_absorption_distance = CLAMP(p_value, float(0.001), float(100000));
++	_material_set_param(shader_names->refraction_absorption_distance, refraction_absorption_distance);
++}
++
++float BaseMaterial3D::get_refraction_absorption_distance() const {
++	return refraction_absorption_distance;
++}
++
++void BaseMaterial3D::set_refraction_physical(bool p_enable) {
++	refraction_physical = p_enable;
++	_queue_shader_change();
++	notify_property_list_changed();
++}
++
++bool BaseMaterial3D::is_refraction_physical() const {
++	return refraction_physical;
++}
++
++void BaseMaterial3D::set_detail_normal_rnm(bool p_enable) {
++	detail_normal_rnm = p_enable;
++	_queue_shader_change();
++	notify_property_list_changed();
++}
++
++bool BaseMaterial3D::is_detail_normal_rnm() const {
++	return detail_normal_rnm;
++}
++
++// Mariner M8: F0 of pure metals in linear Rec. 709, from measured spectral optical constants (as tabulated in
++// "Real-Time Rendering", 4th ed., table 9.2). Returned in sRGB, as albedo_color takes it (metallic = 1). Steel is
++// close to iron; oxidized or painted metal is not a metal for shading.
++Color BaseMaterial3D::get_metal_albedo(Metal p_metal) {
++	static const Color f0[METAL_MAX] = {
++		Color(0.913, 0.922, 0.924), // Aluminum
++		Color(0.910, 0.778, 0.423), // Brass
++		Color(0.549, 0.556, 0.554), // Chromium
++		Color(0.955, 0.638, 0.538), // Copper
++		Color(1.000, 0.782, 0.344), // Gold
++		Color(0.562, 0.565, 0.578), // Iron
++		Color(0.781, 0.780, 0.778), // Mercury
++		Color(0.660, 0.609, 0.526), // Nickel
++		Color(0.733, 0.697, 0.652), // Palladium
++		Color(0.673, 0.637, 0.585), // Platinum
++		Color(0.972, 0.960, 0.915), // Silver
++		Color(0.542, 0.497, 0.449), // Titanium
++		Color(0.664, 0.824, 0.850), // Zinc
++	};
++	ERR_FAIL_INDEX_V(p_metal, METAL_MAX, Color(1, 1, 1));
++	return f0[p_metal].linear_to_srgb();
++}
++
+ void BaseMaterial3D::set_heightmap_depth_offset(bool p_enable) {
+ 	heightmap_depth_offset = p_enable;
+ 	_queue_shader_change();
+@@ -3552,6 +3808,32 @@ void BaseMaterial3D::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("is_heightmap_self_shadow_enabled"), &BaseMaterial3D::is_heightmap_self_shadow_enabled);
+ 	ClassDB::bind_method(D_METHOD("set_heightmap_self_shadow_strength", "strength"), &BaseMaterial3D::set_heightmap_self_shadow_strength);
+ 	ClassDB::bind_method(D_METHOD("get_heightmap_self_shadow_strength"), &BaseMaterial3D::get_heightmap_self_shadow_strength);
++	ClassDB::bind_static_method("BaseMaterial3D", D_METHOD("get_metal_albedo", "metal"), &BaseMaterial3D::get_metal_albedo); // Mariner M8.
++	// Mariner M6, F5, F6, M4.
++	ClassDB::bind_method(D_METHOD("set_sheen_color", "value"), &BaseMaterial3D::set_sheen_color);
++	ClassDB::bind_method(D_METHOD("get_sheen_color"), &BaseMaterial3D::get_sheen_color);
++	ClassDB::bind_method(D_METHOD("set_sheen_roughness", "value"), &BaseMaterial3D::set_sheen_roughness);
++	ClassDB::bind_method(D_METHOD("get_sheen_roughness"), &BaseMaterial3D::get_sheen_roughness);
++	ClassDB::bind_method(D_METHOD("set_iridescence", "value"), &BaseMaterial3D::set_iridescence);
++	ClassDB::bind_method(D_METHOD("get_iridescence"), &BaseMaterial3D::get_iridescence);
++	ClassDB::bind_method(D_METHOD("set_iridescence_ior", "value"), &BaseMaterial3D::set_iridescence_ior);
++	ClassDB::bind_method(D_METHOD("get_iridescence_ior"), &BaseMaterial3D::get_iridescence_ior);
++	ClassDB::bind_method(D_METHOD("set_iridescence_thickness_min", "value"), &BaseMaterial3D::set_iridescence_thickness_min);
++	ClassDB::bind_method(D_METHOD("get_iridescence_thickness_min"), &BaseMaterial3D::get_iridescence_thickness_min);
++	ClassDB::bind_method(D_METHOD("set_iridescence_thickness_max", "value"), &BaseMaterial3D::set_iridescence_thickness_max);
++	ClassDB::bind_method(D_METHOD("get_iridescence_thickness_max"), &BaseMaterial3D::get_iridescence_thickness_max);
++	ClassDB::bind_method(D_METHOD("set_refraction_ior", "value"), &BaseMaterial3D::set_refraction_ior);
++	ClassDB::bind_method(D_METHOD("get_refraction_ior"), &BaseMaterial3D::get_refraction_ior);
++	ClassDB::bind_method(D_METHOD("set_refraction_thickness", "value"), &BaseMaterial3D::set_refraction_thickness);
++	ClassDB::bind_method(D_METHOD("get_refraction_thickness"), &BaseMaterial3D::get_refraction_thickness);
++	ClassDB::bind_method(D_METHOD("set_refraction_absorption_color", "value"), &BaseMaterial3D::set_refraction_absorption_color);
++	ClassDB::bind_method(D_METHOD("get_refraction_absorption_color"), &BaseMaterial3D::get_refraction_absorption_color);
++	ClassDB::bind_method(D_METHOD("set_refraction_absorption_distance", "value"), &BaseMaterial3D::set_refraction_absorption_distance);
++	ClassDB::bind_method(D_METHOD("get_refraction_absorption_distance"), &BaseMaterial3D::get_refraction_absorption_distance);
++	ClassDB::bind_method(D_METHOD("set_refraction_physical", "enable"), &BaseMaterial3D::set_refraction_physical);
++	ClassDB::bind_method(D_METHOD("is_refraction_physical"), &BaseMaterial3D::is_refraction_physical);
++	ClassDB::bind_method(D_METHOD("set_detail_normal_rnm", "enable"), &BaseMaterial3D::set_detail_normal_rnm);
++	ClassDB::bind_method(D_METHOD("is_detail_normal_rnm"), &BaseMaterial3D::is_detail_normal_rnm);
+ 	ClassDB::bind_method(D_METHOD("set_heightmap_depth_offset", "enable"), &BaseMaterial3D::set_heightmap_depth_offset);
+ 	ClassDB::bind_method(D_METHOD("is_heightmap_depth_offset_enabled"), &BaseMaterial3D::is_heightmap_depth_offset_enabled);
+ 	ClassDB::bind_method(D_METHOD("set_heightmap_deep_parallax", "enable"), &BaseMaterial3D::set_heightmap_deep_parallax);
+@@ -3719,6 +4001,22 @@ void BaseMaterial3D::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "clearcoat_roughness", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_clearcoat_roughness", "get_clearcoat_roughness");
+ 	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "clearcoat_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_CLEARCOAT);
+ 
++	// Mariner M6.
++	ADD_GROUP("Sheen", "sheen_");
++	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "sheen_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_SHEEN);
++	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "sheen_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_sheen_color", "get_sheen_color");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "sheen_roughness", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_sheen_roughness", "get_sheen_roughness");
++	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "sheen_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_SHEEN);
++
++	// Mariner F5.
++	ADD_GROUP("Iridescence", "iridescence_");
++	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "iridescence_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_IRIDESCENCE);
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "iridescence", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_iridescence", "get_iridescence");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "iridescence_ior", PROPERTY_HINT_RANGE, "1,2.333,0.01"), "set_iridescence_ior", "get_iridescence_ior");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "iridescence_thickness_min", PROPERTY_HINT_RANGE, "0,1200,1,suffix:nm"), "set_iridescence_thickness_min", "get_iridescence_thickness_min");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "iridescence_thickness_max", PROPERTY_HINT_RANGE, "0,1200,1,suffix:nm"), "set_iridescence_thickness_max", "get_iridescence_thickness_max");
++	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "iridescence_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_IRIDESCENCE);
++
+ 	ADD_GROUP("Anisotropy", "anisotropy_");
+ 	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "anisotropy_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_ANISOTROPY);
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "anisotropy", PROPERTY_HINT_RANGE, "-1,1,0.01"), "set_anisotropy", "get_anisotropy");
+@@ -3768,6 +4066,12 @@ void BaseMaterial3D::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "refraction_scale", PROPERTY_HINT_RANGE, "-1,1,0.01"), "set_refraction", "get_refraction");
+ 	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "refraction_texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_REFRACTION);
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "refraction_texture_channel", PROPERTY_HINT_ENUM, "Red,Green,Blue,Alpha,Gray"), "set_refraction_texture_channel", "get_refraction_texture_channel");
++	// Mariner F6.
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "refraction_physical"), "set_refraction_physical", "is_refraction_physical");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "refraction_ior", PROPERTY_HINT_RANGE, "1,3,0.01"), "set_refraction_ior", "get_refraction_ior");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "refraction_thickness", PROPERTY_HINT_RANGE, "0,1,0.001,or_greater,suffix:m"), "set_refraction_thickness", "get_refraction_thickness");
++	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "refraction_absorption_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_refraction_absorption_color", "get_refraction_absorption_color");
++	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "refraction_absorption_distance", PROPERTY_HINT_RANGE, "0.001,10,0.001,or_greater,suffix:m"), "set_refraction_absorption_distance", "get_refraction_absorption_distance");
+ 
+ 	ADD_GROUP("Detail", "detail_");
+ 	ADD_PROPERTYI(PropertyInfo(Variant::BOOL, "detail_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_feature", "get_feature", FEATURE_DETAIL);
+@@ -3776,6 +4080,7 @@ void BaseMaterial3D::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "detail_uv_layer", PROPERTY_HINT_ENUM, "UV1,UV2"), "set_detail_uv", "get_detail_uv");
+ 	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "detail_albedo", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_DETAIL_ALBEDO);
+ 	ADD_PROPERTYI(PropertyInfo(Variant::OBJECT, "detail_normal", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture", TEXTURE_DETAIL_NORMAL);
++	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "detail_normal_rnm"), "set_detail_normal_rnm", "is_detail_normal_rnm"); // Mariner M4.
+ 
+ 	ADD_GROUP("UV1", "uv1_");
+ 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "uv1_scale", PROPERTY_HINT_LINK), "set_uv1_scale", "get_uv1_scale");
+@@ -3850,6 +4155,8 @@ void BaseMaterial3D::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(TEXTURE_EMISSION);
+ 	BIND_ENUM_CONSTANT(TEXTURE_NORMAL);
+ 	BIND_ENUM_CONSTANT(TEXTURE_BENT_NORMAL);
++	BIND_ENUM_CONSTANT(TEXTURE_SHEEN);
++	BIND_ENUM_CONSTANT(TEXTURE_IRIDESCENCE);
+ 	BIND_ENUM_CONSTANT(TEXTURE_RIM);
+ 	BIND_ENUM_CONSTANT(TEXTURE_CLEARCOAT);
+ 	BIND_ENUM_CONSTANT(TEXTURE_FLOWMAP);
+@@ -3901,8 +4208,25 @@ void BaseMaterial3D::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(FEATURE_REFRACTION);
+ 	BIND_ENUM_CONSTANT(FEATURE_DETAIL);
+ 	BIND_ENUM_CONSTANT(FEATURE_BENT_NORMAL_MAPPING);
++	BIND_ENUM_CONSTANT(FEATURE_SHEEN);
++	BIND_ENUM_CONSTANT(FEATURE_IRIDESCENCE);
+ 	BIND_ENUM_CONSTANT(FEATURE_MAX);
+ 
++	BIND_ENUM_CONSTANT(METAL_ALUMINUM);
++	BIND_ENUM_CONSTANT(METAL_BRASS);
++	BIND_ENUM_CONSTANT(METAL_CHROMIUM);
++	BIND_ENUM_CONSTANT(METAL_COPPER);
++	BIND_ENUM_CONSTANT(METAL_GOLD);
++	BIND_ENUM_CONSTANT(METAL_IRON);
++	BIND_ENUM_CONSTANT(METAL_MERCURY);
++	BIND_ENUM_CONSTANT(METAL_NICKEL);
++	BIND_ENUM_CONSTANT(METAL_PALLADIUM);
++	BIND_ENUM_CONSTANT(METAL_PLATINUM);
++	BIND_ENUM_CONSTANT(METAL_SILVER);
++	BIND_ENUM_CONSTANT(METAL_TITANIUM);
++	BIND_ENUM_CONSTANT(METAL_ZINC);
++	BIND_ENUM_CONSTANT(METAL_MAX);
++
+ 	BIND_ENUM_CONSTANT(BLEND_MODE_MIX);
+ 	BIND_ENUM_CONSTANT(BLEND_MODE_ADD);
+ 	BIND_ENUM_CONSTANT(BLEND_MODE_SUB);
+@@ -4020,6 +4344,17 @@ BaseMaterial3D::BaseMaterial3D(bool p_orm) :
+ 	set_transmittance_depth(0.1);
+ 	set_transmittance_boost(0.0);
+ 	set_refraction(0.05);
++	// Mariner M6, F5, F6.
++	set_sheen_color(Color(1, 1, 1));
++	set_sheen_roughness(0.5);
++	set_iridescence(1.0);
++	set_iridescence_ior(1.3);
++	set_iridescence_thickness_min(100.0);
++	set_iridescence_thickness_max(400.0);
++	set_refraction_ior(1.5);
++	set_refraction_thickness(0.05);
++	set_refraction_absorption_color(Color(1, 1, 1));
++	set_refraction_absorption_distance(1.0);
+ 	set_point_size(1);
+ 	set_uv1_offset(Vector3(0, 0, 0));
+ 	set_uv1_scale(Vector3(1, 1, 1));
+diff --git a/scene/resources/material.h b/scene/resources/material.h
+index 52860e773..a411943e7 100644
+--- a/scene/resources/material.h
++++ b/scene/resources/material.h
+@@ -164,6 +164,8 @@ public:
+ 		TEXTURE_DETAIL_NORMAL,
+ 		TEXTURE_ORM,
+ 		TEXTURE_BENT_NORMAL,
++		TEXTURE_SHEEN, // Mariner M6.
++		TEXTURE_IRIDESCENCE, // Mariner F5.
+ 		TEXTURE_MAX
+ 	};
+ 
+@@ -206,6 +208,24 @@ public:
+ 		SHADING_MODE_MAX
+ 	};
+ 
++	// Mariner M8: measured reflectance at normal incidence (F0) of pure metals, see get_metal_albedo().
++	enum Metal {
++		METAL_ALUMINUM,
++		METAL_BRASS,
++		METAL_CHROMIUM,
++		METAL_COPPER,
++		METAL_GOLD,
++		METAL_IRON,
++		METAL_MERCURY,
++		METAL_NICKEL,
++		METAL_PALLADIUM,
++		METAL_PLATINUM,
++		METAL_SILVER,
++		METAL_TITANIUM,
++		METAL_ZINC,
++		METAL_MAX
++	};
++
+ 	enum Feature {
+ 		FEATURE_EMISSION,
+ 		FEATURE_NORMAL_MAPPING,
+@@ -220,6 +240,8 @@ public:
+ 		FEATURE_REFRACTION,
+ 		FEATURE_DETAIL,
+ 		FEATURE_BENT_NORMAL_MAPPING,
++		FEATURE_SHEEN, // Mariner M6.
++		FEATURE_IRIDESCENCE, // Mariner F5.
+ 		FEATURE_MAX
+ 	};
+ 
+@@ -388,6 +410,8 @@ private:
+ 		uint64_t orm : 1;
+ 		uint64_t heightmap_self_shadow : 1; // Mariner E16.
+ 		uint64_t heightmap_depth_offset : 1;
++		uint64_t refraction_physical : 1; // Mariner F6.
++		uint64_t detail_normal_rnm : 1; // Mariner M4.
+ 
+ 		// flag bitfield
+ 		uint32_t feature_mask;
+@@ -444,6 +468,8 @@ private:
+ 		mk.orm = orm;
+ 		mk.heightmap_self_shadow = heightmap_self_shadow;
+ 		mk.heightmap_depth_offset = heightmap_depth_offset;
++		mk.refraction_physical = refraction_physical;
++		mk.detail_normal_rnm = detail_normal_rnm;
+ 
+ 		mk.stencil_mode = stencil_mode;
+ 		mk.stencil_flags = stencil_flags;
+@@ -497,6 +523,17 @@ private:
+ 		StringName heightmap_max_layers;
+ 		StringName heightmap_flip;
+ 		StringName heightmap_self_shadow_strength; // Mariner E16.
++		// Mariner M6, F5, F6.
++		StringName sheen_color;
++		StringName sheen_roughness;
++		StringName iridescence;
++		StringName iridescence_ior;
++		StringName iridescence_thickness_min;
++		StringName iridescence_thickness_max;
++		StringName refraction_ior;
++		StringName refraction_thickness;
++		StringName refraction_absorption_color;
++		StringName refraction_absorption_distance;
+ 		StringName uv1_blend_sharpness;
+ 		StringName uv2_blend_sharpness;
+ 		StringName grow;
+@@ -595,6 +632,19 @@ private:
+ 	bool heightmap_self_shadow = false;
+ 	float heightmap_self_shadow_strength = 1.0;
+ 	bool heightmap_depth_offset = false;
++	// Mariner M6, F5, F6, M4.
++	Color sheen_color = Color(1, 1, 1);
++	float sheen_roughness = 0.5;
++	float iridescence = 1.0;
++	float iridescence_ior = 1.3;
++	float iridescence_thickness_min = 100.0;
++	float iridescence_thickness_max = 400.0;
++	float refraction_ior = 1.5;
++	float refraction_thickness = 0.05;
++	Color refraction_absorption_color = Color(1, 1, 1);
++	float refraction_absorption_distance = 1.0;
++	bool refraction_physical = false;
++	bool detail_normal_rnm = false;
+ 
+ 	bool proximity_fade_enabled = false;
+ 	float proximity_fade_distance = 0.0f;
+@@ -713,7 +763,33 @@ public:
+ 
+ 	void set_heightmap_self_shadow(bool p_enable);
+ 	bool is_heightmap_self_shadow_enabled() const;
++	static Color get_metal_albedo(Metal p_metal); // Mariner M8.
+ 	void set_heightmap_self_shadow_strength(float p_strength);
++	// Mariner M6, F5, F6, M4.
++	void set_sheen_color(const Color &p_value);
++	Color get_sheen_color() const;
++	void set_sheen_roughness(float p_value);
++	float get_sheen_roughness() const;
++	void set_iridescence(float p_value);
++	float get_iridescence() const;
++	void set_iridescence_ior(float p_value);
++	float get_iridescence_ior() const;
++	void set_iridescence_thickness_min(float p_value);
++	float get_iridescence_thickness_min() const;
++	void set_iridescence_thickness_max(float p_value);
++	float get_iridescence_thickness_max() const;
++	void set_refraction_ior(float p_value);
++	float get_refraction_ior() const;
++	void set_refraction_thickness(float p_value);
++	float get_refraction_thickness() const;
++	void set_refraction_absorption_color(const Color &p_value);
++	Color get_refraction_absorption_color() const;
++	void set_refraction_absorption_distance(float p_value);
++	float get_refraction_absorption_distance() const;
++	void set_refraction_physical(bool p_enable);
++	bool is_refraction_physical() const;
++	void set_detail_normal_rnm(bool p_enable);
++	bool is_detail_normal_rnm() const;
+ 	float get_heightmap_self_shadow_strength() const;
+ 	void set_heightmap_depth_offset(bool p_enable);
+ 	bool is_heightmap_depth_offset_enabled() const;
+@@ -910,6 +986,7 @@ VARIANT_ENUM_CAST(BaseMaterial3D::Transparency)
+ VARIANT_ENUM_CAST(BaseMaterial3D::AlphaAntiAliasing)
+ VARIANT_ENUM_CAST(BaseMaterial3D::DetailUV)
+ VARIANT_ENUM_CAST(BaseMaterial3D::Feature)
++VARIANT_ENUM_CAST(BaseMaterial3D::Metal)
+ VARIANT_ENUM_CAST(BaseMaterial3D::BlendMode)
+ VARIANT_ENUM_CAST(BaseMaterial3D::DepthDrawMode)
+ VARIANT_ENUM_CAST(BaseMaterial3D::DepthTest)
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 924e9756c..865010dfd 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -782,6 +782,14 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
+ 
+ 	float luminance_multiplier = rd.is_valid() ? rd->get_luminance_multiplier() : 1.0;
+ 
++	{
++		// Mariner F4.
++		float limiter_scale = 1.0f;
++		if (rd.is_valid() && RSE::scaling_3d_mode_type(rd->get_scaling_3d_mode()) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL && rd->get_target_size().x > 0) {
++			limiter_scale = MIN(1.0f, float(rd->get_internal_size().x) / float(rd->get_target_size().x));
++		}
++		p_render_data->scene_data->roughness_limiter_resolution_scale = limiter_scale;
++	}
+ 	p_render_data->scene_data->update_ubo(scene_state.uniform_buffers[uniform_buffer_index], get_debug_draw_mode(), env, reflection_probe_instance, p_render_data->camera_attributes, p_pancake_shadows, p_screen_size, p_viewport_size, p_default_bg_color, luminance_multiplier, p_opaque_render_buffers, p_apply_alpha_multiplier);
+ 
+ 	// now do implementation UBO
+@@ -3556,7 +3564,7 @@ static void _set_section_lods(RendererRD::MultiMeshShadowCull::SectionData &r_da
+ 	}
+ 	memcpy(r_data.lod_counts, p_lod_counts, sizeof(uint32_t) * Cull::MAX_LOD_BUCKETS * Cull::MAX_LOD_SURFACES);
+ 	r_data.info[0] = p_limits.size() + 1;
+-	r_data.info[1] |= Cull::SECTION_LOD | (p_orthogonal ? Cull::SECTION_LOD_ORTHOGONAL : 0);
++	r_data.info[1] |= uint32_t(Cull::SECTION_LOD) | (p_orthogonal ? uint32_t(Cull::SECTION_LOD_ORTHOGONAL) : 0u);
+ }
+ 
+ // Mariner E25a: indirect multimeshes with view culling (MultiMesh / RenderingServer.multimesh_set_indirect_view_culling,
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+index 2a3d749a9..f9fa64a97 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+@@ -776,6 +776,12 @@ void SceneShaderForwardClustered::init(const String p_defines) {
+ 		actions.renames["RIM_TINT"] = "rim_tint";
+ 		actions.renames["CLEARCOAT"] = "clearcoat";
+ 		actions.renames["CLEARCOAT_ROUGHNESS"] = "clearcoat_roughness";
++		// Mariner M6, F5.
++		actions.renames["SHEEN"] = "sheen_color";
++		actions.renames["SHEEN_ROUGHNESS"] = "sheen_roughness";
++		actions.renames["IRIDESCENCE"] = "iridescence";
++		actions.renames["IRIDESCENCE_IOR"] = "iridescence_ior";
++		actions.renames["IRIDESCENCE_THICKNESS"] = "iridescence_thickness";
+ 		actions.renames["ANISOTROPY"] = "anisotropy";
+ 		actions.renames["ANISOTROPY_FLOW"] = "anisotropy_flow";
+ 		actions.renames["SSS_STRENGTH"] = "sss_strength";
+@@ -835,6 +841,11 @@ void SceneShaderForwardClustered::init(const String p_defines) {
+ 		actions.usage_defines["RIM_TINT"] = "@RIM";
+ 		actions.usage_defines["CLEARCOAT"] = "#define LIGHT_CLEARCOAT_USED\n";
+ 		actions.usage_defines["CLEARCOAT_ROUGHNESS"] = "@CLEARCOAT";
++		actions.usage_defines["SHEEN"] = "#define LIGHT_SHEEN_USED\n"; // Mariner M6.
++		actions.usage_defines["SHEEN_ROUGHNESS"] = "@SHEEN";
++		actions.usage_defines["IRIDESCENCE"] = "#define LIGHT_IRIDESCENCE_USED\n"; // Mariner F5.
++		actions.usage_defines["IRIDESCENCE_IOR"] = "@IRIDESCENCE";
++		actions.usage_defines["IRIDESCENCE_THICKNESS"] = "@IRIDESCENCE";
+ 		actions.usage_defines["ANISOTROPY"] = "#define LIGHT_ANISOTROPY_USED\n";
+ 		actions.usage_defines["ANISOTROPY_FLOW"] = "@ANISOTROPY";
+ 		actions.usage_defines["AO"] = "#define AO_USED\n";
+diff --git a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
+index 5717b6283..e9e9c573b 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
++++ b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
+@@ -2375,6 +2375,15 @@ void RenderForwardMobile::_setup_environment(const RenderDataRD *p_render_data,
+ 
+ 	// Start a new setup.
+ 	scene_state.uniform_buffers.prepare_for_upload();
++	{
++		// Mariner F4.
++		float limiter_scale = 1.0f;
++		const Ref<RenderSceneBuffersRD> &rb = p_render_data->render_buffers;
++		if (rb.is_valid() && RSE::scaling_3d_mode_type(rb->get_scaling_3d_mode()) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL && rb->get_target_size().x > 0) {
++			limiter_scale = MIN(1.0f, float(rb->get_internal_size().x) / float(rb->get_target_size().x));
++		}
++		p_render_data->scene_data->roughness_limiter_resolution_scale = limiter_scale;
++	}
+ 	p_render_data->scene_data->update_ubo(scene_state.uniform_buffers.get_for_upload(0u), get_debug_draw_mode(), env, reflection_probe_instance, p_render_data->camera_attributes, p_pancake_shadows, p_screen_size, p_viewport_size, p_default_bg_color, luminance_multiplier, p_opaque_render_buffers, false);
+ }
+ 
+diff --git a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+index 916813e1d..4ed9751cd 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
++++ b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+@@ -703,6 +703,12 @@ void SceneShaderForwardMobile::init(const String p_defines) {
+ 		actions.renames["RIM_TINT"] = "rim_tint_highp";
+ 		actions.renames["CLEARCOAT"] = "clearcoat_highp";
+ 		actions.renames["CLEARCOAT_ROUGHNESS"] = "clearcoat_roughness_highp";
++		// Mariner M6, F5.
++		actions.renames["SHEEN"] = "sheen_color";
++		actions.renames["SHEEN_ROUGHNESS"] = "sheen_roughness";
++		actions.renames["IRIDESCENCE"] = "iridescence";
++		actions.renames["IRIDESCENCE_IOR"] = "iridescence_ior";
++		actions.renames["IRIDESCENCE_THICKNESS"] = "iridescence_thickness";
+ 		actions.renames["ANISOTROPY"] = "anisotropy_highp";
+ 		actions.renames["ANISOTROPY_FLOW"] = "anisotropy_flow_highp";
+ 		actions.renames["SSS_STRENGTH"] = "sss_strength_highp";
+@@ -762,6 +768,11 @@ void SceneShaderForwardMobile::init(const String p_defines) {
+ 		actions.usage_defines["RIM_TINT"] = "@RIM";
+ 		actions.usage_defines["CLEARCOAT"] = "#define LIGHT_CLEARCOAT_USED\n";
+ 		actions.usage_defines["CLEARCOAT_ROUGHNESS"] = "@CLEARCOAT";
++		actions.usage_defines["SHEEN"] = "#define LIGHT_SHEEN_USED\n"; // Mariner M6.
++		actions.usage_defines["SHEEN_ROUGHNESS"] = "@SHEEN";
++		actions.usage_defines["IRIDESCENCE"] = "#define LIGHT_IRIDESCENCE_USED\n"; // Mariner F5.
++		actions.usage_defines["IRIDESCENCE_IOR"] = "@IRIDESCENCE";
++		actions.usage_defines["IRIDESCENCE_THICKNESS"] = "@IRIDESCENCE";
+ 		actions.usage_defines["ANISOTROPY"] = "#define LIGHT_ANISOTROPY_USED\n";
+ 		actions.usage_defines["ANISOTROPY_FLOW"] = "@ANISOTROPY";
+ 		actions.usage_defines["AO"] = "#define AO_USED\n";
+diff --git a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+index 306c0d7b5..01dfd40ef 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+@@ -1081,6 +1081,16 @@ layout(location = 2) out vec2 motion_vector;
+ 
+ #include "../scene_forward_aa_inc.glsl"
+ 
++// Mariner M6, F5: written by the material in every pass, read by the lights (scene_forward_lights_inc.glsl).
++#ifdef LIGHT_SHEEN_USED
++vec3 sheen_color = vec3(0.0);
++float sheen_roughness = 0.5;
++#endif
++#ifdef LIGHT_IRIDESCENCE_USED
++float iridescence = 0.0;
++#endif
++#define MARINER_MATERIAL_GLOBALS
++
+ #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
+ 
+ // Default to SPECULAR_SCHLICK_GGX.
+@@ -1244,6 +1254,10 @@ void fragment_shader(in SceneData scene_data) {
+ 	float rim_tint = 0.0;
+ 	float clearcoat = 0.0;
+ 	float clearcoat_roughness = 0.0;
++#ifdef LIGHT_IRIDESCENCE_USED
++	float iridescence_ior = 1.3; // Mariner F5.
++	float iridescence_thickness = 400.0;
++#endif
+ 	float anisotropy = 0.0;
+ 	vec2 anisotropy_flow = vec2(1.0, 0.0);
+ 	vec3 energy_compensation = vec3(1.0);
+@@ -2264,6 +2278,9 @@ void fragment_shader(in SceneData scene_data) {
+ 			indirect_specular_light *= specular_occlusion;
+ 		}
+ #endif // SPECULAR_OCCLUSION_DISABLED
++#ifdef LIGHT_SHEEN_USED
++		sheen_ambient = ambient_light; // Mariner M6.
++#endif
+ 		ambient_light *= albedo.rgb;
+ 
+ 		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSIL)) {
+@@ -2317,6 +2334,10 @@ void fragment_shader(in SceneData scene_data) {
+ 	//this saves some VGPRs
+ 	vec3 f0 = F0(metallic, specular, albedo);
+ 
++#ifdef LIGHT_IRIDESCENCE_USED
++	iridescence_fresnel = iridescence_fresnel_eval(iridescence_ior, clamp(dot(normal, view), 0.0001, 1.0), iridescence_thickness, f0); // Mariner F5.
++#endif
++
+ #ifdef LIGHT_CLEARCOAT_USED
+ 	// The base layer's f0 is computed assuming an interface from air to an IOR
+ 	// of 1.5, but the clear coat layer forms an interface from IOR 1.5 to IOR
+@@ -2339,7 +2360,12 @@ void fragment_shader(in SceneData scene_data) {
+ 
+ 		// cheap luminance approximation
+ 		float f90 = clamp(50.0 * f0.g, metallic, 1.0);
++#ifdef LIGHT_IRIDESCENCE_USED
++		// Mariner F5: the thin film's Fresnel already holds the angle; the split-sum scale stays.
++		indirect_specular_light *= energy_compensation * mix((f90 - f0) * envBRDF.x + f0 * envBRDF.y, iridescence_fresnel * envBRDF.y, iridescence);
++#else
+ 		indirect_specular_light *= energy_compensation * ((f90 - f0) * envBRDF.x + f0 * envBRDF.y);
++#endif
+ 
+ #ifdef LIGHT_CLEARCOAT_USED
+ 		float geo_NdotV = max(dot(geo_normal, view), 0.0001); // We want to use geometric normal, not normal_map
+@@ -3235,6 +3261,21 @@ void fragment_shader(in SceneData scene_data) {
+ 	diffuse_light *= 1.0 - metallic;
+ 	ambient_light *= 1.0 - metallic;
+ 
++#if defined(LIGHT_SHEEN_USED) && !defined(MODE_UNSHADED)
++	{
++		// Mariner M6: the sheen layer takes its directional albedo from the base layer (energy conservation, the cloth
++		// term of the DFG table), then adds its direct light and its ambient light (irradiance; the lobe is wide).
++		float sheen_e = min(prefiltered_dfg(sheen_roughness, clamp(dot(normal, view), 0.0001, 1.0)).z, 1.0);
++		float sheen_scaling = clamp(1.0 - max(sheen_color.r, max(sheen_color.g, sheen_color.b)) * sheen_e, 0.0, 1.0);
++		diffuse_light *= sheen_scaling;
++		ambient_light *= sheen_scaling;
++		direct_specular_light *= sheen_scaling;
++		indirect_specular_light *= sheen_scaling;
++		direct_specular_light += sheen_light * ao;
++		indirect_specular_light += sheen_ambient * sheen_color * sheen_e;
++	}
++#endif
++
+ #ifndef FOG_DISABLED
+ 	//restore fog
+ 	fog = vec4(unpackHalf2x16(fog_rg), unpackHalf2x16(fog_ba));
+diff --git a/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl b/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
+index 00a3a22cd..4fa22b15e 100644
+--- a/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
++++ b/servers/rendering/renderer_rd/shaders/forward_mobile/scene_forward_mobile.glsl
+@@ -1028,6 +1028,16 @@ layout(location = 0) out vec4 frag_color;
+ 
+ #include "../scene_forward_aa_inc.glsl"
+ 
++// Mariner M6, F5: written by the material in every pass, read by the lights (scene_forward_lights_inc.glsl).
++#ifdef LIGHT_SHEEN_USED
++vec3 sheen_color = vec3(0.0);
++float sheen_roughness = 0.5;
++#endif
++#ifdef LIGHT_IRIDESCENCE_USED
++float iridescence = 0.0;
++#endif
++#define MARINER_MATERIAL_GLOBALS
++
+ #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED) // && !defined(USE_VERTEX_LIGHTING)
+ 
+ // Default to SPECULAR_SCHLICK_GGX.
+@@ -1153,6 +1163,10 @@ void main() {
+ 	float rim_tint_highp = 0.0;
+ 	float clearcoat_highp = 0.0;
+ 	float clearcoat_roughness_highp = 0.0;
++#ifdef LIGHT_IRIDESCENCE_USED
++	float iridescence_ior = 1.3; // Mariner F5.
++	float iridescence_thickness = 400.0;
++#endif
+ 	float anisotropy_highp = 0.0;
+ 	vec2 anisotropy_flow_highp = vec2(1.0, 0.0);
+ #ifdef PREMUL_ALPHA_USED
+@@ -1291,8 +1305,8 @@ void main() {
+ 	hvec2 anisotropy_flow = hvec2(anisotropy_flow_highp);
+ 	half ao = half(ao_highp);
+ 	half ao_light_affect = half(ao_light_affect_highp);
+-#ifdef MICRO_SHADOWING
+-	micro_shadow_ao = ao; // Mariner M2.
++#if defined(MICRO_SHADOWING) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
++	micro_shadow_ao = ao; // Mariner M2 (the lights exist only in shaded colour passes).
+ #endif
+ 	half alpha = half(alpha_highp);
+ 	half normal_map_depth = half(normal_map_depth_highp);
+@@ -1876,6 +1890,9 @@ void main() {
+ 	indirect_specular_light *= specular_occlusion;
+ #endif // BENT_NORMAL_MAP_USED
+ #endif // USE_SPECULAR_OCCLUSION
++#ifdef LIGHT_SHEEN_USED
++	sheen_ambient = vec3(ambient_light); // Mariner M6.
++#endif
+ 	ambient_light *= albedo.rgb;
+ 
+ #endif // !AMBIENT_LIGHT_DISABLED
+@@ -1886,6 +1903,10 @@ void main() {
+ 	//this saves some VGPRs
+ 	hvec3 f0 = F0(metallic, specular, albedo);
+ 
++#ifdef LIGHT_IRIDESCENCE_USED
++	iridescence_fresnel = iridescence_fresnel_eval(iridescence_ior, clamp(dot(vec3(normal), vec3(view)), 0.0001, 1.0), iridescence_thickness, vec3(f0)); // Mariner F5.
++#endif
++
+ #ifdef LIGHT_CLEARCOAT_USED
+ 	// The base layer's f0 is computed assuming an interface from air to an IOR
+ 	// of 1.5, but the clear coat layer forms an interface from IOR 1.5 to IOR
+@@ -1912,7 +1933,11 @@ void main() {
+ 		half a004 = min(r.x * r.x, exp2(half(-9.28) * ndotv)) * r.x + r.y;
+ 		hvec2 env = hvec2(-1.04, 1.04) * a004 + r.zw;
+ 
++#ifdef LIGHT_IRIDESCENCE_USED
++		indirect_specular_light *= mix(env.x * f0 + env.y * clamp(half(50.0) * f0.g, metallic, half(1.0)), hvec3(iridescence_fresnel) * (env.x + env.y), half(iridescence)); // Mariner F5.
++#else
+ 		indirect_specular_light *= env.x * f0 + env.y * clamp(half(50.0) * f0.g, metallic, half(1.0));
++#endif
+ 
+ #ifdef LIGHT_CLEARCOAT_USED
+ 		half geo_NdotV = max(dot(geo_normal, view), half(0.0001)); // We want to use geometric normal, not normal_map
+@@ -2339,6 +2364,21 @@ void main() {
+ 	diffuse_light *= half(1.0) - metallic;
+ 	ambient_light *= half(1.0) - metallic;
+ 
++#if defined(LIGHT_SHEEN_USED) && !defined(MODE_UNSHADED)
++	{
++		// Mariner M6: as Forward+, with a fit of the cloth directional albedo instead of the DFG table (error < 0.16).
++		float sheen_nov = clamp(dot(vec3(normal), vec3(view)), 0.0001, 1.0);
++		float sheen_e = min(1.0, (1.5034 - 1.0391 * sheen_roughness) * exp(-(12.483 / (sheen_roughness + 0.9523) - 5.2267) * sheen_nov));
++		half sheen_scaling = half(clamp(1.0 - max(sheen_color.r, max(sheen_color.g, sheen_color.b)) * sheen_e, 0.0, 1.0));
++		diffuse_light *= sheen_scaling;
++		ambient_light *= sheen_scaling;
++		direct_specular_light *= sheen_scaling;
++		indirect_specular_light *= sheen_scaling;
++		direct_specular_light += hvec3(sheen_light) * ao;
++		indirect_specular_light += hvec3(sheen_ambient * sheen_color * sheen_e);
++	}
++#endif
++
+ #ifdef MODE_MULTIPLE_RENDER_TARGETS
+ 
+ #ifdef MODE_UNSHADED
+diff --git a/servers/rendering/renderer_rd/shaders/scene_forward_lights_inc.glsl b/servers/rendering/renderer_rd/shaders/scene_forward_lights_inc.glsl
+index 0d631c6f9..6d7d4fb0b 100644
+--- a/servers/rendering/renderer_rd/shaders/scene_forward_lights_inc.glsl
++++ b/servers/rendering/renderer_rd/shaders/scene_forward_lights_inc.glsl
+@@ -98,6 +98,108 @@ hvec3 f0_Clear_Coat_To_Surface(hvec3 f0) {
+ 	return clamp(f0 * (f0 * (half(0.941892) - half(0.263008) * f0) + half(0.346479)) - half(0.0285998), half(0.0), half(1.0));
+ }
+ 
++#ifdef LIGHT_SHEEN_USED
++// Mariner M6: sheen (cloth) lobe of the material, set by the scene shader before the lights; the lights add their
++// sheen into sheen_light, which the scene shader adds after scaling the base layer down.
++#ifndef MARINER_MATERIAL_GLOBALS
++vec3 sheen_color = vec3(0.0);
++float sheen_roughness = 0.5;
++#endif
++vec3 sheen_light = vec3(0.0);
++vec3 sheen_ambient = vec3(0.0); // Irradiance for the indirect sheen.
++
++// Estevez and Kulla 2017, "Production Friendly Microfacet Sheen BRDF".
++float D_charlie(float p_roughness, float p_NoH) {
++	float a = max(p_roughness * p_roughness, 1e-3);
++	float inv_a = 1.0 / a;
++	float sin2h = max(1.0 - p_NoH * p_NoH, 0.0078125); // Avoids pow(0, x) in fp16.
++	return (2.0 + inv_a) * pow(sin2h, inv_a * 0.5) / (2.0 * M_PI);
++}
++
++// Neubelt and Pettineo 2013, "Crafting a Next-gen Material Pipeline for The Order: 1886".
++float V_neubelt(float p_NoV, float p_NoL) {
++	return 1.0 / (4.0 * (p_NoL + p_NoV - p_NoL * p_NoV));
++}
++#endif
++
++#ifdef LIGHT_IRIDESCENCE_USED
++// Mariner F5: thin-film iridescence (Belcour and Barla 2017, "A Practical Extension to Microfacet Theory for the
++// Modeling of Varying Iridescence"). The Fresnel of the film over the base is evaluated once per pixel for the view
++// angle and replaces the Schlick Fresnel of the specular lobe by the amount `iridescence`.
++#ifndef MARINER_MATERIAL_GLOBALS
++float iridescence = 0.0;
++#endif
++vec3 iridescence_fresnel = vec3(0.0);
++
++// Spectral sensitivity of the CIE XYZ matching functions in Fourier space for an optical path difference (Gaussian fits
++// of the paper, section 4), with a phase shift; result in linear Rec. 709.
++vec3 iridescence_sensitivity(float p_opd, vec3 p_shift) {
++	float phase = 2.0 * M_PI * p_opd * 1.0e-9;
++	const vec3 val = vec3(5.4856e-13, 4.4201e-13, 5.2481e-13);
++	const vec3 pos = vec3(1.6810e+06, 1.7953e+06, 2.2084e+06);
++	const vec3 var = vec3(4.3278e+09, 9.3046e+09, 6.6121e+09);
++	vec3 xyz = val * sqrt(2.0 * M_PI * var) * cos(pos * phase + p_shift) * exp(-phase * phase * var);
++	xyz.x += 9.7470e-14 * sqrt(2.0 * M_PI * 4.5282e+09) * cos(2.2399e+06 * phase + p_shift.x) * exp(-4.5282e+09 * phase * phase);
++	xyz /= 1.0685e-7;
++	// XYZ to linear Rec. 709 (D65).
++	const mat3 xyz_to_rec709 = mat3(
++			vec3(3.2404542, -0.9692660, 0.0556434),
++			vec3(-1.5371385, 1.8760108, -0.2040259),
++			vec3(-0.4985314, 0.0415560, 1.0572252));
++	return xyz_to_rec709 * xyz;
++}
++
++float iridescence_schlick(float p_r0, float p_cos) {
++	float m = clamp(1.0 - p_cos, 0.0, 1.0);
++	float m2 = m * m;
++	return p_r0 + (1.0 - p_r0) * m2 * m2 * m;
++}
++
++// Reflectance of air / film (p_film_ior, p_thickness nm) / base (from p_f0) at p_cos_theta, linear Rec. 709.
++vec3 iridescence_fresnel_eval(float p_film_ior, float p_cos_theta, float p_thickness, vec3 p_f0) {
++	// Film thickness 0: the film disappears.
++	float film_ior = mix(1.0, p_film_ior, smoothstep(0.0, 0.03, p_thickness * 1e-3));
++	float sin2_t2 = (1.0 / (film_ior * film_ior)) * (1.0 - p_cos_theta * p_cos_theta);
++	if (sin2_t2 >= 1.0) {
++		return vec3(1.0); // Total internal reflection.
++	}
++	float cos_t2 = sqrt(1.0 - sin2_t2);
++
++	// First interface (air to film).
++	float r0_12 = (film_ior - 1.0) / (film_ior + 1.0);
++	float r12 = iridescence_schlick(r0_12 * r0_12, p_cos_theta);
++	float t121 = 1.0 - r12;
++	float phi12 = film_ior < 1.0 ? M_PI : 0.0;
++	float phi21 = M_PI - phi12;
++
++	// Second interface (film to base); the base IOR from its F0 (no extinction).
++	vec3 sqrt_f0 = sqrt(clamp(p_f0, vec3(0.0), vec3(0.9999)));
++	vec3 base_ior = (1.0 + sqrt_f0) / (1.0 - sqrt_f0);
++	vec3 r0_23 = (base_ior - film_ior) / (base_ior + film_ior);
++	r0_23 *= r0_23;
++	vec3 r23 = vec3(iridescence_schlick(r0_23.x, cos_t2), iridescence_schlick(r0_23.y, cos_t2), iridescence_schlick(r0_23.z, cos_t2));
++	vec3 phi23 = mix(vec3(0.0), vec3(M_PI), lessThan(base_ior, vec3(film_ior)));
++
++	float opd = 2.0 * film_ior * p_thickness * cos_t2;
++	vec3 phi = vec3(phi21) + phi23;
++
++	// Airy summation of the multiple reflections, two orders in Fourier space.
++	vec3 r123 = clamp(r12 * r23, vec3(1e-5), vec3(0.9999));
++	vec3 r123_sqrt = sqrt(r123);
++	vec3 rs = t121 * t121 * r23 / (vec3(1.0) - r123);
++	vec3 c0 = r12 + rs;
++	vec3 result = c0;
++	vec3 cm = rs - t121;
++	for (int m = 1; m <= 2; m++) {
++		cm *= r123_sqrt;
++		vec3 sm = 2.0 * iridescence_sensitivity(float(m) * opd, float(m) * phi);
++		result += cm * sm;
++	}
++	// The constant term is already a reflectance per channel; the interference terms come in Rec. 709.
++	return clamp(result, vec3(0.0), vec3(1.0));
++}
++#endif
++
+ #ifdef MICRO_SHADOWING
+ // Mariner M2: material ambient occlusion of the pixel, for the micro-shadowing of direct light (set by the scene shader
+ // before the lights are processed).
+@@ -234,6 +336,17 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
+ 		specular_light += clearcoat_specular_brdf_NL * light_color * attenuation * specular_amount;
+ #endif // LIGHT_CLEARCOAT_USED
+ 
++#ifdef LIGHT_SHEEN_USED
++		{
++			// Mariner M6: sheen lobe.
++			vec3 sheen_h = normalize(vec3(V) + vec3(L));
++			float sheen_NoH = clamp(dot(vec3(N), sheen_h), 0.0, 1.0);
++			float sheen_NoL = float(cNdotL);
++			float sheen_brdf_NL = D_charlie(sheen_roughness, sheen_NoH) * V_neubelt(float(cNdotV), sheen_NoL) * sheen_NoL;
++			sheen_light += sheen_color * sheen_brdf_NL * vec3(light_color) * float(attenuation * specular_amount);
++		}
++#endif
++
+ 		if (metallic < half(1.0)) {
+ 			half diffuse_brdf_NL; // BRDF times N.L for calculating diffuse radiance
+ 
+@@ -323,6 +436,9 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
+ 			// https://google.github.io/filament/Filament.html#lighting/occlusion/specularocclusion
+ 			half f90 = clamp(dot(f0, hvec3(50.0 * 0.33)), metallic, half(1.0));
+ 			hvec3 F = f0 + (f90 - f0) * cLdotH5;
++#ifdef LIGHT_IRIDESCENCE_USED
++			F = mix(F, hvec3(iridescence_fresnel), half(iridescence)); // Mariner F5.
++#endif
+ 			hvec3 specular_brdf_NL = energy_compensation * cNdotL * D * F * G;
+ 			specular_light += specular_brdf_NL * light_color * attenuation * cc_attenuation * specular_amount;
+ #endif
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
+index 0e7a4c9f6..092655cf0 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
+@@ -260,7 +260,10 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw
+ 
+ 	bool roughness_limiter_enabled = p_opaque_render_buffers && render_scene_render->screen_space_roughness_limiter_is_active();
+ 	ubo.flags |= roughness_limiter_enabled ? SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER : 0;
+-	ubo.roughness_limiter_amount = render_scene_render->screen_space_roughness_limiter_get_amount();
++	// Mariner F4: under a temporal upscaler the image is resolved at the output resolution, so the normal variance
++	// over a pixel is measured in output pixels (Filament's derivativesScale, Tokuyoshi and Kaplanyan 2019): the
++	// derivatives of an internal pixel are scaled by internal / output size.
++	ubo.roughness_limiter_amount = render_scene_render->screen_space_roughness_limiter_get_amount() * roughness_limiter_resolution_scale * roughness_limiter_resolution_scale;
+ 	ubo.roughness_limiter_limit = render_scene_render->screen_space_roughness_limiter_get_limit();
+ 
+ 	if (calculate_motion_vectors) {
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
+index 4526a2de5..f43c14a34 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
+@@ -46,6 +46,8 @@ public:
+ 	Projection cam_projection;
+ 	Vector2 taa_jitter;
+ 	float taa_frame_count = 0.0f;
++	// Mariner F4: internal / output resolution under a temporal upscaler, for the specular anti-aliasing kernel.
++	float roughness_limiter_resolution_scale = 1.0f;
+ 	uint32_t camera_visible_layers;
+ 	bool cam_orthogonal = false;
+ 	bool flip_y = false;
+diff --git a/servers/rendering/shader_types.cpp b/servers/rendering/shader_types.cpp
+index 7acfc8ce9..2300011c4 100644
+--- a/servers/rendering/shader_types.cpp
++++ b/servers/rendering/shader_types.cpp
+@@ -161,6 +161,12 @@ ShaderTypes::ShaderTypes() {
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["RIM_TINT"] = ShaderLanguage::TYPE_FLOAT;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["CLEARCOAT"] = ShaderLanguage::TYPE_FLOAT;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["CLEARCOAT_ROUGHNESS"] = ShaderLanguage::TYPE_FLOAT;
++	// Mariner M6, F5.
++	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["SHEEN"] = ShaderLanguage::TYPE_VEC3;
++	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["SHEEN_ROUGHNESS"] = ShaderLanguage::TYPE_FLOAT;
++	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["IRIDESCENCE"] = ShaderLanguage::TYPE_FLOAT;
++	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["IRIDESCENCE_IOR"] = ShaderLanguage::TYPE_FLOAT;
++	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["IRIDESCENCE_THICKNESS"] = ShaderLanguage::TYPE_FLOAT;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["ANISOTROPY"] = ShaderLanguage::TYPE_FLOAT;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["ANISOTROPY_FLOW"] = ShaderLanguage::TYPE_VEC2;
+ 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["SSS_STRENGTH"] = ShaderLanguage::TYPE_FLOAT;
+diff --git a/tests/mariner/test_mariner_m.cpp b/tests/mariner/test_mariner_m.cpp
+new file mode 100644
+index 000000000..6dd977025
+--- /dev/null
++++ b/tests/mariner/test_mariner_m.cpp
+@@ -0,0 +1,215 @@
++/**************************************************************************/
++/*  test_mariner_m.cpp                                                    */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_m)
++
++#include "core/io/image.h"
++#include "core/object/class_db.h"
++#include "scene/resources/material.h"
++#include "servers/rendering/rendering_server.h"
++#include "servers/rendering/shader_language.h"
++#include "servers/rendering/shader_types.h"
++
++// Mariner engine patch M4 M5 M6 M8 F4 F5 F6: sheen (SHEEN, SHEEN_ROUGHNESS), thin-film iridescence (IRIDESCENCE*),
++// physical refraction and reoriented detail normals in BaseMaterial3D, F0 of metals, height and cavity from a normal
++// map (Image), specular anti-aliasing under a temporal upscaler. The images on lavapipe: engine/tests/m/*.gd.
++
++namespace TestMarinerM {
++
++static Error compile_spatial(const String &p_code, String *r_error) {
++	ShaderLanguage sl;
++	ShaderLanguage::ShaderCompileInfo info;
++	info.functions = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL);
++	info.render_modes = ShaderTypes::get_singleton()->get_modes(RSE::SHADER_SPATIAL);
++	info.stencil_modes = ShaderTypes::get_singleton()->get_stencil_modes(RSE::SHADER_SPATIAL);
++	info.shader_types = ShaderTypes::get_singleton()->get_types();
++	ERR_PRINT_OFF;
++	const Error err = sl.compile(p_code, info);
++	ERR_PRINT_ON;
++	*r_error = sl.get_error_text();
++	return err;
++}
++
++static String material_code(const Ref<BaseMaterial3D> &p_material) {
++	BaseMaterial3D::flush_changes();
++	return RS::get_singleton()->shader_get_code(p_material->get_shader_rid());
++}
++
++TEST_CASE("[Mariner][M6] Fragment built-ins SHEEN, SHEEN_ROUGHNESS, IRIDESCENCE*") {
++	const ShaderLanguage::FunctionInfo &fragment = ShaderTypes::get_singleton()->get_functions(RSE::SHADER_SPATIAL)["fragment"];
++	CHECK(fragment.built_ins["SHEEN"].type == ShaderLanguage::TYPE_VEC3);
++	CHECK(fragment.built_ins["SHEEN_ROUGHNESS"].type == ShaderLanguage::TYPE_FLOAT);
++	CHECK(fragment.built_ins["IRIDESCENCE"].type == ShaderLanguage::TYPE_FLOAT);
++	CHECK(fragment.built_ins["IRIDESCENCE_IOR"].type == ShaderLanguage::TYPE_FLOAT);
++	CHECK(fragment.built_ins["IRIDESCENCE_THICKNESS"].type == ShaderLanguage::TYPE_FLOAT);
++	String error;
++	CHECK_MESSAGE(compile_spatial("shader_type spatial;\nvoid fragment() { SHEEN = vec3(0.8); SHEEN_ROUGHNESS = 0.4; IRIDESCENCE = 1.0; IRIDESCENCE_IOR = 1.4; IRIDESCENCE_THICKNESS = 350.0; }\n", &error) == OK, error);
++	CHECK(compile_spatial("shader_type spatial;\nvoid vertex() { SHEEN = vec3(1.0); }\n", &error) != OK); // Fragment only.
++}
++
++TEST_CASE("[Mariner][M6] BaseMaterial3D sheen and iridescence") {
++	Ref<StandardMaterial3D> material;
++	material.instantiate();
++	CHECK(material->get_sheen_color().is_equal_approx(Color(1, 1, 1)));
++	CHECK(material->get_sheen_roughness() == doctest::Approx(0.5));
++	CHECK(material->get_iridescence_ior() == doctest::Approx(1.3));
++	CHECK(material->get_iridescence_thickness_max() == doctest::Approx(400.0));
++	String code = material_code(material);
++	CHECK_FALSE(code.contains("SHEEN"));
++	CHECK_FALSE(code.contains("IRIDESCENCE"));
++
++	material->set_feature(BaseMaterial3D::FEATURE_SHEEN, true);
++	material->set_feature(BaseMaterial3D::FEATURE_IRIDESCENCE, true);
++	code = material_code(material);
++	CHECK(code.contains("SHEEN = "));
++	CHECK(code.contains("IRIDESCENCE_THICKNESS = "));
++	String error;
++	CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
++	material->set_flag(BaseMaterial3D::FLAG_UV1_USE_TRIPLANAR, true);
++	CHECK_MESSAGE(compile_spatial(material_code(material), &error) == OK, error);
++	CHECK(bool(material->get("sheen_enabled")));
++	CHECK(bool(material->get("iridescence_enabled")));
++}
++
++TEST_CASE("[Mariner][F6] BaseMaterial3D physical refraction") {
++	Ref<StandardMaterial3D> material;
++	material.instantiate();
++	CHECK_FALSE(material->is_refraction_physical());
++	CHECK(material->get_refraction_ior() == doctest::Approx(1.5));
++	material->set_refraction_ior(10.0);
++	CHECK(material->get_refraction_ior() == doctest::Approx(3.0));
++	material->set_refraction_ior(1.5);
++	material->set_feature(BaseMaterial3D::FEATURE_REFRACTION, true);
++	String code = material_code(material);
++	CHECK(code.contains("ref_ofs = SCREEN_UV"));
++	CHECK_FALSE(code.contains("refraction_ior"));
++	material->set_refraction_physical(true);
++	for (bool normal_map : { false, true }) {
++		material->set_feature(BaseMaterial3D::FEATURE_NORMAL_MAPPING, normal_map);
++		code = material_code(material);
++		CHECK(code.contains("refract("));
++		CHECK(code.contains("refraction_absorption_distance"));
++		String error;
++		CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
++	}
++}
++
++TEST_CASE("[Mariner][M4] BaseMaterial3D reoriented detail normals") {
++	Ref<StandardMaterial3D> material;
++	material.instantiate();
++	CHECK_FALSE(material->is_detail_normal_rnm());
++	material->set_feature(BaseMaterial3D::FEATURE_DETAIL, true);
++	material->set_feature(BaseMaterial3D::FEATURE_NORMAL_MAPPING, true);
++	CHECK_FALSE(material_code(material).contains("rnm"));
++	material->set_detail_normal_rnm(true);
++	const String code = material_code(material);
++	CHECK(code.contains("rnm_t"));
++	String error;
++	CHECK_MESSAGE(compile_spatial(code, &error) == OK, error);
++}
++
++TEST_CASE("[Mariner][M8] F0 of metals") {
++	CHECK(ClassDB::has_method("BaseMaterial3D", "get_metal_albedo"));
++	// Gold: linear (1.0, 0.782, 0.344); in sRGB about (1.0, 0.90, 0.62).
++	const Color gold = BaseMaterial3D::get_metal_albedo(BaseMaterial3D::METAL_GOLD);
++	CHECK(gold.srgb_to_linear().is_equal_approx(Color(1.0, 0.782, 0.344)));
++	CHECK(gold.r > gold.g);
++	CHECK(gold.g > gold.b);
++	const Color silver = BaseMaterial3D::get_metal_albedo(BaseMaterial3D::METAL_SILVER);
++	CHECK(silver.r > 0.97);
++	const Color iron = BaseMaterial3D::get_metal_albedo(BaseMaterial3D::METAL_IRON).srgb_to_linear();
++	CHECK(iron.r == doctest::Approx(0.562).epsilon(0.001));
++	ERR_PRINT_OFF;
++	CHECK(BaseMaterial3D::get_metal_albedo(BaseMaterial3D::METAL_MAX).is_equal_approx(Color(1, 1, 1)));
++	ERR_PRINT_ON;
++}
++
++// A normal map of a cone (pit) on a flat 64 x 64 texture: height from it, then cavity.
++static Ref<Image> make_pit_normal_map(int p_size, float p_depth_texels, float p_radius_texels) {
++	Ref<Image> img = Image::create_empty(p_size, p_size, false, Image::FORMAT_RGBA8);
++	const Vector2 c(p_size * 0.5, p_size * 0.5);
++	for (int y = 0; y < p_size; y++) {
++		for (int x = 0; x < p_size; x++) {
++			const Vector2 d = Vector2(x + 0.5, y + 0.5) - c;
++			const float r = d.length();
++			// Height z = -depth * (1 - r / radius) inside: slope outward = depth / radius.
++			Vector3 n(0, 0, 1);
++			if (r < p_radius_texels && r > 0.01) {
++				const Vector2 g = d / r * (p_depth_texels / p_radius_texels); // dz/dx, dz/dy (image y down).
++				n = Vector3(-g.x, g.y, 1.0).normalized(); // Green up.
++			}
++			img->set_pixel(x, y, Color(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, n.z * 0.5 + 0.5, 1.0));
++		}
++	}
++	return img;
++}
++
++TEST_CASE("[Mariner][M5] Height and cavity from a normal map") {
++	CHECK(ClassDB::has_method("Image", "normal_map_to_height"));
++	CHECK(ClassDB::has_method("Image", "normal_map_to_cavity"));
++	const Ref<Image> normal_map = make_pit_normal_map(64, 6.0, 12.0);
++	const Ref<Image> height = normal_map->normal_map_to_height();
++	REQUIRE(height.is_valid());
++	CHECK(height->get_format() == Image::FORMAT_RF);
++	const float centre = height->get_pixel(32, 32).r;
++	const float rim = height->get_pixel(32, 32 + 14).r;
++	const float far = height->get_pixel(4, 4).r;
++	MESSAGE("height: centre ", centre, ", rim ", rim, ", far ", far);
++	CHECK(rim - centre > 4.0); // About 6 texels deep.
++	CHECK(rim - centre < 7.5);
++	CHECK(Math::abs(far - rim) < 1.0); // Flat outside.
++
++	// Green down (DirectX convention) read as such gives the same height.
++	Ref<Image> dx = normal_map->duplicate();
++	for (int y = 0; y < 64; y++) {
++		for (int x = 0; x < 64; x++) {
++			Color c = dx->get_pixel(x, y);
++			c.g = 1.0 - c.g;
++			dx->set_pixel(x, y, c);
++		}
++	}
++	const Ref<Image> height_dx = dx->normal_map_to_height(1.0, true);
++	CHECK(height_dx->get_pixel(32, 32).r == doctest::Approx(centre).epsilon(0.02));
++
++	const Ref<Image> cavity = normal_map->normal_map_to_cavity(1.0, 16);
++	REQUIRE(cavity.is_valid());
++	const float ao_centre = cavity->get_pixel(32, 32).r;
++	const float ao_far = cavity->get_pixel(4, 4).r;
++	MESSAGE("cavity: centre ", ao_centre, ", flat ", ao_far);
++	CHECK(ao_far > 0.97);
++	CHECK(ao_centre < 0.9); // Walls rise at about 0.46: cos^2 = 1 / (1 + 0.46^2) = 0.83.
++	CHECK(ao_centre > 0.75);
++	// Twice as deep: darker.
++	CHECK(normal_map->normal_map_to_cavity(2.0, 16)->get_pixel(32, 32).r < ao_centre);
++}
++
++} // namespace TestMarinerM
+-- 
+2.43.0
+

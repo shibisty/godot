@@ -1,0 +1,2815 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mariner <mariner@local>
+Date: Fri, 23 Oct 2026 03:00:08 +0000
+Subject: [PATCH 008/119] Mariner E6: asynchronous compute on a second
+ (compute-only) GPU queue
+
+RenderingDevice gets a second queue for compute work that can run in
+parallel with the main graphics queue (FFT ocean, particle simulations).
+
+API:
+- RenderingDevice.async_compute_begin() / async_compute_end(): compute
+  lists, buffer_update / buffer_clear / buffer_copy, texture_copy /
+  texture_clear, buffer_get_data_async / texture_get_data_async and labels
+  recorded in between go to a second render graph that is submitted to the
+  async compute queue. Returns whether that queue is used.
+- async_compute_is_supported / is_enabled / is_active, async_compute_
+  set_enabled (runtime, any thread), async_compute_get_info (per-frame and
+  total counters, fallback reasons, async GPU time).
+- TEXTURE_USAGE_ASYNC_COMPUTE_BIT (8192, appended; driver-only VRS usage
+  bits move up) and BUFFER_CREATION_ASYNC_COMPUTE_BIT (16) for resources
+  the async queue may use (storage/uniform/vertex buffers).
+- Project setting rendering/rendering_device/async_compute (default true,
+  restart).
+
+Synchronization: timeline semaphores (Vulkan 1.2, D3D12 fences). Frame N's
+async work waits for the main queue's frame N-1 and the main queue's frame
+N+1 waits for it, so it overlaps the main queue's frame N; results are meant
+for the next frame. A frame fence per slot guards command buffers,
+downloads and deferred frees; staging buffers are shared.
+
+Safety: work recorded in a scope only goes to the async queue if all its
+resources carry the async flag, no uniform set was created in this frame,
+nothing has a pending upload or first-use clear, and the main queue has not
+used any of them in this frame; otherwise it silently runs on the main
+queue (usage errors warned once). Compute lists in a scope are recorded and
+replayed at compute_list_end() once their resources are known. The main
+graph detects resources the async graph used earlier in the same frame and
+then waits for that frame's async work (correct, without overlap). Resource
+trackers are shared between both graphs; graph tracking frames are now
+unique across graphs, and barriers recorded for the compute-only queue
+replace graphics stages/accesses by ALL_COMMANDS (the semaphore wait already
+covers the main queue's work).
+
+Drivers:
+- Vulkan: timeline semaphore feature, VkTimelineSemaphoreSubmitInfo for
+  queued waits/signals, VK_SHARING_MODE_CONCURRENT (main, async, transfer
+  families) for async-flagged images and buffers, timestamp support query.
+- D3D12: COMPUTE command queue (existing), fences as timelines; with legacy
+  barriers async-flagged resources are transitioned back to COMMON at the
+  end of every command list so either queue type can pick them up.
+- Unsupported (Metal, no separate compute family, no timeline semaphores,
+  local devices, setting off): everything stays on the main queue.
+
+Also: bounded copy instead of wcscpy in streamline_context.cpp (MSVC C4996).
+
+Tests: tests/mariner/test_mariner_async_compute.cpp ([Mariner][E6]): flag
+values and bindings, project setting, routing rules and fallback names,
+compute-queue barrier rules, tracker frame checks, and a RenderingDevice
+without a driver (scope, fallback counters, no crash).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018unTHXASa3zttA9z3y8xHn
+---
+ core/config/project_settings.cpp              |   2 +
+ doc/classes/ProjectSettings.xml               |   3 +
+ doc/classes/RenderingDevice.xml               |  51 +
+ .../d3d12/rendering_device_driver_d3d12.cpp   |  71 ++
+ drivers/d3d12/rendering_device_driver_d3d12.h |  18 +
+ drivers/streamline/streamline_context.cpp     |   6 +-
+ .../vulkan/rendering_device_driver_vulkan.cpp | 125 ++-
+ .../vulkan/rendering_device_driver_vulkan.h   |  15 +
+ servers/rendering/rendering_device.cpp        | 947 ++++++++++++++++--
+ servers/rendering/rendering_device.h          | 164 ++-
+ servers/rendering/rendering_device_commons.h  |   6 +-
+ servers/rendering/rendering_device_driver.h   |  22 +
+ servers/rendering/rendering_device_graph.cpp  |  72 +-
+ servers/rendering/rendering_device_graph.h    |  29 +-
+ tests/mariner/test_mariner_async_compute.cpp  | 337 +++++++
+ 15 files changed, 1795 insertions(+), 73 deletions(-)
+ create mode 100644 tests/mariner/test_mariner_async_compute.cpp
+
+diff --git a/core/config/project_settings.cpp b/core/config/project_settings.cpp
+index ef156b71f6..2f21372407 100644
+--- a/core/config/project_settings.cpp
++++ b/core/config/project_settings.cpp
+@@ -1880,6 +1880,8 @@ ProjectSettings::ProjectSettings() {
+ 	GLOBAL_DEF_RST(PropertyInfo(Variant::BOOL, "rendering/rendering_device/pipeline_cache/enable"), true);
+ 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/rendering_device/pipeline_cache/save_chunk_size_mb", PROPERTY_HINT_RANGE, "0.000001,64.0,0.001,or_greater"), 3.0);
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/rendering_device/vulkan/max_descriptors_per_pool", PROPERTY_HINT_RANGE, "1,256,1,or_greater"), 64);
++	// Mariner E6: second (compute-only) queue for work recorded between RenderingDevice.async_compute_begin() / _end().
++	GLOBAL_DEF_RST(PropertyInfo(Variant::BOOL, "rendering/rendering_device/async_compute"), true);
+ 
+ 	GLOBAL_DEF_RST("rendering/rendering_device/d3d12/max_resource_descriptors", 65536);
+ 	custom_prop_info["rendering/rendering_device/d3d12/max_resource_descriptors"] = PropertyInfo(Variant::INT, "rendering/rendering_device/d3d12/max_resource_descriptors", PROPERTY_HINT_RANGE, "512,1000000");
+diff --git a/doc/classes/ProjectSettings.xml b/doc/classes/ProjectSettings.xml
+index e8fcac789d..2c99315718 100644
+--- a/doc/classes/ProjectSettings.xml
++++ b/doc/classes/ProjectSettings.xml
+@@ -3358,6 +3358,9 @@
+ 		<member name="rendering/renderer/rendering_method.web" type="String" setter="" getter="" default="&quot;gl_compatibility&quot;">
+ 			Override for [member rendering/renderer/rendering_method] on web.
+ 		</member>
++		<member name="rendering/rendering_device/async_compute" type="bool" setter="" getter="" default="true">
++			If [code]true[/code], the [RenderingDevice] creates a second, compute-only GPU queue for work recorded between [method RenderingDevice.async_compute_begin] and [method RenderingDevice.async_compute_end] (Mariner engine patch E6), when the GPU has a separate compute queue family and timeline semaphores (Vulkan 1.2 or Direct3D 12). If [code]false[/code] or unsupported, that work runs on the main queue. Use [method RenderingDevice.async_compute_set_enabled] to switch it at runtime.
++		</member>
+ 		<member name="rendering/rendering_device/d3d12/agility_sdk_version" type="int" setter="" getter="" default="618">
+ 			Version code of the [url=https://devblogs.microsoft.com/directx/directx12agility/]Direct3D 12 Agility SDK[/url] to use ([code]D3D12SDKVersion[/code]). This must match the [i]minor[/i] version that is installed next to the editor binary and in the export templates directory for the current editor version. For example, if you have [code]1.618.5[/code] installed, you need to input [code]618[/code] here.
+ 		</member>
+diff --git a/doc/classes/RenderingDevice.xml b/doc/classes/RenderingDevice.xml
+index aa732a4533..b51f16ca4b 100644
+--- a/doc/classes/RenderingDevice.xml
++++ b/doc/classes/RenderingDevice.xml
+@@ -14,6 +14,51 @@
+ 		<link title="Using compute shaders">$DOCS_URL/tutorials/shaders/compute_shaders.html</link>
+ 	</tutorials>
+ 	<methods>
++		<method name="async_compute_begin">
++			<return type="bool" />
++			<description>
++				Starts an asynchronous compute scope (Mariner engine patch E6). Until [method async_compute_end], compute lists, [method buffer_update], [method buffer_clear], [method buffer_copy], [method texture_copy], [method texture_clear], [method buffer_get_data_async], [method texture_get_data_async] and labels ([method draw_command_begin_label]) are recorded for a second, compute-only GPU queue that runs in parallel with the main (graphics) queue. Returns [code]true[/code] if the work will be sent to the async compute queue, [code]false[/code] if it runs on the main queue as usual (see [method async_compute_is_active]); the API calls are the same either way.
++				Frame N's async work starts after the main queue finished frame N-1, and the main queue's frame N+1 waits for it, so its results are meant to be used in the [i]next[/i] frame. All textures and buffers it uses must be created with [constant TEXTURE_USAGE_ASYNC_COMPUTE_BIT] / [constant BUFFER_CREATION_ASYNC_COMPUTE_BIT]. Work that can't run there safely silently falls back to the main queue: resources without the flag (warned once), uniform sets created in the same frame, resources with pending uploads, or resources the main queue already used in this frame. If the main queue uses a resource after the async queue used it in the same frame, the main queue waits for that frame's async work (correct, but without overlap). Double-buffer results the main queue reads in the same frame as the async queue writes them. See [method async_compute_get_info].
++				[b]Note:[/b] Draw lists and raytracing lists always run on the main queue. Compute lists recorded inside the scope are validated when [method compute_list_end] is called.
++			</description>
++		</method>
++		<method name="async_compute_end">
++			<return type="void" />
++			<description>
++				Ends the scope started with [method async_compute_begin]. A scope left open is closed at the end of the frame (with a warning).
++			</description>
++		</method>
++		<method name="async_compute_get_info" qualifiers="const">
++			<return type="Dictionary" />
++			<description>
++				Returns the state of the asynchronous compute queue: [code]supported[/code], [code]enabled[/code], [code]active[/code], [code]reason[/code] (why it is unsupported), [code]timestamps[/code]; for the last finished frame: [code]lists_async[/code], [code]lists_main[/code], [code]ops_async[/code], [code]ops_main[/code] (work recorded in scopes that went to each queue), [code]dispatches_async[/code], [code]submitted[/code], [code]serialized[/code] (the main queue had to wait for this frame's async work) and [code]gpu_time_usec[/code] (async queue GPU time of the last measured frame); since the start: [code]total_lists_async[/code], [code]total_lists_main[/code], [code]total_ops_async[/code], [code]total_ops_main[/code], [code]total_submissions[/code], [code]serialized_frames[/code], [code]last_fallback[/code] and [code]fallbacks[/code] (count per fallback reason).
++			</description>
++		</method>
++		<method name="async_compute_is_active" qualifiers="const">
++			<return type="bool" />
++			<description>
++				Returns [code]true[/code] if work in [method async_compute_begin] scopes is sent to the async compute queue: [method async_compute_is_supported] and [method async_compute_is_enabled].
++			</description>
++		</method>
++		<method name="async_compute_is_enabled" qualifiers="const">
++			<return type="bool" />
++			<description>
++				Returns [code]true[/code] unless async compute was disabled with [method async_compute_set_enabled].
++			</description>
++		</method>
++		<method name="async_compute_is_supported" qualifiers="const">
++			<return type="bool" />
++			<description>
++				Returns [code]true[/code] if this device created an asynchronous compute queue: a compute queue family separate from the graphics one, timeline semaphores (Vulkan 1.2 or Direct3D 12), [member ProjectSettings.rendering/rendering_device/async_compute] enabled and not a local device.
++			</description>
++		</method>
++		<method name="async_compute_set_enabled">
++			<return type="void" />
++			<param index="0" name="enabled" type="bool" />
++			<description>
++				Enables or disables sending work to the async compute queue at runtime (enabled by default). When disabled, [method async_compute_begin] scopes run on the main queue. Can be called from any thread; it applies to work recorded afterwards.
++			</description>
++		</method>
+ 		<method name="barrier" deprecated="Barriers are automatically inserted by RenderingDevice.">
+ 			<return type="void" />
+ 			<param index="0" name="from" type="int" enum="RenderingDevice.BarrierMask" is_bitfield="true" default="32767" />
+@@ -2279,6 +2324,9 @@
+ 		<constant name="TEXTURE_USAGE_INPUT_ATTACHMENT_BIT" value="512" enum="TextureUsageBits" is_bitfield="true">
+ 			Texture can be used as a [url=https://registry.khronos.org/vulkan/specs/1.3-extensions/html/vkspec.html#descriptorsets-inputattachment]input attachment[/url] in a framebuffer.
+ 		</constant>
++		<constant name="TEXTURE_USAGE_ASYNC_COMPUTE_BIT" value="8192" enum="TextureUsageBits" is_bitfield="true">
++			Texture can be used by the asynchronous compute queue as well as the main queue (see [method async_compute_begin]). On Vulkan it is created with concurrent sharing between the queue families. Can't be combined with attachment, transient or multisample usage (the flag is dropped with a warning). Ignored when async compute is not supported.
++		</constant>
+ 		<constant name="TEXTURE_SWIZZLE_IDENTITY" value="0" enum="TextureSwizzle">
+ 			Return the sampled value as-is.
+ 		</constant>
+@@ -2400,6 +2448,9 @@
+ 			[/gdscript]
+ 			[/codeblocks]
+ 		</constant>
++		<constant name="BUFFER_CREATION_ASYNC_COMPUTE_BIT" value="16" enum="BufferCreationBits" is_bitfield="true">
++			Buffer can be used by the asynchronous compute queue as well as the main queue (see [method async_compute_begin]). Supported by [method storage_buffer_create], [method uniform_buffer_create] and [method vertex_buffer_create]. Ignored when async compute is not supported.
++		</constant>
+ 		<constant name="ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT" value="1" enum="AccelerationStructureFlagBits" is_bitfield="true" experimental="">
+ 			Allows the acceleration structure to be updated after it has been built.
+ 		</constant>
+diff --git a/drivers/d3d12/rendering_device_driver_d3d12.cpp b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+index 51bca11ad5..2aa4ea7d87 100644
+--- a/drivers/d3d12/rendering_device_driver_d3d12.cpp
++++ b/drivers/d3d12/rendering_device_driver_d3d12.cpp
+@@ -563,6 +563,12 @@ void RenderingDeviceDriverD3D12::_resource_transition_batch(CommandBufferInfo *p
+ 	ResourceInfo::States *res_states = p_resource->states_ptr;
+ 	D3D12_RESOURCE_STATES *curr_state = &res_states->subresource_states[p_subresource];
+ 
++	if (unlikely(res_states->async_compute_shared) && !p_command_buffer->async_compute_states.has(res_states)) {
++		// Mariner E6: remember it to put it back to COMMON at the end of the command list.
++		p_command_buffer->async_compute_states.insert(res_states);
++		p_command_buffer->async_compute_resources.push_back(p_resource);
++	}
++
+ 	// Transitions can be considered redundant if the current state has all the bits of the new state.
+ 	// This check does not apply to the common state however, which must resort to checking if the state is the same (0).
+ 	bool any_state_is_common = *curr_state == D3D12_RESOURCE_STATE_COMMON || p_new_state == D3D12_RESOURCE_STATE_COMMON;
+@@ -1014,6 +1020,8 @@ RDD::BufferID RenderingDeviceDriverD3D12::buffer_create(uint64_t p_size, BitFiel
+ 	buf_info->owner_info.resource = buffer;
+ 	buf_info->owner_info.allocation = allocation;
+ 	buf_info->owner_info.states.subresource_states.push_back(initial_state);
++	// Mariner E6: only device-local buffers change states (upload/readback heaps keep theirs).
++	buf_info->owner_info.states.async_compute_shared = p_usage.has_flag(BUFFER_USAGE_ASYNC_COMPUTE_SHARED_BIT) && allocation_desc.HeapType == D3D12_HEAP_TYPE_DEFAULT;
+ 	buf_info->states_ptr = &buf_info->owner_info.states;
+ 	buf_info->gpu_virtual_address = buffer->GetGPUVirtualAddress();
+ 	buf_info->size = original_size;
+@@ -1639,6 +1647,7 @@ RDD::TextureID RenderingDeviceDriverD3D12::texture_create(const TextureFormat &p
+ 	for (uint32_t i = 0; i < tex_info->owner_info.states.subresource_states.size(); i++) {
+ 		tex_info->owner_info.states.subresource_states[i] = initial_state;
+ 	}
++	tex_info->owner_info.states.async_compute_shared = (p_format.usage_bits & TEXTURE_USAGE_ASYNC_COMPUTE_BIT) != 0;
+ 	tex_info->states_ptr = &tex_info->owner_info.states;
+ 	tex_info->format = p_format.format;
+ 	GODOT_GCC_WARNING_PUSH_AND_IGNORE("-Wstrict-aliasing")
+@@ -2645,6 +2654,14 @@ Error RenderingDeviceDriverD3D12::command_queue_execute_and_present(CommandQueue
+ 		command_queue->d3d_queue->Wait(semaphore->d3d_fence.Get(), semaphore->fence_value);
+ 	}
+ 
++	if (p_cmd_buffers.size() > 0) {
++		// Mariner E6: async compute synchronization.
++		for (const Pair<ID3D12Fence *, uint64_t> &wait : command_queue->pending_timeline_waits) {
++			command_queue->d3d_queue->Wait(wait.first, wait.second);
++		}
++		command_queue->pending_timeline_waits.clear();
++	}
++
+ 	if (p_cmd_buffers.size() > 0) {
+ 		thread_local LocalVector<ID3D12CommandList *> command_lists;
+ 		command_lists.resize(p_cmd_buffers.size());
+@@ -2661,6 +2678,11 @@ Error RenderingDeviceDriverD3D12::command_queue_execute_and_present(CommandQueue
+ 			command_queue->d3d_queue->Signal(semaphore->d3d_fence.Get(), semaphore->fence_value);
+ 		}
+ 
++		for (const Pair<ID3D12Fence *, uint64_t> &signal : command_queue->pending_timeline_signals) {
++			command_queue->d3d_queue->Signal(signal.first, signal.second);
++		}
++		command_queue->pending_timeline_signals.clear();
++
+ 		if (p_cmd_fence) {
+ 			FenceInfo *fence = (FenceInfo *)(p_cmd_fence.id);
+ 			fence->fence_value++;
+@@ -2700,6 +2722,35 @@ void RenderingDeviceDriverD3D12::command_queue_free(CommandQueueID p_cmd_queue)
+ 	memdelete(command_queue);
+ }
+ 
++// ----- ASYNC COMPUTE (Mariner E6) -----
++
++bool RenderingDeviceDriverD3D12::timeline_semaphore_is_supported() {
++	// ID3D12Fence is a timeline by design.
++	return true;
++}
++
++RDD::SemaphoreID RenderingDeviceDriverD3D12::timeline_semaphore_create() {
++	return semaphore_create();
++}
++
++void RenderingDeviceDriverD3D12::timeline_semaphore_free(SemaphoreID p_semaphore) {
++	semaphore_free(p_semaphore);
++}
++
++void RenderingDeviceDriverD3D12::command_queue_add_timeline_wait(CommandQueueID p_cmd_queue, SemaphoreID p_semaphore, uint64_t p_value) {
++	DEV_ASSERT(p_cmd_queue.id != 0 && p_semaphore.id != 0);
++	CommandQueueInfo *command_queue = (CommandQueueInfo *)(p_cmd_queue.id);
++	const SemaphoreInfo *semaphore = (const SemaphoreInfo *)(p_semaphore.id);
++	command_queue->pending_timeline_waits.push_back({ semaphore->d3d_fence.Get(), p_value });
++}
++
++void RenderingDeviceDriverD3D12::command_queue_add_timeline_signal(CommandQueueID p_cmd_queue, SemaphoreID p_semaphore, uint64_t p_value) {
++	DEV_ASSERT(p_cmd_queue.id != 0 && p_semaphore.id != 0);
++	CommandQueueInfo *command_queue = (CommandQueueInfo *)(p_cmd_queue.id);
++	const SemaphoreInfo *semaphore = (const SemaphoreInfo *)(p_semaphore.id);
++	command_queue->pending_timeline_signals.push_back({ semaphore->d3d_fence.Get(), p_value });
++}
++
+ // ----- POOL -----
+ 
+ RDD::CommandPoolID RenderingDeviceDriverD3D12::command_pool_create(CommandQueueFamilyID p_cmd_queue_family, CommandBufferType p_cmd_buffer_type) {
+@@ -2827,6 +2878,26 @@ bool RenderingDeviceDriverD3D12::command_buffer_begin_secondary(CommandBufferID
+ 
+ void RenderingDeviceDriverD3D12::command_buffer_end(CommandBufferID p_cmd_buffer) {
+ 	CommandBufferInfo *cmd_buf_info = (CommandBufferInfo *)p_cmd_buffer.id;
++
++	if (!cmd_buf_info->async_compute_resources.is_empty()) {
++		// Mariner E6: resources shared with the async compute queue end every command list in COMMON (legacy
++		// barriers), so the other queue type can transition them (a compute list can't leave PIXEL_SHADER_RESOURCE,
++		// and the tracked states must match what the GPU sees).
++		if (!barrier_capabilities.enhanced_barriers_supported) {
++			for (ResourceInfo *resource : cmd_buf_info->async_compute_resources) {
++				const uint32_t subresource_count = resource->states_ptr->subresource_states.size();
++				for (uint32_t i = 0; i < subresource_count; i++) {
++					if (resource->states_ptr->subresource_states[i] != D3D12_RESOURCE_STATE_COMMON) {
++						_resource_transition_batch(cmd_buf_info, resource, i, 1, D3D12_RESOURCE_STATE_COMMON);
++					}
++				}
++			}
++			_resource_transitions_flush(cmd_buf_info);
++		}
++		cmd_buf_info->async_compute_resources.clear();
++		cmd_buf_info->async_compute_states.clear();
++	}
++
+ 	HRESULT res = cmd_buf_info->cmd_list->Close();
+ 
+ 	ERR_FAIL_COND_MSG(!SUCCEEDED(res), "Close failed with error " + vformat("0x%08ux", (uint64_t)res) + ".");
+diff --git a/drivers/d3d12/rendering_device_driver_d3d12.h b/drivers/d3d12/rendering_device_driver_d3d12.h
+index 6036cd85f9..057a3c2710 100644
+--- a/drivers/d3d12/rendering_device_driver_d3d12.h
++++ b/drivers/d3d12/rendering_device_driver_d3d12.h
+@@ -32,6 +32,7 @@
+ 
+ #include "core/templates/a_hash_map.h"
+ #include "core/templates/hash_map.h"
++#include "core/templates/hash_set.h"
+ #include "core/templates/paged_allocator.h"
+ #include "core/templates/rb_map.h"
+ #include "core/templates/self_list.h"
+@@ -226,6 +227,9 @@ private:
+ 			// As many subresources as mipmaps * layers; planes (for depth-stencil) are tracked together.
+ 			TightLocalVector<D3D12_RESOURCE_STATES> subresource_states; // Used only if not a view.
+ 			uint32_t last_batch_with_uav_barrier = 0;
++			// Mariner E6: shared with the async compute queue. With legacy barriers, such resources are put back
++			// to COMMON at the end of every command list, so any queue type can pick them up.
++			bool async_compute_shared = false;
+ 		};
+ 
+ 		ID3D12Resource *resource = nullptr; // Non-null even if not owned.
+@@ -440,6 +444,9 @@ private:
+ 
+ 	struct CommandQueueInfo {
+ 		Microsoft::WRL::ComPtr<ID3D12CommandQueue> d3d_queue;
++		// Mariner E6: fence waits/signals for the next execution with command lists.
++		LocalVector<Pair<ID3D12Fence *, uint64_t>> pending_timeline_waits;
++		LocalVector<Pair<ID3D12Fence *, uint64_t>> pending_timeline_signals;
+ 	};
+ 
+ public:
+@@ -447,6 +454,13 @@ public:
+ 	virtual Error command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) override;
+ 	virtual void command_queue_free(CommandQueueID p_cmd_queue) override;
+ 
++	// Mariner E6: async compute.
++	virtual bool timeline_semaphore_is_supported() override;
++	virtual SemaphoreID timeline_semaphore_create() override;
++	virtual void timeline_semaphore_free(SemaphoreID p_semaphore) override;
++	virtual void command_queue_add_timeline_wait(CommandQueueID p_cmd_queue, SemaphoreID p_semaphore, uint64_t p_value) override;
++	virtual void command_queue_add_timeline_signal(CommandQueueID p_cmd_queue, SemaphoreID p_semaphore, uint64_t p_value) override;
++
+ private:
+ 	// ----- POOL -----
+ 	struct CommandPoolInfo {
+@@ -531,6 +545,10 @@ private:
+ 		uint32_t res_barriers_count = 0;
+ 		uint32_t res_barriers_batch = 0;
+ 
++		// Mariner E6: async compute shared resources transitioned in this command list (legacy barriers).
++		LocalVector<ResourceInfo *> async_compute_resources;
++		HashSet<ResourceInfo::States *> async_compute_states;
++
+ 		CPUDescriptorHeapPool::Allocation uav_alloc;
+ 		CPUDescriptorHeapPool::Allocation rtv_alloc;
+ 		CPUDescriptorHeapPool::Allocation dsv_alloc;
+diff --git a/drivers/streamline/streamline_context.cpp b/drivers/streamline/streamline_context.cpp
+index eceee04cee..2d3e352993 100644
+--- a/drivers/streamline/streamline_context.cpp
++++ b/drivers/streamline/streamline_context.cpp
+@@ -74,9 +74,11 @@ static HMODULE _load_interposer() {
+ 	WCHAR exe_path[MAX_PATH];
+ 	DWORD len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+ 	if (len > 0 && len < MAX_PATH) {
++		static const WCHAR interposer_name[] = L"sl.interposer.dll";
+ 		WCHAR *last_sep = wcsrchr(exe_path, L'\\');
+-		if (last_sep && (size_t)(last_sep - exe_path) + 20 < MAX_PATH) {
+-			wcscpy(last_sep + 1, L"sl.interposer.dll");
++		if (last_sep && (size_t)(last_sep + 1 - exe_path) + std_size(interposer_name) <= MAX_PATH) {
++			// Bounded copy (the name and its terminator fit, checked above); avoids MSVC's C4996 on wcscpy.
++			memcpy(last_sep + 1, interposer_name, sizeof(interposer_name));
+ 			module = LoadLibraryW(exe_path);
+ 		}
+ 	}
+diff --git a/drivers/vulkan/rendering_device_driver_vulkan.cpp b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+index 39df67a93b..34d3a2283b 100644
+--- a/drivers/vulkan/rendering_device_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+@@ -1073,6 +1073,8 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
+ 			descriptor_indexing_capabilities.descriptor_binding_partially_bound = device_features_vk_1_2.descriptorBindingPartiallyBound;
+ 			descriptor_indexing_capabilities.descriptor_binding_variable_descriptor_count = device_features_vk_1_2.descriptorBindingVariableDescriptorCount;
+ 			descriptor_indexing_capabilities.runtime_descriptor_array = device_features_vk_1_2.runtimeDescriptorArray;
++			// Mariner E6: timeline semaphores (core in Vulkan 1.2) synchronize the async compute queue.
++			timeline_semaphore_support = device_features_vk_1_2.timelineSemaphore;
+ 		} else {
+ 			if (enabled_device_extension_names.has(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME)) {
+ 				shader_capabilities.shader_float16_is_supported = shader_features.shaderFloat16;
+@@ -1522,6 +1524,17 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
+ 		create_info_next = &descriptor_indexing_features;
+ 	}
+ 
++	// Mariner E6: timeline semaphores for the async compute queue (core in Vulkan 1.2, dedicated struct as above).
++	VkPhysicalDeviceTimelineSemaphoreFeatures timeline_semaphore_features = {};
++	if (timeline_semaphore_support && physical_device_properties.apiVersion >= VK_API_VERSION_1_2) {
++		timeline_semaphore_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
++		timeline_semaphore_features.pNext = create_info_next;
++		timeline_semaphore_features.timelineSemaphore = VK_TRUE;
++		create_info_next = &timeline_semaphore_features;
++	} else {
++		timeline_semaphore_support = false;
++	}
++
+ 	VkPhysicalDeviceVulkan11Features vulkan_1_1_features = {};
+ 	VkPhysicalDevice16BitStorageFeaturesKHR storage_features = {};
+ 	VkPhysicalDeviceMultiviewFeatures multiview_features = {};
+@@ -2085,8 +2098,14 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
+ 	VkBufferCreateInfo create_info = {};
+ 	create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+ 	create_info.size = p_size;
+-	create_info.usage = p_usage & ~BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT;
++	create_info.usage = p_usage & ~(BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT | BUFFER_USAGE_ASYNC_COMPUTE_SHARED_BIT);
+ 	create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++	if (p_usage.has_flag(BUFFER_USAGE_ASYNC_COMPUTE_SHARED_BIT) && async_compute_shared_families.size() > 1) {
++		// Mariner E6: used by the main and the async compute queue without ownership transfers.
++		create_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
++		create_info.queueFamilyIndexCount = async_compute_shared_families.size();
++		create_info.pQueueFamilyIndices = async_compute_shared_families.ptr();
++	}
+ 
+ 	VmaMemoryUsage vma_usage = VMA_MEMORY_USAGE_UNKNOWN;
+ 	uint32_t vma_flags_to_remove = 0;
+@@ -2456,6 +2475,12 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create(const TextureFormat &
+ 	}
+ 
+ 	create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++	if ((p_format.usage_bits & TEXTURE_USAGE_ASYNC_COMPUTE_BIT) && async_compute_shared_families.size() > 1) {
++		// Mariner E6: used by the main and the async compute queue without ownership transfers.
++		create_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
++		create_info.queueFamilyIndexCount = async_compute_shared_families.size();
++		create_info.pQueueFamilyIndices = async_compute_shared_families.ptr();
++	}
+ 	create_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+ 
+ 	// Allocate memory.
+@@ -3383,8 +3408,45 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
+ 			signal_semaphores.push_back(semaphore);
+ 		}
+ 
++		// Mariner E6: timeline semaphore waits/signals queued for this queue (async compute synchronization).
++		// Binary semaphores keep a value of 0, which Vulkan ignores.
++		thread_local LocalVector<uint64_t> wait_values;
++		thread_local LocalVector<uint64_t> signal_values;
++		VkTimelineSemaphoreSubmitInfo timeline_info = {};
++		const bool use_timeline = !command_queue->pending_timeline_waits.is_empty() || !command_queue->pending_timeline_signals.is_empty();
++		if (use_timeline) {
++			wait_values.clear();
++			wait_values.resize(wait_semaphores.size());
++			for (uint32_t i = 0; i < wait_values.size(); i++) {
++				wait_values[i] = 0;
++			}
++			for (const Pair<VkSemaphore, uint64_t> &wait : command_queue->pending_timeline_waits) {
++				wait_semaphores.push_back(wait.first);
++				wait_semaphores_stages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
++				wait_values.push_back(wait.second);
++			}
++			signal_values.clear();
++			signal_values.resize(signal_semaphores.size());
++			for (uint32_t i = 0; i < signal_values.size(); i++) {
++				signal_values[i] = 0;
++			}
++			for (const Pair<VkSemaphore, uint64_t> &signal : command_queue->pending_timeline_signals) {
++				signal_semaphores.push_back(signal.first);
++				signal_values.push_back(signal.second);
++			}
++			command_queue->pending_timeline_waits.clear();
++			command_queue->pending_timeline_signals.clear();
++
++			timeline_info.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
++			timeline_info.waitSemaphoreValueCount = wait_values.size();
++			timeline_info.pWaitSemaphoreValues = wait_values.ptr();
++			timeline_info.signalSemaphoreValueCount = signal_values.size();
++			timeline_info.pSignalSemaphoreValues = signal_values.ptr();
++		}
++
+ 		VkSubmitInfo submit_info = {};
+ 		submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
++		submit_info.pNext = use_timeline ? &timeline_info : nullptr;
+ 		submit_info.waitSemaphoreCount = wait_semaphores.size();
+ 		submit_info.pWaitSemaphores = wait_semaphores.ptr();
+ 		submit_info.pWaitDstStageMask = wait_semaphores_stages.ptr();
+@@ -3528,6 +3590,67 @@ void RenderingDeviceDriverVulkan::command_queue_free(CommandQueueID p_cmd_queue)
+ 	memdelete(command_queue);
+ }
+ 
++// ----- ASYNC COMPUTE (Mariner E6) -----
++
++bool RenderingDeviceDriverVulkan::timeline_semaphore_is_supported() {
++	return timeline_semaphore_support;
++}
++
++RDD::SemaphoreID RenderingDeviceDriverVulkan::timeline_semaphore_create() {
++	ERR_FAIL_COND_V_MSG(!timeline_semaphore_support, SemaphoreID(), "Timeline semaphores are not supported by this Vulkan device.");
++
++	VkSemaphoreTypeCreateInfo type_info = {};
++	type_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
++	type_info.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
++	type_info.initialValue = 0;
++
++	VkSemaphoreCreateInfo create_info = {};
++	create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
++	create_info.pNext = &type_info;
++
++	VkSemaphore semaphore = VK_NULL_HANDLE;
++	VkResult err = vkCreateSemaphore(vk_device, &create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SEMAPHORE), &semaphore);
++	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, SemaphoreID(), vformat("Couldn't create Vulkan timeline semaphore (VkResult error %d).", err));
++
++	return SemaphoreID(semaphore);
++}
++
++void RenderingDeviceDriverVulkan::timeline_semaphore_free(SemaphoreID p_semaphore) {
++	vkDestroySemaphore(vk_device, VkSemaphore(p_semaphore.id), VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SEMAPHORE));
++}
++
++void RenderingDeviceDriverVulkan::command_queue_add_timeline_wait(CommandQueueID p_cmd_queue, SemaphoreID p_semaphore, uint64_t p_value) {
++	DEV_ASSERT(p_cmd_queue.id != 0 && p_semaphore.id != 0);
++	CommandQueue *command_queue = (CommandQueue *)(p_cmd_queue.id);
++	command_queue->pending_timeline_waits.push_back({ VkSemaphore(p_semaphore.id), p_value });
++}
++
++void RenderingDeviceDriverVulkan::command_queue_add_timeline_signal(CommandQueueID p_cmd_queue, SemaphoreID p_semaphore, uint64_t p_value) {
++	DEV_ASSERT(p_cmd_queue.id != 0 && p_semaphore.id != 0);
++	CommandQueue *command_queue = (CommandQueue *)(p_cmd_queue.id);
++	command_queue->pending_timeline_signals.push_back({ VkSemaphore(p_semaphore.id), p_value });
++}
++
++void RenderingDeviceDriverVulkan::async_compute_set_shared_queue_families(VectorView<CommandQueueFamilyID> p_families) {
++	async_compute_shared_families.clear();
++	for (uint32_t i = 0; i < p_families.size(); i++) {
++		if (p_families[i].id == 0) {
++			continue;
++		}
++		const uint32_t family_index = p_families[i].id - 1;
++		if (!async_compute_shared_families.has(family_index)) {
++			async_compute_shared_families.push_back(family_index);
++		}
++	}
++}
++
++bool RenderingDeviceDriverVulkan::command_queue_family_supports_timestamps(CommandQueueFamilyID p_cmd_queue_family) {
++	ERR_FAIL_COND_V(p_cmd_queue_family.id == 0, false);
++	const uint32_t family_index = p_cmd_queue_family.id - 1;
++	ERR_FAIL_UNSIGNED_INDEX_V(family_index, queue_family_properties.size(), false);
++	return queue_family_properties[family_index].timestampValidBits > 0;
++}
++
+ // ----- POOL -----
+ 
+ RDD::CommandPoolID RenderingDeviceDriverVulkan::command_pool_create(CommandQueueFamilyID p_cmd_queue_family, CommandBufferType p_cmd_buffer_type) {
+diff --git a/drivers/vulkan/rendering_device_driver_vulkan.h b/drivers/vulkan/rendering_device_driver_vulkan.h
+index be9ec9131d..4473311488 100644
+--- a/drivers/vulkan/rendering_device_driver_vulkan.h
++++ b/drivers/vulkan/rendering_device_driver_vulkan.h
+@@ -176,6 +176,9 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
+ 	bool pipeline_cache_control_support = false;
+ 	bool device_fault_support = false;
+ 	bool framebuffer_depth_resolve = false;
++	// Mariner E6: async compute.
++	bool timeline_semaphore_support = false;
++	LocalVector<uint32_t> async_compute_shared_families; // Queue family indices for VK_SHARING_MODE_CONCURRENT.
+ #if defined(VK_TRACK_DEVICE_MEMORY)
+ 	bool device_memory_report_support = false;
+ #endif
+@@ -389,6 +392,9 @@ private:
+ 		LocalVector<uint32_t> pending_semaphores_for_fence;
+ 		LocalVector<uint32_t> free_image_semaphores;
+ 		LocalVector<Pair<Fence *, uint32_t>> image_semaphores_for_fences;
++		// Mariner E6: timeline semaphore operations for the next submission with command buffers.
++		LocalVector<Pair<VkSemaphore, uint64_t>> pending_timeline_waits;
++		LocalVector<Pair<VkSemaphore, uint64_t>> pending_timeline_signals;
+ 		uint32_t queue_family = 0;
+ 		uint32_t queue_index = 0;
+ 	};
+@@ -398,6 +404,15 @@ public:
+ 	virtual Error command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) override final;
+ 	virtual void command_queue_free(CommandQueueID p_cmd_queue) override final;
+ 
++	// Mariner E6: async compute.
++	virtual bool timeline_semaphore_is_supported() override final;
++	virtual SemaphoreID timeline_semaphore_create() override final;
++	virtual void timeline_semaphore_free(SemaphoreID p_semaphore) override final;
++	virtual void command_queue_add_timeline_wait(CommandQueueID p_cmd_queue, SemaphoreID p_semaphore, uint64_t p_value) override final;
++	virtual void command_queue_add_timeline_signal(CommandQueueID p_cmd_queue, SemaphoreID p_semaphore, uint64_t p_value) override final;
++	virtual void async_compute_set_shared_queue_families(VectorView<CommandQueueFamilyID> p_families) override final;
++	virtual bool command_queue_family_supports_timestamps(CommandQueueFamilyID p_cmd_queue_family) override final;
++
+ private:
+ 	// ----- POOL -----
+ 
+diff --git a/servers/rendering/rendering_device.cpp b/servers/rendering/rendering_device.cpp
+index 58134143c4..3777a2855b 100644
+--- a/servers/rendering/rendering_device.cpp
++++ b/servers/rendering/rendering_device.cpp
+@@ -1167,6 +1167,8 @@ Error RenderingDevice::buffer_copy(RID p_src_buffer, RID p_dst_buffer, uint32_t
+ 	ERR_FAIL_COND_V_MSG((p_size + p_src_offset) > src_buffer->size, ERR_INVALID_PARAMETER, "Size is larger than the source buffer.");
+ 	ERR_FAIL_COND_V_MSG((p_size + p_dst_offset) > dst_buffer->size, ERR_INVALID_PARAMETER, "Size is larger than the destination buffer.");
+ 
++	RenderingDeviceGraph *graph = _async_compute_graph_for(nullptr, nullptr, src_buffer, dst_buffer); // Mariner E6.
++
+ 	_check_transfer_worker_buffer(src_buffer);
+ 	_check_transfer_worker_buffer(dst_buffer);
+ 
+@@ -1181,7 +1183,7 @@ Error RenderingDevice::buffer_copy(RID p_src_buffer, RID p_dst_buffer, uint32_t
+ 		draw_graph.add_synchronization();
+ 	}
+ 
+-	draw_graph.add_buffer_copy(src_buffer->driver_id, src_buffer->draw_tracker, dst_buffer->driver_id, dst_buffer->draw_tracker, region);
++	graph->add_buffer_copy(src_buffer->driver_id, src_buffer->draw_tracker, dst_buffer->driver_id, dst_buffer->draw_tracker, region);
+ 
+ 	return OK;
+ }
+@@ -1198,6 +1200,9 @@ Error RenderingDevice::_buffer_update(Buffer *p_buffer, RID p_buffer_id, uint32_
+ 		return OK;
+ 	}
+ 
++	// Mariner E6: inside async_compute_begin() / _end() the update may be recorded for the async compute queue.
++	RenderingDeviceGraph *graph = _async_compute_graph_for(nullptr, nullptr, p_buffer, nullptr);
++
+ 	_check_transfer_worker_buffer(p_buffer);
+ 
+ 	// Submitting may get chunked for various reasons, so convert this to a task.
+@@ -1222,7 +1227,7 @@ Error RenderingDevice::_buffer_update(Buffer *p_buffer, RID p_buffer_id, uint32_
+ 				draw_graph.add_synchronization();
+ 			}
+ 
+-			draw_graph.add_buffer_update(p_buffer->driver_id, p_buffer->draw_tracker, command_buffer_copies_vector);
++			graph->add_buffer_update(p_buffer->driver_id, p_buffer->draw_tracker, command_buffer_copies_vector);
+ 			command_buffer_copies_vector.clear();
+ 		}
+ 
+@@ -1254,7 +1259,7 @@ Error RenderingDevice::_buffer_update(Buffer *p_buffer, RID p_buffer_id, uint32_
+ 			draw_graph.add_synchronization();
+ 		}
+ 
+-		draw_graph.add_buffer_update(p_buffer->driver_id, p_buffer->draw_tracker, command_buffer_copies_vector);
++		graph->add_buffer_update(p_buffer->driver_id, p_buffer->draw_tracker, command_buffer_copies_vector);
+ 	}
+ 
+ 	gpu_copy_count++;
+@@ -1372,6 +1377,8 @@ Error RenderingDevice::buffer_clear(RID p_buffer, uint32_t p_offset, uint32_t p_
+ 	ERR_FAIL_COND_V_MSG(p_offset + p_size > buffer->size, ERR_INVALID_PARAMETER,
+ 			"Attempted to write buffer (" + itos((p_offset + p_size) - buffer->size) + " bytes) past the end.");
+ 
++	RenderingDeviceGraph *graph = _async_compute_graph_for(nullptr, nullptr, buffer, nullptr); // Mariner E6.
++
+ 	_check_transfer_worker_buffer(buffer);
+ 
+ 	if (_buffer_make_mutable(buffer, p_buffer)) {
+@@ -1379,7 +1386,7 @@ Error RenderingDevice::buffer_clear(RID p_buffer, uint32_t p_offset, uint32_t p_
+ 		draw_graph.add_synchronization();
+ 	}
+ 
+-	draw_graph.add_buffer_clear(buffer->driver_id, buffer->draw_tracker, p_offset, p_size);
++	graph->add_buffer_clear(buffer->driver_id, buffer->draw_tracker, p_offset, p_size);
+ 
+ 	return OK;
+ }
+@@ -1446,6 +1453,9 @@ Error RenderingDevice::buffer_get_data_async(RID p_buffer, const Callable &p_cal
+ 	ERR_FAIL_COND_V_MSG(p_size + p_offset > buffer->size, ERR_INVALID_PARAMETER, "Size is larger than the buffer.");
+ 	ERR_FAIL_COND_V_MSG(!p_callback.is_valid(), ERR_INVALID_PARAMETER, "Callback must be valid.");
+ 
++	// Mariner E6: the copy may run on the async compute queue; the callback still comes after the frame finished.
++	RenderingDeviceGraph *graph = _async_compute_graph_for(nullptr, nullptr, buffer, nullptr);
++
+ 	_check_transfer_worker_buffer(buffer);
+ 
+ 	BufferGetDataRequest get_data_request;
+@@ -1471,7 +1481,7 @@ Error RenderingDevice::buffer_get_data_async(RID p_buffer, const Callable &p_cal
+ 
+ 			for (uint32_t i = 0; i < get_data_request.frame_local_count; i++) {
+ 				uint32_t local_index = get_data_request.frame_local_index + i;
+-				draw_graph.add_buffer_get_data(buffer->driver_id, buffer->draw_tracker, frames[frame].download_buffer_staging_buffers[local_index], frames[frame].download_buffer_copy_regions[local_index]);
++				graph->add_buffer_get_data(buffer->driver_id, buffer->draw_tracker, frames[frame].download_buffer_staging_buffers[local_index], frames[frame].download_buffer_copy_regions[local_index]);
+ 			}
+ 		}
+ 
+@@ -1505,7 +1515,7 @@ Error RenderingDevice::buffer_get_data_async(RID p_buffer, const Callable &p_cal
+ 
+ 		for (uint32_t i = 0; i < get_data_request.frame_local_count; i++) {
+ 			uint32_t local_index = get_data_request.frame_local_index + i;
+-			draw_graph.add_buffer_get_data(buffer->driver_id, buffer->draw_tracker, frames[frame].download_buffer_staging_buffers[local_index], frames[frame].download_buffer_copy_regions[local_index]);
++			graph->add_buffer_get_data(buffer->driver_id, buffer->draw_tracker, frames[frame].download_buffer_staging_buffers[local_index], frames[frame].download_buffer_copy_regions[local_index]);
+ 		}
+ 
+ 		frames[frame].download_buffer_get_data_requests.push_back(get_data_request);
+@@ -1574,6 +1584,9 @@ RID RenderingDevice::storage_buffer_create(uint32_t p_size_bytes, Span<uint8_t>
+ #endif
+ 		buffer.usage.set_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+ 	}
++	if (p_creation_bits.has_flag(BUFFER_CREATION_ASYNC_COMPUTE_BIT)) {
++		buffer.usage.set_flag(RDD::BUFFER_USAGE_ASYNC_COMPUTE_SHARED_BIT); // Mariner E6.
++	}
+ 
+ 	buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
+ 
+@@ -1583,6 +1596,7 @@ RID RenderingDevice::storage_buffer_create(uint32_t p_size_bytes, Span<uint8_t>
+ 	// Storage buffers are assumed to be mutable.
+ 	buffer.draw_tracker = RDG::resource_tracker_create();
+ 	buffer.draw_tracker->buffer_driver_id = buffer.driver_id;
++	buffer.draw_tracker->async_compute_shared = p_creation_bits.has_flag(BUFFER_CREATION_ASYNC_COMPUTE_BIT);
+ 
+ 	if (p_data.size()) {
+ 		_buffer_initialize(&buffer, p_data);
+@@ -1774,6 +1788,15 @@ RID RenderingDevice::texture_create(const TextureFormat &p_format, const Texture
+ 		}
+ 	}
+ 
++	if (format.usage_bits & TEXTURE_USAGE_ASYNC_COMPUTE_BIT) {
++		// Mariner E6: compute-only queues can't use attachments; multisampled and transient textures can't be shared.
++		const uint32_t async_incompatible = TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT | TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | TEXTURE_USAGE_VRS_ATTACHMENT_BIT | TEXTURE_USAGE_TRANSIENT_BIT;
++		if ((format.usage_bits & async_incompatible) || format.samples != TEXTURE_SAMPLES_1) {
++			WARN_PRINT("TEXTURE_USAGE_ASYNC_COMPUTE_BIT can't be combined with attachment, transient or multisample usage; the texture is created without it (it can only be used by the main queue).");
++			format.usage_bits &= ~TEXTURE_USAGE_ASYNC_COMPUTE_BIT;
++		}
++	}
++
+ 	// Transfer and validate view info.
+ 
+ 	RDD::TextureView tv;
+@@ -1835,7 +1858,8 @@ RID RenderingDevice::texture_create(const TextureFormat &p_format, const Texture
+ 	texture.bound = false;
+ 
+ 	// Textures are only assumed to be immutable if they have initial data and none of the other bits that indicate write usage are enabled.
+-	bool texture_mutable_by_default = texture.usage_flags & (TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT | TEXTURE_USAGE_STORAGE_BIT | TEXTURE_USAGE_STORAGE_ATOMIC_BIT);
++	// Mariner E6: textures shared with the async compute queue are always tracked.
++	bool texture_mutable_by_default = texture.usage_flags & (TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT | TEXTURE_USAGE_STORAGE_BIT | TEXTURE_USAGE_STORAGE_ATOMIC_BIT | TEXTURE_USAGE_ASYNC_COMPUTE_BIT);
+ 	if (data.is_empty() || texture_mutable_by_default) {
+ 		_texture_make_mutable(&texture, RID());
+ 	}
+@@ -2717,7 +2741,7 @@ void RenderingDevice::_texture_check_pending_clear(RID p_texture_rid, Texture *p
+ 	}
+ }
+ 
+-void RenderingDevice::_texture_clear_color(RID p_texture_rid, Texture *p_texture, const Color &p_color, uint32_t p_base_mipmap, uint32_t p_mipmaps, uint32_t p_base_layer, uint32_t p_layers) {
++void RenderingDevice::_texture_clear_color(RID p_texture_rid, Texture *p_texture, const Color &p_color, uint32_t p_base_mipmap, uint32_t p_mipmaps, uint32_t p_base_layer, uint32_t p_layers, RenderingDeviceGraph *p_graph) {
+ 	_check_transfer_worker_texture(p_texture);
+ 
+ 	RDD::TextureSubresourceRange range;
+@@ -2735,7 +2759,8 @@ void RenderingDevice::_texture_clear_color(RID p_texture_rid, Texture *p_texture
+ 		draw_graph.add_synchronization();
+ 	}
+ 
+-	draw_graph.add_texture_clear_color(p_texture->driver_id, p_texture->draw_tracker, p_color, range);
++	RenderingDeviceGraph *graph = p_graph != nullptr ? p_graph : &draw_graph; // Mariner E6.
++	graph->add_texture_clear_color(p_texture->driver_id, p_texture->draw_tracker, p_color, range);
+ }
+ 
+ void RenderingDevice::_texture_clear_depth_stencil(RID p_texture_rid, Texture *p_texture, float p_depth, uint8_t p_stencil, uint32_t p_base_mipmap, uint32_t p_mipmaps, uint32_t p_base_layer, uint32_t p_layers) {
+@@ -2893,6 +2918,9 @@ Error RenderingDevice::texture_get_data_async(RID p_texture, uint32_t p_layer, c
+ 	ERR_FAIL_COND_V_MSG(!(tex->usage_flags & TEXTURE_USAGE_CAN_COPY_FROM_BIT), ERR_INVALID_PARAMETER, "Texture requires the `RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT` to be set to be retrieved.");
+ 	ERR_FAIL_COND_V(p_layer >= tex->layers, ERR_INVALID_PARAMETER);
+ 
++	// Mariner E6: the copy may run on the async compute queue; the callback still comes after the frame finished.
++	RenderingDeviceGraph *graph = _async_compute_graph_for(tex, nullptr, nullptr, nullptr);
++
+ 	// Clear the texture if the driver requires it during its first use.
+ 	_texture_check_pending_clear(p_texture, tex);
+ 
+@@ -2950,7 +2978,7 @@ Error RenderingDevice::texture_get_data_async(RID p_texture, uint32_t p_layer, c
+ 					if (flush_frames) {
+ 						for (uint32_t j = 0; j < get_data_request.frame_local_count; j++) {
+ 							uint32_t local_index = get_data_request.frame_local_index + j;
+-							draw_graph.add_texture_get_data(tex->driver_id, tex->draw_tracker, frames[frame].download_texture_staging_buffers[local_index], frames[frame].download_buffer_texture_copy_regions[local_index]);
++							graph->add_texture_get_data(tex->driver_id, tex->draw_tracker, frames[frame].download_texture_staging_buffers[local_index], frames[frame].download_buffer_texture_copy_regions[local_index]);
+ 						}
+ 					}
+ 
+@@ -2987,7 +3015,7 @@ Error RenderingDevice::texture_get_data_async(RID p_texture, uint32_t p_layer, c
+ 	if (get_data_request.frame_local_count > 0) {
+ 		for (uint32_t i = 0; i < get_data_request.frame_local_count; i++) {
+ 			uint32_t local_index = get_data_request.frame_local_index + i;
+-			draw_graph.add_texture_get_data(tex->driver_id, tex->draw_tracker, frames[frame].download_texture_staging_buffers[local_index], frames[frame].download_buffer_texture_copy_regions[local_index]);
++			graph->add_texture_get_data(tex->driver_id, tex->draw_tracker, frames[frame].download_texture_staging_buffers[local_index], frames[frame].download_buffer_texture_copy_regions[local_index]);
+ 		}
+ 
+ 		frames[frame].download_texture_get_data_requests.push_back(get_data_request);
+@@ -3098,6 +3126,8 @@ Error RenderingDevice::texture_copy(RID p_from_texture, RID p_to_texture, const
+ 	ERR_FAIL_COND_V_MSG(src_tex->read_aspect_flags != dst_tex->read_aspect_flags, ERR_INVALID_PARAMETER,
+ 			"Source and destination texture must be of the same type (color or depth).");
+ 
++	RenderingDeviceGraph *graph = _async_compute_graph_for(src_tex, dst_tex, nullptr, nullptr); // Mariner E6.
++
+ 	// Clear the textures if the driver requires it during its first use.
+ 	_texture_check_pending_clear(p_from_texture, src_tex);
+ 	_texture_check_pending_clear(p_to_texture, dst_tex);
+@@ -3130,7 +3160,7 @@ Error RenderingDevice::texture_copy(RID p_from_texture, RID p_to_texture, const
+ 		draw_graph.add_synchronization();
+ 	}
+ 
+-	draw_graph.add_texture_copy(src_tex->driver_id, src_tex->draw_tracker, dst_tex->driver_id, dst_tex->draw_tracker, copy_region);
++	graph->add_texture_copy(src_tex->driver_id, src_tex->draw_tracker, dst_tex->driver_id, dst_tex->draw_tracker, copy_region);
+ 
+ 	return OK;
+ }
+@@ -3232,10 +3262,12 @@ Error RenderingDevice::texture_clear(RID p_texture, const Color &p_color, uint32
+ 	ERR_FAIL_COND_V(p_base_mipmap + p_mipmaps > src_tex->mipmaps, ERR_INVALID_PARAMETER);
+ 	ERR_FAIL_COND_V(p_base_layer + p_layers > src_tex->layers, ERR_INVALID_PARAMETER);
+ 
++	RenderingDeviceGraph *graph = _async_compute_graph_for(src_tex, nullptr, nullptr, nullptr); // Mariner E6.
++
+ 	// Clear the texture if the driver requires it during its first use.
+ 	_texture_check_pending_clear(p_texture, src_tex);
+ 
+-	_texture_clear_color(p_texture, src_tex, p_color, p_base_mipmap, p_mipmaps, p_base_layer, p_layers);
++	_texture_clear_color(p_texture, src_tex, p_color, p_base_mipmap, p_mipmaps, p_base_layer, p_layers, graph);
+ 
+ 	return OK;
+ }
+@@ -3972,16 +4004,18 @@ RID RenderingDevice::vertex_buffer_create(uint32_t p_size_bytes, Span<uint8_t> p
+ 	if (p_creation_bits.has_flag(BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT)) {
+ 		buffer.usage.set_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+ 	}
+-
+-	buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
+-
+-	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn);
++	const bool async_shared = p_creation_bits.has_flag(BUFFER_CREATION_ASYNC_COMPUTE_BIT); // Mariner E6.
++	if (async_shared) {
++		buffer.usage.set_flag(RDD::BUFFER_USAGE_ASYNC_COMPUTE_SHARED_BIT);
++	}
++	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
+ 	ERR_FAIL_COND_V(!buffer.driver_id, RID());
+ 
+ 	// Vertex buffers are assumed to be immutable unless they don't have initial data or they've been marked for storage explicitly.
+-	if (p_data.is_empty() || p_creation_bits.has_flag(BUFFER_CREATION_AS_STORAGE_BIT) || p_creation_bits.has_flag(BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT)) {
++	if (p_data.is_empty() || p_creation_bits.has_flag(BUFFER_CREATION_AS_STORAGE_BIT) || p_creation_bits.has_flag(BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT) || async_shared) {
+ 		buffer.draw_tracker = RDG::resource_tracker_create();
+ 		buffer.draw_tracker->buffer_driver_id = buffer.driver_id;
++		buffer.draw_tracker->async_compute_shared = async_shared;
+ 	}
+ 
+ 	if (p_data.size()) {
+@@ -4456,16 +4490,18 @@ RID RenderingDevice::uniform_buffer_create(uint32_t p_size_bytes, Span<uint8_t>
+ 		// stick to the known/intended use cases and scream if we deviate from it.
+ 		buffer.usage.clear_flag(RDD::BUFFER_USAGE_TRANSFER_TO_BIT);
+ 	}
+-
+-	buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
+-
+-	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn);
++	const bool async_shared = p_creation_bits.has_flag(BUFFER_CREATION_ASYNC_COMPUTE_BIT); // Mariner E6.
++	if (async_shared) {
++		buffer.usage.set_flag(RDD::BUFFER_USAGE_ASYNC_COMPUTE_SHARED_BIT);
++	}
++	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
+ 	ERR_FAIL_COND_V(!buffer.driver_id, RID());
+ 
+-	// Uniform buffers are assumed to be immutable unless they don't have initial data.
+-	if (p_data.is_empty()) {
++	// Uniform buffers are assumed to be immutable unless they don't have initial data (or are shared with the async compute queue).
++	if (p_data.is_empty() || async_shared) {
+ 		buffer.draw_tracker = RDG::resource_tracker_create();
+ 		buffer.draw_tracker->buffer_driver_id = buffer.driver_id;
++		buffer.draw_tracker->async_compute_shared = async_shared;
+ 	}
+ 
+ 	if (p_data.size()) {
+@@ -4939,6 +4975,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
+ 	uniform_set.shared_textures_to_update = shared_textures_to_update;
+ 	uniform_set.pending_clear_textures = pending_clear_textures;
+ 	uniform_set.acceleration_structures = acceleration_structures;
++	uniform_set.created_frame = frames_drawn;
+ 	uniform_set.shader_set = p_shader_set;
+ 	uniform_set.shader_id = p_shader;
+ 	uniform_set.is_linear_pool = p_linear_pool;
+@@ -6829,20 +6866,21 @@ void RenderingDevice::raytracing_list_end() {
+ /**** COMPUTE LISTS ****/
+ /***********************/
+ 
+-RenderingDevice::ComputeListID RenderingDevice::compute_list_begin() {
++RenderingDevice::ComputeListID RenderingDevice::_compute_list_begin(RenderingDeviceGraph *p_graph) {
+ 	ERR_RENDER_THREAD_GUARD_V(INVALID_ID);
+ 
+ 	ERR_FAIL_COND_V_MSG(compute_list.active, INVALID_ID, "Only one compute list can be active at the same time.");
+ 	ERR_FAIL_COND_V_MSG(raytracing_list.active, INVALID_ID, "Only one raytracing list can be active at the same time.");
+ 
+ 	compute_list.active = true;
++	compute_list_graph = p_graph;
+ 
+-	draw_graph.add_compute_list_begin();
++	compute_list_graph->add_compute_list_begin();
+ 
+ 	return ID_TYPE_COMPUTE_LIST;
+ }
+ 
+-void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, RID p_compute_pipeline) {
++void RenderingDevice::_compute_list_bind_compute_pipeline(ComputeListID p_list, RID p_compute_pipeline) {
+ 	ERR_RENDER_THREAD_GUARD();
+ 
+ 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
+@@ -6857,7 +6895,7 @@ void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, R
+ 
+ 	compute_list.state.pipeline = p_compute_pipeline;
+ 
+-	draw_graph.add_compute_list_bind_pipeline(pipeline->driver_id);
++	compute_list_graph->add_compute_list_bind_pipeline(pipeline->driver_id);
+ 
+ 	if (compute_list.state.pipeline_shader != pipeline->shader) {
+ 		// Shader changed, so descriptor sets may become incompatible.
+@@ -6926,7 +6964,7 @@ void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, R
+ #endif
+ }
+ 
+-void RenderingDevice::compute_list_bind_uniform_set(ComputeListID p_list, RID p_uniform_set, uint32_t p_index) {
++void RenderingDevice::_compute_list_bind_uniform_set(ComputeListID p_list, RID p_uniform_set, uint32_t p_index) {
+ 	ERR_RENDER_THREAD_GUARD();
+ 
+ 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
+@@ -6965,7 +7003,7 @@ void RenderingDevice::compute_list_bind_uniform_set(ComputeListID p_list, RID p_
+ #endif
+ }
+ 
+-void RenderingDevice::compute_list_set_push_constant(ComputeListID p_list, const void *p_data, uint32_t p_data_size) {
++void RenderingDevice::_compute_list_set_push_constant_data(ComputeListID p_list, const void *p_data, uint32_t p_data_size) {
+ 	ERR_RENDER_THREAD_GUARD();
+ 
+ 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
+@@ -6977,7 +7015,7 @@ void RenderingDevice::compute_list_set_push_constant(ComputeListID p_list, const
+ 			"This compute pipeline requires (" + itos(compute_list.validation.pipeline_push_constant_size) + ") bytes of push constant data, supplied: (" + itos(p_data_size) + ")");
+ #endif
+ 
+-	draw_graph.add_compute_list_set_push_constant(compute_list.state.pipeline_shader_driver_id, p_data, p_data_size);
++	compute_list_graph->add_compute_list_set_push_constant(compute_list.state.pipeline_shader_driver_id, p_data, p_data_size);
+ 
+ 	// Store it in the state in case we need to restart the compute list.
+ 	memcpy(compute_list.state.push_constant_data, p_data, p_data_size);
+@@ -6988,7 +7026,7 @@ void RenderingDevice::compute_list_set_push_constant(ComputeListID p_list, const
+ #endif
+ }
+ 
+-void RenderingDevice::compute_list_dispatch(ComputeListID p_list, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) {
++void RenderingDevice::_compute_list_dispatch(ComputeListID p_list, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) {
+ 	ERR_RENDER_THREAD_GUARD();
+ 
+ 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
+@@ -7058,7 +7096,7 @@ void RenderingDevice::compute_list_dispatch(ComputeListID p_list, uint32_t p_x_g
+ 		}
+ 		// Prepare descriptor sets if the API doesn't use pipeline barriers.
+ 		if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
+-			draw_graph.add_compute_list_uniform_set_prepare_for_use(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
++			compute_list_graph->add_compute_list_uniform_set_prepare_for_use(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
+ 		}
+ 	}
+ 
+@@ -7074,7 +7112,7 @@ void RenderingDevice::compute_list_dispatch(ComputeListID p_list, uint32_t p_x_g
+ 				// All good, see if this requires re-binding.
+ 				if (i - last_set_index > 1) {
+ 					// If the descriptor sets are not contiguous, bind the previous ones and start a new batch.
+-					draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
++					compute_list_graph->add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+ 
+ 					first_set_index = i;
+ 					valid_set_count = 1;
+@@ -7087,26 +7125,26 @@ void RenderingDevice::compute_list_dispatch(ComputeListID p_list, uint32_t p_x_g
+ 
+ 				last_set_index = i;
+ 			} else {
+-				draw_graph.add_compute_list_bind_uniform_set(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
++				compute_list_graph->add_compute_list_bind_uniform_set(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
+ 			}
+ 			UniformSet *uniform_set = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
+ 			_uniform_set_update_shared(uniform_set);
+ 			_uniform_set_update_clears(uniform_set);
+ 
+-			draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
++			compute_list_graph->add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+ 			compute_list.state.sets[i].bound = true;
+ 		}
+ 	}
+ 
+ 	// Bind the remaining batch.
+ 	if (valid_set_count > 0) {
+-		draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
++		compute_list_graph->add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+ 	}
+-	draw_graph.add_compute_list_dispatch(p_x_groups, p_y_groups, p_z_groups);
++	compute_list_graph->add_compute_list_dispatch(p_x_groups, p_y_groups, p_z_groups);
+ 	compute_list.state.dispatch_count++;
+ }
+ 
+-void RenderingDevice::compute_list_dispatch_threads(ComputeListID p_list, uint32_t p_x_threads, uint32_t p_y_threads, uint32_t p_z_threads) {
++void RenderingDevice::_compute_list_dispatch_threads(ComputeListID p_list, uint32_t p_x_threads, uint32_t p_y_threads, uint32_t p_z_threads) {
+ 	ERR_RENDER_THREAD_GUARD();
+ 
+ 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
+@@ -7130,10 +7168,10 @@ void RenderingDevice::compute_list_dispatch_threads(ComputeListID p_list, uint32
+ 
+ #endif
+ 
+-	compute_list_dispatch(p_list, Math::division_round_up(p_x_threads, compute_list.state.local_group_size[0]), Math::division_round_up(p_y_threads, compute_list.state.local_group_size[1]), Math::division_round_up(p_z_threads, compute_list.state.local_group_size[2]));
++	_compute_list_dispatch(p_list, Math::division_round_up(p_x_threads, compute_list.state.local_group_size[0]), Math::division_round_up(p_y_threads, compute_list.state.local_group_size[1]), Math::division_round_up(p_z_threads, compute_list.state.local_group_size[2]));
+ }
+ 
+-void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p_buffer, uint32_t p_offset) {
++void RenderingDevice::_compute_list_dispatch_indirect(ComputeListID p_list, RID p_buffer, uint32_t p_offset) {
+ 	ERR_RENDER_THREAD_GUARD();
+ 
+ 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
+@@ -7199,7 +7237,7 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
+ 
+ 		// Prepare descriptor sets if the API doesn't use pipeline barriers.
+ 		if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
+-			draw_graph.add_compute_list_uniform_set_prepare_for_use(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
++			compute_list_graph->add_compute_list_uniform_set_prepare_for_use(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
+ 		}
+ 	}
+ 
+@@ -7213,7 +7251,7 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
+ 			// All good, see if this requires re-binding.
+ 			if (i - last_set_index > 1) {
+ 				// If the descriptor sets are not contiguous, bind the previous ones and start a new batch.
+-				draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
++				compute_list_graph->add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+ 
+ 				first_set_index = i;
+ 				valid_set_count = 1;
+@@ -7230,56 +7268,764 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
+ 			_uniform_set_update_shared(uniform_set);
+ 			_uniform_set_update_clears(uniform_set);
+ 
+-			draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
++			compute_list_graph->add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+ 			compute_list.state.sets[i].bound = true;
+ 		}
+ 	}
+ 
+ 	// Bind the remaining batch.
+ 	if (valid_set_count > 0) {
+-		draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
++		compute_list_graph->add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+ 	}
+ 
+-	draw_graph.add_compute_list_dispatch_indirect(buffer->driver_id, p_offset);
++	compute_list_graph->add_compute_list_dispatch_indirect(buffer->driver_id, p_offset);
+ 	compute_list.state.dispatch_count++;
+ 
+ 	if (buffer->draw_tracker != nullptr) {
+-		draw_graph.add_compute_list_usage(buffer->draw_tracker, RDG::RESOURCE_USAGE_INDIRECT_BUFFER_READ);
++		compute_list_graph->add_compute_list_usage(buffer->draw_tracker, RDG::RESOURCE_USAGE_INDIRECT_BUFFER_READ);
+ 	}
+ 
+ 	_check_transfer_worker_buffer(buffer);
+ }
+ 
+-void RenderingDevice::compute_list_add_barrier(ComputeListID p_list) {
++void RenderingDevice::_compute_list_add_barrier(ComputeListID p_list) {
+ 	ERR_RENDER_THREAD_GUARD();
+ 
++	ERR_FAIL_COND(!compute_list.active);
++
+ 	compute_list_barrier_state = compute_list.state;
+-	compute_list_end();
+-	compute_list_begin();
++	RenderingDeviceGraph *graph = compute_list_graph;
++	_compute_list_end();
++	_compute_list_begin(graph);
+ 
+ 	if (compute_list_barrier_state.pipeline.is_valid()) {
+-		compute_list_bind_compute_pipeline(p_list, compute_list_barrier_state.pipeline);
++		_compute_list_bind_compute_pipeline(p_list, compute_list_barrier_state.pipeline);
+ 	}
+ 
+ 	for (uint32_t i = 0; i < compute_list_barrier_state.set_count; i++) {
+ 		if (compute_list_barrier_state.sets[i].uniform_set.is_valid()) {
+-			compute_list_bind_uniform_set(p_list, compute_list_barrier_state.sets[i].uniform_set, i);
++			_compute_list_bind_uniform_set(p_list, compute_list_barrier_state.sets[i].uniform_set, i);
+ 		}
+ 	}
+ 
+ 	if (compute_list_barrier_state.push_constant_size > 0) {
+-		compute_list_set_push_constant(p_list, compute_list_barrier_state.push_constant_data, compute_list_barrier_state.push_constant_size);
++		_compute_list_set_push_constant_data(p_list, compute_list_barrier_state.push_constant_data, compute_list_barrier_state.push_constant_size);
+ 	}
+ }
+ 
+-void RenderingDevice::compute_list_end() {
++void RenderingDevice::_compute_list_end() {
+ 	ERR_RENDER_THREAD_GUARD();
+ 
+ 	ERR_FAIL_COND(!compute_list.active);
+ 
+-	draw_graph.add_compute_list_end();
++	compute_list_graph->add_compute_list_end();
+ 
+ 	compute_list = ComputeList();
++	compute_list_graph = nullptr;
++}
++
++// Public compute list API. Mariner E6: inside async_compute_begin() / async_compute_end() (with async compute active)
++// the list is recorded first and replayed at compute_list_end() into the async compute graph or, when it can't run
++// there, into the main graph. Validation errors of a recorded list are reported at compute_list_end().
++
++RenderingDevice::ComputeListID RenderingDevice::compute_list_begin() {
++	ERR_RENDER_THREAD_GUARD_V(INVALID_ID);
++
++	if (async_compute.scope_active && async_compute_is_active()) {
++		ERR_FAIL_COND_V_MSG(compute_list.active, INVALID_ID, "Only one compute list can be active at the same time.");
++		ERR_FAIL_COND_V_MSG(raytracing_list.active, INVALID_ID, "Only one raytracing list can be active at the same time.");
++
++		async_compute.list_deferred = true;
++		async_compute.list_ops.clear();
++		async_compute.list_data.clear();
++		// Calls that are forbidden while a compute list is open keep failing the same way.
++		compute_list.active = true;
++		return ID_TYPE_COMPUTE_LIST;
++	}
++
++	if (async_compute.scope_active) {
++		_async_compute_note(async_compute_route(_async_compute_query()), true);
++	}
++
++	return _compute_list_begin(&draw_graph);
++}
++
++void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, RID p_compute_pipeline) {
++	if (async_compute.list_deferred) {
++		ERR_RENDER_THREAD_GUARD();
++		ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
++		AsyncComputeListOp op;
++		op.type = AsyncComputeListOp::TYPE_BIND_PIPELINE;
++		op.rid = p_compute_pipeline;
++		async_compute.list_ops.push_back(op);
++		return;
++	}
++
++	_compute_list_bind_compute_pipeline(p_list, p_compute_pipeline);
++}
++
++void RenderingDevice::compute_list_bind_uniform_set(ComputeListID p_list, RID p_uniform_set, uint32_t p_index) {
++	if (async_compute.list_deferred) {
++		ERR_RENDER_THREAD_GUARD();
++		ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
++		ERR_FAIL_COND_MSG(p_index >= MAX_UNIFORM_SETS, "Uniform set index (" + itos(p_index) + ") out of range.");
++		AsyncComputeListOp op;
++		op.type = AsyncComputeListOp::TYPE_BIND_UNIFORM_SET;
++		op.rid = p_uniform_set;
++		op.args[0] = p_index;
++		async_compute.list_ops.push_back(op);
++		return;
++	}
++
++	_compute_list_bind_uniform_set(p_list, p_uniform_set, p_index);
++}
++
++void RenderingDevice::compute_list_set_push_constant(ComputeListID p_list, const void *p_data, uint32_t p_data_size) {
++	if (async_compute.list_deferred) {
++		ERR_RENDER_THREAD_GUARD();
++		ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
++		ERR_FAIL_COND_MSG(p_data_size > MAX_PUSH_CONSTANT_SIZE, "Push constants can't be bigger than 128 bytes to maintain compatibility.");
++		AsyncComputeListOp op;
++		op.type = AsyncComputeListOp::TYPE_SET_PUSH_CONSTANT;
++		op.args[0] = p_data_size;
++		op.data_offset = async_compute.list_data.size();
++		async_compute.list_data.resize(op.data_offset + p_data_size);
++		if (p_data_size > 0) {
++			memcpy(async_compute.list_data.ptr() + op.data_offset, p_data, p_data_size);
++		}
++		async_compute.list_ops.push_back(op);
++		return;
++	}
++
++	_compute_list_set_push_constant_data(p_list, p_data, p_data_size);
++}
++
++void RenderingDevice::compute_list_dispatch(ComputeListID p_list, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) {
++	if (async_compute.list_deferred) {
++		ERR_RENDER_THREAD_GUARD();
++		ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
++		AsyncComputeListOp op;
++		op.type = AsyncComputeListOp::TYPE_DISPATCH;
++		op.args[0] = p_x_groups;
++		op.args[1] = p_y_groups;
++		op.args[2] = p_z_groups;
++		async_compute.list_ops.push_back(op);
++		return;
++	}
++
++	_compute_list_dispatch(p_list, p_x_groups, p_y_groups, p_z_groups);
++}
++
++void RenderingDevice::compute_list_dispatch_threads(ComputeListID p_list, uint32_t p_x_threads, uint32_t p_y_threads, uint32_t p_z_threads) {
++	if (async_compute.list_deferred) {
++		ERR_RENDER_THREAD_GUARD();
++		ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
++		AsyncComputeListOp op;
++		op.type = AsyncComputeListOp::TYPE_DISPATCH_THREADS;
++		op.args[0] = p_x_threads;
++		op.args[1] = p_y_threads;
++		op.args[2] = p_z_threads;
++		async_compute.list_ops.push_back(op);
++		return;
++	}
++
++	_compute_list_dispatch_threads(p_list, p_x_threads, p_y_threads, p_z_threads);
++}
++
++void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p_buffer, uint32_t p_offset) {
++	if (async_compute.list_deferred) {
++		ERR_RENDER_THREAD_GUARD();
++		ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
++		AsyncComputeListOp op;
++		op.type = AsyncComputeListOp::TYPE_DISPATCH_INDIRECT;
++		op.rid = p_buffer;
++		op.args[0] = p_offset;
++		async_compute.list_ops.push_back(op);
++		return;
++	}
++
++	_compute_list_dispatch_indirect(p_list, p_buffer, p_offset);
++}
++
++void RenderingDevice::compute_list_add_barrier(ComputeListID p_list) {
++	ERR_RENDER_THREAD_GUARD();
++
++	if (async_compute.list_deferred) {
++		ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
++		AsyncComputeListOp op;
++		op.type = AsyncComputeListOp::TYPE_BARRIER;
++		async_compute.list_ops.push_back(op);
++		return;
++	}
++
++	_compute_list_add_barrier(p_list);
++}
++
++void RenderingDevice::compute_list_end() {
++	ERR_RENDER_THREAD_GUARD();
++
++	if (async_compute.list_deferred) {
++		_compute_list_replay_deferred();
++		return;
++	}
++
++	_compute_list_end();
++}
++
++void RenderingDevice::_compute_list_replay_deferred() {
++	async_compute.list_deferred = false;
++	compute_list.active = false;
++
++	// All resources of the list are known now: decide where it runs.
++	AsyncComputeRouteQuery query = _async_compute_query();
++	uint32_t dispatch_count = 0;
++	for (const AsyncComputeListOp &op : async_compute.list_ops) {
++		switch (op.type) {
++			case AsyncComputeListOp::TYPE_BIND_UNIFORM_SET: {
++				_async_compute_check_uniform_set(query, op.rid);
++			} break;
++			case AsyncComputeListOp::TYPE_DISPATCH_INDIRECT: {
++				Buffer *buffer = storage_buffer_owner.get_or_null(op.rid);
++				if (buffer == nullptr) {
++					query.unsupported_resource = true;
++				} else {
++					_async_compute_check_buffer(query, buffer);
++				}
++				dispatch_count++;
++			} break;
++			case AsyncComputeListOp::TYPE_DISPATCH:
++			case AsyncComputeListOp::TYPE_DISPATCH_THREADS: {
++				dispatch_count++;
++			} break;
++			default: {
++			} break;
++		}
++	}
++
++	const AsyncComputeFallback route = async_compute_route(query);
++	_async_compute_note(route, true);
++	RenderingDeviceGraph *graph = (route == ASYNC_COMPUTE_ROUTE_ASYNC) ? &async_graph : &draw_graph;
++	if (graph == &async_graph) {
++		async_compute.frame_stats.dispatches_async += dispatch_count;
++	}
++
++	const ComputeListID list = _compute_list_begin(graph);
++	ERR_FAIL_COND(list == INVALID_ID);
++	for (const AsyncComputeListOp &op : async_compute.list_ops) {
++		switch (op.type) {
++			case AsyncComputeListOp::TYPE_BIND_PIPELINE: {
++				_compute_list_bind_compute_pipeline(list, op.rid);
++			} break;
++			case AsyncComputeListOp::TYPE_BIND_UNIFORM_SET: {
++				_compute_list_bind_uniform_set(list, op.rid, op.args[0]);
++			} break;
++			case AsyncComputeListOp::TYPE_SET_PUSH_CONSTANT: {
++				_compute_list_set_push_constant_data(list, async_compute.list_data.ptr() + op.data_offset, op.args[0]);
++			} break;
++			case AsyncComputeListOp::TYPE_DISPATCH: {
++				_compute_list_dispatch(list, op.args[0], op.args[1], op.args[2]);
++			} break;
++			case AsyncComputeListOp::TYPE_DISPATCH_THREADS: {
++				_compute_list_dispatch_threads(list, op.args[0], op.args[1], op.args[2]);
++			} break;
++			case AsyncComputeListOp::TYPE_DISPATCH_INDIRECT: {
++				_compute_list_dispatch_indirect(list, op.rid, op.args[0]);
++			} break;
++			case AsyncComputeListOp::TYPE_BARRIER: {
++				_compute_list_add_barrier(list);
++			} break;
++		}
++	}
++	_compute_list_end();
++
++	async_compute.list_ops.clear();
++	async_compute.list_data.clear();
++}
++
++/*************************************************/
++/**** ASYNC COMPUTE (Mariner engine patch E6) ****/
++/*************************************************/
++
++RenderingDevice::AsyncComputeFallback RenderingDevice::async_compute_route(const AsyncComputeRouteQuery &p_query) {
++	if (!p_query.in_scope) {
++		return ASYNC_COMPUTE_FALLBACK_NO_SCOPE;
++	}
++	if (!p_query.supported) {
++		return ASYNC_COMPUTE_FALLBACK_UNSUPPORTED;
++	}
++	if (!p_query.enabled) {
++		return ASYNC_COMPUTE_FALLBACK_DISABLED;
++	}
++	if (!p_query.all_shared) {
++		return ASYNC_COMPUTE_FALLBACK_RESOURCE_NOT_SHARED;
++	}
++	if (p_query.unsupported_resource) {
++		return ASYNC_COMPUTE_FALLBACK_UNSUPPORTED_RESOURCE;
++	}
++	if (p_query.new_uniform_set) {
++		return ASYNC_COMPUTE_FALLBACK_NEW_UNIFORM_SET;
++	}
++	if (p_query.pending_upload) {
++		return ASYNC_COMPUTE_FALLBACK_PENDING_UPLOAD;
++	}
++	if (p_query.used_by_main_queue) {
++		return ASYNC_COMPUTE_FALLBACK_USED_BY_MAIN_QUEUE;
++	}
++	return ASYNC_COMPUTE_ROUTE_ASYNC;
++}
++
++const char *RenderingDevice::async_compute_fallback_name(AsyncComputeFallback p_fallback) {
++	switch (p_fallback) {
++		case ASYNC_COMPUTE_ROUTE_ASYNC:
++			return "async";
++		case ASYNC_COMPUTE_FALLBACK_NO_SCOPE:
++			return "no_scope";
++		case ASYNC_COMPUTE_FALLBACK_UNSUPPORTED:
++			return "unsupported";
++		case ASYNC_COMPUTE_FALLBACK_DISABLED:
++			return "disabled";
++		case ASYNC_COMPUTE_FALLBACK_RESOURCE_NOT_SHARED:
++			return "resource_not_shared";
++		case ASYNC_COMPUTE_FALLBACK_UNSUPPORTED_RESOURCE:
++			return "unsupported_resource";
++		case ASYNC_COMPUTE_FALLBACK_NEW_UNIFORM_SET:
++			return "new_uniform_set";
++		case ASYNC_COMPUTE_FALLBACK_PENDING_UPLOAD:
++			return "pending_upload";
++		case ASYNC_COMPUTE_FALLBACK_USED_BY_MAIN_QUEUE:
++			return "used_by_main_queue";
++		case ASYNC_COMPUTE_FALLBACK_MAX:
++			break;
++	}
++	return "";
++}
++
++bool RenderingDevice::async_compute_begin() {
++	ERR_RENDER_THREAD_GUARD_V(false);
++
++	ERR_FAIL_COND_V_MSG(async_compute.scope_active, false, "async_compute_begin() was already called; call async_compute_end() first.");
++	ERR_FAIL_COND_V_MSG(compute_list.active || draw_list.active || raytracing_list.active, false, "async_compute_begin() can't be called while a draw, compute or raytracing list is open.");
++
++	async_compute.scope_active = true;
++	return async_compute_is_active();
++}
++
++void RenderingDevice::async_compute_end() {
++	ERR_RENDER_THREAD_GUARD();
++
++	ERR_FAIL_COND_MSG(!async_compute.scope_active, "async_compute_end() was called without async_compute_begin().");
++	if (async_compute.list_deferred) {
++		ERR_PRINT("async_compute_end() was called with an open compute list; ending the list first.");
++		compute_list_end();
++	}
++
++	async_compute.scope_active = false;
++}
++
++bool RenderingDevice::async_compute_is_supported() const {
++	return async_compute.supported;
++}
++
++void RenderingDevice::async_compute_set_enabled(bool p_enabled) {
++	if (p_enabled) {
++		async_compute.enabled.set();
++	} else {
++		async_compute.enabled.clear();
++	}
++}
++
++bool RenderingDevice::async_compute_is_enabled() const {
++	return async_compute.enabled.is_set();
++}
++
++bool RenderingDevice::async_compute_is_active() const {
++	return async_compute.supported && async_compute.enabled.is_set();
++}
++
++Dictionary RenderingDevice::async_compute_get_info() const {
++	Dictionary info;
++	info["supported"] = async_compute.supported;
++	info["enabled"] = async_compute.enabled.is_set();
++	info["active"] = async_compute_is_active();
++	info["reason"] = async_compute.unsupported_reason;
++	info["timestamps"] = async_compute.timestamps;
++
++	// Last finished frame.
++	const AsyncComputeStats &stats = async_compute.last_frame_stats;
++	info["lists_async"] = stats.lists_async;
++	info["lists_main"] = stats.lists_main;
++	info["ops_async"] = stats.ops_async;
++	info["ops_main"] = stats.ops_main;
++	info["dispatches_async"] = stats.dispatches_async;
++	info["submitted"] = stats.submitted;
++	info["serialized"] = stats.serialized;
++	info["gpu_time_usec"] = async_compute.gpu_time_usec;
++
++	// Since the start.
++	info["total_lists_async"] = async_compute.total_lists_async;
++	info["total_lists_main"] = async_compute.total_lists_main;
++	info["total_ops_async"] = async_compute.total_ops_async;
++	info["total_ops_main"] = async_compute.total_ops_main;
++	info["total_submissions"] = async_compute.total_submissions;
++	info["serialized_frames"] = async_compute.serialized_frames;
++	info["last_fallback"] = String(async_compute_fallback_name(async_compute.last_fallback));
++	Dictionary fallbacks;
++	for (int i = ASYNC_COMPUTE_FALLBACK_UNSUPPORTED; i < ASYNC_COMPUTE_FALLBACK_MAX; i++) {
++		if (async_compute.fallback_counts[i] > 0) {
++			fallbacks[String(async_compute_fallback_name(AsyncComputeFallback(i)))] = async_compute.fallback_counts[i];
++		}
++	}
++	info["fallbacks"] = fallbacks;
++	return info;
++}
++
++RenderingDevice::AsyncComputeRouteQuery RenderingDevice::_async_compute_query() const {
++	AsyncComputeRouteQuery query;
++	query.in_scope = async_compute.scope_active;
++	query.supported = async_compute.supported;
++	query.enabled = async_compute.enabled.is_set();
++	return query;
++}
++
++void RenderingDevice::_async_compute_check_tracker(AsyncComputeRouteQuery &r_query, const RDG::ResourceTracker *p_tracker) const {
++	if (p_tracker == nullptr) {
++		// Immutable resources have no tracker: they were not created with the async compute flag.
++		r_query.all_shared = false;
++		return;
++	}
++
++	if (!p_tracker->async_compute_shared) {
++		r_query.all_shared = false;
++	}
++
++	if (draw_graph.is_tracker_used_this_frame(p_tracker)) {
++		r_query.used_by_main_queue = true;
++	}
++}
++
++void RenderingDevice::_async_compute_check_texture(AsyncComputeRouteQuery &r_query, const Texture *p_texture) {
++	if (p_texture == nullptr) {
++		r_query.unsupported_resource = true;
++		return;
++	}
++
++	if (p_texture->shared_fallback != nullptr || p_texture->pending_clear) {
++		r_query.unsupported_resource = true;
++	}
++
++	if (p_texture->transfer_worker_index >= 0) {
++		r_query.pending_upload = true;
++	}
++
++	if (p_texture->owner.is_valid()) {
++		const Texture *owner = texture_owner.get_or_null(p_texture->owner);
++		if (owner == nullptr || owner->pending_clear) {
++			r_query.unsupported_resource = true;
++		} else if (owner->transfer_worker_index >= 0) {
++			r_query.pending_upload = true;
++		}
++	}
++
++	_async_compute_check_tracker(r_query, p_texture->draw_tracker);
++}
++
++void RenderingDevice::_async_compute_check_buffer(AsyncComputeRouteQuery &r_query, const Buffer *p_buffer) const {
++	if (p_buffer == nullptr) {
++		r_query.unsupported_resource = true;
++		return;
++	}
++
++	if (p_buffer->transfer_worker_index >= 0) {
++		r_query.pending_upload = true;
++	}
++
++	_async_compute_check_tracker(r_query, p_buffer->draw_tracker);
++}
++
++void RenderingDevice::_async_compute_check_uniform_set(AsyncComputeRouteQuery &r_query, RID p_uniform_set) {
++	const UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
++	if (uniform_set == nullptr) {
++		r_query.unsupported_resource = true;
++		return;
++	}
++
++	if (!uniform_set->untracked_usage.is_empty()) {
++		r_query.all_shared = false;
++	}
++
++	if (!uniform_set->acceleration_structures.is_empty() || !uniform_set->shared_textures_to_update.is_empty() || !uniform_set->pending_clear_textures.is_empty()) {
++		r_query.unsupported_resource = true;
++	}
++
++	if (uniform_set->created_frame == frames_drawn) {
++		r_query.new_uniform_set = true;
++	}
++
++	for (const RDG::ResourceTracker *tracker : uniform_set->draw_trackers) {
++		_async_compute_check_tracker(r_query, tracker);
++	}
++}
++
++RenderingDeviceGraph *RenderingDevice::_async_compute_graph_for(const Texture *p_texture_a, const Texture *p_texture_b, const Buffer *p_buffer_a, const Buffer *p_buffer_b) {
++	if (!async_compute.scope_active) {
++		return &draw_graph;
++	}
++
++	AsyncComputeRouteQuery query = _async_compute_query();
++	if (query.supported && query.enabled) {
++		if (p_texture_a != nullptr) {
++			_async_compute_check_texture(query, p_texture_a);
++		}
++		if (p_texture_b != nullptr) {
++			_async_compute_check_texture(query, p_texture_b);
++		}
++		if (p_buffer_a != nullptr) {
++			_async_compute_check_buffer(query, p_buffer_a);
++		}
++		if (p_buffer_b != nullptr) {
++			_async_compute_check_buffer(query, p_buffer_b);
++		}
++	}
++
++	const AsyncComputeFallback route = async_compute_route(query);
++	_async_compute_note(route, false);
++	return (route == ASYNC_COMPUTE_ROUTE_ASYNC) ? &async_graph : &draw_graph;
++}
++
++void RenderingDevice::_async_compute_note(AsyncComputeFallback p_route, bool p_list) {
++	if (p_route == ASYNC_COMPUTE_FALLBACK_NO_SCOPE) {
++		return;
++	}
++
++	AsyncComputeStats &stats = async_compute.frame_stats;
++	if (p_route == ASYNC_COMPUTE_ROUTE_ASYNC) {
++		if (p_list) {
++			stats.lists_async++;
++			async_compute.total_lists_async++;
++		} else {
++			stats.ops_async++;
++			async_compute.total_ops_async++;
++		}
++		return;
++	}
++
++	if (p_list) {
++		stats.lists_main++;
++		async_compute.total_lists_main++;
++	} else {
++		stats.ops_main++;
++		async_compute.total_ops_main++;
++	}
++	stats.last_fallback = p_route;
++	async_compute.last_fallback = p_route;
++	async_compute.fallback_counts[p_route]++;
++
++	const uint32_t bit = 1u << uint32_t(p_route);
++	if ((async_compute.warned_mask & bit) == 0) {
++		async_compute.warned_mask |= bit;
++		if (p_route == ASYNC_COMPUTE_FALLBACK_RESOURCE_NOT_SHARED) {
++			WARN_PRINT("Async compute: work between async_compute_begin() and async_compute_end() uses a texture or buffer created without TEXTURE_USAGE_ASYNC_COMPUTE_BIT / BUFFER_CREATION_ASYNC_COMPUTE_BIT; it runs on the main queue (reported once).");
++		} else if (p_route == ASYNC_COMPUTE_FALLBACK_UNSUPPORTED_RESOURCE) {
++			WARN_PRINT("Async compute: work uses a resource that can't be used on the async compute queue (acceleration structure, format fallback copy, pending first-use clear or invalid RID); it runs on the main queue (reported once).");
++		} else if (p_route != ASYNC_COMPUTE_FALLBACK_UNSUPPORTED && p_route != ASYNC_COMPUTE_FALLBACK_DISABLED) {
++			print_verbose(vformat("Async compute: fallback to the main queue (%s). Reported once per reason.", async_compute_fallback_name(p_route)));
++		}
++	}
++}
++
++Error RenderingDevice::_async_compute_initialize() {
++	async_compute.supported = false;
++	async_compute.enabled.set();
++	async_compute.unsupported_reason = String();
++
++	if (!is_main_instance) {
++		async_compute.unsupported_reason = "Local rendering devices don't use async compute.";
++		return OK;
++	}
++
++	if (!bool(GLOBAL_GET("rendering/rendering_device/async_compute"))) {
++		async_compute.unsupported_reason = "Disabled by the project setting rendering/rendering_device/async_compute.";
++		return OK;
++	}
++
++	if (!driver->timeline_semaphore_is_supported()) {
++		async_compute.unsupported_reason = vformat("The %s driver has no timeline semaphores (Vulkan 1.2 or Direct3D 12 needed).", driver->get_api_name());
++		return OK;
++	}
++
++	const RDD::CommandQueueFamilyID family = driver->command_queue_family_get(RDD::COMMAND_QUEUE_FAMILY_COMPUTE_BIT);
++	if (!family || family == main_queue_family) {
++		async_compute.unsupported_reason = "The GPU has no compute queue family separate from the graphics queue.";
++		return OK;
++	}
++
++	async_compute.queue_family = family;
++	async_compute.queue = driver->command_queue_create(family);
++	async_compute.main_timeline = driver->timeline_semaphore_create();
++	async_compute.async_timeline = driver->timeline_semaphore_create();
++	if (!async_compute.queue || !async_compute.main_timeline || !async_compute.async_timeline) {
++		_async_compute_finalize();
++		async_compute.unsupported_reason = "Creating the async compute queue or its timeline semaphores failed.";
++		ERR_FAIL_V_MSG(OK, "Async compute: " + async_compute.unsupported_reason + " Compute work stays on the main queue.");
++	}
++
++	const RDD::CommandQueueFamilyID shared_families[3] = { main_queue_family, family, transfer_queue_family };
++	driver->async_compute_set_shared_queue_families(VectorView<RDD::CommandQueueFamilyID>(shared_families, 3));
++
++	async_compute.timestamps = driver->command_queue_family_supports_timestamps(family);
++
++	bool frame_failed = false;
++	for (uint32_t i = 0; i < frames.size(); i++) {
++		Frame &f = frames[i];
++		f.async_command_pool = driver->command_pool_create(family, RDD::COMMAND_BUFFER_TYPE_PRIMARY);
++		f.async_command_buffer = f.async_command_pool ? driver->command_buffer_create(f.async_command_pool) : RDD::CommandBufferID();
++		f.async_command_buffer_pool.pool = f.async_command_pool;
++		f.async_fence = driver->fence_create();
++		f.async_fence_signaled = false;
++		f.async_recorded = false;
++		if (async_compute.timestamps) {
++			f.async_timestamp_pool = driver->timestamp_query_pool_create(2);
++		}
++		if (!f.async_command_pool || !f.async_command_buffer || !f.async_fence) {
++			frame_failed = true;
++		}
++	}
++
++	if (frame_failed) {
++		_async_compute_finalize();
++		async_compute.unsupported_reason = "Creating the async compute command buffers failed.";
++		ERR_FAIL_V_MSG(OK, "Async compute: " + async_compute.unsupported_reason + " Compute work stays on the main queue.");
++	}
++
++	async_graph.initialize(driver, &_render_pass_create_from_graph, frames.size(), family, 0);
++	async_graph.set_async_compute_queue(true);
++	async_graph.begin();
++	draw_graph.set_async_compute_peer_frame(async_graph.get_tracking_frame());
++
++	async_compute.supported = true;
++	print_verbose(vformat("RenderingDevice: async compute queue enabled (queue family %d, GPU timestamps %s).", int64_t(family.id) - 1, async_compute.timestamps ? "yes" : "no"));
++	return OK;
++}
++
++void RenderingDevice::_async_compute_finalize() {
++	if (async_compute.supported) {
++		async_graph.finalize();
++	}
++
++	for (uint32_t i = 0; i < frames.size(); i++) {
++		Frame &f = frames[i];
++		if (f.async_command_pool) {
++			driver->command_pool_free(f.async_command_pool);
++			f.async_command_pool = RDD::CommandPoolID();
++			f.async_command_buffer = RDD::CommandBufferID();
++		}
++		for (uint32_t j = 0; j < f.async_command_buffer_pool.semaphores.size(); j++) {
++			driver->semaphore_free(f.async_command_buffer_pool.semaphores[j]);
++		}
++		f.async_command_buffer_pool = RDG::CommandBufferPool();
++		if (f.async_fence) {
++			driver->fence_free(f.async_fence);
++			f.async_fence = RDD::FenceID();
++		}
++		if (f.async_timestamp_pool) {
++			driver->timestamp_query_pool_free(f.async_timestamp_pool);
++			f.async_timestamp_pool = RDD::QueryPoolID();
++		}
++	}
++
++	if (async_compute.main_timeline) {
++		driver->timeline_semaphore_free(async_compute.main_timeline);
++		async_compute.main_timeline = RDD::SemaphoreID();
++	}
++	if (async_compute.async_timeline) {
++		driver->timeline_semaphore_free(async_compute.async_timeline);
++		async_compute.async_timeline = RDD::SemaphoreID();
++	}
++	if (async_compute.queue) {
++		driver->command_queue_free(async_compute.queue);
++		async_compute.queue = RDD::CommandQueueID();
++	}
++
++	async_compute.supported = false;
++	draw_graph.set_async_compute_peer_frame(-1);
++}
++
++void RenderingDevice::_async_compute_record_frame() {
++	if (!async_compute.supported) {
++		return;
++	}
++
++	Frame &f = frames[frame];
++	f.async_recorded = false;
++	if (!async_graph.has_commands()) {
++		return;
++	}
++
++	RDD::CommandBufferID command_buffer = f.async_command_buffer;
++	driver->command_buffer_begin(command_buffer);
++	if (async_compute.timestamps) {
++		driver->command_timestamp_query_pool_reset(command_buffer, f.async_timestamp_pool, 2);
++		driver->command_timestamp_write(command_buffer, f.async_timestamp_pool, 0);
++	}
++
++	const bool labels = context->is_debug_utils_enabled();
++	if (labels) {
++		driver->command_begin_label(command_buffer, "Async Compute (Mariner E6)", Color(0.3, 0.8, 1.0, 1.0));
++	}
++
++	async_graph.end(RENDER_GRAPH_REORDER == 1, RENDER_GRAPH_FULL_BARRIERS == 1, command_buffer, f.async_command_buffer_pool);
++
++	if (labels) {
++		driver->command_end_label(command_buffer);
++	}
++	if (async_compute.timestamps) {
++		driver->command_timestamp_write(command_buffer, f.async_timestamp_pool, 1);
++		f.async_timestamps_written = true;
++	}
++	driver->command_buffer_end(command_buffer);
++	f.async_recorded = true;
++}
++
++void RenderingDevice::_async_compute_submit_frame() {
++	async_compute.main_wait_value = 0;
++	if (!async_compute.supported) {
++		return;
++	}
++
++	Frame &f = frames[frame];
++	AsyncComputeStats &stats = async_compute.frame_stats;
++	const bool conflict = draw_graph.take_async_compute_conflict();
++	if (f.async_recorded) {
++		// Frame N's async work starts once the main queue finished frame N-1 (WAR on what the main queue read).
++		if (async_compute.main_timeline_value > 0) {
++			driver->command_queue_add_timeline_wait(async_compute.queue, async_compute.main_timeline, async_compute.main_timeline_value);
++		}
++		async_compute.async_timeline_value++;
++		driver->command_queue_add_timeline_signal(async_compute.queue, async_compute.async_timeline, async_compute.async_timeline_value);
++		driver->command_queue_execute_and_present(async_compute.queue, {}, f.async_command_buffer, {}, f.async_fence, {});
++		f.async_fence_signaled = true;
++		f.async_recorded = false;
++		async_compute.total_submissions++;
++		stats.submitted = true;
++
++		if (conflict) {
++			// The main queue used resources of this frame's async work later in the frame: it waits for all of it.
++			async_compute.main_wait_value = async_compute.async_timeline_value;
++			async_compute.pending_main_wait = 0;
++			stats.serialized = true;
++			async_compute.serialized_frames++;
++		} else {
++			// The main queue of the next frame consumes it; this frame waits for the previous frame's async work.
++			async_compute.main_wait_value = async_compute.pending_main_wait;
++			async_compute.pending_main_wait = async_compute.async_timeline_value;
++		}
++	} else {
++		async_compute.main_wait_value = async_compute.pending_main_wait;
++		async_compute.pending_main_wait = 0;
++	}
++
++	async_compute.last_frame_stats = stats;
++	stats = AsyncComputeStats();
+ }
+ 
+ #ifndef DISABLE_DEPRECATED
+@@ -7638,6 +8384,7 @@ bool RenderingDevice::_texture_make_mutable(Texture *p_texture, RID p_texture_id
+ 						draw_tracker->texture_size = Size2i(p_texture->width, p_texture->height);
+ 						draw_tracker->texture_subresources = p_texture->barrier_range();
+ 						draw_tracker->texture_usage = p_texture->usage_flags;
++						draw_tracker->async_compute_shared = (p_texture->usage_flags & TEXTURE_USAGE_ASYNC_COMPUTE_BIT) != 0;
+ 						draw_tracker->texture_slice_or_dirty_rect = p_texture->slice_rect;
+ 						(*owner_texture->slice_trackers)[p_texture->slice_rect] = draw_tracker;
+ 					}
+@@ -7660,6 +8407,7 @@ bool RenderingDevice::_texture_make_mutable(Texture *p_texture, RID p_texture_id
+ 			p_texture->draw_tracker->texture_size = Size2i(p_texture->width, p_texture->height);
+ 			p_texture->draw_tracker->texture_subresources = p_texture->barrier_range();
+ 			p_texture->draw_tracker->texture_usage = p_texture->usage_flags;
++			p_texture->draw_tracker->async_compute_shared = (p_texture->usage_flags & TEXTURE_USAGE_ASYNC_COMPUTE_BIT) != 0;
+ 			p_texture->draw_tracker->is_discardable = p_texture->is_discardable;
+ 			p_texture->draw_tracker->reference_count = 1;
+ 
+@@ -8128,7 +8876,12 @@ void RenderingDevice::draw_command_begin_label(const Span<char> p_label_name, co
+ 		return;
+ 	}
+ 
+-	draw_graph.begin_label(p_label_name, p_color);
++	// Mariner E6: labels inside async_compute_begin() / _end() name the async compute work.
++	if (async_compute.scope_active && async_compute_is_active()) {
++		async_graph.begin_label(p_label_name, p_color);
++	} else {
++		draw_graph.begin_label(p_label_name, p_color);
++	}
+ }
+ 
+ #ifndef DISABLE_DEPRECATED
+@@ -8140,7 +8893,11 @@ void RenderingDevice::draw_command_insert_label(String p_label_name, const Color
+ void RenderingDevice::draw_command_end_label() {
+ 	ERR_RENDER_THREAD_GUARD();
+ 
+-	draw_graph.end_label();
++	if (async_compute.scope_active && async_compute_is_active()) {
++		async_graph.end_label(); // Mariner E6.
++	} else {
++		draw_graph.end_label();
++	}
+ }
+ 
+ String RenderingDevice::get_device_vendor_name() const {
+@@ -8178,6 +8935,16 @@ RenderingDevice::DriverWorkarounds RenderingDevice::get_driver_workarounds() con
+ void RenderingDevice::swap_buffers(bool p_present) {
+ 	ERR_RENDER_THREAD_GUARD();
+ 
++	// Mariner E6: an async compute scope (or a compute list recorded in it) left open is closed with the frame.
++	if (async_compute.list_deferred) {
++		ERR_PRINT("Found open compute list at the end of the frame, this should never happen (further compute will likely not work).");
++		_compute_list_replay_deferred();
++	}
++	if (async_compute.scope_active) {
++		WARN_PRINT_ONCE("async_compute_begin() without async_compute_end() in this frame; the async compute scope is closed at the end of the frame.");
++		async_compute.scope_active = false;
++	}
++
+ 	GodotProfileZoneGroupedFirst(_profile_zone, "_end_frame");
+ 	_end_frame();
+ 
+@@ -8358,6 +9125,11 @@ void RenderingDevice::_begin_frame(bool p_presented) {
+ 		GodotProfileZoneGrouped(_profile_zone, "driver->command_pool_reset");
+ 		bool reset = driver->command_pool_reset(frames[frame].command_pool);
+ 		ERR_FAIL_COND(!reset);
++		if (async_compute.supported) {
++			// Mariner E6: the async compute work of this frame slot finished in _stall_for_frame().
++			reset = driver->command_pool_reset(frames[frame].async_command_pool);
++			ERR_FAIL_COND(!reset);
++		}
+ 	}
+ 
+ 	if (p_presented) {
+@@ -8375,6 +9147,11 @@ void RenderingDevice::_begin_frame(bool p_presented) {
+ 	// Reset the graph.
+ 	GodotProfileZoneGrouped(_profile_zone, "draw_graph.begin");
+ 	draw_graph.begin();
++	if (async_compute.supported) {
++		// Mariner E6.
++		async_graph.begin();
++		draw_graph.set_async_compute_peer_frame(async_graph.get_tracking_frame());
++	}
+ 
+ 	// Erase pending resources.
+ 	GodotProfileZoneGrouped(_profile_zone, "_free_pending_resources");
+@@ -8416,6 +9193,9 @@ void RenderingDevice::_end_frame() {
+ 		ERR_PRINT("Found open raytracing list at the end of the frame, this should never happen (further raytracing will likely not work).");
+ 	}
+ 
++	// Mariner E6: record the async compute graph (before the main graph, the order the GPU will see them in).
++	_async_compute_record_frame();
++
+ 	// The command buffer must be copied into a stack variable as the driver workarounds can change the command buffer in use.
+ 	RDD::CommandBufferID command_buffer = frames[frame].command_buffer;
+ 	GodotProfileZoneGroupedFirst(_profile_zone, "_submit_transfer_workers");
+@@ -8484,6 +9264,17 @@ void RenderingDevice::execute_chained_cmds(bool p_present_swap_chain, RenderingD
+ 			// Semaphores always need to be signaled if it's not the last command buffer.
+ 		}
+ 
++		if (async_compute.supported) {
++			// Mariner E6: wait for the async compute work this frame consumes; signal when the frame is done.
++			if (i == 0 && async_compute.main_wait_value > 0) {
++				driver->command_queue_add_timeline_wait(main_queue, async_compute.async_timeline, async_compute.main_wait_value);
++			}
++			if (i == (command_buffer_count - 1)) {
++				async_compute.main_timeline_value++;
++				driver->command_queue_add_timeline_signal(main_queue, async_compute.main_timeline, async_compute.main_timeline_value);
++			}
++		}
++
+ 		driver->command_queue_execute_and_present(main_queue, wait_semaphores, command_buffer,
+ 				signal_semaphore ? signal_semaphore : VectorView<RDD::SemaphoreID>(), signal_fence,
+ 				swap_chains);
+@@ -8508,6 +9299,9 @@ void RenderingDevice::_execute_frame(bool p_present) {
+ 			: RDD::SemaphoreID(nullptr);
+ 	const bool present_swap_chain = frame_can_present && !separate_present_queue;
+ 
++	// Mariner E6: the async compute queue is submitted first; the main queue then waits as needed.
++	_async_compute_submit_frame();
++
+ 	execute_chained_cmds(present_swap_chain, frames[frame].fence, semaphore);
+ 	// Indicate the fence has been signaled so the next time the frame's contents need to be
+ 	// used, the CPU needs to wait on the work to be completed.
+@@ -8526,6 +9320,21 @@ void RenderingDevice::_execute_frame(bool p_present) {
+ void RenderingDevice::_stall_for_frame(uint32_t p_frame) {
+ 	thread_local PackedByteArray packed_byte_array;
+ 
++	if (frames[p_frame].async_fence_signaled) {
++		// Mariner E6: the async compute work of the frame (its downloads are processed below).
++		GodotProfileZoneGroupedFirst(_profile_zone, "driver->fence_wait (async compute)");
++		driver->fence_wait(frames[p_frame].async_fence);
++		frames[p_frame].async_fence_signaled = false;
++		if (frames[p_frame].async_timestamps_written) {
++			uint64_t values[2] = {};
++			driver->timestamp_query_pool_get_results(frames[p_frame].async_timestamp_pool, 2, values);
++			const uint64_t t0 = driver->timestamp_query_result_to_time(values[0]);
++			const uint64_t t1 = driver->timestamp_query_result_to_time(values[1]);
++			async_compute.gpu_time_usec = t1 > t0 ? double(t1 - t0) / 1000.0 : 0.0;
++			frames[p_frame].async_timestamps_written = false;
++		}
++	}
++
+ 	if (frames[p_frame].fence_signaled) {
+ 		GodotProfileZoneGroupedFirst(_profile_zone, "driver->fence_wait");
+ 		driver->fence_wait(frames[p_frame].fence);
+@@ -8846,6 +9655,9 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
+ 	draw_graph.initialize(driver, &_render_pass_create_from_graph, frames.size(), main_queue_family, SECONDARY_COMMAND_BUFFERS_PER_FRAME);
+ 	draw_graph.begin();
+ 
++	// Mariner E6: second queue for asynchronous compute (falls back to the main queue when unavailable).
++	_async_compute_initialize();
++
+ 	for (uint32_t i = 0; i < frames.size(); i++) {
+ 		// Reset all queries in a query pool before doing any operations with them..
+ 		driver->command_timestamp_query_pool_reset(frames[0].command_buffer, frames[i].timestamp_pool, max_timestamp_query_elements);
+@@ -8881,6 +9693,12 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
+ 	download_staging_buffers.used = false;
+ 	download_staging_buffers.usage_bits = RDD::BUFFER_USAGE_TRANSFER_TO_BIT;
+ 
++	if (async_compute.supported) {
++		// Mariner E6: updates and downloads recorded on the async compute queue use the same staging buffers.
++		upload_staging_buffers.usage_bits.set_flag(RDD::BUFFER_USAGE_ASYNC_COMPUTE_SHARED_BIT);
++		download_staging_buffers.usage_bits.set_flag(RDD::BUFFER_USAGE_ASYNC_COMPUTE_SHARED_BIT);
++	}
++
+ 	for (uint32_t i = 0; i < frames.size(); i++) {
+ 		// Staging was never used, create the blocks.
+ 		err = _insert_staging_block(upload_staging_buffers);
+@@ -9194,6 +10012,9 @@ void RenderingDevice::finalize() {
+ 	// Delete everything the graph has created.
+ 	draw_graph.finalize();
+ 
++	// Mariner E6.
++	_async_compute_finalize();
++
+ 	// Free all resources.
+ 	_free_rids(render_pipeline_owner, "Pipeline");
+ 	_free_rids(compute_pipeline_owner, "Compute");
+@@ -9505,6 +10326,15 @@ void RenderingDevice::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("compute_list_add_barrier", "compute_list"), &RenderingDevice::compute_list_add_barrier);
+ 	ClassDB::bind_method(D_METHOD("compute_list_end"), &RenderingDevice::compute_list_end);
+ 
++	// Mariner E6: asynchronous compute queue.
++	ClassDB::bind_method(D_METHOD("async_compute_begin"), &RenderingDevice::async_compute_begin);
++	ClassDB::bind_method(D_METHOD("async_compute_end"), &RenderingDevice::async_compute_end);
++	ClassDB::bind_method(D_METHOD("async_compute_is_supported"), &RenderingDevice::async_compute_is_supported);
++	ClassDB::bind_method(D_METHOD("async_compute_set_enabled", "enabled"), &RenderingDevice::async_compute_set_enabled);
++	ClassDB::bind_method(D_METHOD("async_compute_is_enabled"), &RenderingDevice::async_compute_is_enabled);
++	ClassDB::bind_method(D_METHOD("async_compute_is_active"), &RenderingDevice::async_compute_is_active);
++	ClassDB::bind_method(D_METHOD("async_compute_get_info"), &RenderingDevice::async_compute_get_info);
++
+ 	ClassDB::bind_method(D_METHOD("raytracing_list_begin"), &RenderingDevice::raytracing_list_begin);
+ 	ClassDB::bind_method(D_METHOD("raytracing_list_bind_raytracing_pipeline", "raytracing_list", "raytracing_pipeline"), &RenderingDevice::raytracing_list_bind_raytracing_pipeline);
+ 	ClassDB::bind_method(D_METHOD("raytracing_list_set_push_constant", "raytracing_list", "buffer", "size_bytes"), &RenderingDevice::_raytracing_list_set_push_constant);
+@@ -9875,6 +10705,7 @@ void RenderingDevice::_bind_methods() {
+ 	BIND_BITFIELD_FLAG(TEXTURE_USAGE_CAN_COPY_FROM_BIT);
+ 	BIND_BITFIELD_FLAG(TEXTURE_USAGE_CAN_COPY_TO_BIT);
+ 	BIND_BITFIELD_FLAG(TEXTURE_USAGE_INPUT_ATTACHMENT_BIT);
++	BIND_BITFIELD_FLAG(TEXTURE_USAGE_ASYNC_COMPUTE_BIT);
+ 
+ 	BIND_ENUM_CONSTANT(TEXTURE_SWIZZLE_IDENTITY);
+ 	BIND_ENUM_CONSTANT(TEXTURE_SWIZZLE_ZERO);
+@@ -9920,6 +10751,7 @@ void RenderingDevice::_bind_methods() {
+ 	// Not exposed on purpose. This flag is too dangerous to be exposed to regular GD users.
+ 	//BIND_BITFIELD_FLAG(BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT);
+ 	BIND_BITFIELD_FLAG(BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
++	BIND_BITFIELD_FLAG(BUFFER_CREATION_ASYNC_COMPUTE_BIT);
+ 
+ 	BIND_BITFIELD_FLAG(ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT);
+ 	BIND_BITFIELD_FLAG(ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT);
+@@ -10208,6 +11040,7 @@ RenderingDevice::RenderingDevice() {
+ 	}
+ 
+ 	render_thread_id = Thread::get_caller_id();
++	async_compute.enabled.set(); // Mariner E6: enabled unless switched off at runtime.
+ }
+ 
+ /*****************/
+diff --git a/servers/rendering/rendering_device.h b/servers/rendering/rendering_device.h
+index 4d0695db4d..d934bf8394 100644
+--- a/servers/rendering/rendering_device.h
++++ b/servers/rendering/rendering_device.h
+@@ -37,6 +37,7 @@
+ #include "core/templates/rb_map.h"
+ #include "core/templates/rb_set.h"
+ #include "core/templates/rid_owner.h"
++#include "core/variant/dictionary.h"
+ #include "core/variant/type_info.h"
+ #include "core/variant/typed_array.h"
+ #include "servers/display/display_server_enums.h"
+@@ -425,7 +426,7 @@ public:
+ 	void _texture_copy_shared(RID p_src_texture_rid, Texture *p_src_texture, RID p_dst_texture_rid, Texture *p_dst_texture);
+ 	void _texture_create_reinterpret_buffer(Texture *p_texture);
+ 	void _texture_check_pending_clear(RID p_texture_rid, Texture *p_texture);
+-	void _texture_clear_color(RID p_texture_rid, Texture *p_texture, const Color &p_color, uint32_t p_base_mipmap, uint32_t p_mipmaps, uint32_t p_base_layer, uint32_t p_layers);
++	void _texture_clear_color(RID p_texture_rid, Texture *p_texture, const Color &p_color, uint32_t p_base_mipmap, uint32_t p_mipmaps, uint32_t p_base_layer, uint32_t p_layers, RenderingDeviceGraph *p_graph = nullptr);
+ 	void _texture_clear_depth_stencil(RID p_texture_rid, Texture *p_texture, float p_depth, uint8_t p_stencil, uint32_t p_base_mipmap, uint32_t p_mipmaps, uint32_t p_base_layer, uint32_t p_layers);
+ 	uint32_t _texture_vrs_method_to_usage_bits() const;
+ 	void _texture_ensure_shareable_format(RID p_texture, const DataFormat &p_shareable_format);
+@@ -866,6 +867,8 @@ public:
+ 		BUFFER_CREATION_AS_STORAGE_BIT = (1 << 1),
+ 		BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT = (1 << 2),
+ 		BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT = (1 << 3),
++		// Mariner E6: the buffer may be used by the asynchronous compute queue (see async_compute_begin()).
++		BUFFER_CREATION_ASYNC_COMPUTE_BIT = (1 << 4),
+ 	};
+ 
+ 	enum StorageBufferUsage {
+@@ -1175,10 +1178,7 @@ private:
+ 		Vector<RID> acceleration_structures; // Used for validation.
+ 		InvalidationCallback invalidated_callback = nullptr;
+ 		void *invalidated_callback_userdata = nullptr;
+-
+-		// Stored for uniform set re-creation during texture replacement.
+-		LocalVector<Uniform> bound_uniforms;
+-		bool is_linear_pool = false;
++		uint64_t created_frame = 0; // Mariner E6: frames_drawn at creation.
+ 	};
+ 
+ 	RID_Owner<UniformSet, true> uniform_set_owner;
+@@ -1689,6 +1689,18 @@ private:
+ 
+ 	ComputeList compute_list;
+ 	ComputeList::State compute_list_barrier_state;
++	// Mariner E6: graph the active compute list records into (the main draw graph or the async compute graph).
++	RenderingDeviceGraph *compute_list_graph = nullptr;
++
++	ComputeListID _compute_list_begin(RenderingDeviceGraph *p_graph);
++	void _compute_list_bind_compute_pipeline(ComputeListID p_list, RID p_compute_pipeline);
++	void _compute_list_bind_uniform_set(ComputeListID p_list, RID p_uniform_set, uint32_t p_index);
++	void _compute_list_set_push_constant_data(ComputeListID p_list, const void *p_data, uint32_t p_data_size);
++	void _compute_list_dispatch(ComputeListID p_list, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups);
++	void _compute_list_dispatch_threads(ComputeListID p_list, uint32_t p_x_threads, uint32_t p_y_threads, uint32_t p_z_threads);
++	void _compute_list_dispatch_indirect(ComputeListID p_list, RID p_buffer, uint32_t p_offset);
++	void _compute_list_add_barrier(ComputeListID p_list);
++	void _compute_list_end();
+ 
+ public:
+ 	ComputeListID compute_list_begin();
+@@ -1768,12 +1780,134 @@ private:
+ 
+ 	RenderingDeviceGraph draw_graph;
+ 
+-#ifdef DEBUG_ENABLED
+-	bool draw_graph_reorder_commands = true;
+-	bool draw_graph_full_barriers = false;
++	/******************************************/
++	/**** ASYNC COMPUTE (Mariner patch E6) ****/
++	/******************************************/
+ 
+-	void _configure_draw_graph_flags();
+-#endif
++	// Work recorded between async_compute_begin() and async_compute_end() (compute lists, buffer/texture copies,
++	// updates, clears and asynchronous downloads of resources created with TEXTURE_USAGE_ASYNC_COMPUTE_BIT or
++	// BUFFER_CREATION_ASYNC_COMPUTE_BIT) goes to a second graph and is submitted to a compute-only queue at the end
++	// of the frame. Frame N's async work waits for the main queue's frame N-1 and the main queue's frame N+1 waits
++	// for it (timeline semaphores), so it overlaps the main queue's frame N. Anything that can't run there safely
++	// falls back to the main graph (see AsyncComputeFallback); the main queue waits for the async work of the same
++	// frame when it uses a resource the async graph used in that frame.
++
++public:
++	enum AsyncComputeFallback {
++		ASYNC_COMPUTE_ROUTE_ASYNC, // Runs on the async compute queue.
++		ASYNC_COMPUTE_FALLBACK_NO_SCOPE, // Outside async_compute_begin() / async_compute_end(): the main queue as usual.
++		ASYNC_COMPUTE_FALLBACK_UNSUPPORTED, // No async compute queue (device, driver, local device or project setting).
++		ASYNC_COMPUTE_FALLBACK_DISABLED, // Disabled at runtime (async_compute_set_enabled(false)).
++		ASYNC_COMPUTE_FALLBACK_RESOURCE_NOT_SHARED, // A resource was created without the async compute flag.
++		ASYNC_COMPUTE_FALLBACK_UNSUPPORTED_RESOURCE, // Acceleration structures, format fallback copies, pending first-use clears, invalid RIDs.
++		ASYNC_COMPUTE_FALLBACK_NEW_UNIFORM_SET, // Uniform set created this frame (its uploads are only waited for by the main queue).
++		ASYNC_COMPUTE_FALLBACK_PENDING_UPLOAD, // A resource still has a pending upload on the transfer queue.
++		ASYNC_COMPUTE_FALLBACK_USED_BY_MAIN_QUEUE, // The main queue already used a resource in this frame.
++		ASYNC_COMPUTE_FALLBACK_MAX
++	};
++
++	struct AsyncComputeRouteQuery {
++		bool in_scope = false;
++		bool supported = false;
++		bool enabled = false;
++		bool all_shared = true;
++		bool unsupported_resource = false;
++		bool new_uniform_set = false;
++		bool pending_upload = false;
++		bool used_by_main_queue = false;
++	};
++
++	// Where work goes, in the order the conditions are checked (pure function, also used by the tests).
++	static AsyncComputeFallback async_compute_route(const AsyncComputeRouteQuery &p_query);
++	static const char *async_compute_fallback_name(AsyncComputeFallback p_fallback);
++
++	bool async_compute_begin();
++	void async_compute_end();
++	bool async_compute_is_supported() const;
++	void async_compute_set_enabled(bool p_enabled);
++	bool async_compute_is_enabled() const;
++	bool async_compute_is_active() const;
++	Dictionary async_compute_get_info() const;
++
++private:
++	struct AsyncComputeListOp {
++		enum Type {
++			TYPE_BIND_PIPELINE,
++			TYPE_BIND_UNIFORM_SET,
++			TYPE_SET_PUSH_CONSTANT,
++			TYPE_DISPATCH,
++			TYPE_DISPATCH_THREADS,
++			TYPE_DISPATCH_INDIRECT,
++			TYPE_BARRIER,
++		};
++
++		Type type = TYPE_DISPATCH;
++		RID rid;
++		uint32_t args[3] = {};
++		uint32_t data_offset = 0;
++	};
++
++	struct AsyncComputeStats {
++		uint32_t lists_async = 0;
++		uint32_t lists_main = 0;
++		uint32_t ops_async = 0;
++		uint32_t ops_main = 0;
++		uint32_t dispatches_async = 0;
++		bool submitted = false;
++		bool serialized = false;
++		AsyncComputeFallback last_fallback = ASYNC_COMPUTE_ROUTE_ASYNC;
++	};
++
++	struct AsyncCompute {
++		bool supported = false;
++		SafeFlag enabled;
++		bool scope_active = false;
++		String unsupported_reason;
++		RDD::CommandQueueFamilyID queue_family;
++		RDD::CommandQueueID queue;
++		RDD::SemaphoreID main_timeline;
++		RDD::SemaphoreID async_timeline;
++		uint64_t main_timeline_value = 0; // Last value signaled by the main queue.
++		uint64_t async_timeline_value = 0; // Last value signaled by the async compute queue.
++		uint64_t pending_main_wait = 0; // Async value the next main submission must wait for (previous frame's work).
++		uint64_t main_wait_value = 0; // Async value the main submission of this frame waits for.
++		bool timestamps = false;
++
++		// Compute list recorded between async_compute_begin() and _end(): replayed into the chosen graph at
++		// compute_list_end(), once all its resources are known.
++		bool list_deferred = false;
++		LocalVector<AsyncComputeListOp> list_ops;
++		LocalVector<uint8_t> list_data;
++
++		uint32_t warned_mask = 0;
++		AsyncComputeStats frame_stats;
++		AsyncComputeStats last_frame_stats;
++		uint64_t total_lists_async = 0;
++		uint64_t total_lists_main = 0;
++		uint64_t total_ops_async = 0;
++		uint64_t total_ops_main = 0;
++		uint64_t total_submissions = 0;
++		uint64_t serialized_frames = 0;
++		uint64_t fallback_counts[ASYNC_COMPUTE_FALLBACK_MAX] = {};
++		AsyncComputeFallback last_fallback = ASYNC_COMPUTE_ROUTE_ASYNC;
++		double gpu_time_usec = 0.0;
++	} async_compute;
++
++	RenderingDeviceGraph async_graph;
++
++	Error _async_compute_initialize();
++	void _async_compute_finalize();
++	void _async_compute_note(AsyncComputeFallback p_route, bool p_list);
++	void _async_compute_check_tracker(AsyncComputeRouteQuery &r_query, const RDG::ResourceTracker *p_tracker) const;
++	void _async_compute_check_texture(AsyncComputeRouteQuery &r_query, const Texture *p_texture);
++	void _async_compute_check_buffer(AsyncComputeRouteQuery &r_query, const Buffer *p_buffer) const;
++	void _async_compute_check_uniform_set(AsyncComputeRouteQuery &r_query, RID p_uniform_set);
++	AsyncComputeRouteQuery _async_compute_query() const;
++	// Graph for a transfer operation on the given resources (nullptr entries are ignored).
++	RenderingDeviceGraph *_async_compute_graph_for(const Texture *p_texture_a, const Texture *p_texture_b, const Buffer *p_buffer_a, const Buffer *p_buffer_b);
++	void _compute_list_replay_deferred();
++	void _async_compute_record_frame();
++	void _async_compute_submit_frame();
+ 
+ 	/**************************/
+ 	/**** QUEUE MANAGEMENT ****/
+@@ -1855,6 +1989,16 @@ private:
+ 		// splitting the final render pass to the swapchain into its own cmd buffer.
+ 		RDG::CommandBufferPool command_buffer_pool;
+ 
++		// Mariner E6: async compute queue command buffer, completion fence and GPU time stamps of the frame.
++		RDD::CommandPoolID async_command_pool;
++		RDD::CommandBufferID async_command_buffer;
++		RDG::CommandBufferPool async_command_buffer_pool;
++		RDD::FenceID async_fence;
++		bool async_fence_signaled = false;
++		bool async_recorded = false;
++		RDD::QueryPoolID async_timestamp_pool;
++		bool async_timestamps_written = false;
++
+ 		struct Timestamp {
+ 			String description;
+ 			uint64_t value = 0;
+diff --git a/servers/rendering/rendering_device_commons.h b/servers/rendering/rendering_device_commons.h
+index 259f4ce0c0..8853852627 100644
+--- a/servers/rendering/rendering_device_commons.h
++++ b/servers/rendering/rendering_device_commons.h
+@@ -427,7 +427,11 @@ public:
+ 		// and it works fine on mobile, then go ahead.
+ 		TEXTURE_USAGE_TRANSIENT_BIT = (1 << 11),
+ 		TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT = (1 << 12),
+-		TEXTURE_USAGE_MAX_BIT = TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT,
++		// Mariner E6: the texture may be used by the asynchronous compute queue as well as the main queue
++		// (Vulkan: VK_SHARING_MODE_CONCURRENT across the queue families; D3D12: back to COMMON at the end of
++		// every command list when legacy barriers are used). Not allowed together with attachments or MSAA.
++		TEXTURE_USAGE_ASYNC_COMPUTE_BIT = (1 << 13),
++		TEXTURE_USAGE_MAX_BIT = TEXTURE_USAGE_ASYNC_COMPUTE_BIT,
+ 	};
+ 
+ 	struct TextureFormat {
+diff --git a/servers/rendering/rendering_device_driver.h b/servers/rendering/rendering_device_driver.h
+index 51e4dce00d..f6aeb9bb9d 100644
+--- a/servers/rendering/rendering_device_driver.h
++++ b/servers/rendering/rendering_device_driver.h
+@@ -178,6 +178,8 @@ public:
+ 		BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT = (1 << 19),
+ 		BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT = (1 << 20),
+ 		// There are no Vulkan-equivalent. Try to use unused/unclaimed bits.
++		// Mariner E6: shared with the asynchronous compute queue (see TEXTURE_USAGE_ASYNC_COMPUTE_BIT).
++		BUFFER_USAGE_ASYNC_COMPUTE_SHARED_BIT = (1 << 30),
+ 		BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT = (1 << 31),
+ 	};
+ 
+@@ -442,6 +444,26 @@ public:
+ 	virtual Error command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) = 0;
+ 	virtual void command_queue_free(CommandQueueID p_cmd_queue) = 0;
+ 
++	// ----- ASYNC COMPUTE (Mariner E6) -----
++
++	// Timeline semaphores (Vulkan 1.2 timeline semaphores, D3D12 fences) synchronize the main queue with the
++	// asynchronous compute queue. Values only grow. Unsupported by default: RenderingDevice then keeps all compute
++	// work on the main queue.
++	virtual bool timeline_semaphore_is_supported() { return false; }
++	virtual SemaphoreID timeline_semaphore_create() { return SemaphoreID(); }
++	virtual void timeline_semaphore_free(SemaphoreID p_semaphore) {}
++	// Queue a GPU-side wait (value >= p_value) / signal (= p_value) on p_cmd_queue. They are applied to the next
++	// command_queue_execute_and_present() call on that queue that executes command buffers (waits before them,
++	// signals after them).
++	virtual void command_queue_add_timeline_wait(CommandQueueID p_cmd_queue, SemaphoreID p_semaphore, uint64_t p_value) {}
++	virtual void command_queue_add_timeline_signal(CommandQueueID p_cmd_queue, SemaphoreID p_semaphore, uint64_t p_value) {}
++	// Queue families that may access resources created with BUFFER_USAGE_ASYNC_COMPUTE_SHARED_BIT /
++	// TEXTURE_USAGE_ASYNC_COMPUTE_BIT (Vulkan: VK_SHARING_MODE_CONCURRENT among them). Set once, before such
++	// resources are created. An empty list (the default) means those bits are ignored.
++	virtual void async_compute_set_shared_queue_families(VectorView<CommandQueueFamilyID> p_families) {}
++	// Whether command buffers of the family can write timestamps (Vulkan: timestampValidBits > 0).
++	virtual bool command_queue_family_supports_timestamps(CommandQueueFamilyID p_cmd_queue_family) { return true; }
++
+ 	// ----- POOL -----
+ 
+ 	enum CommandBufferType {
+diff --git a/servers/rendering/rendering_device_graph.cpp b/servers/rendering/rendering_device_graph.cpp
+index 94a36458a1..cb0924a844 100644
+--- a/servers/rendering/rendering_device_graph.cpp
++++ b/servers/rendering/rendering_device_graph.cpp
+@@ -38,6 +38,8 @@
+ // Prints the total number of bytes used for draw lists in a frame.
+ #define PRINT_DRAW_LIST_STATS 0
+ 
++SafeNumeric<int64_t> RenderingDeviceGraph::tracking_frame_counter;
++
+ RenderingDeviceGraph::RenderingDeviceGraph() {
+ 	driver_honors_barriers = false;
+ 	driver_buffer_clears_with_copy_engine = false;
+@@ -424,6 +426,19 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
+ 		ResourceTracker *resource_tracker = p_resource_trackers[i];
+ 		DEV_ASSERT(resource_tracker != nullptr);
+ 
++		// Mariner E6: the async compute graph marks what it uses; the main graph detects using the same resource
++		// later in the same frame (RenderingDevice then makes the main queue wait for the async work of this frame).
++		if (async_compute_queue) {
++			resource_tracker->async_compute_frame = tracking_frame;
++			if (resource_tracker->parent != nullptr) {
++				resource_tracker->parent->async_compute_frame = tracking_frame;
++			}
++		} else if (async_compute_peer_frame >= 0) {
++			if (resource_tracker->async_compute_frame == async_compute_peer_frame || (resource_tracker->parent != nullptr && resource_tracker->parent->async_compute_frame == async_compute_peer_frame)) {
++				async_compute_conflict = true;
++			}
++		}
++
+ 		resource_tracker->reset_if_outdated(tracking_frame);
+ 
+ 		resource_tracker->command_index = p_command_index;
+@@ -1476,6 +1491,28 @@ void RenderingDeviceGraph::_group_barriers_for_render_commands(RDD::CommandBuffe
+ 		return;
+ 	}
+ 
++	if (async_compute_queue) {
++		// Mariner E6: a compute-only queue supports only compute/copy stages and their access types.
++		barrier_group.src_stages = async_compute_sanitize_stages(barrier_group.src_stages);
++		barrier_group.dst_stages = async_compute_sanitize_stages(barrier_group.dst_stages);
++		barrier_group.memory_barrier.src_access = async_compute_sanitize_access(barrier_group.memory_barrier.src_access);
++		barrier_group.memory_barrier.dst_access = async_compute_sanitize_access(barrier_group.memory_barrier.dst_access);
++		for (RDD::TextureBarrier &barrier : barrier_group.normalization_barriers) {
++			barrier.src_access = async_compute_sanitize_access(barrier.src_access);
++			barrier.dst_access = async_compute_sanitize_access(barrier.dst_access);
++		}
++		for (RDD::TextureBarrier &barrier : barrier_group.transition_barriers) {
++			barrier.src_access = async_compute_sanitize_access(barrier.src_access);
++			barrier.dst_access = async_compute_sanitize_access(barrier.dst_access);
++		}
++#if USE_BUFFER_BARRIERS
++		for (RDD::BufferBarrier &barrier : barrier_group.buffer_barriers) {
++			barrier.src_access = async_compute_sanitize_access(barrier.src_access);
++			barrier.dst_access = async_compute_sanitize_access(barrier.dst_access);
++		}
++#endif
++	}
++
+ 	const VectorView<RDD::MemoryAccessBarrier> memory_barriers = !is_memory_barrier_empty ? barrier_group.memory_barrier : VectorView<RDD::MemoryAccessBarrier>();
+ 	const VectorView<RDD::TextureBarrier> texture_barriers = barrier_group.normalization_barriers.is_empty() ? barrier_group.transition_barriers : barrier_group.normalization_barriers;
+ #if USE_BUFFER_BARRIERS
+@@ -1824,7 +1861,10 @@ void RenderingDeviceGraph::begin() {
+ 	frames[frame].secondary_command_buffers_used = 0;
+ 	draw_instruction_list.index = 0;
+ 	compute_instruction_list.index = 0;
+-	tracking_frame++;
++	// Mariner E6: unique across all graphs, so a tracker last used by another graph (the async compute graph and the
++	// main graph share resource trackers) always looks outdated to this one.
++	tracking_frame = tracking_frame_counter.increment();
++	async_compute_conflict = false;
+ 
+ #ifdef DEV_ENABLED
+ 	write_dependency_counters.clear();
+@@ -2897,6 +2937,36 @@ void RenderingDeviceGraph::resource_tracker_free(ResourceTracker *p_tracker) {
+ #endif
+ }
+ 
++BitField<RDD::PipelineStageBits> RenderingDeviceGraph::async_compute_sanitize_stages(BitField<RDD::PipelineStageBits> p_stages) {
++	const uint32_t compute_queue_stages = RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT | RDD::PIPELINE_STAGE_DRAW_INDIRECT_BIT | RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT | RDD::PIPELINE_STAGE_COPY_BIT | RDD::PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT | RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT | RDD::PIPELINE_STAGE_CLEAR_STORAGE_BIT;
++	const uint32_t stages = uint32_t(p_stages);
++	if ((stages & ~compute_queue_stages) == 0) {
++		return p_stages;
++	}
++
++	// ALL_COMMANDS (all stages of this queue) keeps the dependency chain with the semaphore wait of the submission.
++	return BitField<RDD::PipelineStageBits>((stages & compute_queue_stages) | RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
++}
++
++BitField<RDD::BarrierAccessBits> RenderingDeviceGraph::async_compute_sanitize_access(BitField<RDD::BarrierAccessBits> p_access) {
++	const uint32_t compute_queue_access = RDD::BARRIER_ACCESS_INDIRECT_COMMAND_READ_BIT | RDD::BARRIER_ACCESS_UNIFORM_READ_BIT | RDD::BARRIER_ACCESS_SHADER_READ_BIT | RDD::BARRIER_ACCESS_SHADER_WRITE_BIT | RDD::BARRIER_ACCESS_COPY_READ_BIT | RDD::BARRIER_ACCESS_COPY_WRITE_BIT | RDD::BARRIER_ACCESS_HOST_READ_BIT | RDD::BARRIER_ACCESS_HOST_WRITE_BIT | RDD::BARRIER_ACCESS_MEMORY_READ_BIT | RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT | RDD::BARRIER_ACCESS_STORAGE_CLEAR_BIT;
++	return BitField<RDD::BarrierAccessBits>(uint32_t(p_access) & compute_queue_access);
++}
++
++bool RenderingDeviceGraph::is_tracker_used_this_frame(const ResourceTracker *p_tracker) const {
++	if (p_tracker == nullptr) {
++		return false;
++	}
++
++	return p_tracker->command_frame == tracking_frame || (p_tracker->parent != nullptr && p_tracker->parent->command_frame == tracking_frame);
++}
++
++bool RenderingDeviceGraph::take_async_compute_conflict() {
++	const bool conflict = async_compute_conflict;
++	async_compute_conflict = false;
++	return conflict;
++}
++
+ RenderingDeviceGraph::FramebufferCache *RenderingDeviceGraph::framebuffer_cache_create() {
+ 	return memnew(FramebufferCache);
+ }
+diff --git a/servers/rendering/rendering_device_graph.h b/servers/rendering/rendering_device_graph.h
+index 5e2270e922..36ee9d01ae 100644
+--- a/servers/rendering/rendering_device_graph.h
++++ b/servers/rendering/rendering_device_graph.h
+@@ -31,6 +31,7 @@
+ #pragma once
+ 
+ #include "core/object/worker_thread_pool.h"
++#include "core/templates/safe_refcount.h"
+ #include "servers/rendering/rendering_device_commons.h"
+ #include "servers/rendering/rendering_device_driver.h"
+ 
+@@ -213,6 +214,10 @@ public:
+ 		bool in_parent_dirty_list = false;
+ 		bool write_command_list_enabled = false;
+ 		bool is_discardable = false;
++		// Mariner E6: the resource may be used by the async compute queue (created with the async compute flag).
++		bool async_compute_shared = false;
++		// Mariner E6: tracking frame of the async compute graph that last used the resource.
++		int64_t async_compute_frame = -1;
+ 
+ 		_FORCE_INLINE_ void reset_if_outdated(int64_t new_command_frame) {
+ 			if (new_command_frame != command_frame) {
+@@ -821,6 +826,7 @@ private:
+ 	RDD::DriverWorkarounds driver_workarounds;
+ 	RenderPassCreationFunction render_pass_creation_function = nullptr;
+ 	int64_t tracking_frame = 0;
++	static SafeNumeric<int64_t> tracking_frame_counter; // Mariner E6.
+ 	LocalVector<uint8_t> command_data;
+ 	LocalVector<uint32_t> command_data_offsets;
+ 	LocalVector<RDD::TextureBarrier> command_normalization_barriers;
+@@ -847,7 +853,12 @@ private:
+ 	bool driver_buffer_clears_with_copy_engine : 1;
+ 	bool driver_texture_clears_with_copy_engine : 1;
+ 	bool driver_buffers_require_transitions : 1;
+-	bool driver_textures_require_layout_transitions : 1;
++	// Mariner E6: this graph records the async compute queue (barriers limited to compute queue stages).
++	bool async_compute_queue = false;
++	// Mariner E6 (main graph): tracking frame of the async compute graph in this frame, -1 if none, and whether a
++	// command of this graph used a resource the async compute graph used in this frame.
++	int64_t async_compute_peer_frame = -1;
++	bool async_compute_conflict = false;
+ 	WorkaroundsState workarounds_state;
+ 	TightLocalVector<Frame> frames;
+ 	uint32_t frame = 0;
+@@ -963,6 +974,22 @@ public:
+ 	void end(bool p_reorder_commands, bool p_full_barriers, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool);
+ 	static ResourceTracker *resource_tracker_create();
+ 	static void resource_tracker_free(ResourceTracker *p_tracker);
++
++	// Mariner E6: async compute queue support.
++	// Pipeline stages and access types a compute-only queue supports. Anything else (graphics stages of the main
++	// queue that used the resource before) is replaced by ALL_COMMANDS / dropped: the queue semaphore wait already
++	// orders and makes visible the main queue's work.
++	static BitField<RDD::PipelineStageBits> async_compute_sanitize_stages(BitField<RDD::PipelineStageBits> p_stages);
++	static BitField<RDD::BarrierAccessBits> async_compute_sanitize_access(BitField<RDD::BarrierAccessBits> p_access);
++	void set_async_compute_queue(bool p_enable) { async_compute_queue = p_enable; }
++	bool is_async_compute_queue() const { return async_compute_queue; }
++	void set_async_compute_peer_frame(int64_t p_frame) { async_compute_peer_frame = p_frame; }
++	int64_t get_tracking_frame() const { return tracking_frame; }
++	bool has_commands() const { return command_count > 0; }
++	// The resource (or the texture it is a slice of) was used by a command of this graph in the current frame.
++	bool is_tracker_used_this_frame(const ResourceTracker *p_tracker) const;
++	// Returns and clears the conflict flag (see async_compute_conflict).
++	bool take_async_compute_conflict();
+ 	static FramebufferCache *framebuffer_cache_create();
+ 	static void framebuffer_cache_free(RDD *p_driver, FramebufferCache *p_cache);
+ };
+diff --git a/tests/mariner/test_mariner_async_compute.cpp b/tests/mariner/test_mariner_async_compute.cpp
+new file mode 100644
+index 0000000000..9f127e004f
+--- /dev/null
++++ b/tests/mariner/test_mariner_async_compute.cpp
+@@ -0,0 +1,337 @@
++/**************************************************************************/
++/*  test_mariner_async_compute.cpp                                        */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "tests/test_macros.h"
++
++TEST_FORCE_LINK(test_mariner_async_compute)
++
++#include "core/config/project_settings.h"
++#include "core/object/class_db.h"
++#include "core/object/method_bind.h"
++#include "core/templates/hash_set.h"
++#include "servers/rendering/rendering_device.h"
++#include "servers/rendering/rendering_device_graph.h"
++
++// Mariner engine patch E6 (asynchronous compute on a second, compute-only GPU queue): enum values, project setting,
++// GDScript API, the routing rules (what runs on the async queue and why something falls back to the main queue),
++// the compute-queue barrier rules of the render graph and the "no async compute queue" path of a RenderingDevice
++// without a driver. The queue itself (timeline semaphores, concurrent sharing, D3D12 COMMON transitions, overlap)
++// needs a GPU and is validated on the PC (engine/README.md).
++
++namespace TestMarinerAsyncCompute {
++
++static PropertyInfo find_project_setting(const String &p_name) {
++	List<PropertyInfo> list;
++	ProjectSettings::get_singleton()->get_property_list(&list);
++	for (const PropertyInfo &pi : list) {
++		if (pi.name == p_name) {
++			return pi;
++		}
++	}
++	return PropertyInfo();
++}
++
++TEST_CASE("[Mariner][E6] Usage flags: values, binding, no overlap with driver-internal bits") {
++	// Upstream values unchanged.
++	CHECK(int64_t(RenderingDevice::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT) == 512);
++	CHECK(int64_t(RenderingDevice::TEXTURE_USAGE_TRANSIENT_BIT) == 2048);
++	CHECK(int64_t(RenderingDevice::TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT) == 4096);
++	CHECK(int64_t(RenderingDevice::BUFFER_CREATION_DEVICE_ADDRESS_BIT) == 1);
++	CHECK(int64_t(RenderingDevice::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT) == 8);
++
++	// New flags appended.
++	CHECK(int64_t(RenderingDevice::TEXTURE_USAGE_ASYNC_COMPUTE_BIT) == 8192);
++	CHECK(int64_t(RenderingDevice::TEXTURE_USAGE_MAX_BIT) == int64_t(RenderingDevice::TEXTURE_USAGE_ASYNC_COMPUTE_BIT));
++	CHECK(int64_t(RenderingDevice::BUFFER_CREATION_ASYNC_COMPUTE_BIT) == 16);
++
++	bool valid = false;
++	CHECK(ClassDB::get_integer_constant("RenderingDevice", "TEXTURE_USAGE_ASYNC_COMPUTE_BIT", &valid) == 8192);
++	CHECK(valid);
++	CHECK(ClassDB::get_integer_constant_enum("RenderingDevice", "TEXTURE_USAGE_ASYNC_COMPUTE_BIT") == StringName("TextureUsageBits"));
++	valid = false;
++	CHECK(ClassDB::get_integer_constant("RenderingDevice", "BUFFER_CREATION_ASYNC_COMPUTE_BIT", &valid) == 16);
++	CHECK(valid);
++	CHECK(ClassDB::get_integer_constant_enum("RenderingDevice", "BUFFER_CREATION_ASYNC_COMPUTE_BIT") == StringName("BufferCreationBits"));
++
++	// The driver-only texture usage bits are derived from TEXTURE_USAGE_MAX_BIT: they must have moved up.
++	const uint64_t vrs_bits = uint64_t(RDD::TEXTURE_USAGE_VRS_FRAGMENT_SHADING_RATE_BIT) | uint64_t(RDD::TEXTURE_USAGE_VRS_FRAGMENT_DENSITY_MAP_BIT);
++	CHECK((vrs_bits & uint64_t(RenderingDevice::TEXTURE_USAGE_ASYNC_COMPUTE_BIT)) == 0);
++	CHECK(uint64_t(RDD::TEXTURE_USAGE_VRS_FRAGMENT_SHADING_RATE_BIT) == (uint64_t(RenderingDevice::TEXTURE_USAGE_ASYNC_COMPUTE_BIT) << 1));
++
++	// The driver buffer bit is unique and never reaches the graphics API (masked in the Vulkan driver).
++	const uint64_t async_buffer_bit = uint64_t(RDD::BUFFER_USAGE_ASYNC_COMPUTE_SHARED_BIT);
++	const uint64_t other_buffer_bits[] = {
++		uint64_t(RDD::BUFFER_USAGE_TRANSFER_FROM_BIT),
++		uint64_t(RDD::BUFFER_USAGE_TRANSFER_TO_BIT),
++		uint64_t(RDD::BUFFER_USAGE_TEXEL_BIT),
++		uint64_t(RDD::BUFFER_USAGE_UNIFORM_BIT),
++		uint64_t(RDD::BUFFER_USAGE_STORAGE_BIT),
++		uint64_t(RDD::BUFFER_USAGE_INDEX_BIT),
++		uint64_t(RDD::BUFFER_USAGE_VERTEX_BIT),
++		uint64_t(RDD::BUFFER_USAGE_INDIRECT_BIT),
++		uint64_t(RDD::BUFFER_USAGE_SHADER_BINDING_TABLE_BIT),
++		uint64_t(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT),
++		uint64_t(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT),
++		uint64_t(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT),
++		uint64_t(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT),
++	};
++	for (uint64_t bit : other_buffer_bits) {
++		CHECK((bit & async_buffer_bit) == 0);
++	}
++}
++
++TEST_CASE("[Mariner][E6] Project setting rendering/rendering_device/async_compute") {
++	const String name = "rendering/rendering_device/async_compute";
++	REQUIRE(ProjectSettings::get_singleton()->has_setting(name));
++	CHECK(ProjectSettings::get_singleton()->property_get_revert(name) == Variant(true));
++	CHECK(bool(GLOBAL_GET(name)) == true);
++	const PropertyInfo pi = find_project_setting(name);
++	CHECK(pi.type == Variant::BOOL);
++	CHECK((pi.usage & PROPERTY_USAGE_RESTART_IF_CHANGED) != 0);
++}
++
++TEST_CASE("[Mariner][E6] RenderingDevice async compute methods are bound") {
++	struct Method {
++		const char *name;
++		int arguments;
++		Variant::Type return_type;
++	};
++	const Method methods[] = {
++		{ "async_compute_begin", 0, Variant::BOOL },
++		{ "async_compute_end", 0, Variant::NIL },
++		{ "async_compute_is_supported", 0, Variant::BOOL },
++		{ "async_compute_set_enabled", 1, Variant::NIL },
++		{ "async_compute_is_enabled", 0, Variant::BOOL },
++		{ "async_compute_is_active", 0, Variant::BOOL },
++		{ "async_compute_get_info", 0, Variant::DICTIONARY },
++	};
++	for (const Method &m : methods) {
++		INFO(m.name);
++		MethodBind *method = ClassDB::get_method("RenderingDevice", m.name);
++		REQUIRE(method != nullptr);
++		CHECK(method->get_argument_count() == m.arguments);
++		CHECK(method->get_argument_type(-1) == m.return_type);
++	}
++	// The compute list API is unchanged.
++	MethodBind *push_constant = ClassDB::get_method("RenderingDevice", "compute_list_set_push_constant");
++	REQUIRE(push_constant != nullptr);
++	CHECK(push_constant->get_argument_count() == 3);
++	CHECK(ClassDB::has_method("RenderingDevice", "compute_list_add_barrier"));
++}
++
++TEST_CASE("[Mariner][E6] Routing rules: where async compute work runs and why it falls back") {
++	using RD = RenderingDevice;
++	RD::AsyncComputeRouteQuery ok;
++	ok.in_scope = true;
++	ok.supported = true;
++	ok.enabled = true;
++	CHECK(RD::async_compute_route(ok) == RD::ASYNC_COMPUTE_ROUTE_ASYNC);
++
++	// Outside a scope nothing changes, whatever else is true.
++	RD::AsyncComputeRouteQuery q = ok;
++	q.in_scope = false;
++	CHECK(RD::async_compute_route(q) == RD::ASYNC_COMPUTE_FALLBACK_NO_SCOPE);
++
++	q = ok;
++	q.supported = false;
++	q.all_shared = false;
++	CHECK(RD::async_compute_route(q) == RD::ASYNC_COMPUTE_FALLBACK_UNSUPPORTED);
++
++	q = ok;
++	q.enabled = false;
++	q.used_by_main_queue = true;
++	CHECK(RD::async_compute_route(q) == RD::ASYNC_COMPUTE_FALLBACK_DISABLED);
++
++	// Usage errors are reported before frame-dependent reasons.
++	q = ok;
++	q.all_shared = false;
++	q.unsupported_resource = true;
++	q.new_uniform_set = true;
++	q.pending_upload = true;
++	q.used_by_main_queue = true;
++	CHECK(RD::async_compute_route(q) == RD::ASYNC_COMPUTE_FALLBACK_RESOURCE_NOT_SHARED);
++	q.all_shared = true;
++	CHECK(RD::async_compute_route(q) == RD::ASYNC_COMPUTE_FALLBACK_UNSUPPORTED_RESOURCE);
++	q.unsupported_resource = false;
++	CHECK(RD::async_compute_route(q) == RD::ASYNC_COMPUTE_FALLBACK_NEW_UNIFORM_SET);
++	q.new_uniform_set = false;
++	CHECK(RD::async_compute_route(q) == RD::ASYNC_COMPUTE_FALLBACK_PENDING_UPLOAD);
++	q.pending_upload = false;
++	CHECK(RD::async_compute_route(q) == RD::ASYNC_COMPUTE_FALLBACK_USED_BY_MAIN_QUEUE);
++	q.used_by_main_queue = false;
++	CHECK(RD::async_compute_route(q) == RD::ASYNC_COMPUTE_ROUTE_ASYNC);
++
++	// Every reason has a distinct, non-empty name (used in async_compute_get_info()["fallbacks"]).
++	HashSet<String> names;
++	for (int i = 0; i < RD::ASYNC_COMPUTE_FALLBACK_MAX; i++) {
++		const String name = RD::async_compute_fallback_name(RD::AsyncComputeFallback(i));
++		CHECK_FALSE(name.is_empty());
++		CHECK_FALSE(names.has(name));
++		names.insert(name);
++	}
++	CHECK(String(RD::async_compute_fallback_name(RD::ASYNC_COMPUTE_ROUTE_ASYNC)) == "async");
++	CHECK(String(RD::async_compute_fallback_name(RD::ASYNC_COMPUTE_FALLBACK_USED_BY_MAIN_QUEUE)) == "used_by_main_queue");
++}
++
++TEST_CASE("[Mariner][E6] Render graph: barriers on the compute-only queue") {
++	using RDG = RenderingDeviceGraph;
++	typedef BitField<RDD::PipelineStageBits> Stages;
++	typedef BitField<RDD::BarrierAccessBits> Access;
++
++	// Compute queue stages pass unchanged.
++	const Stages compute = Stages(RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT | RDD::PIPELINE_STAGE_COPY_BIT | RDD::PIPELINE_STAGE_DRAW_INDIRECT_BIT);
++	CHECK(uint32_t(RDG::async_compute_sanitize_stages(compute)) == uint32_t(compute));
++	CHECK(uint32_t(RDG::async_compute_sanitize_stages(Stages(RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT))) == uint32_t(RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT));
++
++	// Graphics stages (from the main queue's last use of a resource) become ALL_COMMANDS, keeping the compute ones.
++	const Stages fragment_compute = Stages(RDD::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	CHECK(uint32_t(RDG::async_compute_sanitize_stages(fragment_compute)) == uint32_t(RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT | RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT));
++	const RDD::PipelineStageBits graphics_only[] = {
++		RDD::PIPELINE_STAGE_VERTEX_INPUT_BIT,
++		RDD::PIPELINE_STAGE_VERTEX_SHADER_BIT,
++		RDD::PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++		RDD::PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
++		RDD::PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
++		RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++		RDD::PIPELINE_STAGE_RESOLVE_BIT,
++		RDD::PIPELINE_STAGE_ALL_GRAPHICS_BIT,
++		RDD::PIPELINE_STAGE_RAY_TRACING_SHADER_BIT,
++	};
++	for (RDD::PipelineStageBits stage : graphics_only) {
++		INFO(uint32_t(stage));
++		CHECK(uint32_t(RDG::async_compute_sanitize_stages(Stages(stage))) == uint32_t(RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT));
++	}
++
++	// Access types of graphics stages are dropped (the semaphore wait already made those writes visible).
++	const Access shader_rw = Access(RDD::BARRIER_ACCESS_SHADER_READ_BIT | RDD::BARRIER_ACCESS_SHADER_WRITE_BIT);
++	CHECK(uint32_t(RDG::async_compute_sanitize_access(shader_rw)) == uint32_t(shader_rw));
++	const Access mixed = Access(RDD::BARRIER_ACCESS_SHADER_READ_BIT | RDD::BARRIER_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | RDD::BARRIER_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | RDD::BARRIER_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | RDD::BARRIER_ACCESS_INDEX_READ_BIT | RDD::BARRIER_ACCESS_RESOLVE_WRITE_BIT);
++	CHECK(uint32_t(RDG::async_compute_sanitize_access(mixed)) == uint32_t(RDD::BARRIER_ACCESS_SHADER_READ_BIT));
++	const Access transfer = Access(RDD::BARRIER_ACCESS_COPY_READ_BIT | RDD::BARRIER_ACCESS_COPY_WRITE_BIT | RDD::BARRIER_ACCESS_UNIFORM_READ_BIT | RDD::BARRIER_ACCESS_INDIRECT_COMMAND_READ_BIT | RDD::BARRIER_ACCESS_MEMORY_READ_BIT | RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT);
++	CHECK(uint32_t(RDG::async_compute_sanitize_access(transfer)) == uint32_t(transfer));
++}
++
++TEST_CASE("[Mariner][E6] Render graph: resource trackers know which queue used them this frame") {
++	using RDG = RenderingDeviceGraph;
++	RDG graph;
++	CHECK_FALSE(graph.is_async_compute_queue());
++	graph.set_async_compute_queue(true);
++	CHECK(graph.is_async_compute_queue());
++	graph.set_async_compute_queue(false);
++	CHECK_FALSE(graph.has_commands());
++	CHECK_FALSE(graph.take_async_compute_conflict());
++
++	RDG::ResourceTracker *parent = RDG::resource_tracker_create();
++	RDG::ResourceTracker *slice = RDG::resource_tracker_create();
++	slice->parent = parent;
++
++	// New trackers: not shared, never used by any queue.
++	CHECK_FALSE(parent->async_compute_shared);
++	CHECK(parent->async_compute_frame == -1);
++	CHECK(parent->command_frame == -1);
++	CHECK_FALSE(graph.is_tracker_used_this_frame(parent));
++	CHECK_FALSE(graph.is_tracker_used_this_frame(slice));
++	CHECK_FALSE(graph.is_tracker_used_this_frame(nullptr));
++
++	// A slice counts as used when the texture it belongs to was used in this frame (and vice versa for the parent).
++	const int64_t frame = graph.get_tracking_frame();
++	parent->command_frame = frame;
++	CHECK(graph.is_tracker_used_this_frame(parent));
++	CHECK(graph.is_tracker_used_this_frame(slice));
++	parent->command_frame = frame - 1;
++	slice->command_frame = frame;
++	CHECK(graph.is_tracker_used_this_frame(slice));
++	CHECK_FALSE(graph.is_tracker_used_this_frame(parent));
++
++	// Frame resets keep the async compute mark (it belongs to the other graph's tracking frame).
++	slice->async_compute_frame = 12345;
++	slice->reset_if_outdated(frame + 1);
++	CHECK(slice->async_compute_frame == 12345);
++	CHECK(slice->command_frame == frame + 1);
++
++	RDG::resource_tracker_free(slice);
++	RDG::resource_tracker_free(parent);
++}
++
++TEST_CASE("[Mariner][E6] RenderingDevice without an async compute queue keeps everything on the main queue") {
++	// A RenderingDevice that was never initialized (no driver): the API must be safe and report "unsupported".
++	RenderingDevice *rd = memnew(RenderingDevice);
++
++	CHECK_FALSE(rd->async_compute_is_supported());
++	CHECK(rd->async_compute_is_enabled());
++	CHECK_FALSE(rd->async_compute_is_active());
++
++	rd->async_compute_set_enabled(false);
++	CHECK_FALSE(rd->async_compute_is_enabled());
++	rd->async_compute_set_enabled(true);
++	CHECK(rd->async_compute_is_enabled());
++
++	Dictionary info = rd->async_compute_get_info();
++	const char *keys[] = { "supported", "enabled", "active", "reason", "timestamps", "lists_async", "lists_main", "ops_async", "ops_main",
++		"dispatches_async", "submitted", "serialized", "gpu_time_usec", "total_lists_async", "total_lists_main", "total_ops_async",
++		"total_ops_main", "total_submissions", "serialized_frames", "last_fallback", "fallbacks" };
++	for (const char *key : keys) {
++		CHECK_MESSAGE(info.has(key), key);
++	}
++	CHECK(bool(info["supported"]) == false);
++	CHECK(bool(info["active"]) == false);
++	CHECK(int64_t(info["total_lists_async"]) == 0);
++
++	// The scope works, returns false and a compute list recorded in it goes to the main graph.
++	CHECK_FALSE(rd->async_compute_begin());
++	ERR_PRINT_OFF;
++	CHECK_FALSE(rd->async_compute_begin()); // Nested scopes are rejected.
++	ERR_PRINT_ON;
++	const RenderingDevice::ComputeListID list = rd->compute_list_begin();
++	CHECK(list != int64_t(RenderingDevice::INVALID_ID));
++	rd->compute_list_end();
++	rd->async_compute_end();
++	ERR_PRINT_OFF;
++	rd->async_compute_end(); // Without a scope: error, no crash.
++	ERR_PRINT_ON;
++
++	info = rd->async_compute_get_info();
++	CHECK(int64_t(info["total_lists_async"]) == 0);
++	CHECK(int64_t(info["total_lists_main"]) == 1);
++	CHECK(String(info["last_fallback"]) == "unsupported");
++	const Dictionary fallbacks = info["fallbacks"];
++	CHECK(int64_t(fallbacks.get("unsupported", 0)) == 1);
++
++	// Outside a scope nothing is counted.
++	const RenderingDevice::ComputeListID list2 = rd->compute_list_begin();
++	CHECK(list2 != int64_t(RenderingDevice::INVALID_ID));
++	rd->compute_list_end();
++	info = rd->async_compute_get_info();
++	CHECK(int64_t(info["total_lists_main"]) == 1);
++
++	memdelete(rd);
++}
++
++} // namespace TestMarinerAsyncCompute
