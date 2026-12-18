@@ -38,6 +38,8 @@ TEST_FORCE_LINK(test_mariner_v1)
 #include "scene/resources/surface_tool.h"
 #include "servers/rendering/rendering_server.h"
 
+#include <cfloat>
+
 // Mariner engine patch V1: cluster LOD (the DAG of Nanite) built with meshoptimizer. Here: the structure of the DAG
 // on a dense sphere (cluster sizes, levels, nested LOD spheres, monotonic errors), cuts at any error threshold that
 // cover the surface once (area, triangle counts), and the data through ArrayMesh (build, save / load).

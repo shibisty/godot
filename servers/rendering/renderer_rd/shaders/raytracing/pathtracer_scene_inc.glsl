@@ -3,42 +3,42 @@
 // Vertex fetch functions are ported from NVIDIA's Godot fork (raytracing_hit_inc.glsl), adapted to the E5a layout
 // (MultiMesh instance colors, layer mask) and to inline ray queries.
 //
-// Requires: GL_EXT_nonuniform_qualifier, oct_inc.glsl, PT_SCENE_SET.
+// Requires: GL_EXT_buffer_reference, GL_EXT_buffer_reference_uvec2, GL_EXT_nonuniform_qualifier, oct_inc.glsl,
+// PT_SCENE_SET.
 //
-// Mariner E5d: the meshes' buffers are an array of storage buffers (binding RT_GEOMETRY_BUFFERS_BINDING of the scene
-// set, RenderSceneBuffersRD::get_raytracing_geometry_buffers_uniform()), not buffer device addresses: shaders on D3D12
-// (DXIL) have no pointers. A buffer is an index into the array and a word offset into it.
+// Mariner D4: the meshes' buffers are read through buffer device addresses (64 bits as uvec2, 0 = none) on Vulkan and
+// on D3D12 (Godot 4.8: the descriptor heap index in the high bits, Mesa reads ResourceDescriptorHeap[]). E5d had an
+// array of storage buffers instead, when D3D12 had no device addresses.
 
-#define RT_MAX_GEOMETRY_BUFFERS 4096
-const uint RT_NO_BUFFER = 0u; // Slot 0: a dummy buffer.
-
-#define RT_GEOMETRY_BUFFERS_BINDING 30
-layout(set = PT_SCENE_SET, binding = RT_GEOMETRY_BUFFERS_BINDING, std430) restrict readonly buffer RTGeometryBuffer {
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RTWords {
 	uint v[];
-}
-rt_geometry_buffers[RT_MAX_GEOMETRY_BUFFERS];
+};
 
-// Mariner E5d: with RT_NONUNIFORM_WATERFALL (D3D12, RenderRaytracing::get_scene_shader_defines()) the threads of a
-// wave read the buffer one index at a time: nir_to_dxil marks no handle non-uniform, so each handle must be
-// wave-uniform. Requires GL_KHR_shader_subgroup_ballot then.
-uint rt_load(uint p_buffer, uint p_word) {
-#ifdef RT_NONUNIFORM_WATERFALL
+bool rt_none(uvec2 p_address) {
+	return p_address.x == 0u && p_address.y == 0u;
+}
+
+// With RT_BDA_WATERFALL (D3D12 with MARINER_RT_BDA_WATERFALL=1, RenderRaytracing::get_scene_shader_defines()) the
+// threads of a wave read one buffer at a time - in case the D3D12 path does not mark the descriptor of an address as
+// non-uniform. Requires GL_KHR_shader_subgroup_ballot then.
+uint rt_load(uvec2 p_address, uint p_word) {
+#ifdef RT_BDA_WATERFALL
 	uint value = 0u;
 	for (;;) {
-		uint first = subgroupBroadcastFirst(p_buffer);
-		if (first == p_buffer) {
-			value = rt_geometry_buffers[first].v[p_word];
+		uvec2 first = subgroupBroadcastFirst(p_address);
+		if (first == p_address) {
+			value = RTWords(first).v[p_word];
 			break;
 		}
 	}
 	return value;
 #else
-	return rt_geometry_buffers[nonuniformEXT(p_buffer)].v[p_word];
+	return RTWords(p_address).v[p_word];
 #endif
 }
 
-float rt_load_float(uint p_buffer, uint p_word) {
-	return uintBitsToFloat(rt_load(p_buffer, p_word));
+float rt_load_float(uvec2 p_address, uint p_word) {
+	return uintBitsToFloat(rt_load(p_address, p_word));
 }
 
 const uint OFFSET_NONE = 0xFFFFFFFFu;
@@ -70,15 +70,11 @@ const uint MAT_FLAG_FOAM_PATTERN = 256u;
 const uint MAT_FLAG_ALPHA_MSDF = 512u; // Mariner AA2.
 
 struct GeometryData {
-	// Buffers (index into rt_geometry_buffers, RT_NO_BUFFER = 0 if none) and word offsets into them.
-	uint vertex_buffer;
-	uint vertex_offset;
-	uint attribute_buffer;
-	uint attribute_offset;
-	uint index_buffer;
-	uint index_offset;
-	uint multimesh_buffer;
-	uint multimesh_offset;
+	// Buffer device addresses (low, high 32 bits; 0 = none).
+	uvec2 vertex_address;
+	uvec2 attribute_address;
+	uvec2 index_address;
+	uvec2 multimesh_address;
 	uint vertex_count;
 	uint position_stride;
 	uint normal_byte_offset;
@@ -169,15 +165,15 @@ struct TBNResult {
 };
 
 void get_triangle_indices_ex(GeometryData geom, uint primitive_id, out uint i0, out uint i1, out uint i2) {
-	if (geom.index_format == 2u || geom.index_buffer == RT_NO_BUFFER) {
+	if (geom.index_format == 2u || rt_none(geom.index_address)) {
 		i0 = primitive_id * 3u;
 		i1 = primitive_id * 3u + 1u;
 		i2 = primitive_id * 3u + 2u;
 	} else {
 		if (geom.index_format == 0u) {
 			uint byte_off = primitive_id * 6u;
-			uint word0 = rt_load(geom.index_buffer, geom.index_offset + (byte_off >> 2));
-			uint word1 = rt_load(geom.index_buffer, geom.index_offset + (byte_off >> 2) + 1u);
+			uint word0 = rt_load(geom.index_address, (byte_off >> 2));
+			uint word1 = rt_load(geom.index_address, (byte_off >> 2) + 1u);
 			if ((byte_off & 3u) == 0u) {
 				i0 = word0 & 0xFFFFu;
 				i1 = word0 >> 16;
@@ -188,24 +184,24 @@ void get_triangle_indices_ex(GeometryData geom, uint primitive_id, out uint i0, 
 				i2 = word1 >> 16;
 			}
 		} else {
-			i0 = rt_load(geom.index_buffer, geom.index_offset + primitive_id * 3u);
-			i1 = rt_load(geom.index_buffer, geom.index_offset + primitive_id * 3u + 1u);
-			i2 = rt_load(geom.index_buffer, geom.index_offset + primitive_id * 3u + 2u);
+			i0 = rt_load(geom.index_address, primitive_id * 3u);
+			i1 = rt_load(geom.index_address, primitive_id * 3u + 1u);
+			i2 = rt_load(geom.index_address, primitive_id * 3u + 2u);
 		}
 	}
 }
 
 vec2 fetch_uv(GeometryData geom, uint i0, uint i1, uint i2, vec3 bary) {
-	if (geom.uv_byte_offset == OFFSET_NONE || geom.attribute_buffer == RT_NO_BUFFER) {
+	if (geom.uv_byte_offset == OFFSET_NONE || rt_none(geom.attribute_address)) {
 		return vec2(0.0);
 	}
 	uint stride_words = geom.attribute_stride >> 2;
 	uint uv_word_off = geom.uv_byte_offset >> 2;
 	vec2 uv0, uv1, uv2;
 	if ((geom.flags & GEOM_FLAG_COMPRESSED) != 0u) {
-		uint p0 = rt_load(geom.attribute_buffer, geom.attribute_offset + i0 * stride_words + uv_word_off);
-		uint p1 = rt_load(geom.attribute_buffer, geom.attribute_offset + i1 * stride_words + uv_word_off);
-		uint p2 = rt_load(geom.attribute_buffer, geom.attribute_offset + i2 * stride_words + uv_word_off);
+		uint p0 = rt_load(geom.attribute_address, i0 * stride_words + uv_word_off);
+		uint p1 = rt_load(geom.attribute_address, i1 * stride_words + uv_word_off);
+		uint p2 = rt_load(geom.attribute_address, i2 * stride_words + uv_word_off);
 		uv0 = vec2(float(p0 & 0xFFFFu), float(p0 >> 16)) / 65535.0;
 		uv1 = vec2(float(p1 & 0xFFFFu), float(p1 >> 16)) / 65535.0;
 		uv2 = vec2(float(p2 & 0xFFFFu), float(p2 >> 16)) / 65535.0;
@@ -216,8 +212,8 @@ vec2 fetch_uv(GeometryData geom, uint i0, uint i1, uint i2, vec3 bary) {
 			uv2 = (uv2 - 0.5) * scale;
 		}
 	} else {
-		uint b = geom.attribute_buffer;
-		uint o = geom.attribute_offset + uv_word_off;
+		uvec2 b = geom.attribute_address;
+		uint o = uv_word_off;
 		uv0 = vec2(rt_load_float(b, o + i0 * stride_words), rt_load_float(b, o + i0 * stride_words + 1u));
 		uv1 = vec2(rt_load_float(b, o + i1 * stride_words), rt_load_float(b, o + i1 * stride_words + 1u));
 		uv2 = vec2(rt_load_float(b, o + i2 * stride_words), rt_load_float(b, o + i2 * stride_words + 1u));
@@ -227,16 +223,16 @@ vec2 fetch_uv(GeometryData geom, uint i0, uint i1, uint i2, vec3 bary) {
 
 vec4 fetch_color(GeometryData geom, uint i0, uint i1, uint i2, vec3 bary) {
 	vec4 color = vec4(1.0);
-	if (geom.color_byte_offset != OFFSET_NONE && geom.attribute_buffer != RT_NO_BUFFER) {
+	if (geom.color_byte_offset != OFFSET_NONE && !rt_none(geom.attribute_address)) {
 		uint stride_words = geom.attribute_stride >> 2;
-		uint off = geom.attribute_offset + (geom.color_byte_offset >> 2);
-		color = bary.x * unpackUnorm4x8(rt_load(geom.attribute_buffer, i0 * stride_words + off)) + bary.y * unpackUnorm4x8(rt_load(geom.attribute_buffer, i1 * stride_words + off)) + bary.z * unpackUnorm4x8(rt_load(geom.attribute_buffer, i2 * stride_words + off));
+		uint off = geom.color_byte_offset >> 2;
+		color = bary.x * unpackUnorm4x8(rt_load(geom.attribute_address, i0 * stride_words + off)) + bary.y * unpackUnorm4x8(rt_load(geom.attribute_address, i1 * stride_words + off)) + bary.z * unpackUnorm4x8(rt_load(geom.attribute_address, i2 * stride_words + off));
 	}
 	// MultiMesh instance color (Godot multiplies COLOR by it).
-	if (geom.multimesh_buffer != RT_NO_BUFFER && geom.mm_color_offset != OFFSET_NONE) {
+	if (!rt_none(geom.multimesh_address) && geom.mm_color_offset != OFFSET_NONE) {
 		uint inst = geom.mm_vertices_per_instance == 0u ? 0u : i0 / geom.mm_vertices_per_instance;
-		uint mb = geom.multimesh_buffer;
-		uint o = geom.multimesh_offset + inst * geom.mm_stride + geom.mm_color_offset;
+		uvec2 mb = geom.multimesh_address;
+		uint o = inst * geom.mm_stride + geom.mm_color_offset;
 		color *= vec4(rt_load_float(mb, o), rt_load_float(mb, o + 1u), rt_load_float(mb, o + 2u), rt_load_float(mb, o + 3u));
 	}
 	return color;
@@ -254,10 +250,10 @@ void axis_angle_to_tbn(vec3 axis, float angle, out vec3 tangent, out vec3 binorm
 
 TBNResult fetch_tbn_compressed_vertex(GeometryData geom, uint idx) {
 	TBNResult result;
-	uint n_packed = rt_load(geom.vertex_buffer, geom.vertex_offset + (geom.normal_byte_offset >> 2) + idx * (geom.normal_stride >> 2));
+	uint n_packed = rt_load(geom.vertex_address, (geom.normal_byte_offset >> 2) + idx * (geom.normal_stride >> 2));
 	vec2 axis_oct = vec2(float(n_packed & 0xFFFFu), float(n_packed >> 16)) / 65535.0 * 2.0 - 1.0;
 	vec3 axis = oct_to_vec3(axis_oct);
-	uint pos_word1 = rt_load(geom.vertex_buffer, geom.vertex_offset + idx * 2u + 1u);
+	uint pos_word1 = rt_load(geom.vertex_address, idx * 2u + 1u);
 	float angle_raw = float(pos_word1 >> 16) / 65535.0;
 	result.bitangent_sign = angle_raw > 0.5 ? 1.0 : -1.0;
 	float angle = abs(angle_raw * 2.0 - 1.0) * PI;
@@ -268,13 +264,13 @@ TBNResult fetch_tbn_compressed_vertex(GeometryData geom, uint idx) {
 
 TBNResult fetch_tbn_uncompressed_vertex(GeometryData geom, uint idx) {
 	TBNResult result;
-	uint norm_base = geom.vertex_offset + (geom.normal_byte_offset >> 2);
+	uint norm_base = geom.normal_byte_offset >> 2;
 	uint norm_stride = geom.normal_stride >> 2;
-	uint n_packed = rt_load(geom.vertex_buffer, norm_base + idx * norm_stride);
+	uint n_packed = rt_load(geom.vertex_address, norm_base + idx * norm_stride);
 	vec2 n_oct = vec2(float(n_packed & 0xFFFFu), float(n_packed >> 16)) / 65535.0 * 2.0 - 1.0;
 	result.normal = oct_to_vec3(n_oct);
 	if (geom.normal_stride >= 8u) {
-		uint t_packed = rt_load(geom.vertex_buffer, norm_base + idx * norm_stride + 1u);
+		uint t_packed = rt_load(geom.vertex_address, norm_base + idx * norm_stride + 1u);
 		vec2 t_raw = vec2(float(t_packed & 0xFFFFu), float(t_packed >> 16)) / 65535.0 * 2.0 - 1.0;
 		vec2 t_oct = vec2(t_raw.x, abs(t_raw.y) * 2.0 - 1.0);
 		result.tangent = oct_to_vec3(t_oct);
@@ -294,7 +290,7 @@ TBNResult fetch_tbn(GeometryData geom, uint i0, uint i1, uint i2, vec3 bary) {
 	result.tangent = vec3(1.0, 0.0, 0.0);
 	result.binormal = vec3(0.0, 0.0, 1.0);
 	result.bitangent_sign = 1.0;
-	if (geom.normal_byte_offset == OFFSET_NONE || geom.vertex_buffer == RT_NO_BUFFER) {
+	if (geom.normal_byte_offset == OFFSET_NONE || rt_none(geom.vertex_address)) {
 		return result;
 	}
 	TBNResult t0, t1, t2;
@@ -317,13 +313,13 @@ TBNResult fetch_tbn(GeometryData geom, uint i0, uint i1, uint i2, vec3 bary) {
 // Object space position of a vertex in BLAS space (compressed meshes: [0, 1] of the AABB, as in the TLAS).
 vec3 fetch_position(GeometryData geom, uint i) {
 	if ((geom.flags & GEOM_FLAG_COMPRESSED) != 0u) {
-		uint w0 = rt_load(geom.vertex_buffer, geom.vertex_offset + i * 2u);
-		uint w1 = rt_load(geom.vertex_buffer, geom.vertex_offset + i * 2u + 1u);
+		uint w0 = rt_load(geom.vertex_address, i * 2u);
+		uint w1 = rt_load(geom.vertex_address, i * 2u + 1u);
 		return vec3(float(w0 & 0xFFFFu), float(w0 >> 16), float(w1 & 0xFFFFu)) / 65535.0;
 	}
 	uint s = geom.position_stride >> 2;
-	uint o = geom.vertex_offset + i * s;
-	return vec3(rt_load_float(geom.vertex_buffer, o), rt_load_float(geom.vertex_buffer, o + 1u), rt_load_float(geom.vertex_buffer, o + 2u));
+	uint o = i * s;
+	return vec3(rt_load_float(geom.vertex_address, o), rt_load_float(geom.vertex_address, o + 1u), rt_load_float(geom.vertex_address, o + 2u));
 }
 
 // ============================================================================

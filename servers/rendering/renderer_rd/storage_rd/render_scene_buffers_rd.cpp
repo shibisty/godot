@@ -94,7 +94,6 @@ void RenderSceneBuffersRD::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_raytracing_material_buffer"), &RenderSceneBuffersRD::get_raytracing_material_buffer);
 	ClassDB::bind_method(D_METHOD("get_raytracing_instance_count"), &RenderSceneBuffersRD::get_raytracing_instance_count);
 	ClassDB::bind_method(D_METHOD("get_raytracing_textures"), &RenderSceneBuffersRD::get_raytracing_textures);
-	ClassDB::bind_method(D_METHOD("get_raytracing_geometry_buffers"), &RenderSceneBuffersRD::get_raytracing_geometry_buffers); // Mariner E5d.
 	ClassDB::bind_method(D_METHOD("get_raytracing_texture_uniform_set", "shader", "set"), &RenderSceneBuffersRD::get_raytracing_texture_uniform_set);
 
 	// Late opaque pass (render_mode opaque_late).
@@ -311,25 +310,6 @@ TypedArray<RID> RenderSceneBuffersRD::get_raytracing_textures() const {
 		ret[i] = raytracing_scene.textures[i];
 	}
 	return ret;
-}
-
-TypedArray<RID> RenderSceneBuffersRD::get_raytracing_geometry_buffers() const {
-	TypedArray<RID> ret;
-	ret.resize(raytracing_scene.geometry_buffers.size());
-	for (int i = 0; i < raytracing_scene.geometry_buffers.size(); i++) {
-		ret[i] = raytracing_scene.geometry_buffers[i];
-	}
-	return ret;
-}
-
-RD::Uniform RenderSceneBuffersRD::get_raytracing_geometry_buffers_uniform(uint32_t p_binding) const {
-	RD::Uniform u;
-	u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
-	u.binding = p_binding;
-	for (const RID &rid : raytracing_scene.geometry_buffers) {
-		u.append_id(rid);
-	}
-	return u;
 }
 
 RID RenderSceneBuffersRD::get_raytracing_texture_uniform_set(RID p_shader, uint32_t p_set) {

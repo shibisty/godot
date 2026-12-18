@@ -222,8 +222,7 @@ static RID _restir_scene_uniform_set(RID p_shader, const Ref<RenderSceneBuffersR
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, rts.instance_buffer),
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, rts.material_buffer),
 			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, linear_repeat),
-			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, nearest_repeat),
-			p_render_buffers->get_raytracing_geometry_buffers_uniform(30)); // Mariner E5d: RT_GEOMETRY_BUFFERS_BINDING.
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, nearest_repeat));
 }
 
 bool RenderRestirDI::update(RendererSceneRenderRD *p_owner, const RenderDataRD *p_render_data, RID p_normal_roughness) {

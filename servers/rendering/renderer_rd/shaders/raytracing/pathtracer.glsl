@@ -22,7 +22,9 @@
 
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_nonuniform_qualifier : require
-#ifdef RT_NONUNIFORM_WATERFALL
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#if defined(RT_NONUNIFORM_WATERFALL) || defined(RT_BDA_WATERFALL)
 #extension GL_KHR_shader_subgroup_ballot : require
 #endif
 #extension GL_EXT_control_flow_attributes : enable
@@ -130,7 +132,7 @@ vec3 offset_ray_origin(vec3 p, vec3 n) {
 
 vec4 sample_material_texture(uint tex_idx, vec2 uv, uint mat_flags, float lod) {
 #ifdef RT_NONUNIFORM_WATERFALL
-	// Mariner E5d: one texture index of the wave at a time (rt_load(), pathtracer_scene_inc.glsl).
+	// Mariner E5d: one texture index of the wave at a time (nir_to_dxil marks no handle non-uniform).
 	vec4 value = vec4(0.0);
 	for (;;) {
 		uint idx = subgroupBroadcastFirst(tex_idx);

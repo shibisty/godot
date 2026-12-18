@@ -424,8 +424,7 @@ bool RenderPathtracer::render(RendererSceneRenderRD *p_owner, const RenderDataRD
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, pt.accum),
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 11, rb->get_internal_texture()),
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 12, pt.depth),
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, volumetric_fog),
-			rb->get_raytracing_geometry_buffers_uniform(30)); // Mariner E5d: RT_GEOMETRY_BUFFERS_BINDING.
+			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, volumetric_fog));
 	RID set1 = rb->get_raytracing_texture_uniform_set(shader_rd_variant, 1);
 	if (set0.is_null() || set1.is_null()) {
 		RD::get_singleton()->draw_command_end_label();

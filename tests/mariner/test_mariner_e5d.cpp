@@ -44,10 +44,10 @@ TEST_FORCE_LINK(test_mariner_e5d)
 #include "modules/glslang/shader_compile.h"
 #endif
 
-// Mariner engine patch E5d (ray tracing on D3D12): the scene's mesh buffers are an array of storage buffers instead of
-// buffer device addresses. Shader reflection gives each storage buffer binding its array size (array_count), kept by
-// the shader container's serialization, and the waterfall loop the D3D12 scene shaders index the arrays with
-// (RT_NONUNIFORM_WATERFALL) compiles. Drawing on D3D12 is validated under Wine + vkd3d-proton and on the PC.
+// Mariner engine patch E5d (ray tracing on D3D12): arrays of storage buffers in RenderingDevice. Shader reflection gives
+// each storage buffer binding its array size (array_count), kept by the shader container's serialization, and the
+// waterfall loop the D3D12 scene shaders index arrays with (RT_NONUNIFORM_WATERFALL) compiles. The scene's mesh buffers
+// themselves are buffer device addresses again since D4 (Godot 4.8 has them on D3D12), see test_mariner_d4.cpp.
 
 namespace TestMarinerE5d {
 

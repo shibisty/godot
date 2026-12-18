@@ -521,7 +521,6 @@ LocalVector<RD::Uniform> RenderDDGI::_trace_uniforms(RenderSceneBuffersRD *p_rb,
 	if (p_set == TRACE_SET_REFLECTIONS) {
 		u.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 21, p_binding_21));
 	}
-	u.push_back(p_rb->get_raytracing_geometry_buffers_uniform(30)); // Mariner E5d: RT_GEOMETRY_BUFFERS_BINDING.
 	return u;
 }
 

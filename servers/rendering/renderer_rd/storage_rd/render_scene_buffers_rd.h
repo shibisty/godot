@@ -523,9 +523,6 @@ public:
 		// Bindless material textures (index 0 is white), copied from the renderer when they change.
 		Vector<RID> textures;
 		uint64_t textures_version = 0;
-		// Mariner E5d: the geometry buffer array (RT_InstanceData buffer indices; index 0 is a dummy).
-		Vector<RID> geometry_buffers;
-		uint64_t geometry_buffers_version = 0;
 
 		struct TextureSet {
 			RID shader;
@@ -545,10 +542,6 @@ public:
 	uint32_t get_raytracing_instance_count() const;
 	TypedArray<RID> get_raytracing_textures() const;
 	RID get_raytracing_texture_uniform_set(RID p_shader, uint32_t p_set);
-	// Mariner E5d: the array of the meshes' buffers RT_InstanceData indexes (pathtracer_scene_inc.glsl,
-	// RT_GEOMETRY_BUFFERS_BINDING), as a uniform of the given binding.
-	RD::Uniform get_raytracing_geometry_buffers_uniform(uint32_t p_binding) const;
-	TypedArray<RID> get_raytracing_geometry_buffers() const;
 
 	/* Late opaque pass (render_mode opaque_late): copy of the scene color and depth drawn before it, made by the
 	   Forward+ renderer in the frames where late opaque surfaces are visible. Exposed to compositor effects. */
