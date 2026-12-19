@@ -105,6 +105,7 @@ bool _is_bypassed_key(void *p_key) {
 	return false;
 }
 
+#ifdef USE_VOLK
 bool _add_bypassed_key(void *p_key) {
 	for (uint32_t i = 0; i < InterposerBypassState::MAX_DEVICES; i++) {
 		void *expected = nullptr;
@@ -126,7 +127,6 @@ void _remove_bypassed_key(void *p_key) {
 	}
 }
 
-#ifdef USE_VOLK
 #define BYPASS_ROUTE(m_handle, m_function) (_is_bypassed_key(_dispatch_key((const void *)(m_handle))) ? interposer_bypass.loader.m_function : interposer_bypass.interposer.m_function)
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL _bypass_GetDeviceProcAddr(VkDevice p_device, const char *p_name) {
