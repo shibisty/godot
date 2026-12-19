@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mariner <mariner@localhost>
+Date: Sat, 19 Dec 2026 02:39:35 +0200
+Subject: [PATCH] Mariner fixes: the builds of CI on Apple (iOS without volk,
+ Vulkan SDK with MoltenVK)
+
+- rendering_context_driver_vulkan.cpp: the bypass keys are added and removed with volk only (-Wunused-function on iOS).
+- install_vulkan_sdk_macos.sh: install MoltenVK with the SDK (upstream 8ed8d51, Godot master 16.12): the latest SDK no longer installs it by default.
+---
+ drivers/vulkan/rendering_context_driver_vulkan.cpp | 2 +-
+ misc/scripts/install_vulkan_sdk_macos.sh           | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/vulkan/rendering_context_driver_vulkan.cpp b/drivers/vulkan/rendering_context_driver_vulkan.cpp
+index 88c921de1b..19782c435d 100644
+--- a/drivers/vulkan/rendering_context_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_context_driver_vulkan.cpp
+@@ -105,6 +105,7 @@ bool _is_bypassed_key(void *p_key) {
+ 	return false;
+ }
+ 
++#ifdef USE_VOLK
+ bool _add_bypassed_key(void *p_key) {
+ 	for (uint32_t i = 0; i < InterposerBypassState::MAX_DEVICES; i++) {
+ 		void *expected = nullptr;
+@@ -126,7 +127,6 @@ void _remove_bypassed_key(void *p_key) {
+ 	}
+ }
+ 
+-#ifdef USE_VOLK
+ #define BYPASS_ROUTE(m_handle, m_function) (_is_bypassed_key(_dispatch_key((const void *)(m_handle))) ? interposer_bypass.loader.m_function : interposer_bypass.interposer.m_function)
+ 
+ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL _bypass_GetDeviceProcAddr(VkDevice p_device, const char *p_name) {
+diff --git a/misc/scripts/install_vulkan_sdk_macos.sh b/misc/scripts/install_vulkan_sdk_macos.sh
+index ca1c4c4f96..cdd3370091 100755
+--- a/misc/scripts/install_vulkan_sdk_macos.sh
++++ b/misc/scripts/install_vulkan_sdk_macos.sh
+@@ -42,7 +42,7 @@ curl -L "https://sdk.lunarg.com/sdk/download/latest/mac/vulkan-sdk.zip" -o /tmp/
+ unzip /tmp/vulkan-sdk.zip -d /tmp
+ 
+ if [ -d "/tmp/vulkansdk-macOS-$new_ver_full.app" ]; then
+-	/tmp/vulkansdk-macOS-$new_ver_full.app/Contents/MacOS/vulkansdk-macOS-$new_ver_full --accept-licenses --default-answer --confirm-command install
++	/tmp/vulkansdk-macOS-$new_ver_full.app/Contents/MacOS/vulkansdk-macOS-$new_ver_full --accept-licenses --default-answer --confirm-command install com.lunarg.vulkan.core com.lunarg.vulkan.moltenvk
+ 	rm -rf /tmp/vulkansdk-macOS-$new_ver_full.app
+ else
+ 	echo "Couldn't install the Vulkan SDK, the unzipped contents may no longer match what this script expects."

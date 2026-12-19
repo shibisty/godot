@@ -3,7 +3,19 @@
 Прогоны пользователя на ПК (RTX 2070 Max-Q, Windows; Vulkan и D3D12) — что показали, что исправлено по ним.
 Свежие — сверху. Описание патчей и как их проверять — в `../README.md`; логи прогонов — `tests/_runs/<дата_время>/`.
 
-## CI форка: сборки, второй проход (19.12) — проверить на ПК
+## CI форка: Apple (19.12) — проверить на ПК
+
+* GHA #5 (`2f28a544dc`): Linux (все 7), Web, Android-шаблоны — прошли (артефакты есть). Затем GitHub **отключил
+  workflows на форке** («repository invocation blocked», прогон отменён) — Windows, Android Editor и Linux double не
+  доработали. Включить: вкладка Actions форка → кнопка включения workflows.
+* iOS: `_add_bypassed_key()` / `_remove_bypassed_key()` (E8, `rendering_context_driver_vulkan.cpp`) без volk не
+  используются — `-Wunused-function`. macOS: последний Vulkan SDK (1.4.370) по умолчанию не ставит MoltenVK — «MoltenVK SDK
+  installation directory not found»; в Godot master это исправлено 16.12 (`8ed8d51`) — перенесено.
+* Патч `0126-Mariner-fixes-the-builds-of-CI-on-Apple-…`. Сервер: ошибка iOS воспроизведена (clang `dev_mode` без
+  `USE_VOLK`) и исправлена; сборка Linux, doctest Mariner 192/192, `test_patches.sh` 126 ok. Код Metal / macOS здесь
+  не собрать — покажет CI.
+
+## CI форка: сборки, второй проход (19.12)
 
 * ПК 18.12 (`574adfe87`): `-Only e12,e20` Vulkan (`20261218_222549`) — 15 из 15 ok.
 * GHA #4 (`574adfe875`): дальше, чем #3 (Linux прошёл сборку, doctest редактора 1645/1645), но FAIL:
